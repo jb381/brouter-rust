@@ -134,6 +134,15 @@ impl OsmFile {
         let Some(reader) = &self.reader else {
             return Ok(None);
         };
+        if sub_idx >= self.pos_idx.len() {
+            return Err(MapAccessError::CorruptFile {
+                file: self.filename.clone().unwrap_or_default(),
+                detail: format!(
+                    "sub-tile index {sub_idx} out of bounds (len={})",
+                    self.pos_idx.len()
+                ),
+            });
+        }
         let index_size = (self.pos_idx.len() * 4) as u32;
         let start_pos = if sub_idx == 0 {
             index_size

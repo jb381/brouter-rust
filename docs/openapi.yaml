@@ -697,7 +697,7 @@ components:
               description: Point feature role (e.g. `from`, `via`, `to`, `poi`, `info`)
             message:
               type: string
-              description: Matched OSM way tags for `GetElev`/`GetInfo` point queries
+              description: Matched OSM way tags (emitted for `GetInfo` point queries and omitted for `GetElev`)
         geometry:
           type: object
           required: [type, coordinates]

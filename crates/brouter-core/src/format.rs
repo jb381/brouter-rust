@@ -509,25 +509,33 @@ pub fn format_csv(track: &OsmTrack) -> String {
 }
 
 pub fn format_waypoint_gpx(name: &str, coord: RawCoord, selev: i16, desc: Option<&str>) -> String {
+    format_waypoints_gpx(&[(name, coord, selev, desc)])
+}
+
+/// Formats one or more snapped info/elevation waypoints as GPX 1.1 `<wpt>` elements.
+pub fn format_waypoints_gpx(items: &[(&str, RawCoord, i16, Option<&str>)]) -> String {
     let mut s = String::new();
     s.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     s.push_str(&format!(
         "<gpx xmlns=\"http://www.topografix.com/GPX/1/1\" creator=\"BRouter-{BROUTER_VERSION}\" version=\"1.1\">\n"
     ));
-    let _ = writeln!(
-        s,
-        " <wpt lon=\"{}\" lat=\"{}\">",
-        coord.format_lon(),
-        coord.format_lat()
-    );
-    if selev != i16::MIN {
-        let _ = writeln!(s, "  <ele>{:.2}</ele>", f64::from(selev) / 4.0);
+    for &(name, coord, selev, desc) in items {
+        let _ = writeln!(
+            s,
+            " <wpt lon=\"{}\" lat=\"{}\">",
+            coord.format_lon(),
+            coord.format_lat()
+        );
+        if selev != i16::MIN {
+            let _ = writeln!(s, "  <ele>{:.2}</ele>", f64::from(selev) / 4.0);
+        }
+        let _ = writeln!(s, "  <name>{}</name>", escape_xml10(name));
+        if let Some(d) = desc {
+            let _ = writeln!(s, "  <desc>{}</desc>", escape_xml10(d));
+        }
+        s.push_str(" </wpt>\n");
     }
-    let _ = writeln!(s, "  <name>{}</name>", escape_xml10(name));
-    if let Some(d) = desc {
-        let _ = writeln!(s, "  <desc>{}</desc>", escape_xml10(d));
-    }
-    s.push_str(" </wpt>\n</gpx>\n");
+    s.push_str("</gpx>\n");
     s
 }
 
@@ -537,18 +545,30 @@ pub fn format_waypoint_geojson(
     selev: i16,
     desc: Option<&str>,
 ) -> String {
-    let coords = if selev == i16::MIN {
-        format!("[{}, {}]", coord.format_lon(), coord.format_lat())
-    } else {
-        let elev = f64::from(selev) / 4.0;
-        format!("[{}, {}, {elev:.2}]", coord.format_lon(), coord.format_lat())
-    };
-    let msg_line = match desc {
-        Some(d) => format!(",\n        \"message\": \"{}\"", escape_json(d)),
-        None => String::new(),
-    };
-    format!(
-        "{{\n  \"type\": \"FeatureCollection\",\n  \"features\": [\n    {{\n      \"type\": \"Feature\",\n      \"properties\": {{\n        \"creator\": \"BRouter-{BROUTER_VERSION}\",\n        \"name\": \"{}\",\n        \"type\": \"info\"{msg_line}\n      }},\n      \"geometry\": {{\n        \"type\": \"Point\",\n        \"coordinates\": {coords}\n      }}\n    }}\n  ]\n}}\n",
-        escape_json(name),
-    )
+    format_waypoints_geojson(&[(name, coord, selev, desc)])
+}
+
+/// Formats one or more snapped info/elevation waypoints as a GeoJSON `FeatureCollection`.
+pub fn format_waypoints_geojson(items: &[(&str, RawCoord, i16, Option<&str>)]) -> String {
+    let mut s = String::from("{\n  \"type\": \"FeatureCollection\",\n  \"features\": [\n");
+    for (idx, &(name, coord, selev, desc)) in items.iter().enumerate() {
+        let coords = if selev == i16::MIN {
+            format!("[{}, {}]", coord.format_lon(), coord.format_lat())
+        } else {
+            let elev = f64::from(selev) / 4.0;
+            format!("[{}, {}, {elev:.2}]", coord.format_lon(), coord.format_lat())
+        };
+        let msg_line = match desc {
+            Some(d) => format!(",\n        \"message\": \"{}\"", escape_json(d)),
+            None => String::new(),
+        };
+        let comma = if idx + 1 < items.len() { "," } else { "" };
+        let _ = write!(
+            s,
+            "    {{\n      \"type\": \"Feature\",\n      \"properties\": {{\n        \"creator\": \"BRouter-{BROUTER_VERSION}\",\n        \"name\": \"{}\",\n        \"type\": \"info\"{msg_line}\n      }},\n      \"geometry\": {{\n        \"type\": \"Point\",\n        \"coordinates\": {coords}\n      }}\n    }}{comma}\n",
+            escape_json(name),
+        );
+    }
+    s.push_str("  ]\n}\n");
+    s
 }

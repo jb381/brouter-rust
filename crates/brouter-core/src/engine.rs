@@ -19,7 +19,9 @@ use crate::config::{
     EngineMode, RoutingConfig, RoutingRequest, SearchContext, SegmentTarget,
 };
 use crate::error::{Result, RoutingError};
-use crate::format::{format_track, format_waypoint_geojson, format_waypoint_gpx};
+use crate::format::{
+    format_track, format_waypoints_geojson, format_waypoints_gpx,
+};
 use crate::model::{PathModel, PathState, PrePath, advance_link};
 use crate::track::{MessageData, OsmTrack, PathElement};
 use crate::voice_hints::process_voice_hints;
@@ -185,25 +187,24 @@ impl RoutingEngine {
         self.do_routing(&rt_req)
     }
 
-    /// Snaps `coord` to the nearest routable edge and returns its crosspoint,
-    /// interpolated elevation (preserving missing elevation as `i16::MIN`), and matched way tags.
-    pub fn point_info(&self, coord: RawCoord, catching_range: f64) -> Result<PointInfo> {
+    fn point_info_in_cache(
+        &self,
+        coord: RawCoord,
+        catching_range: f64,
+        include_way_tags: bool,
+        way_eval: &mut WayEvaluator,
+        cache: &mut NodesCache,
+    ) -> Result<PointInfo> {
         if self.cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(RoutingError::Cancelled);
         }
-        let mut way_eval = WayEvaluator::new(Arc::clone(&self.profile));
-        let mut cache = NodesCache::new(
-            Arc::clone(&self.source),
-            self.profile.lookups.lookup_version,
-            true,
-        );
         let mut matched = vec![MatchedWaypoint::new("wpt_info", coord)];
         let island_pairs = NodePairSet::new();
         if !cache.match_waypoints_to_nodes(
             &mut matched,
             catching_range,
             &island_pairs,
-            &mut way_eval,
+            way_eval,
         )? {
             return Err(RoutingError::WaypointNotMapped("wpt_info".into()));
         }
@@ -216,35 +217,38 @@ impl RoutingEngine {
             .node1
             .ok_or_else(|| RoutingError::WaypointNotMapped("wpt_info".into()))?;
         let n1_id = cache
-            .get_start_node(n1_coord, &mut way_eval)?
+            .get_start_node(n1_coord, way_eval)?
             .ok_or_else(|| RoutingError::WaypointNotMapped("wpt_info".into()))?;
         let n2_id = match mwp.node2 {
-            Some(c2) => cache.get_start_node(c2, &mut way_eval)?,
+            Some(c2) => cache.get_start_node(c2, way_eval)?,
             None => None,
         };
 
         let cp = mwp.crosspoint.unwrap_or(coord);
 
-        // Locate the exact matched edge (n1 -> n2) instead of arbitrarily taking first_link
-        let mut matched_desc: Option<&[u8]> = None;
-        let mut link_opt = cache.arena.node(n1_id).first_link;
-        while let Some(lid) = link_opt {
-            let link = cache.arena.link(lid);
-            if Some(link.target(n1_id)) == n2_id {
-                matched_desc = link.description.as_deref();
-                break;
+        let way_tags = if include_way_tags {
+            // Locate the exact matched edge (n1 -> n2) instead of arbitrarily taking first_link
+            let mut matched_desc: Option<&[u8]> = None;
+            let mut link_opt = cache.arena.node(n1_id).first_link;
+            while let Some(lid) = link_opt {
+                let link = cache.arena.link(lid);
+                if Some(link.target(n1_id)) == n2_id {
+                    matched_desc = link.description.as_deref();
+                    break;
+                }
+                link_opt = link.next(n1_id);
             }
-            link_opt = link.next(n1_id);
-        }
-        if matched_desc.is_none() {
-            matched_desc = cache
-                .arena
-                .node(n1_id)
-                .first_link
-                .and_then(|lid| cache.arena.link(lid).description.as_deref());
-        }
-        let way_tags = matched_desc
-            .map(|d| self.profile.lookups.way.key_value_description(false, d));
+            if matched_desc.is_none() {
+                matched_desc = cache
+                    .arena
+                    .node(n1_id)
+                    .first_link
+                    .and_then(|lid| cache.arena.link(lid).description.as_deref());
+            }
+            matched_desc.map(|d| self.profile.lookups.way.key_value_description(false, d))
+        } else {
+            None
+        };
 
         // Interpolate elevation along (n1 -> n2) at crosspoint, preserving missing elevation
         let e1 = cache.arena.node(n1_id).selev;
@@ -278,6 +282,52 @@ impl RoutingEngine {
         })
     }
 
+    /// Snaps `coord` to the nearest routable edge and returns its crosspoint,
+    /// interpolated elevation (preserving missing elevation as `i16::MIN`), and matched way tags.
+    pub fn point_info(&self, coord: RawCoord, catching_range: f64) -> Result<PointInfo> {
+        let mut way_eval = WayEvaluator::new(Arc::clone(&self.profile));
+        let mut cache = NodesCache::new(
+            Arc::clone(&self.source),
+            self.profile.lookups.lookup_version,
+            true,
+        );
+        self.point_info_in_cache(coord, catching_range, true, &mut way_eval, &mut cache)
+    }
+
+    /// Queries point elevation and matched way tags for a batch of coordinates using a shared
+    /// `NodesCache` and externally owned cancellation flag.
+    pub fn points_info_with_cancel(
+        mut self,
+        coords: &[RawCoord],
+        req: &RoutingRequest,
+        cancel: Arc<AtomicBool>,
+    ) -> Vec<Result<PointInfo>> {
+        self.cancel = cancel;
+        let cfg = RoutingConfig::from_profile(&self.profile, req);
+        let mut way_eval = WayEvaluator::new(Arc::clone(&self.profile));
+        let mut cache = NodesCache::new(
+            Arc::clone(&self.source),
+            self.profile.lookups.lookup_version,
+            true,
+        );
+        let mut results = Vec::with_capacity(coords.len());
+        for &c in coords {
+            let res = self.point_info_in_cache(
+                c,
+                cfg.waypoint_catching_range,
+                true,
+                &mut way_eval,
+                &mut cache,
+            );
+            let cancelled = matches!(res, Err(RoutingError::Cancelled));
+            results.push(res);
+            if cancelled {
+                break;
+            }
+        }
+        results
+    }
+
     /// Queries point elevation and matched way tags using an externally owned cancellation flag.
     pub fn point_info_with_cancel(
         mut self,
@@ -297,25 +347,44 @@ impl RoutingEngine {
             ));
         }
         let cfg = RoutingConfig::from_profile(&self.profile, req);
-        let info = self.point_info(req.waypoints[0].coord, cfg.waypoint_catching_range)?;
+        let mut way_eval = WayEvaluator::new(Arc::clone(&self.profile));
+        let mut cache = NodesCache::new(
+            Arc::clone(&self.source),
+            self.profile.lookups.lookup_version,
+            true,
+        );
+        let include_way_tags = req.engine_mode != EngineMode::GetElev;
+        let mut resolved = Vec::with_capacity(req.waypoints.len());
+        for (idx, wp) in req.waypoints.iter().enumerate() {
+            let info = self.point_info_in_cache(
+                wp.coord,
+                cfg.waypoint_catching_range,
+                include_way_tags,
+                &mut way_eval,
+                &mut cache,
+            )?;
+            let label = if req.waypoints.len() == 1 {
+                "wpt_info".to_owned()
+            } else if !wp.name.is_empty() {
+                wp.name.clone()
+            } else {
+                format!("wpt_{idx}")
+            };
+            resolved.push((label, info.snapped, info.selev, info.way_tags));
+        }
+
+        let refs: Vec<(&str, RawCoord, i16, Option<&str>)> = resolved
+            .iter()
+            .map(|(n, c, e, t)| (n.as_str(), *c, *e, t.as_deref()))
+            .collect();
 
         let actual_format = match req.format {
             crate::config::OutputFormat::GeoJson => crate::config::OutputFormat::GeoJson,
             _ => crate::config::OutputFormat::Gpx,
         };
         let formatted = match actual_format {
-            crate::config::OutputFormat::GeoJson => format_waypoint_geojson(
-                "wpt_info",
-                info.snapped,
-                info.selev,
-                info.way_tags.as_deref(),
-            ),
-            _ => format_waypoint_gpx(
-                "wpt_info",
-                info.snapped,
-                info.selev,
-                info.way_tags.as_deref(),
-            ),
+            crate::config::OutputFormat::GeoJson => format_waypoints_geojson(&refs),
+            _ => format_waypoints_gpx(&refs),
         };
 
         let name = req.track_name.as_deref().unwrap_or("getinfo");

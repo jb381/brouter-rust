@@ -556,9 +556,8 @@ impl NodesCache {
 
     fn ensure_osm_file(&mut self, lon_degree: i32, lat_degree: i32) -> Result<&OsmFile> {
         let key = (lon_degree, lat_degree);
+        let base = segment_base_name(lon_degree, lat_degree);
         if !self.osm_files.contains_key(&key) {
-            let base = segment_base_name(lon_degree, lat_degree);
-            let filename = format!("{base}.rd5");
             let osmf = match self.source.open_osm_file(
                 lon_degree,
                 lat_degree,
@@ -567,13 +566,14 @@ impl NodesCache {
                 Some(osmf) => osmf,
                 None => Arc::new(OsmFile::empty(lon_degree, lat_degree)),
             };
-            if self.first_file_access_name.is_none() {
-                self.first_file_access_name = Some(filename);
-                self.first_file_access_failed = osmf.filename.is_none();
-            }
             self.osm_files.insert(key, osmf);
         }
-        Ok(self.osm_files.get(&key).unwrap().as_ref())
+        let osmf = self.osm_files.get(&key).unwrap();
+        if self.first_file_access_name.is_none() {
+            self.first_file_access_name = Some(format!("{base}.rd5"));
+            self.first_file_access_failed = osmf.filename.is_none();
+        }
+        Ok(osmf.as_ref())
     }
 
     /// Loads and weaves the 1/32° tile containing `(ilon, ilat)` into `self.arena` if not yet woven.
@@ -585,6 +585,8 @@ impl NodesCache {
         matcher: Option<&mut dyn WaypointMatcher>,
         force_rematch: bool,
     ) -> Result<bool> {
+        let ilon = ilon.rem_euclid(360_000_000);
+        let ilat = ilat.clamp(0, 179_999_999);
         let lon_degree = ilon / 1_000_000;
         let lat_degree = ilat / 1_000_000;
 
@@ -606,18 +608,10 @@ impl NodesCache {
             return Ok(true);
         }
 
-        let raw_opt = {
-            let osmf = self.osm_files.get(&(lon_degree, lat_degree)).unwrap();
-            osmf.read_raw_sub_tile(sub_idx)?
-        };
-        let Some(raw) = raw_opt else {
+        let osmf = Arc::clone(self.osm_files.get(&(lon_degree, lat_degree)).unwrap());
+        let Some(payload) = self.source.read_verified_sub_tile(&osmf, sub_idx)? else {
             self.woven_tiles.insert(tile_key);
             return Ok(true);
-        };
-
-        let payload = {
-            let osmf = self.osm_files.get(&(lon_degree, lat_degree)).unwrap();
-            osmf.verify_sub_tile_crc(&raw)?.to_vec()
         };
 
         way_eval.set_decode_forbidden(self.detailed);

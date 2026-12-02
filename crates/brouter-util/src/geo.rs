@@ -49,15 +49,30 @@ pub fn distance(ilon1: i32, ilat1: i32, ilon2: i32, ilat2: i32) -> f64 {
 
 /// Computes the destination integer coordinate `(ilon, ilat)` given start point,
 /// distance in meters, and compass bearing in degrees.
+///
+/// Wraps longitude cleanly across the antimeridian (`[0, 360_000_000)`) and clamps
+/// latitude to `[0, 180_000_000]`.
 #[inline]
 pub fn destination(lon1: i32, lat1: i32, distance_m: f64, angle_deg: f64) -> (i32, i32) {
     let [lon2m, lat2m] = lon_lat_to_meter_scales(lat1);
     let rad = (90.0 - angle_deg) * DEG_TO_RAD;
     let st = rad.sin();
     let ct = rad.cos();
-    let lon2 = (0.5 + f64::from(lon1) + ct * distance_m / lon2m) as i32;
-    let lat2 = (0.5 + f64::from(lat1) + st * distance_m / lat2m) as i32;
-    (lon2, lat2)
+    let dlon = if lon2m > 1e-6 {
+        ct * distance_m / lon2m
+    } else {
+        0.0
+    };
+    let dlat = if lat2m > 1e-6 {
+        st * distance_m / lat2m
+    } else {
+        0.0
+    };
+    let lon_wrapped = (f64::from(lon1) + dlon).round().rem_euclid(360_000_000.0) as i32;
+    let lat_clamped = (f64::from(lat1) + dlat)
+        .round()
+        .clamp(0.0, 179_999_999.0) as i32;
+    (lon_wrapped, lat_clamped)
 }
 
 /// Result of `calc_angle`, returning both the turn angle in degrees and its cosine.
@@ -189,5 +204,27 @@ mod tests {
     fn direction_normalization() {
         assert!((direction_diff(10.0, 350.0) - 20.0).abs() < 1e-9);
         assert!((direction_diff(350.0, 10.0) - 20.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn destination_wraps_antimeridian_and_clamps_poles() {
+        // Just west of +180° heading East (90°) wraps to just east of -180° (near 0)
+        let (lon_e, lat_e) = destination(359_990_000, 90_000_000, 5_000.0, 90.0);
+        assert!(
+            (0..100_000).contains(&lon_e),
+            "expected wrapped east lon, got {lon_e}"
+        );
+        assert!((89_990_000..=90_010_000).contains(&lat_e));
+
+        // Just east of -180° heading West (270°) wraps near 360_000_000
+        let (lon_w, _) = destination(10_000, 90_000_000, 5_000.0, 270.0);
+        assert!(
+            (359_900_000..360_000_000).contains(&lon_w),
+            "expected wrapped west lon, got {lon_w}"
+        );
+
+        // Near North Pole heading North clamps cleanly inside valid [0, 179_999_999]
+        let (_, lat_n) = destination(180_000_000, 179_995_000, 5_000.0, 0.0);
+        assert_eq!(lat_n, 179_999_999);
     }
 }

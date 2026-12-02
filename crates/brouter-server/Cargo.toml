@@ -30,7 +30,12 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+criterion = "0.5"
 rmcp = { version = "3.12", default-features = false, features = ["base64", "server", "client", "macros", "transport-io"] }
+
+[[bench]]
+name = "routing_bench"
+harness = false
 
 [lints]
 workspace = true

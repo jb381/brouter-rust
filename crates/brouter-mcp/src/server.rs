@@ -538,15 +538,21 @@ impl BrouterMcpServer {
                 let compiled = profiles
                     .get_compiled(&profile_name, &HashMap::new())
                     .map_err(|e| e.to_string())?;
+                let raw_coords: Vec<RawCoord> = points
+                    .iter()
+                    .map(|pt| RawCoord::from_lon_lat(pt.lon, pt.lat))
+                    .collect();
+                let wp_inputs: Vec<_> = points
+                    .iter()
+                    .enumerate()
+                    .map(|(i, pt)| to_waypoint_input(pt, format!("info{i}")))
+                    .collect();
+                let r = RoutingRequest::new(wp_inputs);
+                let engine = RoutingEngine::new(Arc::clone(&segments), Arc::clone(&compiled));
+                let batch = engine.points_info_with_cancel(&raw_coords, &r, Arc::clone(&cancel));
                 let mut items = Vec::with_capacity(points.len());
-                for pt in &points {
-                    if cancel.load(Ordering::Relaxed) {
-                        return Err("operation cancelled".to_owned());
-                    }
-                    let raw_coord = RawCoord::from_lon_lat(pt.lon, pt.lat);
-                    let r = RoutingRequest::new(vec![to_waypoint_input(pt, "info".to_owned())]);
-                    let engine = RoutingEngine::new(Arc::clone(&segments), Arc::clone(&compiled));
-                    match engine.point_info_with_cancel(raw_coord, &r, Arc::clone(&cancel)) {
+                for (pt, res) in points.iter().zip(batch) {
+                    match res {
                         Ok(info) => {
                             let snapped = info.snapped.to_lon_lat();
                             items.push(PointInfoItem {

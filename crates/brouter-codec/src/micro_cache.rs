@@ -419,6 +419,18 @@ impl MicroCache {
                         && let Some(m) = waypoint_matcher.as_deref_mut() {
                             m.end();
                         }
+                } else if let (Some(wt), Some(m)) = (way_tags, waypoint_matcher.as_deref_mut())
+                    && wt.access_type >= AccessType::Normal
+                {
+                    let ilon_target = ilon + dlon_remaining;
+                    let ilat_target = ilat + dlat_remaining;
+                    let use_as_start = match way_validator.as_deref_mut() {
+                        Some(v) => v.check_start_way(&wt.data),
+                        None => true,
+                    };
+                    if m.start(ilon, ilat, ilon_target, ilat_target, use_as_start) {
+                        m.end();
+                    }
                 }
 
                 if link_valid {
