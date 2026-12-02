@@ -85,6 +85,49 @@ impl NogoCircleInput {
     }
 }
 
+/// Polygonal or polyline no-go zone to avoid or penalize during routing.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct NogoShapeInput {
+    /// Ordered vertices (`2..=200` for polylines, `3..=200` for closed polygons).
+    #[schemars(length(min = 2, max = 200))]
+    pub points: Vec<Coordinate>,
+    /// Optional penalty weight (`>= 0`). Omit for a strict hard-avoid no-go area.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0.0))]
+    pub weight: Option<f64>,
+}
+
+impl NogoShapeInput {
+    pub fn validate(&self, closed: bool, field: &str) -> Result<(), String> {
+        let min_pts = if closed { 3 } else { 2 };
+        if self.points.len() < min_pts || self.points.len() > 200 {
+            return Err(format!(
+                "{field} must contain between {min_pts} and 200 coordinates"
+            ));
+        }
+        for (i, pt) in self.points.iter().enumerate() {
+            pt.validate(&format!("{field}.points[{i}]"))?;
+        }
+        if let Some(w) = self.weight
+            && (!w.is_finite() || w < 0.0)
+        {
+            return Err(format!(
+                "invalid {field} weight {w}: must be finite and >= 0"
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn to_nogo_area(&self, name: impl Into<String>, closed: bool) -> brouter_core::NogoArea {
+        let coords: Vec<RawCoord> = self
+            .points
+            .iter()
+            .map(|p| RawCoord::from_lon_lat(p.lon, p.lat))
+            .collect();
+        brouter_core::NogoArea::polygon(name, coords, closed, self.weight)
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct ListProfilesRequest {
     /// Optional transport mode filter: `"bike"`, `"car"`, or `"foot"`.
@@ -160,10 +203,18 @@ pub struct PlanRouteRequest {
     #[serde(default)]
     #[schemars(range(min = 0, max = 3))]
     pub alternative_idx: u8,
-    /// Optional circular no-go areas to avoid or penalize (max 50).
+    /// Optional circular no-go areas to avoid or penalize (max 50 total across circles/polylines/polygons).
     #[serde(default)]
     #[schemars(length(max = 50))]
     pub nogos: Vec<NogoCircleInput>,
+    /// Optional polyline no-go barriers (each with 2..=200 vertices).
+    #[serde(default)]
+    #[schemars(length(max = 50))]
+    pub nogo_polylines: Vec<NogoShapeInput>,
+    /// Optional closed polygon no-go zones (each with 3..=200 vertices).
+    #[serde(default)]
+    #[schemars(length(max = 50))]
+    pub nogo_polygons: Vec<NogoShapeInput>,
     /// Optional `.brf` `%param%` overrides (e.g. `{"avoid_unsafe": "1"}`).
     #[serde(default)]
     pub profile_overrides: HashMap<String, String>,
@@ -212,10 +263,18 @@ pub struct PlanRoundtripRequest {
     #[serde(default)]
     #[schemars(range(min = 0, max = 3))]
     pub alternative_idx: u8,
-    /// Optional circular no-go areas (max 50).
+    /// Optional circular no-go areas (max 50 total across circles/polylines/polygons).
     #[serde(default)]
     #[schemars(length(max = 50))]
     pub nogos: Vec<NogoCircleInput>,
+    /// Optional polyline no-go barriers (each with 2..=200 vertices).
+    #[serde(default)]
+    #[schemars(length(max = 50))]
+    pub nogo_polylines: Vec<NogoShapeInput>,
+    /// Optional closed polygon no-go zones (each with 3..=200 vertices).
+    #[serde(default)]
+    #[schemars(length(max = 50))]
+    pub nogo_polygons: Vec<NogoShapeInput>,
     /// Optional `.brf` `%param%` overrides.
     #[serde(default)]
     pub profile_overrides: HashMap<String, String>,
@@ -346,6 +405,153 @@ pub struct ValidateProfileResponse {
     pub profile: ProfileInfo,
 }
 
+fn default_geocode_limit() -> usize {
+    5
+}
+
+/// Request to resolve a place name or address to WGS84 coordinates.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct GeocodeRequest {
+    /// Free-text place name, address, or landmark (e.g. `"Frankfurt Hauptbahnhof"`).
+    #[schemars(length(min = 1, max = 200))]
+    pub query: String,
+    /// Maximum number of candidate places to return (`1..=10`, default `5`).
+    #[serde(default = "default_geocode_limit")]
+    #[schemars(range(min = 1, max = 10))]
+    pub limit: usize,
+    /// Optional location-bias longitude in degrees (`-180..=180`); requires `bias_lat`.
+    #[serde(default)]
+    #[schemars(range(min = -180.0, max = 180.0))]
+    pub bias_lon: Option<f64>,
+    /// Optional location-bias latitude in degrees (`-90..=90`); requires `bias_lon`.
+    #[serde(default)]
+    #[schemars(range(min = -90.0, max = 90.0))]
+    pub bias_lat: Option<f64>,
+    /// Optional preferred response language tag (e.g. `"en"`, `"de"`, `"fr"`).
+    #[serde(default)]
+    #[schemars(length(min = 2, max = 16))]
+    pub lang: Option<String>,
+}
+
+/// A single geocoded location candidate.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct GeocodeHit {
+    pub name: String,
+    pub lon: f64,
+    pub lat: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub city: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub country: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub osm_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub osm_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub osm_value: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bbox: Option<BoundingBox>,
+}
+
+/// Structured geocoding response.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct GeocodeResponse {
+    pub query: String,
+    pub provider: String,
+    pub attribution: String,
+    pub results: Vec<GeocodeHit>,
+}
+
+/// Request to compute a route and save its GPX directly to the server's configured `--export-dir`.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct ExportRouteGpxRequest {
+    /// Ordered list of 2..=50 waypoints (`[start, ...vias, destination]`).
+    #[schemars(length(min = 2, max = 50))]
+    pub waypoints: Vec<Coordinate>,
+    /// Output filename inside `--export-dir` (e.g. `"frankfurt-mainz.gpx"`; ASCII `[A-Za-z0-9._-]`, must end with `.gpx`).
+    #[schemars(length(min = 5, max = 120))]
+    pub filename: String,
+    /// Allow overwriting an existing file with the same name in `--export-dir` (default `false`).
+    #[serde(default)]
+    pub overwrite: bool,
+    /// Routing profile name (default `"trekking"`).
+    #[serde(default = "default_profile")]
+    pub profile: String,
+    /// Alternative route index (`0..=3`, default `0`).
+    #[serde(default)]
+    #[schemars(range(min = 0, max = 3))]
+    pub alternative_idx: u8,
+    /// Optional circular no-go areas (max 50 total across circles/polylines/polygons).
+    #[serde(default)]
+    #[schemars(length(max = 50))]
+    pub nogos: Vec<NogoCircleInput>,
+    /// Optional polyline no-go barriers (each with 2..=200 vertices).
+    #[serde(default)]
+    #[schemars(length(max = 50))]
+    pub nogo_polylines: Vec<NogoShapeInput>,
+    /// Optional closed polygon no-go zones (each with 3..=200 vertices).
+    #[serde(default)]
+    #[schemars(length(max = 50))]
+    pub nogo_polygons: Vec<NogoShapeInput>,
+    /// Optional `.brf` `%param%` overrides.
+    #[serde(default)]
+    pub profile_overrides: HashMap<String, String>,
+    /// Optional turn instruction mode (`0..=9`, default `3`).
+    #[serde(default)]
+    #[schemars(range(min = 0, max = 9))]
+    pub turn_instruction_mode: Option<i32>,
+    /// Optional initial travel heading in degrees (`-360.0..=360.0`).
+    #[serde(default)]
+    #[schemars(range(min = -360.0, max = 360.0))]
+    pub heading_deg: Option<f32>,
+    /// Optional track name embedded inside the GPX `<name>` tag.
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 120))]
+    pub track_name: Option<String>,
+}
+
+/// Summary returned after writing a GPX file to `--export-dir`.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct ExportRouteGpxResponse {
+    pub path: String,
+    pub filename: String,
+    pub bytes_written: usize,
+    pub profile: String,
+    pub alternative_idx: u8,
+    pub distance_m: i32,
+    pub distance_km: f64,
+    pub filtered_ascend_m: i32,
+    pub total_time_s: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ui_permalink: Option<String>,
+}
+
+/// Validates a GPX export filename to strictly block directory traversal, hidden files, and unsafe characters.
+pub fn validate_export_filename(name: &str) -> Result<(), String> {
+    if name.len() < 5 || name.len() > 120 {
+        return Err("filename must be between 5 and 120 characters and end with .gpx".to_owned());
+    }
+    if !name.ends_with(".gpx") {
+        return Err("filename must end with .gpx".to_owned());
+    }
+    if name.contains("..") || name.contains('/') || name.contains('\\') {
+        return Err("filename must not contain path separators or '..'".to_owned());
+    }
+    let bytes = name.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        return Err("filename must start with an ASCII letter or digit".to_owned());
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err("filename may only contain ASCII letters, digits, '.', '_', and '-'".to_owned());
+    }
+    Ok(())
+}
+
 /// Builds a `brouter-ui` permalink URL if `ui_base_url` is configured and every active routing
 /// parameter can be faithfully reproduced by the web UI hash decoder.
 #[allow(clippy::too_many_arguments)]
@@ -357,6 +563,7 @@ pub fn build_ui_permalink(
     alternative_idx: u8,
     has_profile_overrides: bool,
     has_heading: bool,
+    has_shape_nogos: bool,
     bbox: Option<&BoundingBox>,
 ) -> Option<String> {
     let base = ui_base_url?.trim().trim_end_matches('/');
@@ -366,6 +573,7 @@ pub fn build_ui_permalink(
     // Omit permalink when the route uses options the UI URL hash cannot represent faithfully
     if has_profile_overrides
         || has_heading
+        || has_shape_nogos
         || waypoints.iter().any(|w| w.direct)
         || nogos
             .iter()
@@ -483,6 +691,7 @@ pub fn summarize_route(
     nogos: &[NogoCircleInput],
     has_profile_overrides: bool,
     has_heading: bool,
+    has_shape_nogos: bool,
     max_turns: usize,
     include_gpx: bool,
     include_geojson: bool,
@@ -585,6 +794,7 @@ pub fn summarize_route(
         alternative_idx,
         has_profile_overrides,
         has_heading,
+        has_shape_nogos,
         bbox.as_ref(),
     );
 
@@ -701,6 +911,7 @@ mod tests {
             2,
             false,
             false,
+            false,
             Some(&bbox),
         )
         .expect("permalink generated");
@@ -710,7 +921,7 @@ mod tests {
         assert!(url.contains("profile=fastbike-verylowtraffic"));
         assert!(url.contains("alt=2"));
 
-        // Single waypoint or unrepresentable overrides/weights omit permalink
+        // Single waypoint or unrepresentable overrides/weights/shapes omit permalink
         assert!(
             build_ui_permalink(
                 Some("http://127.0.0.1:17777"),
@@ -718,6 +929,7 @@ mod tests {
                 &[],
                 "trekking",
                 0,
+                false,
                 false,
                 false,
                 None,
@@ -733,9 +945,35 @@ mod tests {
                 0,
                 true,
                 false,
+                false,
                 None,
             )
             .is_none()
         );
+        assert!(
+            build_ui_permalink(
+                Some("http://127.0.0.1:17777"),
+                &wpts,
+                &[],
+                "trekking",
+                0,
+                false,
+                false,
+                true,
+                None,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn export_filename_validation_blocks_traversal() {
+        assert!(validate_export_filename("frankfurt-mainz_01.gpx").is_ok());
+        assert!(validate_export_filename("../escape.gpx").is_err());
+        assert!(validate_export_filename("sub/dir.gpx").is_err());
+        assert!(validate_export_filename(".hidden.gpx").is_err());
+        assert!(validate_export_filename("route.txt").is_err());
+        assert!(validate_export_filename("a..b.gpx").is_err());
+        assert!(validate_export_filename("bad name.gpx").is_err());
     }
 }

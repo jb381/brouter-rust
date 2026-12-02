@@ -9,35 +9,156 @@ use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
+use axum::http::header::{ACCEPT, AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_TYPE, WWW_AUTHENTICATE};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use brouter_core::{RoutingEngine, RoutingError};
-use brouter_mapaccess::{FileSegmentSource, SegmentBounds, SegmentSource};
+use brouter_mapaccess::{SegmentBounds, SegmentSource};
+use brouter_mcp::{
+    BrouterMcpServer, McpConfig, ProfileRepository, StreamableHttpServerConfig,
+    streamable_http_service,
+};
 use serde::Serialize;
 use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
 use tower_http::compression::CompressionLayer;
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::services::ServeDir;
 use tower_http::trace::TraceLayer;
 
+use crate::docs::API_DOCS_HTML;
 use crate::params::{parse_form_urlencoded, parse_route_params};
 use crate::profiles::{ProfileStore, ProfileStoreError};
 
 /// Embedded OpenAPI 3.1 YAML specification served at `GET /api/openapi.yaml`.
 pub const OPENAPI_YAML: &str = include_str!("../../../docs/openapi.yaml");
 
+/// Configuration for the embedded Streamable HTTP `/mcp` endpoint on `brouter serve`.
+#[derive(Debug, Clone)]
+pub struct McpHttpConfig {
+    /// Allowed `Host` header values for DNS-rebinding protection (defaults to loopback hosts).
+    pub allowed_hosts: Vec<String>,
+    /// Allowed browser `Origin` patterns for CSRF/cross-origin protection (defaults to loopback).
+    pub allowed_origins: Vec<String>,
+    /// Optional Bearer token required in `Authorization: Bearer <token>` on `/mcp`.
+    pub bearer_token: Option<String>,
+    /// Optional base URL of the running Web UI for route permalinks.
+    pub ui_base_url: Option<String>,
+    /// Optional directory where `export_route_gpx` may save GPX files.
+    pub export_dir: Option<PathBuf>,
+    /// Disables external network tools (`geocode`) when `true`.
+    pub offline: bool,
+    /// Optional override URL for Photon geocoding (primarily for self-hosted Photon or tests).
+    pub geocode_base_url: Option<String>,
+    /// Opt-in flag enabling rate-limited public Nominatim fallback when Photon fails.
+    pub allow_nominatim_fallback: bool,
+    /// Shutdown cancellation token terminating active and pre-session MCP HTTP requests.
+    pub cancellation_token: CancellationToken,
+}
+
+impl Default for McpHttpConfig {
+    fn default() -> Self {
+        Self {
+            allowed_hosts: vec!["localhost".into(), "127.0.0.1".into(), "::1".into()],
+            allowed_origins: vec![
+                "http://localhost:*".into(),
+                "http://127.0.0.1:*".into(),
+                "http://[::1]:*".into(),
+            ],
+            bearer_token: None,
+            ui_base_url: None,
+            export_dir: None,
+            offline: false,
+            geocode_base_url: None,
+            allow_nominatim_fallback: false,
+            cancellation_token: CancellationToken::new(),
+        }
+    }
+}
+
+/// Checks whether an inbound `Origin` header matches an allowed origin pattern
+/// (`"http://localhost:*"` or exact `"https://app.example.com"`).
+fn origin_matches_allowlist(origin: &str, allowed: &[String]) -> bool {
+    allowed.iter().any(|pattern| {
+        if let Some(prefix) = pattern.strip_suffix(":*") {
+            if origin == prefix {
+                return true;
+            }
+            if let Some(port) = origin.strip_prefix(prefix).and_then(|r| r.strip_prefix(':')) {
+                return !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
+            }
+            false
+        } else {
+            origin == pattern
+        }
+    })
+}
+
+/// Constant-time byte comparison for bearer token verification.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+#[derive(Clone)]
+struct McpGuardState {
+    bearer_token: Option<Arc<String>>,
+    shutdown_ct: CancellationToken,
+}
+
+async fn mcp_guard_middleware(
+    State(guard): State<McpGuardState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if guard.shutdown_ct.is_cancelled() {
+        return (StatusCode::SERVICE_UNAVAILABLE, "server shutting down\n").into_response();
+    }
+    // Allow CORS preflight OPTIONS without auth; enforce Bearer auth on actual MCP calls
+    if req.method() != Method::OPTIONS
+        && let Some(expected) = &guard.bearer_token
+    {
+        let provided = req
+            .headers()
+            .get(AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "));
+        let ok = provided.is_some_and(|tok| constant_time_eq(tok.as_bytes(), expected.as_bytes()));
+        if !ok {
+            let mut headers = HeaderMap::new();
+            headers.insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+            return (StatusCode::UNAUTHORIZED, headers, "Unauthorized\n").into_response();
+        }
+    }
+
+    tokio::select! {
+        biased;
+        () = guard.shutdown_ct.cancelled() => {
+            (StatusCode::SERVICE_UNAVAILABLE, "server shutting down\n").into_response()
+        }
+        resp = next.run(req) => resp,
+    }
+}
+
 /// Shared server state passed to Axum handlers.
 #[derive(Debug, Clone)]
 pub struct AppState {
-    pub segments: Arc<FileSegmentSource>,
+    pub segments: Arc<dyn SegmentSource>,
     pub profiles: Arc<ProfileStore>,
     pub concurrency: Arc<Semaphore>,
     pub max_running_time: Duration,
     pub use_rfc_mime_type: bool,
     pub ui_dist_dir: Option<PathBuf>,
+    pub mcp: Option<McpHttpConfig>,
 }
 
 #[derive(Debug, Serialize)]
@@ -63,10 +184,16 @@ impl From<SegmentBounds> for SegmentInfoJson {
     }
 }
 
-/// Builds the complete Axum router with CORS, gzip compression, and optional static UI.
+/// Builds the complete Axum router with CORS, gzip compression, optional `/mcp`, `/api/docs`, and optional static UI.
 pub fn build_router(state: AppState) -> Router {
     let ui_dir = state.ui_dist_dir.clone();
-    let mut app = Router::new()
+    let mcp_cfg = state.mcp.clone();
+    let shared_segments = Arc::clone(&state.segments);
+    let shared_profiles = Arc::clone(&state.profiles);
+    let shared_concurrency = Arc::clone(&state.concurrency);
+    let max_running_time = state.max_running_time;
+
+    let mut api = Router::new()
         .route(
             "/brouter",
             get(handle_route_get)
@@ -86,16 +213,83 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/profiles/{name}", get(handle_get_profile_source))
         .route("/api/segments", get(handle_list_segments))
         .route("/api/openapi.yaml", get(handle_openapi_yaml))
+        .route("/api/docs", get(handle_api_docs))
         .route("/robots.txt", get(handle_robots))
         .with_state(state);
 
     if let Some(dir) = ui_dir {
-        app = app.fallback_service(ServeDir::new(dir).append_index_html_on_directories(true));
+        api = api.fallback_service(ServeDir::new(dir).append_index_html_on_directories(true));
     }
 
-    app.layer(CompressionLayer::new())
-        .layer(CorsLayer::permissive())
-        .layer(TraceLayer::new_for_http())
+    // Apply gzip compression and permissive CORS ONLY to standard API/static routes
+    let mut app = Router::new().merge(
+        api.layer(CompressionLayer::new())
+            .layer(CorsLayer::permissive()),
+    );
+
+    if let Some(cfg) = mcp_cfg {
+        let mcp_server = BrouterMcpServer::with_shared_semaphore(
+            shared_segments,
+            shared_profiles as Arc<dyn ProfileRepository>,
+            shared_concurrency,
+            McpConfig {
+                max_concurrency: 1, // ignored because shared semaphore is supplied
+                timeout: max_running_time,
+                ui_base_url: cfg.ui_base_url,
+                openapi_yaml: Some(OPENAPI_YAML.to_owned()),
+                export_dir: cfg.export_dir,
+                offline: cfg.offline,
+                geocode_base_url: cfg.geocode_base_url,
+                allow_nominatim_fallback: cfg.allow_nominatim_fallback,
+            },
+        );
+        let mut http_cfg = StreamableHttpServerConfig::default();
+        http_cfg.cancellation_token = cfg.cancellation_token.clone();
+        if !cfg.allowed_hosts.is_empty() {
+            http_cfg.allowed_hosts = cfg.allowed_hosts;
+        }
+        if cfg.allowed_origins.is_empty() {
+            http_cfg = http_cfg.enforce_origin_validation();
+        } else {
+            http_cfg.allowed_origins = cfg.allowed_origins.clone();
+        }
+        let mcp_service = streamable_http_service(mcp_server, http_cfg);
+
+        // Strictly scope CORS on `/mcp` to the same Origin allowlist enforced by rmcp
+        let allowed_origins = Arc::new(cfg.allowed_origins);
+        let mcp_cors = CorsLayer::new()
+            .allow_origin(AllowOrigin::predicate(move |origin, _parts| {
+                origin
+                    .to_str()
+                    .is_ok_and(|o| origin_matches_allowlist(o, &allowed_origins))
+            }))
+            .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
+            .allow_headers([
+                CONTENT_TYPE,
+                ACCEPT,
+                AUTHORIZATION,
+                HeaderName::from_static("mcp-session-id"),
+                HeaderName::from_static("mcp-protocol-version"),
+                HeaderName::from_static("last-event-id"),
+            ])
+            .expose_headers([HeaderName::from_static("mcp-session-id")]);
+
+        let guard_state = McpGuardState {
+            bearer_token: cfg.bearer_token.map(Arc::new),
+            shutdown_ct: cfg.cancellation_token,
+        };
+        let mcp_router = Router::new()
+            .nest_service("/mcp", mcp_service)
+            .layer(middleware::from_fn_with_state(
+                guard_state,
+                mcp_guard_middleware,
+            ))
+            .layer(mcp_cors);
+
+        app = app.merge(mcp_router);
+    }
+
+    app.layer(TraceLayer::new_for_http())
 }
 
 async fn handle_openapi_yaml() -> Response {
@@ -105,6 +299,15 @@ async fn handle_openapi_yaml() -> Response {
         HeaderValue::from_static("application/yaml; charset=utf-8"),
     );
     (StatusCode::OK, headers, OPENAPI_YAML).into_response()
+}
+
+async fn handle_api_docs() -> Response {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    (StatusCode::OK, headers, API_DOCS_HTML).into_response()
 }
 
 async fn handle_robots() -> &'static str {
@@ -169,7 +372,7 @@ async fn execute_route(state: AppState, raw_params: HashMap<String, String>) -> 
     let worker_cancel = Arc::clone(&cancel);
 
     let profiles = Arc::clone(&state.profiles);
-    let segments: Arc<dyn SegmentSource> = Arc::clone(&state.segments) as Arc<dyn SegmentSource>;
+    let segments = Arc::clone(&state.segments);
     let req = parsed.request;
     let profile_name = parsed.profile;
     let overrides = parsed.profile_overrides;

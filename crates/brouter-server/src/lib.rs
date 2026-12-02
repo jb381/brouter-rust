@@ -1,11 +1,13 @@
 //! BRouter HTTP server (Axum) and CLI library.
 
 pub mod cli;
+pub mod docs;
+pub mod download;
 pub mod http;
 pub mod params;
 pub mod profiles;
 
-pub use http::{AppState, build_router};
+pub use http::{AppState, McpHttpConfig, build_router};
 pub use profiles::{ProfileStore, ProfileSummary};
 
 #[cfg(test)]
@@ -22,7 +24,7 @@ mod tests {
     use tokio::sync::Semaphore;
     use tower::ServiceExt;
 
-    use crate::http::{AppState, build_router};
+    use crate::http::{AppState, McpHttpConfig, build_router};
     use crate::profiles::ProfileStore;
 
     #[tokio::test]
@@ -66,6 +68,7 @@ mod tests {
             max_running_time: Duration::from_secs(30),
             use_rfc_mime_type: false,
             ui_dist_dir: None,
+            mcp: Some(McpHttpConfig::default()),
         });
 
         // 1. GET /api/profiles
@@ -200,7 +203,131 @@ mod tests {
         assert!(yaml.contains("/brouter:"));
         assert!(yaml.contains("/api/segments:"));
 
-        // 8. Path traversal rejection
+        // 8. GET /api/docs
+        let resp = app
+            .clone()
+            .oneshot(Request::get("/api/docs").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let ct = resp
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(ct.starts_with("text/html"));
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let html = String::from_utf8(body.to_vec()).unwrap();
+        assert!(html.contains("/api/openapi.yaml"));
+        assert!(html.contains("BRouter Rust"));
+
+        // 9. Streamable HTTP POST /mcp rejects untrusted Origin even with valid Host (P1 security check)
+        let init_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "test-client", "version": "1.0" }
+            }
+        });
+        let evil_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/mcp")
+                    .header("host", "127.0.0.1:17777")
+                    .header("origin", "https://evil.example")
+                    .header("content-type", "application/json")
+                    .header("accept", "application/json, text/event-stream")
+                    .body(Body::from(init_req.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(evil_resp.status(), StatusCode::FORBIDDEN);
+        assert!(evil_resp.headers().get("access-control-allow-origin").is_none());
+
+        // 10. Streamable HTTP POST /mcp accepts trusted loopback Origin and returns Mcp-Session-Id
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/mcp")
+                    .header("host", "127.0.0.1:17777")
+                    .header("origin", "http://127.0.0.1:17777")
+                    .header("content-type", "application/json")
+                    .header("accept", "application/json, text/event-stream")
+                    .body(Body::from(init_req.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let session_id = resp
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .expect("Mcp-Session-Id header returned")
+            .to_owned();
+        assert!(!session_id.is_empty());
+
+        // 11. Bearer token guard rejects unauthenticated requests when configured
+        let auth_app = build_router(AppState {
+            segments: Arc::new(FileSegmentSource::new(&seg_dir)),
+            profiles: Arc::new(
+                ProfileStore::new(
+                    &PathBuf::from("../../fixtures/profiles2/lookups.dat"),
+                    PathBuf::from("../../fixtures/profiles2"),
+                    None,
+                    None,
+                )
+                .unwrap(),
+            ),
+            concurrency: Arc::new(Semaphore::new(2)),
+            max_running_time: Duration::from_secs(30),
+            use_rfc_mime_type: false,
+            ui_dist_dir: None,
+            mcp: Some(McpHttpConfig {
+                bearer_token: Some("secret-token-123".to_owned()),
+                ..McpHttpConfig::default()
+            }),
+        });
+        let unauth = auth_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/mcp")
+                    .header("host", "127.0.0.1:17777")
+                    .header("content-type", "application/json")
+                    .header("accept", "application/json, text/event-stream")
+                    .body(Body::from(init_req.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+        let authed = auth_app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/mcp")
+                    .header("host", "127.0.0.1:17777")
+                    .header("authorization", "Bearer secret-token-123")
+                    .header("content-type", "application/json")
+                    .header("accept", "application/json, text/event-stream")
+                    .body(Body::from(init_req.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(authed.status(), StatusCode::OK);
+
+        // 12. Path traversal rejection
         let resp = app
             .oneshot(
                 Request::get("/api/profiles/..%2F..%2Fetc%2Fpasswd")

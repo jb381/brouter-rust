@@ -23,6 +23,37 @@ async fn mcp_protocol_tools_and_resources_end_to_end() {
     let tmp = std::env::temp_dir().join(format!("brouter_mcp_e2e_{nonce}"));
     let seg_dir = tmp.join("segments");
     let custom_dir = tmp.join("custom");
+    let export_dir = tmp.join("exports");
+    fs::create_dir_all(&export_dir).unwrap();
+
+    // Start a tiny local mock Photon server so `geocode` is tested deterministically offline
+    let mock_photon_app = axum::Router::new().route(
+        "/api",
+        axum::routing::get(|| async {
+            axum::Json(json!({
+                "type": "FeatureCollection",
+                "features": [{
+                    "type": "Feature",
+                    "geometry": { "type": "Point", "coordinates": [8.720897, 50.002515] },
+                    "properties": {
+                        "name": "Dreieich-Sprendlingen",
+                        "city": "Dreieich",
+                        "state": "Hesse",
+                        "country": "Germany",
+                        "osm_type": "N",
+                        "osm_key": "place",
+                        "osm_value": "suburb",
+                        "extent": [8.70, 50.02, 8.75, 49.99]
+                    }
+                }]
+            }))
+        }),
+    );
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_handle = tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_photon_app).await;
+    });
 
     // Compile real Dreieich .rd5 test segments
     build_segments(&MapCreatorConfig {
@@ -58,6 +89,10 @@ async fn mcp_protocol_tools_and_resources_end_to_end() {
             timeout: Duration::from_secs(30),
             ui_base_url: Some("http://127.0.0.1:17777".to_owned()),
             openapi_yaml: Some(OPENAPI_YAML.to_owned()),
+            export_dir: Some(export_dir.clone()),
+            offline: false,
+            geocode_base_url: Some(format!("http://{mock_addr}/api")),
+            allow_nominatim_fallback: false,
         },
     );
 
@@ -81,6 +116,8 @@ async fn mcp_protocol_tools_and_resources_end_to_end() {
         "plan_roundtrip",
         "get_point_info",
         "validate_profile",
+        "geocode",
+        "export_route_gpx",
     ] {
         assert!(
             tool_names.contains(&expected),
@@ -267,9 +304,328 @@ async fn mcp_protocol_tools_and_resources_end_to_end() {
         .expect("validate_profile invalid");
     assert_eq!(res.is_error, Some(true));
 
-    // 10. Clean shutdown
+    // 10. Call geocode against local mock Photon server
+    let res = client
+        .call_tool(
+            CallToolRequestParams::new("geocode").with_arguments(
+                json!({ "query": "Dreieich", "limit": 3 })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        )
+        .await
+        .expect("geocode");
+    assert_ne!(res.is_error, Some(true));
+    let sc = res.structured_content.expect("geocode structured_content");
+    assert_eq!(sc["provider"], "photon");
+    assert_eq!(sc["results"].as_array().unwrap().len(), 1);
+    assert_eq!(sc["results"][0]["bbox"]["min_lat"], 49.99);
+    assert_eq!(sc["results"][0]["bbox"]["max_lat"], 50.02);
+
+    // 11. Call plan_route with a nogo_polygon
+    let res = client
+        .call_tool(
+            CallToolRequestParams::new("plan_route").with_arguments(
+                json!({
+                    "waypoints": [
+                        {"lon": 8.720897, "lat": 50.002515},
+                        {"lon": 8.723658, "lat": 49.997510}
+                    ],
+                    "nogo_polygons": [{
+                        "points": [
+                            {"lon": 8.7215, "lat": 50.0002},
+                            {"lon": 8.7222, "lat": 50.0002},
+                            {"lon": 8.7222, "lat": 50.0008},
+                            {"lon": 8.7215, "lat": 50.0008}
+                        ],
+                        "weight": 5000.0
+                    }],
+                    "profile": "trekking"
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            ),
+        )
+        .await
+        .expect("plan_route with nogo_polygon");
+    assert_ne!(res.is_error, Some(true));
+    let sc = res.structured_content.expect("polygon route");
+    assert!(sc["distance_m"].as_i64().unwrap() > 500);
+    assert!(sc["ui_permalink"].is_null());
+
+    // 12. Call export_route_gpx: writes cleanly, blocks overwrite by default, allows overwrite=true, rejects traversal
+    let res = client
+        .call_tool(
+            CallToolRequestParams::new("export_route_gpx").with_arguments(
+                json!({
+                    "waypoints": [
+                        {"lon": 8.720897, "lat": 50.002515},
+                        {"lon": 8.723658, "lat": 49.997510}
+                    ],
+                    "filename": "dreieich-test.gpx",
+                    "profile": "trekking",
+                    "track_name": "Dreieich Test"
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            ),
+        )
+        .await
+        .expect("export_route_gpx");
+    assert_ne!(res.is_error, Some(true));
+    let sc = res.structured_content.expect("export_route_gpx sc");
+    assert_eq!(sc["filename"], "dreieich-test.gpx");
+    assert!(sc["bytes_written"].as_u64().unwrap() > 200);
+    let written = fs::read_to_string(export_dir.join("dreieich-test.gpx")).unwrap();
+    assert!(written.contains("<gpx"));
+    assert!(written.contains("<trkpt"));
+
+    // Second call with overwrite=false must fail
+    let res = client
+        .call_tool(
+            CallToolRequestParams::new("export_route_gpx").with_arguments(
+                json!({
+                    "waypoints": [
+                        {"lon": 8.720897, "lat": 50.002515},
+                        {"lon": 8.723658, "lat": 49.997510}
+                    ],
+                    "filename": "dreieich-test.gpx",
+                    "overwrite": false
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            ),
+        )
+        .await
+        .expect("export_route_gpx no-overwrite");
+    assert_eq!(res.is_error, Some(true));
+
+    // Overwrite=true succeeds
+    let res = client
+        .call_tool(
+            CallToolRequestParams::new("export_route_gpx").with_arguments(
+                json!({
+                    "waypoints": [
+                        {"lon": 8.720897, "lat": 50.002515},
+                        {"lon": 8.723658, "lat": 49.997510}
+                    ],
+                    "filename": "dreieich-test.gpx",
+                    "overwrite": true
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            ),
+        )
+        .await
+        .expect("export_route_gpx overwrite");
+    assert_ne!(res.is_error, Some(true));
+
+    // Path traversal rejected
+    let res = client
+        .call_tool(
+            CallToolRequestParams::new("export_route_gpx").with_arguments(
+                json!({
+                    "waypoints": [
+                        {"lon": 8.720897, "lat": 50.002515},
+                        {"lon": 8.723658, "lat": 49.997510}
+                    ],
+                    "filename": "../escape.gpx"
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            ),
+        )
+        .await
+        .expect("export_route_gpx traversal");
+    assert_eq!(res.is_error, Some(true));
+
+    // 13. Clean shutdown
+    mock_handle.abort();
     client.cancel().await.expect("client cancel");
     let _ = server_task.await;
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn download_tile_and_auto_download_end_to_end() {
+    use brouter_core::{RoutingEngine, RoutingRequest, WaypointInput};
+    use brouter_expressions::{CompiledProfile, LookupMetadata};
+    use brouter_server::download::{
+        DownloadOnDemandSegmentSource, DownloadOutcome, build_download_client, download_tile,
+    };
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let tmp = std::env::temp_dir().join(format!("brouter_dl_e2e_{nonce}"));
+    let source_seg_dir = tmp.join("mirror_segments");
+    let cli_dl_dir = tmp.join("cli_downloads");
+    let auto_dl_dir = tmp.join("auto_downloads");
+
+    build_segments(&MapCreatorConfig {
+        pbf_path: PathBuf::from("../../fixtures/map-creator/dreieich.pbf"),
+        lookups_path: PathBuf::from("../../fixtures/profiles2/lookups.dat"),
+        filter_profile_path: PathBuf::from("../../fixtures/profiles2/all.brf"),
+        report_profile_path: Some(PathBuf::from("../../fixtures/profiles2/trekking.brf")),
+        check_profile_path: Some(PathBuf::from("../../fixtures/profiles2/softaccess.brf")),
+        elevation_dir: Some(PathBuf::from("../../fixtures/map-creator")),
+        elevation_fallback_dir: None,
+        output_dir: source_seg_dir.clone(),
+        skip_encoding_check: true,
+    })
+    .expect("build_segments failed");
+
+    // Serve valid .rd5 files + a corrupt W5_N50.rd5 tile from a local Axum mirror
+    let mirror_dir = source_seg_dir.clone();
+    let mirror_app = axum::Router::new().route(
+        "/segments4/{file}",
+        axum::routing::get(move |axum::extract::Path(file): axum::extract::Path<String>| {
+            let dir = mirror_dir.clone();
+            async move {
+                if file == "W5_N50.rd5" {
+                    return (axum::http::StatusCode::OK, b"not a valid rd5 file".to_vec());
+                }
+                match fs::read(dir.join(&file)) {
+                    Ok(bytes) => (axum::http::StatusCode::OK, bytes),
+                    Err(_) => (axum::http::StatusCode::NOT_FOUND, Vec::new()),
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mirror_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, mirror_app).await;
+    });
+    let base_url = format!("http://{addr}/segments4");
+
+    // 1. Explicit download verifies CRC32 and skips on second run unless force=true
+    let client = build_download_client().unwrap();
+    let out = download_tile(&client, &base_url, &cli_dl_dir, "E5_N50", false)
+        .await
+        .expect("download E5_N50");
+    assert!(matches!(out, DownloadOutcome::Downloaded { .. }));
+    let out2 = download_tile(&client, &base_url, &cli_dl_dir, "E5_N50", false)
+        .await
+        .expect("second download skips");
+    assert!(matches!(out2, DownloadOutcome::AlreadyExists(_)));
+
+    // 2. Corrupt tile is rejected and leaves no file behind
+    let corrupt_err = download_tile(&client, &base_url, &cli_dl_dir, "W5_N50", false).await;
+    assert!(corrupt_err.is_err());
+    assert!(!cli_dl_dir.join("W5_N50.rd5").exists());
+
+    // 3. Auto-download segment source fetches E5_N50 & E5_N45 transparently on route()
+    let file_src = Arc::new(FileSegmentSource::new(&auto_dl_dir));
+    let auto_src = Arc::new(
+        DownloadOnDemandSegmentSource::new(file_src, base_url, tokio::runtime::Handle::current())
+            .unwrap(),
+    ) as Arc<dyn SegmentSource>;
+    let lookups =
+        Arc::new(LookupMetadata::from_file("../../fixtures/profiles2/lookups.dat").unwrap());
+    let profile = Arc::new(
+        CompiledProfile::from_file(
+            "../../fixtures/profiles2/trekking.brf",
+            lookups,
+            &std::collections::HashMap::new(),
+        )
+        .unwrap(),
+    );
+    let req = RoutingRequest::new(vec![
+        WaypointInput::from_lon_lat("from", 8.720897, 50.002515),
+        WaypointInput::from_lon_lat("to", 8.723658, 49.997510),
+    ]);
+    let auto_src_clone = Arc::clone(&auto_src);
+    let out = tokio::task::spawn_blocking(move || {
+        RoutingEngine::new(auto_src_clone, profile).route(&req)
+    })
+    .await
+    .unwrap()
+    .expect("auto-download route succeeded");
+    assert!(out.track.as_ref().unwrap().distance > 500);
+    assert!(auto_dl_dir.join("E5_N50.rd5").is_file());
+    assert!(auto_dl_dir.join("E5_N45.rd5").is_file());
+
+    // 4. Overlapping soft no-gos combine additively regardless of ordering
+    let lookups2 =
+        Arc::new(LookupMetadata::from_file("../../fixtures/profiles2/lookups.dat").unwrap());
+    let profile2 = Arc::new(
+        CompiledProfile::from_file(
+            "../../fixtures/profiles2/trekking.brf",
+            lookups2,
+            &std::collections::HashMap::new(),
+        )
+        .unwrap(),
+    );
+    let circle_soft = brouter_core::NogoArea::circle(
+        "c1",
+        brouter_util::RawCoord::from_lon_lat(8.7220, 50.0005),
+        120.0,
+        Some(500.0),
+    );
+    let poly_zero = brouter_core::NogoArea::polygon(
+        "p1",
+        vec![
+            brouter_util::RawCoord::from_lon_lat(8.7200, 49.9970),
+            brouter_util::RawCoord::from_lon_lat(8.7250, 49.9970),
+            brouter_util::RawCoord::from_lon_lat(8.7250, 50.0030),
+            brouter_util::RawCoord::from_lon_lat(8.7200, 50.0030),
+        ],
+        true,
+        Some(0.0),
+    );
+    let mut r_ab = RoutingRequest::new(vec![
+        WaypointInput::from_lon_lat("from", 8.720897, 50.002515),
+        WaypointInput::from_lon_lat("to", 8.723658, 49.997510),
+    ]);
+    r_ab.nogos = vec![circle_soft.clone(), poly_zero.clone()];
+    let mut r_ba = r_ab.clone();
+    r_ba.nogos = vec![poly_zero, circle_soft];
+
+    let src_ab = Arc::clone(&auto_src);
+    let prof_ab = Arc::clone(&profile2);
+    let (res_ab, res_ba) = tokio::task::spawn_blocking(move || {
+        let a = RoutingEngine::new(Arc::clone(&src_ab), Arc::clone(&prof_ab))
+            .route(&r_ab)
+            .unwrap();
+        let b = RoutingEngine::new(src_ab, prof_ab).route(&r_ba).unwrap();
+        (a, b)
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        res_ab.track.as_ref().unwrap().cost,
+        res_ba.track.as_ref().unwrap().cost
+    );
+    assert_eq!(
+        res_ab.track.as_ref().unwrap().distance,
+        res_ba.track.as_ref().unwrap().distance
+    );
+
+    // 5. CLI `--bbox` accepts negative western longitudes without being parsed as flags
+    use clap::Parser;
+    let parsed_cli = brouter_server::cli::Cli::try_parse_from([
+        "brouter",
+        "download",
+        "--output",
+        "/tmp/segs",
+        "--bbox",
+        "-10,40,5,50",
+    ])
+    .expect("negative bbox must parse cleanly");
+    assert!(matches!(
+        parsed_cli.command,
+        brouter_server::cli::Commands::Download { bbox: Some(ref b), .. } if b == "-10,40,5,50"
+    ));
+
+    mirror_handle.abort();
     let _ = fs::remove_dir_all(&tmp);
 }
 

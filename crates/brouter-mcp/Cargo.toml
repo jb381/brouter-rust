@@ -12,11 +12,13 @@ brouter-expressions = { workspace = true, features = ["serde"] }
 brouter-mapaccess = { workspace = true, features = ["serde"] }
 brouter-core = { workspace = true, features = ["serde"] }
 rmcp.workspace = true
+reqwest.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]

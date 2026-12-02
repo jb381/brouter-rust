@@ -39,11 +39,13 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 flate2 = "1"
 axum = "0.8"
 tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["cors", "compression-gzip", "fs", "trace"] }
 clap = { version = "4", features = ["derive"] }
 prost = "0.13"
-rmcp = { version = "3.12", default-features = false, features = ["base64", "macros", "server", "transport-io"] }
+rmcp = { version = "3.12", default-features = false, features = ["base64", "macros", "server", "transport-io", "transport-streamable-http-server"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 schemars = "1"
 
 [workspace.lints.rust]

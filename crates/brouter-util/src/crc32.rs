@@ -23,14 +23,19 @@ const CRC_TABLE: [u32; 256] = {
     table
 };
 
-/// Computes BRouter's CRC-32 checksum over `data` (matches `btools.util.Crc32.crc`).
+/// Updates a running BRouter CRC-32 state with `data` (initialize `crc` to `0xFFFF_FFFF`).
 #[inline]
-pub fn crc32(data: &[u8]) -> i32 {
-    let mut crc = 0xffff_ffffu32;
+pub fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
     for &byte in data {
         crc = (crc >> 8) ^ CRC_TABLE[((crc ^ u32::from(byte)) & 0xff) as usize];
     }
-    crc as i32
+    crc
+}
+
+/// Computes BRouter's CRC-32 checksum over `data` (matches `btools.util.Crc32.crc`).
+#[inline]
+pub fn crc32(data: &[u8]) -> i32 {
+    crc32_update(0xffff_ffffu32, data) as i32
 }
 
 #[cfg(test)]

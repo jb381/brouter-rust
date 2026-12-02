@@ -24,6 +24,11 @@ pub struct OsmFile {
 }
 
 impl OsmFile {
+    /// Returns the starting byte offset of the micro-tile payload block and its end-offset table.
+    pub fn sub_tile_layout(&self) -> (u64, &[u32]) {
+        (self.file_offset, &self.pos_idx)
+    }
+
     /// Creates an empty placeholder `OsmFile` (missing `.rd5` segment).
     pub fn empty(lon_degree: i32, lat_degree: i32) -> Self {
         Self {

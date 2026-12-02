@@ -12,7 +12,7 @@ pub mod xml;
 pub use bit_coder::{BitReader, BitWriter};
 pub use byte_io::{ByteReader, ByteWriter, DiffReader, DiffWriter, MixReader, MixWriter};
 pub use coord::{Elevation, LonLat, RawCoord};
-pub use crc32::crc32;
+pub use crc32::{crc32, crc32_update};
 pub use error::{Result, UtilError};
 pub use filter::{ByteArrayUnifier, ReducedMedianFilter};
 pub use geo::{AngleResult, calc_angle, destination, direction, direction_diff, distance, lon_lat_to_meter_scales, normalize_angle};

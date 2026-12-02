@@ -47,17 +47,23 @@ pub fn segment_base_name(lon_degree: i32, lat_degree: i32) -> String {
 pub fn parse_segment_name(name: &str) -> Option<(i32, i32)> {
     let base = name.strip_suffix(".rd5").unwrap_or(name);
     let (lon_part, lat_part) = base.split_once('_')?;
+    let parse_unsigned = |s: &str| -> Option<i32> {
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        s.parse::<i32>().ok()
+    };
     let lon = if let Some(rest) = lon_part.strip_prefix('E') {
-        rest.parse::<i32>().ok()?
+        parse_unsigned(rest)?
     } else {
         let rest = lon_part.strip_prefix('W')?;
-        -rest.parse::<i32>().ok()?
+        parse_unsigned(rest)?.checked_neg()?
     };
     let lat = if let Some(rest) = lat_part.strip_prefix('N') {
-        rest.parse::<i32>().ok()?
+        parse_unsigned(rest)?
     } else {
         let rest = lat_part.strip_prefix('S')?;
-        -rest.parse::<i32>().ok()?
+        parse_unsigned(rest)?.checked_neg()?
     };
     Some((lon, lat))
 }

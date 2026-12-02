@@ -583,7 +583,8 @@ impl SearchContext {
                             None => nogo_cost = -1.0,
                             Some(w) => {
                                 if nogo_cost >= 0.0 {
-                                    nogo_cost = nogo.distance_within_circle(lon1, lat1, lon2, lat2, d) * w;
+                                    nogo_cost +=
+                                        nogo.distance_within_circle(lon1, lat1, lon2, lat2, d) * w;
                                 }
                             }
                         },
@@ -597,8 +598,10 @@ impl SearchContext {
                                     None => nogo_cost = -1.0,
                                     Some(w) => {
                                         if nogo_cost >= 0.0 {
-                                            nogo_cost = if poly.closed {
-                                                poly.distance_within_polygon(lon1, lat1, lon2, lat2) * w
+                                            nogo_cost += if poly.closed {
+                                                poly.distance_within_polygon(
+                                                    lon1, lat1, lon2, lat2,
+                                                ) * w
                                             } else {
                                                 w
                                             };

@@ -1,6 +1,6 @@
-//! Unified `brouter` CLI subcommands (`serve`, `route`, `check`, `build-segments`, `diff`, `patch`, `mcp`).
+//! Unified `brouter` CLI subcommands (`serve`, `route`, `check`, `download`, `build-segments`, `diff`, `patch`, `mcp`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -15,9 +15,14 @@ use brouter_mapaccess::{FileSegmentSource, PhysicalFile, SegmentReader, SegmentS
 use brouter_mcp::{BrouterMcpServer, McpConfig, ProfileRepository, serve_stdio};
 use clap::{Parser, Subcommand};
 use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
 use tracing::info;
 
-use crate::http::{AppState, OPENAPI_YAML, build_router};
+use crate::download::{
+    DEFAULT_SEGMENTS_BASE_URL, DownloadOnDemandSegmentSource, DownloadOutcome,
+    build_download_client, download_tile, parse_bbox_tiles, validate_tile_name,
+};
+use crate::http::{AppState, McpHttpConfig, OPENAPI_YAML, build_router};
 use crate::params::parse_lonlats;
 use crate::profiles::ProfileStore;
 
@@ -62,6 +67,36 @@ pub enum Commands {
         /// Use RFC 7946 `application/geo+json` instead of legacy `application/vnd.geo+json`
         #[arg(long, default_value_t = false)]
         rfc_mime_type: bool,
+        /// Disable the embedded Streamable HTTP `/mcp` endpoint
+        #[arg(long, default_value_t = false)]
+        no_mcp: bool,
+        /// Additional allowed `Host` values for `/mcp` DNS-rebinding protection (repeatable; non-loopback hosts require `--mcp-bearer-token`)
+        #[arg(long = "mcp-allowed-host")]
+        mcp_allowed_hosts: Vec<String>,
+        /// Additional allowed browser `Origin` patterns for `/mcp` (repeatable, e.g. `https://app.example.com`)
+        #[arg(long = "mcp-allowed-origin")]
+        mcp_allowed_origins: Vec<String>,
+        /// Optional Bearer token required on `/mcp` (`Authorization: Bearer <token>`; also reads `BROUTER_MCP_TOKEN`)
+        #[arg(long)]
+        mcp_bearer_token: Option<String>,
+        /// Opt-in rate-limited public Nominatim fallback for MCP `geocode` when Photon fails
+        #[arg(long, default_value_t = false)]
+        allow_nominatim_fallback: bool,
+        /// Optional base URL of the Web UI for clickable MCP route permalinks
+        #[arg(long)]
+        ui_url: Option<String>,
+        /// Optional directory where MCP `export_route_gpx` is allowed to write `.gpx` files
+        #[arg(long)]
+        export_dir: Option<PathBuf>,
+        /// Disable outbound network calls (such as MCP `geocode`)
+        #[arg(long, default_value_t = false)]
+        offline: bool,
+        /// Automatically download missing 5°×5° `.rd5` tiles on demand with CRC32 verification
+        #[arg(long, default_value_t = false)]
+        auto_download: bool,
+        /// Base URL for `--auto-download` `.rd5` segment mirror
+        #[arg(long, default_value = DEFAULT_SEGMENTS_BASE_URL)]
+        segments_base_url: String,
     },
 
     /// Compute a single route from the command line
@@ -99,6 +134,24 @@ pub enum Commands {
     Check {
         /// Path to a single `.rd5` file or directory of `.rd5` files
         path: PathBuf,
+    },
+
+    /// Download and CRC32-verify 5°×5° `.rd5` routing segments by tile name or bounding box
+    Download {
+        /// Target directory for downloaded `.rd5` segment files
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Base URL of `.rd5` tile mirror
+        #[arg(long, default_value = DEFAULT_SEGMENTS_BASE_URL)]
+        base_url: String,
+        /// Bounding box `min_lon,min_lat,max_lon,max_lat` (WGS84 degrees)
+        #[arg(long, allow_hyphen_values = true)]
+        bbox: Option<String>,
+        /// Re-download tiles even if they already exist in `--output`
+        #[arg(long, default_value_t = false)]
+        force: bool,
+        /// Explicit 5°×5° tile names (e.g. `E5_N50`, `E10_N45`, `W5_S10.rd5`)
+        tiles: Vec<String>,
     },
 
     /// Compile an OSM `.pbf` extract (+ optional DEM `.bef`/`.hgt`) into `.rd5` segments
@@ -172,6 +225,21 @@ pub enum Commands {
         /// Max routing time per tool call in seconds
         #[arg(long, default_value_t = 60)]
         timeout_secs: u64,
+        /// Optional directory where `export_route_gpx` is allowed to write `.gpx` files
+        #[arg(long)]
+        export_dir: Option<PathBuf>,
+        /// Disable outbound network tools such as `geocode`
+        #[arg(long, default_value_t = false)]
+        offline: bool,
+        /// Opt-in rate-limited public Nominatim fallback for `geocode` when Photon fails
+        #[arg(long, default_value_t = false)]
+        allow_nominatim_fallback: bool,
+        /// Automatically download missing 5°×5° `.rd5` tiles on demand with CRC32 verification
+        #[arg(long, default_value_t = false)]
+        auto_download: bool,
+        /// Base URL for `--auto-download` `.rd5` segment mirror
+        #[arg(long, default_value = DEFAULT_SEGMENTS_BASE_URL)]
+        segments_base_url: String,
     },
 }
 
@@ -231,7 +299,20 @@ pub async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             threads,
             timeout_secs,
             rfc_mime_type,
+            no_mcp,
+            mcp_allowed_hosts,
+            mcp_allowed_origins,
+            mcp_bearer_token,
+            allow_nominatim_fallback,
+            ui_url,
+            export_dir,
+            offline,
+            auto_download,
+            segments_base_url,
         } => {
+            if offline && auto_download {
+                return Err("--offline cannot be combined with --auto-download".into());
+            }
             let lookups_path = lookups.unwrap_or_else(|| profiles.join("lookups.dat"));
             let store = Arc::new(ProfileStore::new(
                 &lookups_path,
@@ -239,7 +320,97 @@ pub async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 custom_profiles,
                 shared_profiles,
             )?);
-            let seg_source = Arc::new(FileSegmentSource::new(&segments));
+            let file_source = Arc::new(FileSegmentSource::new(&segments));
+            let seg_source: Arc<dyn SegmentSource> = if auto_download {
+                Arc::new(DownloadOnDemandSegmentSource::new(
+                    file_source,
+                    segments_base_url,
+                    tokio::runtime::Handle::current(),
+                )?)
+            } else {
+                file_source
+            };
+
+            let mcp_ct = CancellationToken::new();
+            let mcp = if no_mcp {
+                None
+            } else {
+                let bearer_token = mcp_bearer_token
+                    .or_else(|| std::env::var("BROUTER_MCP_TOKEN").ok())
+                    .map(|t| t.trim().to_owned())
+                    .filter(|t| !t.is_empty());
+
+                let mut allowed_hosts = vec![
+                    "localhost".to_owned(),
+                    "127.0.0.1".to_owned(),
+                    "::1".to_owned(),
+                ];
+                let mut has_non_loopback_host = false;
+                if !bind.ip().is_unspecified() && !bind.ip().is_loopback() && bearer_token.is_some()
+                {
+                    let ip_str = bind.ip().to_string();
+                    if !allowed_hosts.contains(&ip_str) {
+                        allowed_hosts.push(ip_str);
+                    }
+                }
+                for host in mcp_allowed_hosts {
+                    let trimmed = host.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let host_only = trimmed
+                        .strip_prefix('[')
+                        .and_then(|s| s.split(']').next())
+                        .unwrap_or_else(|| trimmed.split(':').next().unwrap_or(trimmed));
+                    if !matches!(host_only, "localhost" | "127.0.0.1" | "::1") {
+                        has_non_loopback_host = true;
+                    }
+                    if !allowed_hosts.iter().any(|h| h == trimmed) {
+                        allowed_hosts.push(trimmed.to_owned());
+                    }
+                }
+                if has_non_loopback_host && bearer_token.is_none() {
+                    return Err(
+                        "non-loopback --mcp-allowed-host requires --mcp-bearer-token (or BROUTER_MCP_TOKEN)"
+                            .into(),
+                    );
+                }
+
+                let mut allowed_origins = vec![
+                    "http://localhost:*".to_owned(),
+                    "http://127.0.0.1:*".to_owned(),
+                    "http://[::1]:*".to_owned(),
+                ];
+                for origin in mcp_allowed_origins {
+                    let trimmed = origin.trim();
+                    if !trimmed.is_empty() && !allowed_origins.iter().any(|o| o == trimmed) {
+                        allowed_origins.push(trimmed.to_owned());
+                    }
+                }
+
+                let effective_ui_url = ui_url.or_else(|| {
+                    ui_dir.as_ref().map(|_| {
+                        let host = if bind.ip().is_unspecified() {
+                            "127.0.0.1".to_owned()
+                        } else {
+                            bind.ip().to_string()
+                        };
+                        format!("http://{host}:{}", bind.port())
+                    })
+                });
+                Some(McpHttpConfig {
+                    allowed_hosts,
+                    allowed_origins,
+                    bearer_token,
+                    ui_base_url: effective_ui_url,
+                    export_dir,
+                    offline,
+                    geocode_base_url: None,
+                    allow_nominatim_fallback,
+                    cancellation_token: mcp_ct.clone(),
+                })
+            };
+
             let state = AppState {
                 segments: seg_source,
                 profiles: store,
@@ -247,12 +418,16 @@ pub async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 max_running_time: Duration::from_secs(timeout_secs.max(1)),
                 use_rfc_mime_type: rfc_mime_type,
                 ui_dist_dir: ui_dir,
+                mcp,
             };
             let app = build_router(state);
             let listener = tokio::net::TcpListener::bind(bind).await?;
-            info!(%bind, "BRouter HTTP server listening");
+            info!(%bind, mcp = !no_mcp, auto_download, "BRouter HTTP server listening");
             axum::serve(listener, app)
-                .with_graceful_shutdown(shutdown_signal())
+                .with_graceful_shutdown(async move {
+                    shutdown_signal().await;
+                    mcp_ct.cancel();
+                })
                 .await?;
         }
 
@@ -329,6 +504,46 @@ pub async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
+        Commands::Download {
+            output,
+            base_url,
+            bbox,
+            force,
+            tiles,
+        } => {
+            let mut requested = BTreeSet::new();
+            if let Some(b) = bbox {
+                for tile in parse_bbox_tiles(&b)? {
+                    requested.insert(tile);
+                }
+            }
+            for raw in tiles {
+                requested.insert(validate_tile_name(&raw)?);
+            }
+            if requested.is_empty() {
+                return Err(
+                    "specify at least one tile name (e.g. E10_N50) or --bbox min_lon,min_lat,max_lon,max_lat"
+                        .into(),
+                );
+            }
+            let client = build_download_client()?;
+            let mut downloaded = 0usize;
+            let mut skipped = 0usize;
+            for tile in requested {
+                match download_tile(&client, &base_url, &output, &tile, force).await? {
+                    DownloadOutcome::Downloaded { path, bytes } => {
+                        downloaded += 1;
+                        println!("DOWNLOADED: {} ({} bytes, CRC32 OK)", path.display(), bytes);
+                    }
+                    DownloadOutcome::AlreadyExists(path) => {
+                        skipped += 1;
+                        println!("EXISTS: {} (use --force to re-download)", path.display());
+                    }
+                }
+            }
+            println!("Done: {downloaded} downloaded, {skipped} already present.");
+        }
+
         Commands::BuildSegments {
             pbf,
             lookups,
@@ -400,7 +615,15 @@ pub async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             ui_url,
             threads,
             timeout_secs,
+            export_dir,
+            offline,
+            allow_nominatim_fallback,
+            auto_download,
+            segments_base_url,
         } => {
+            if offline && auto_download {
+                return Err("--offline cannot be combined with --auto-download".into());
+            }
             let lookups_path = lookups.unwrap_or_else(|| profiles.join("lookups.dat"));
             let store = Arc::new(ProfileStore::new(
                 &lookups_path,
@@ -408,7 +631,16 @@ pub async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 custom_profiles,
                 shared_profiles,
             )?) as Arc<dyn ProfileRepository>;
-            let seg_source = Arc::new(FileSegmentSource::new(&segments)) as Arc<dyn SegmentSource>;
+            let file_source = Arc::new(FileSegmentSource::new(&segments));
+            let seg_source: Arc<dyn SegmentSource> = if auto_download {
+                Arc::new(DownloadOnDemandSegmentSource::new(
+                    file_source,
+                    segments_base_url,
+                    tokio::runtime::Handle::current(),
+                )?)
+            } else {
+                file_source
+            };
             let server = BrouterMcpServer::new(
                 seg_source,
                 store,
@@ -417,9 +649,13 @@ pub async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     timeout: Duration::from_secs(timeout_secs.max(1)),
                     ui_base_url: ui_url,
                     openapi_yaml: Some(OPENAPI_YAML.to_owned()),
+                    export_dir,
+                    offline,
+                    geocode_base_url: None,
+                    allow_nominatim_fallback,
                 },
             );
-            info!("BRouter MCP server starting on stdio");
+            info!(offline, auto_download, "BRouter MCP server starting on stdio");
             serve_stdio(server)
                 .await
                 .map_err(|e| -> Box<dyn std::error::Error> { e })?;
