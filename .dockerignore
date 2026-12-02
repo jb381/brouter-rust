@@ -1,0 +1,13 @@
+.git/
+.github/
+.pi/
+target/
+crates/brouter-ui/target/
+crates/brouter-ui/dist/
+segments/
+segments-full/
+custom-profiles/
+exports/
+*.rd5
+*.df5
+*.tmp

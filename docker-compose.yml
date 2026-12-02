@@ -1,0 +1,34 @@
+services:
+  brouter:
+    build: .
+    image: brouter-rust:0.3.0
+    restart: unless-stopped
+    # Published on loopback only by default to avoid exposing unauthenticated APIs on LAN/WAN.
+    # For remote deployments, put behind a reverse proxy or pass --mcp-bearer-token / BROUTER_MCP_TOKEN.
+    ports:
+      - "127.0.0.1:17777:17777"
+    volumes:
+      # Named volumes automatically inherit UID 10001 (brouter) ownership from the image.
+      # If switching to host bind mounts on Linux, ensure UID 10001 has write permission.
+      - brouter-segments:/data/segments
+      - brouter-custom-profiles:/data/custom-profiles
+      - brouter-exports:/data/exports
+    environment:
+      RUST_LOG: info
+      # Uncomment to protect /mcp with Bearer auth (required for non-loopback --mcp-allowed-host):
+      # BROUTER_MCP_TOKEN: "replace-with-strong-random-token"
+    # Uncomment to enable automatic on-demand .rd5 tile downloads from brouter.de:
+    # command:
+    #   - serve
+    #   - --segments=/data/segments
+    #   - --profiles=/app/profiles
+    #   - --custom-profiles=/data/custom-profiles
+    #   - --export-dir=/data/exports
+    #   - --ui-dir=/app/ui
+    #   - --bind=0.0.0.0:17777
+    #   - --auto-download
+
+volumes:
+  brouter-segments:
+  brouter-custom-profiles:
+  brouter-exports:

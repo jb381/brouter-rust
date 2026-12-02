@@ -5,6 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - Offline WASM Routing, Streamable HTTP MCP, Tile Downloader & Performance
+
+### Added
+- **64 MiB Verified Micro-Tile LRU Cache** (`brouter-mapaccess`): caches CRC32-verified 1/32° micro-tile payloads across routing requests (configurable via `with_tile_cache_bytes(0)` to disable), with Unix `(dev, ino)` file identity checks and owner-checked insertion to prevent stale reads on same-size/same-mtime atomic swaps.
+- **Batched Multi-Point `GetElev` / `GetInfo`** (`brouter-core`, `brouter-mcp`): reuses a single `NodesCache` and `WayEvaluator` across multi-waypoint point queries, skips tag extraction on `GetElev`, and short-circuits immediately on cancellation.
+- **Criterion Benchmark Suite & 6-Profile Parity Regression** (`crates/brouter-server/benches/routing_bench.rs`, `tests/multi_profile_parity.rs`): cold vs. warm LRU benchmarks and deterministic parity tests across `trekking`, `fastbike`, `gravel`, `mtb`, `car-vario`, and `shortest`.
+- **Streamable HTTP `/mcp` on `brouter serve`** (`brouter-mcp`, `brouter-server`): shares the segment cache, `ProfileStore`, and concurrency semaphore with `/brouter`, protected by DNS-rebinding `Host` allowlist, strict browser `Origin` allowlist, scoped CORS, optional constant-time Bearer token auth (`--mcp-bearer-token` / `BROUTER_MCP_TOKEN`), uncompressed SSE streaming, and shutdown-aware middleware.
+- **New MCP Tools & Capabilities**:
+  - `geocode` (OSM Photon with bounded response body, cancellation, `--offline` enforcement, and opt-in 1 req/s rate-limited Nominatim fallback).
+  - `export_route_gpx` (atomic GPX export scoped to `--export-dir` with strict filename allowlist, pinned directory verification, symlink rejection, atomic no-clobber default, and serialized cancellation/commit handling).
+  - `nogo_polylines` and `nogo_polygons` on `plan_route`, `plan_roundtrip`, and `export_route_gpx`.
+- **Segment Downloader & On-Demand Auto-Download** (`brouter download`, `--auto-download`): downloads 5°×5° `.rd5` tiles by name or `--bbox min_lon,min_lat,max_lon,max_lat`, verifies container boundaries and all sub-tile CRC32 checksums via a streaming 64 KiB verifier on a dedicated thread, publishes atomically without overwriting concurrent installs, and deduplicates concurrent on-demand fetches with per-tile singleflight + bounded wait timeouts.
+- **Interactive Offline-Capable API Explorer (`GET /api/docs`)**: self-contained OpenAPI 3.1 explorer with same-origin request runner and automatic MCP session negotiation.
+- **Web UI Upgrades & In-Browser Offline WASM Routing (`brouter-ui`)**:
+  - **Offline WASM Engine**: embeds `brouter-core`, `lookups.dat`, and 5 built-in profiles into the browser WASM bundle; drop `.rd5` files in the `Data` tab (or onto the map) to route 100% locally with wall-clock timeout enforcement, CRC32 upload validation, and lazy offline Blob downloads (GPX/GeoJSON/KML/CSV).
+  - **Surface & Highway Breakdown Charts**: color-coded stacked horizontal bars and legends for OSM `highway` and `surface` tags.
+  - **No-Go Polygon Drawing & Roundtrip Loop Generator**: interactive map tools plus server-side `roundtripDistance`, `roundtripDirection`, `roundtripPoints`, and `allowSameway` query parameter parsing.
+  - **Full URL Hash Permalink Parity**: encodes `,d` direct beeline legs, `polygons=...`, `profile:<k>=<v>` overrides, and active custom profile IDs in both `brouter-ui` and `brouter-mcp`.
+- **Docker, Docker Compose & Release Workflow**: multi-stage `Dockerfile` (non-root runtime + healthcheck), `docker-compose.yml`, `.dockerignore`, and `.github/workflows/release.yml` publishing Linux (`x86_64`, `aarch64`), macOS (`aarch64`), Web UI dist tarballs, and `SHA256SUMS.txt` on `v*` tags.
+
+### Fixed
+- **Antimeridian & polar roundtrip shaping** (`brouter-util`, `brouter-mapaccess`): wrap longitudes via `rem_euclid(360_000_000)` and clamp latitudes to `[0, 179_999_999]`, plus bounds-check `OsmFile::read_raw_sub_tile` and unsigned segment-name parsing against `i32::MIN` negation overflow.
+- **Batch snapping consistency & missing-segment error flags** (`brouter-codec`, `brouter-mapaccess`): align `MicroCache::decode` reverse-edge matching with `direct_weave` and set first-file missing flags on both cache hits and misses.
+- **Order-independent overlapping soft no-go penalties** (`brouter-core`): combine overlapping soft no-go weights additively instead of letting later zero-weight shapes overwrite earlier penalties.
+- **Route reversal with direct legs** (`brouter-ui`): preserve outgoing `direct` flags on their corresponding reversed legs.
+
 ## [0.2.0] - OpenAPI 3.1 & MCP Server
 
 ### Added

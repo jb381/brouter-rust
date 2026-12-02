@@ -97,7 +97,10 @@ pub const API_DOCS_HTML: &str = r##"<!DOCTYPE html>
   <section class="card">
     <h2>Interactive Endpoints</h2>
     <p class="muted">Click any endpoint below to test it live against this same-origin server. MCP requests automatically negotiate and track <code>Mcp-Session-Id</code>.</p>
-    <div class="session-bar" id="mcp-session-bar">Active MCP Session: none (send MCP initialize first)</div>
+    <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:10px;">
+      <div class="session-bar" id="mcp-session-bar" style="margin-bottom:0;">Active MCP Session: none (send MCP initialize first)</div>
+      <input type="password" id="mcp-bearer-token" placeholder="Optional /mcp Bearer token (in-memory only)" style="max-width:300px;margin-left:auto;" />
+    </div>
     <div id="endpoints"></div>
   </section>
 
@@ -229,6 +232,11 @@ ENDPOINTS.forEach((ep, idx) => {
     const headers = {};
     if (ep.contentType) headers["Content-Type"] = ep.contentType;
     if (ep.accept) headers["Accept"] = ep.accept;
+    const tokenEl = document.getElementById("mcp-bearer-token");
+    const bearerToken = tokenEl ? tokenEl.value.trim() : "";
+    if (ep.path === "/mcp" && bearerToken) {
+      headers["Authorization"] = "Bearer " + bearerToken;
+    }
     if (ep.usesMcpSession && mcpSessionId) {
       headers["Mcp-Session-Id"] = mcpSessionId;
     }
@@ -248,13 +256,17 @@ ENDPOINTS.forEach((ep, idx) => {
         mcpSessionId = session;
         updateSessionBar();
         meta += " | Mcp-Session-Id: " + session;
+        const notifyHeaders = {
+          "Content-Type": "application/json",
+          "Accept": "application/json, text/event-stream",
+          "Mcp-Session-Id": session
+        };
+        if (bearerToken) {
+          notifyHeaders["Authorization"] = "Bearer " + bearerToken;
+        }
         await fetch("/mcp", {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "Accept": "application/json, text/event-stream",
-            "Mcp-Session-Id": session
-          },
+          headers: notifyHeaders,
           body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })
         });
         meta += " | notifications/initialized sent";

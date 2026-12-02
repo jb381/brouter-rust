@@ -1,36 +1,39 @@
 # BRouter Rust
 
-An idiomatic, zero-`unsafe` Rust port of [`abrensch/brouter`](https://github.com/abrensch/brouter) featuring binary `.rd5` / `lookups.dat` / `.brf` parity, an Axum HTTP server & unified CLI, a pure-Rust OSM `.pbf` + DEM segment compiler, and a Leptos CSR WASM + Leaflet web UI.
+An idiomatic, zero-`unsafe` Rust port of [`abrensch/brouter`](https://github.com/abrensch/brouter) featuring binary `.rd5` / `lookups.dat` / `.brf` parity, an Axum HTTP server with embedded Streamable HTTP MCP & interactive OpenAPI docs, a pure-Rust OSM `.pbf` + DEM segment compiler, and a Leptos CSR WASM + Leaflet web UI with zero-server offline WASM routing.
 
 ## Highlights
 
 - **Zero `unsafe` across the entire codebase** (`unsafe_code = "forbid"` in every crate).
 - **Drop-in `.rd5` & `.brf` compatibility**: reads official `brouter.de` 5°×5° `.rd5` segment files and upstream `profiles2/` `.brf` routing profiles directly.
-- **Fast 2-pass guided A\* engine**: supports `StdModel`, `KinematicModel` / `KinematicNoCostModel`, turn restrictions, no-go circles/polylines/polygons, alternative routes (`0..=3`), elevation/info/roundtrip engine modes, voice hints, and GPX / GeoJSON / KML / CSV export.
-- **Built-in Axum HTTP server**: upstream-compatible `/brouter` and `/brouter/profile` endpoints, bounded worker concurrency, request timeouts, client-disconnect cancellation, and metadata-validated cross-request `.rd5` header caching with automatic hot-reload.
+- **Fast 2-pass guided A\* engine**:
+  - `StdModel`, `KinematicModel` / `KinematicNoCostModel`, turn restrictions, circular/polyline/polygon no-go zones (additive soft weights), alternative routes (`0..=3`), antimeridian-safe roundtrips, batched multi-point `GetElev`/`GetInfo`, voice hints, and GPX / GeoJSON / KML / CSV export.
+  - Bounded cross-request **64 MiB verified 1/32° micro-tile LRU cache** + inode-validated `.rd5` header cache with automatic hot-reload.
+- **Axum HTTP server + Embedded Streamable HTTP MCP + Interactive API Docs**:
+  - Upstream-compatible `/brouter` (including `roundtripDistance`, `roundtripDirection`, `roundtripPoints`, `allowSameway`) and `/brouter/profile` endpoints.
+  - Embedded **Streamable HTTP `/mcp`** sharing the segment cache and worker concurrency semaphore, protected by DNS-rebinding `Host` allowlist, strict browser `Origin` allowlist, scoped CORS, and optional Bearer token authentication (`--mcp-bearer-token` / `BROUTER_MCP_TOKEN`).
+  - Self-contained offline-capable **Interactive API Explorer** at `GET /api/docs` backed by `GET /api/openapi.yaml` (OpenAPI 3.1).
+  - Built-in **`.rd5` segment downloader** (`brouter download`) and optional `--auto-download` with atomic no-clobber installation, strict streaming CRC32 verification, and per-tile singleflight deduplication.
 - **Built-in Interactive Web UI (Leptos WASM + Leaflet)**:
-  - Slope-colored routes with white map casing + classic blue toggle
-  - Interactive elevation profile with hover-marker sync and click-to-pan
-  - Address & coordinate search (OSM Photon + Nominatim fallback + offline `lat, lon`)
-  - Shareable URL hash permalinks (`#map=...&lonlats=...&nogos=...&profile=...`)
-  - Click-on-route via-point insertion, 50-step Undo/Redo (`Ctrl+Z` / `Ctrl+Shift+Z`), and `AbortController` request cancellation
-  - Drag-and-drop GPX reference track overlay + waypoint sampling
-  - Live `.brf` profile editor & dynamic `%param%` overrides
-  - Self-hosted Leaflet 1.9.4 assets and inline SVG icons (works cleanly on LAN without external JS/CSS CDNs)
+  - **In-browser Offline WASM Routing Mode**: drop `.rd5` tiles in the `Data` tab (or onto the map) and route 100% locally in WebAssembly with zero backend server, bounded wall-clock timeout, and offline Blob GPX/GeoJSON/KML/CSV downloads.
+  - **Surface & Way-Type Breakdown Charts**: color-coded stacked horizontal bars for OSM `highway` and `surface` tags.
+  - **No-Go Polygon Drawing & Roundtrip Loop Generator** directly on the map.
+  - **Full URL Hash Permalink Parity**: encodes map view, waypoints (with `,d` direct beeline flags), circular & polygonal no-gos, active custom/built-in profile, `profile:<k>=<v>` overrides, and alternative index.
+  - Slope-colored routes, interactive elevation profile, address/coordinate search, click-on-route via-point insertion, 50-step Undo/Redo, `AbortController` cancellation, GPX overlay, live `.brf` editor, and self-hosted Leaflet 1.9.4 assets.
 
 ## Workspace Layout
 
 | Crate | Responsibility | `wasm32` |
 |---|---|---|
-| [`brouter-util`](crates/brouter-util) | Bit/byte/varint/diff/mix coders, BRouter CRC32, CheapRuler/CheapAngleMeter, median filter | Yes |
+| [`brouter-util`](crates/brouter-util) | Bit/byte/varint/diff/mix coders, streaming BRouter CRC32, CheapRuler/CheapAngleMeter, antimeridian-safe geo helpers | Yes |
 | [`brouter-codec`](crates/brouter-codec) | `StatCoder`, `NoisyDiffCoder`, `TagValueCoder`, 3-pass `MicroCache2` codec | Yes |
 | [`brouter-expressions`](crates/brouter-expressions) | `lookups.dat` v11 parser & tag codec, `.brf` AST compiler, constant optimizer, `%param%` metadata | Yes |
-| [`brouter-mapaccess`](crates/brouter-mapaccess) | `.rd5` reader/writer, cross-request header cache, arena-backed `GraphArena` & `NodesCache`, waypoint snapping, turn restrictions, `.df5` diff/patch | Yes |
-| [`brouter-core`](crates/brouter-core) | 2-pass guided A\*, `StdModel` & `KinematicModel`, no-go geometry, voice hints, roundtrips, GPX/GeoJSON/KML/CSV formatters | Yes |
+| [`brouter-mapaccess`](crates/brouter-mapaccess) | `.rd5` reader/writer, inode-validated header cache + 64 MiB micro-tile LRU, arena-backed `GraphArena` & `NodesCache`, turn restrictions, `.df5` diff/patch | Yes |
+| [`brouter-core`](crates/brouter-core) | 2-pass guided A\*, `StdModel` & `KinematicModel`, no-go geometry, voice hints, roundtrips, batched point queries, GPX/GeoJSON/KML/CSV formatters | Yes |
 | [`brouter-map-creator`](crates/brouter-map-creator) | Pure-Rust OSM `.pbf` + DEM (`.bef`/`.hgt`) → 5°×5° `.rd5` segment compiler | Native |
-| [`brouter-mcp`](crates/brouter-mcp) | Model Context Protocol (MCP) server built on `rmcp` (tools + resources for AI trip planning) | Native |
-| [`brouter-server`](crates/brouter-server) | Axum HTTP server (`/brouter`, `/brouter/profile`, `/api/*`, OpenAPI 3.1, static UI) & unified `brouter` CLI | Native |
-| [`brouter-ui`](crates/brouter-ui) | Leptos 0.7 CSR WASM + Leaflet web UI (excluded from native workspace; built with `trunk`) | WASM |
+| [`brouter-mcp`](crates/brouter-mcp) | Model Context Protocol (MCP) server built on `rmcp 3.12` (stdio + Streamable HTTP, 9 tools + 3 resources) | Native |
+| [`brouter-server`](crates/brouter-server) | Axum HTTP server (`/brouter`, `/brouter/profile`, `/api/*`, `/api/docs`, `/mcp`, static UI), `.rd5` downloader, Criterion benchmarks & unified `brouter` CLI | Native |
+| [`brouter-ui`](crates/brouter-ui) | Leptos 0.7 CSR WASM + Leaflet web UI with embedded offline `brouter-core` WASM engine (built with `trunk`) | WASM |
 
 ## Prerequisites
 
@@ -43,31 +46,40 @@ An idiomatic, zero-`unsafe` Rust port of [`abrensch/brouter`](https://github.com
 
 ## Quick Start
 
-### 1. Build the server & CLI
+### Option A: Docker / Docker Compose (Fastest)
 
 ```bash
+docker compose up -d --build
+```
+
+Docker Compose publishes to loopback (`127.0.0.1:17777`) using named volumes pre-owned by the unprivileged `brouter` user (UID `10001`). Open **<http://127.0.0.1:17777/>** for the Web UI and **<http://127.0.0.1:17777/api/docs>** for the interactive API explorer.
+
+### Option B: Build from Source
+
+```bash
+# 1. Build native server & CLI
 cargo build --release -p brouter-server --bin brouter
+
+# 2. Build the Leptos Web UI (optional)
+(cd crates/brouter-ui && trunk build --release --locked)
+
+# 3. Prepare local data directories and download CRC32-verified 5°×5° .rd5 tiles
+mkdir -p ./segments ./custom-profiles ./exports
+./target/release/brouter download --output ./segments E5_N50 E5_N45
+# Or by bounding box (min_lon,min_lat,max_lon,max_lat):
+./target/release/brouter download --output ./segments --bbox 8.2,49.8,9.0,50.3
+
+# 4. Start the HTTP server + Web UI + Streamable HTTP /mcp + /api/docs
+./target/release/brouter serve \
+  --segments ./segments \
+  --profiles ./fixtures/profiles2 \
+  --custom-profiles ./custom-profiles \
+  --export-dir ./exports \
+  --ui-dir ./crates/brouter-ui/dist \
+  --bind 127.0.0.1:17777
 ```
 
-### 2. Build the Leptos Web UI (optional)
-
-```bash
-cd crates/brouter-ui
-trunk build --release
-cd ../..
-```
-
-### 3. Get `.rd5` Routing Segments
-
-Either download official prebuilt 5°×5° tiles from `brouter.de` (e.g., Germany: `E5_N50`, `E5_N45`, `E10_N50`, `E10_N45`):
-
-```bash
-mkdir -p segments
-curl -fSL -o segments/E5_N50.rd5 https://brouter.de/brouter/segments4/E5_N50.rd5
-./target/release/brouter check segments
-```
-
-Or compile your own directly from an OSM `.pbf` extract + DEM tiles (using the bundled Dreieich test fixture as an example):
+Pass `--auto-download` to `brouter serve` or `brouter mcp` to fetch missing 5°×5° `.rd5` tiles on demand (with full streaming CRC32 verification and per-tile singleflight). Or compile your own `.rd5` tiles from OSM `.pbf` + DEM data:
 
 ```bash
 ./target/release/brouter build-segments \
@@ -80,19 +92,6 @@ Or compile your own directly from an OSM `.pbf` extract + DEM tiles (using the b
   --output ./segments
 ```
 
-### 4. Start the HTTP Server + Web UI
-
-```bash
-./target/release/brouter serve \
-  --segments ./segments \
-  --profiles ./fixtures/profiles2 \
-  --custom-profiles ./custom-profiles \
-  --ui-dir ./crates/brouter-ui/dist \
-  --bind 127.0.0.1:17777
-```
-
-Open **<http://127.0.0.1:17777/>** in your browser. Use `--bind 0.0.0.0:17777` to expose on your local network.
-
 > **Hot-reloading segments:** Adding or atomically replacing `.rd5` files inside `--segments` is picked up automatically without restarting the server.
 
 ## CLI Reference
@@ -101,47 +100,34 @@ All operations are exposed via the single `brouter` binary (`./target/release/br
 
 | Subcommand | Description |
 |---|---|
-| `serve` | Run the HTTP routing server (`--segments`, `--profiles`, `--custom-profiles`, `--ui-dir`, `--bind`, `--threads`, `--timeout-secs`, `--rfc-mime-type`) |
+| `serve` | Run the Axum HTTP server + `/mcp` + `/api/docs` + optional Web UI (`--segments`, `--profiles`, `--custom-profiles`, `--export-dir`, `--ui-dir`, `--bind`, `--threads`, `--timeout-secs`, `--auto-download`, `--offline`, `--no-mcp`, `--mcp-allowed-host`, `--mcp-allowed-origin`, `--mcp-bearer-token`) |
+| `download` | Download and strictly CRC32-verify 5°×5° `.rd5` tiles (`--output`, `--bbox min_lon,min_lat,max_lon,max_lat`, `--base-url`, `--force`, `[TILES...]`) |
 | `route` | Compute a single route on the CLI (`--segments`, `--profile`, `--lonlats`, `--format gpx\|geojson\|kml\|csv`, `--alternative-idx`, `--timode`, `--param key=val`, `-o`) |
 | `check <path>` | Verify CRC32 checksums and container structure for a `.rd5` file or directory |
 | `build-segments` | Compile an OSM `.pbf` + optional `.bef`/`.hgt` DEM tiles into `.rd5` segments |
 | `diff <old> <new> <out.df5>` | Generate a `.df5` delta patch between two `.rd5` segment files |
 | `patch <base> <patch.df5> <out.rd5>` | Apply a `.df5` delta patch to a base `.rd5` file |
-| `mcp` | Run the Model Context Protocol (MCP) server over stdio (`--segments`, `--profiles`, `--custom-profiles`, `--ui-url`, `--threads`, `--timeout-secs`) |
-
-Example CLI route:
-
-```bash
-./target/release/brouter route \
-  --segments ./segments \
-  --profile fixtures/profiles2/trekking.brf \
-  --lonlats "8.720897,50.002515|8.723658,49.997510" \
-  --format gpx
-```
+| `mcp` | Run the Model Context Protocol (MCP) server over stdio (`--segments`, `--profiles`, `--custom-profiles`, `--export-dir`, `--ui-url`, `--offline`, `--auto-download`, `--threads`, `--timeout-secs`) |
 
 ## HTTP API
 
 | Method & Path | Description |
 |---|---|
-| `GET / POST / PUT /brouter` | Compute a route (`lonlats`, `profile`, `alternativeidx`, `format=gpx\|geojson\|kml\|csv`, `timode`, `nogos`, `polylines`, `polygons`, `pois`, `heading`, `engineMode`, `profile:<key>=<val>`) |
+| `GET / POST / PUT /brouter` | Compute a route, roundtrip (`engineMode=4`), or multi-point `GetElev`/`GetInfo` (`lonlats`, `profile`, `alternativeidx`, `format`, `timode`, `nogos`, `polylines`, `polygons`, `pois`, `straight`, `heading`, `engineMode`, `roundtripDistance`, `roundtripDirection`, `roundtripPoints`, `allowSameway`, `profile:<key>=<val>`) |
 | `POST /brouter/profile` | Upload & validate a custom `.brf` profile; returns `{"profileid": "custom_..."}` |
 | `POST /brouter/profile/{id}` | Update an existing custom profile |
 | `GET /api/profiles` | List available profiles with parsed `%param%` UI metadata |
 | `GET /api/profiles/{name}` | Fetch raw `.brf` source for a profile |
 | `GET /api/segments` | List installed `.rd5` tiles with bounding boxes and file sizes |
-| `GET /api/openapi.yaml` | OpenAPI 3.1 YAML specification (also checked in at [`docs/openapi.yaml`](docs/openapi.yaml)) |
-
-Example query:
-
-```bash
-curl "http://127.0.0.1:17777/brouter?lonlats=8.720897,50.002515|8.723658,49.997510&profile=trekking&alternativeidx=0&format=geojson&timode=3"
-```
+| `GET /api/openapi.yaml` | OpenAPI 3.1 YAML specification ([`docs/openapi.yaml`](docs/openapi.yaml)) |
+| `GET /api/docs` | Self-contained offline-capable Interactive API Explorer & MCP tester |
+| `POST / GET / DELETE /mcp` | Streamable HTTP Model Context Protocol endpoint (loopback Host/Origin allowlisted by default; optional Bearer auth) |
 
 ## Model Context Protocol (MCP) Server
 
-`brouter mcp` runs an `rmcp`-based MCP server over stdio (logging strictly to `stderr`), exposing 7 structured tools (`list_profiles`, `get_profile_source`, `list_segments`, `plan_route`, `plan_roundtrip`, `get_point_info`, `validate_profile`) and 3 resources (`brouter://profiles`, `brouter://segments`, `brouter://openapi`).
+BRouter Rust supports **both** stdio (`brouter mcp`) and embedded Streamable HTTP (`http://127.0.0.1:17777/mcp` on `brouter serve`), exposing **9 structured tools** (`list_profiles`, `get_profile_source`, `list_segments`, `plan_route`, `plan_roundtrip`, `get_point_info`, `validate_profile`, `geocode`, `export_route_gpx`) and **3 resources** (`brouter://profiles`, `brouter://segments`, `brouter://openapi`).
 
-**Codex CLI:**
+**Codex CLI (stdio):**
 
 ```bash
 codex mcp add brouter -- \
@@ -149,42 +135,25 @@ codex mcp add brouter -- \
   --segments /path/to/brouter-rust/segments \
   --profiles /path/to/brouter-rust/fixtures/profiles2 \
   --custom-profiles /path/to/brouter-rust/custom-profiles \
+  --export-dir /path/to/brouter-rust/exports \
   --ui-url http://127.0.0.1:17777
 ```
 
-**`pi` coding agent:**
-
-```bash
-pi mcp add brouter -l --exposure direct -- \
-  /path/to/brouter-rust/target/release/brouter mcp \
-  --segments /path/to/brouter-rust/segments \
-  --profiles /path/to/brouter-rust/fixtures/profiles2 \
-  --custom-profiles /path/to/brouter-rust/custom-profiles \
-  --ui-url http://127.0.0.1:17777
-```
-
-**Claude Desktop / Cursor / VS Code (`mcp.json`):**
+**Streamable HTTP (when `brouter serve` is already running):**
 
 ```json
 {
   "mcpServers": {
     "brouter": {
-      "command": "/path/to/brouter-rust/target/release/brouter",
-      "args": [
-        "mcp",
-        "--segments", "/path/to/brouter-rust/segments",
-        "--profiles", "/path/to/brouter-rust/fixtures/profiles2",
-        "--custom-profiles", "/path/to/brouter-rust/custom-profiles",
-        "--ui-url", "http://127.0.0.1:17777"
-      ]
+      "url": "http://127.0.0.1:17777/mcp"
     }
   }
 }
 ```
 
-When `--ui-url` is set, route and roundtrip responses include clickable `ui_permalink` URLs that reopen the computed route directly in the interactive web UI. See [`docs/mcp.md`](docs/mcp.md) for the full tool/resource reference and MCP operational best practices.
+See [`docs/mcp.md`](docs/mcp.md) for full tool/resource docs, security configuration (`--mcp-bearer-token`, `--mcp-allowed-origin`, `--offline`), and MCP operational best practices.
 
-## Development & Verification
+## Development, Benchmarks & Verification
 
 ```bash
 cargo test --workspace
@@ -192,6 +161,7 @@ cargo test --manifest-path crates/brouter-ui/Cargo.toml
 cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy --manifest-path crates/brouter-ui/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
 cargo check --target wasm32-unknown-unknown -p brouter-core
+cargo bench -p brouter-server --bench routing_bench
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for contributor guidelines and [CHANGELOG.md](CHANGELOG.md) for release notes.

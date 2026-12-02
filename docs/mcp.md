@@ -1,6 +1,6 @@
 # BRouter MCP Server Guide
 
-`brouter mcp` runs an [`rmcp`](https://github.com/modelcontextprotocol/rust-sdk)-based Model Context Protocol (MCP) server over stdio, turning any MCP-compatible AI assistant into a deterministic OpenStreetMap outdoor & road route planner backed by local `.rd5` segment files.
+BRouter Rust exposes an [`rmcp 3.12`](https://github.com/modelcontextprotocol/rust-sdk)-based Model Context Protocol (MCP) server over **both** standard input/output (`brouter mcp`) and embedded **Streamable HTTP** (`http://127.0.0.1:17777/mcp` on `brouter serve`), turning any MCP-compatible AI assistant into a deterministic OpenStreetMap outdoor & road route planner.
 
 ---
 
@@ -13,9 +13,11 @@
 | `list_segments` | Yes | List installed 5°×5° `.rd5` tiles and bounding boxes so the assistant knows routable coverage |
 | `list_profiles` | Yes | List built-in `.brf` profiles (optional `mode`: `bike` \| `car` \| `foot`) with `%param%` metadata |
 | `get_profile_source` | Yes | Read raw `.brf` profile source code |
-| `plan_route` | Yes | Compute a 2..=50 waypoint route with distance, elevation gain, highway/surface breakdown, turns, optional GPX/GeoJSON, and clickable `ui_permalink` |
-| `plan_roundtrip` | Yes | Generate a circular loop from one start coordinate (`radius_km`, `direction_deg`, `loop_points`) with a multi-waypoint `ui_permalink` |
-| `get_point_info` | Yes | Snap 1..=50 coordinates to the nearest routable OSM way and return interpolated elevation (`null` when absent) + matched road tags |
+| `geocode` | Yes (network) | Resolve place names, addresses, or landmarks to WGS84 coordinates via OSM Photon (with opt-in rate-limited Nominatim fallback via `--allow-nominatim-fallback`; disabled under `--offline`) |
+| `plan_route` | Yes | Compute a 2..=50 waypoint route supporting direct legs (`direct: true`), circular/polyline/polygon no-gos, `%param%` overrides, highway/surface breakdown, turns, optional GPX/GeoJSON, and clickable `ui_permalink` |
+| `plan_roundtrip` | Yes | Generate a circular loop from one start coordinate (`radius_km`, `direction_deg`, `loop_points`, circular/polyline/polygon no-gos) with a multi-waypoint `ui_permalink` |
+| `get_point_info` | Yes | Snap 1..=50 coordinates in a single shared-cache batch and return interpolated elevation (`null` when absent) + matched road tags |
+| `export_route_gpx` | No (writes GPX) | Compute a route and write its GPX atomically into `--export-dir` without dumping large XML into LLM context (`overwrite` defaults to `false`; strict filename & symlink checks) |
 | `validate_profile` | No (`save: true` writes) | Compile-check a custom `.brf` script against `lookups.dat`; optionally persist as `custom_<id>` for immediate routing |
 
 ### Resources
@@ -28,7 +30,43 @@
 
 ---
 
-## Client Configuration
+## Transport 1: Streamable HTTP (`/mcp` on `brouter serve`)
+
+`brouter serve` mounts `/mcp` automatically (pass `--no-mcp` to disable it), sharing the same 64 MiB verified micro-tile LRU cache, `ProfileStore`, and worker concurrency semaphore as `/brouter`:
+
+```bash
+mkdir -p ./segments ./custom-profiles ./exports
+./target/release/brouter serve \
+  --segments ./segments \
+  --profiles ./fixtures/profiles2 \
+  --custom-profiles ./custom-profiles \
+  --export-dir ./exports \
+  --ui-dir ./crates/brouter-ui/dist \
+  --bind 127.0.0.1:17777
+```
+
+Any Streamable HTTP MCP client can connect directly to:
+
+```json
+{
+  "mcpServers": {
+    "brouter": {
+      "url": "http://127.0.0.1:17777/mcp"
+    }
+  }
+}
+```
+
+### Streamable HTTP Security Defaults
+
+- **DNS-rebinding protection (`Host` allowlist)**: defaults to `localhost`, `127.0.0.1`, and `::1`.
+- **Cross-origin CSRF protection (`Origin` allowlist + scoped CORS)**: `/mcp` rejects untrusted browser `Origin` headers with `403 Forbidden` (defaults to `http://localhost:*`, `http://127.0.0.1:*`, `http://[::1]:*`). Add trusted origins via `--mcp-allowed-origin`.
+- **Bearer token authentication**: non-loopback `--mcp-allowed-host` deployments require `--mcp-bearer-token` (or `BROUTER_MCP_TOKEN`), verified in constant time against `Authorization: Bearer <token>`.
+- **Uncompressed SSE & clean shutdown**: `/mcp` bypasses gzip buffering so SSE streams flush immediately, and active/pre-session requests abort promptly on `SIGINT`/`SIGTERM`.
+
+---
+
+## Transport 2: Stdio (`brouter mcp`)
 
 Build the release binary first:
 
@@ -36,7 +74,7 @@ Build the release binary first:
 cargo build --release -p brouter-server --bin brouter
 ```
 
-Replace `/path/to/brouter-rust` below with your checkout path (and omit `--ui-url` if you are not running `brouter serve`).
+Replace `/path/to/brouter-rust` below with your checkout path (and omit `--ui-url` or `--export-dir` if unused; create the `--export-dir` directory beforehand so `export_route_gpx` can write into it).
 
 ### Codex CLI
 
@@ -46,21 +84,11 @@ codex mcp add brouter -- \
   --segments /path/to/brouter-rust/segments \
   --profiles /path/to/brouter-rust/fixtures/profiles2 \
   --custom-profiles /path/to/brouter-rust/custom-profiles \
+  --export-dir /path/to/brouter-rust/exports \
   --ui-url http://127.0.0.1:17777
 ```
 
-Or run ephemerally without editing `~/.codex/config.toml`:
-
-```bash
-codex exec --ephemeral \
-  -c 'mcp_servers.brouter.command="/path/to/brouter-rust/target/release/brouter"' \
-  -c 'mcp_servers.brouter.args=["mcp","--segments","/path/to/brouter-rust/segments","--profiles","/path/to/brouter-rust/fixtures/profiles2","--ui-url","http://127.0.0.1:17777"]' \
-  "Compare trekking vs fastbike from Frankfurt Hbf to Mainz Hbf"
-```
-
 ### `pi` Coding Agent
-
-Project-local (`.pi/mcp.json`):
 
 ```bash
 pi mcp add brouter -l --exposure direct \
@@ -69,10 +97,9 @@ pi mcp add brouter -l --exposure direct \
      --segments /path/to/brouter-rust/segments \
      --profiles /path/to/brouter-rust/fixtures/profiles2 \
      --custom-profiles /path/to/brouter-rust/custom-profiles \
+     --export-dir /path/to/brouter-rust/exports \
      --ui-url http://127.0.0.1:17777
 ```
-
-Drop `-l` to register globally in `~/.pi/agent/mcp.json`.
 
 ### Claude Desktop / Cursor / VS Code (`mcp.json`)
 
@@ -86,6 +113,7 @@ Drop `-l` to register globally in `~/.pi/agent/mcp.json`.
         "--segments", "/path/to/brouter-rust/segments",
         "--profiles", "/path/to/brouter-rust/fixtures/profiles2",
         "--custom-profiles", "/path/to/brouter-rust/custom-profiles",
+        "--export-dir", "/path/to/brouter-rust/exports",
         "--ui-url", "http://127.0.0.1:17777",
         "--threads", "4",
         "--timeout-secs", "60"
@@ -97,30 +125,16 @@ Drop `-l` to register globally in `~/.pi/agent/mcp.json`.
 
 ---
 
-## Pairing MCP with the Live Web UI
-
-For the best interactive workflow, run `brouter serve` and `brouter mcp` pointing at the **same `--segments` and `--custom-profiles` directories**:
-
-1. Start `brouter serve --segments ./segments --profiles ./fixtures/profiles2 --custom-profiles ./custom-profiles --ui-dir ./crates/brouter-ui/dist --bind 0.0.0.0:17777`.
-2. Pass `--ui-url http://127.0.0.1:17777` (or your LAN IP) to `brouter mcp`.
-3. Every `plan_route` and `plan_roundtrip` call returns a `ui_permalink` (`#map=...&lonlats=...&profile=...`) that opens the computed route directly in the interactive map, including newly uploaded `custom_*` profiles and newly added `.rd5` tiles.
-
----
-
 ## MCP Service Best Practices
 
-`brouter-mcp` is designed around practical production MCP patterns—keep these in mind when operating or extending it:
-
-1. **Keep `stdout` strictly JSON-RPC**: On stdio transports, any stray `println!` or log line corrupts the protocol stream. `brouter` routes all `tracing` output and CLI errors to `stderr`. Control verbosity via `RUST_LOG=warn` (or `RUST_LOG=brouter_mcp=debug`) without touching `stdout`.
-2. **Bound CPU work and honor cancellation**: Routing is CPU-intensive. Every tool and resource worker runs on `tokio::task::spawn_blocking` behind a shared `Semaphore` (`--threads`) and a single deadline (`--timeout-secs`) covering both queue wait and execution. Client `notifications/cancelled` signals cancel queued and in-flight A\* searches cooperatively, and permits stay held until workers actually exit.
+1. **Keep `stdout` strictly JSON-RPC**: On stdio transports, `brouter` routes all `tracing` logs and CLI errors to `stderr`. Control verbosity via `RUST_LOG=warn` without touching `stdout`.
+2. **Bound CPU work and honor cancellation**: Every tool and resource worker runs on `tokio::task::spawn_blocking` behind a shared `Semaphore` (`--threads`) and a unified queue + execution deadline (`--timeout-secs`). Client `notifications/cancelled` signals cancel queued and in-flight searches cooperatively, and permits stay held until workers exit.
 3. **Keep tool responses compact for LLM context windows**:
-   - Leave `include_gpx` and `include_geojson` as `false` unless the user explicitly asks for raw track files—a 100 km route can easily exceed tens of thousands of tokens in GPX/GeoJSON.
-   - Use `max_turns` (default `30`, or `0` when comparing routes) to avoid flooding context with hundreds of minor turns.
-   - Return structured summaries (`structuredContent` backed by `outputSchema`) plus clickable `ui_permalink` URLs so users inspect geometry visually instead of in raw coordinates.
-4. **Return domain errors as tool errors, not protocol crashes**: Missing `.rd5` tiles, unmapped coordinates, invalid `.brf` syntax, and timeouts return MCP tool results with `isError: true` so the assistant can read the explanation and recover (e.g., check `list_segments` or fix a `.brf` expression).
-5. **Respect tool annotations & isolate writes**:
-   - All inspection and routing tools are annotated `read_only_hint = true`, `idempotent_hint = true`, `open_world_hint = false`.
-   - `validate_profile` is annotated `read_only_hint = false`, `destructive_hint = true` because `save: true` with `existing_id` can overwrite a stored custom profile.
-   - Point `--custom-profiles` at a dedicated writable directory (never `--profiles`), or omit `--custom-profiles` to keep custom profiles ephemeral in memory.
-6. **Hot-reload segments safely**: Download `.rd5` files to a temporary `.tmp` file first and atomically `mv` into `--segments`. Both `brouter serve` and `brouter mcp` detect new or replaced tiles via `(path, len, mtime)` without a restart.
-7. **Pin absolute paths in client configs**: MCP hosts frequently launch stdio servers with unpredictable working directories (`/` or `$HOME`). Always pass absolute paths for the `brouter` binary, `--segments`, `--profiles`, and `--custom-profiles`.
+   - Leave `include_gpx` and `include_geojson` as `false` in `plan_route` / `plan_roundtrip`. When you want a `.gpx` file on disk, prefer `export_route_gpx` (with `--export-dir`) so large XML tracks never burn chat tokens.
+   - Use `max_turns` (default `30`, or `0` when comparing alternatives) and rely on `ui_permalink` (which now encodes `,d` direct legs, `profile:<k>=<v>` overrides, and hard no-go polygons!) for visual inspection.
+4. **Isolate network & write boundaries**:
+   - Use `--offline` in air-gapped environments to disable `geocode` (and reject `--auto-download`).
+   - Nominatim fallback is opt-in (`--allow-nominatim-fallback`) and enforces an application-wide 1 request/second rate limit with OpenStreetMap attribution.
+   - Point `--custom-profiles` and `--export-dir` at dedicated writable directories (never `--profiles`).
+5. **Use `brouter download` or `--auto-download` for safe tile updates**: Downloaded `.rd5` tiles are verified via strict streaming CRC32 checks and published atomically so live servers hot-reload cleanly without partial reads.
+6. **Pin absolute paths in stdio configs**: MCP hosts frequently spawn stdio commands from `/` or `$HOME`; always pass absolute paths for `brouter`, `--segments`, `--profiles`, `--custom-profiles`, and `--export-dir`.

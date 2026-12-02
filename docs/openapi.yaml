@@ -1,17 +1,18 @@
 openapi: 3.1.0
 info:
   title: BRouter Rust HTTP API
-  version: 0.2.0
-  summary: Upstream-compatible BRouter routing API and auxiliary UI/metadata endpoints.
+  version: 0.3.0
+  summary: Upstream-compatible BRouter routing API, embedded Streamable HTTP MCP, and UI/metadata endpoints.
   description: |
     HTTP API served by `brouter serve` (`brouter-server`). Implements the upstream
     `abrensch/brouter` `/brouter` and `/brouter/profile` endpoints alongside JSON
-    metadata endpoints (`/api/profiles`, `/api/segments`, `/api/openapi.yaml`) used by
-    the built-in Leptos web UI and external clients.
+    metadata endpoints (`/api/profiles`, `/api/segments`, `/api/openapi.yaml`, `/api/docs`)
+    and an embedded Streamable HTTP Model Context Protocol endpoint (`/mcp`).
 
-    The server also enables permissive CORS, gzip response compression, automatic `HEAD`
-    handling for `GET` routes, and an optional static UI fallback at `/` when `--ui-dir`
-    is configured.
+    Standard API and static UI routes enable permissive CORS and gzip compression.
+    The `/mcp` endpoint enforces strict `Host` (DNS-rebinding) and `Origin` allowlists,
+    scoped CORS, optional Bearer token authentication (`--mcp-bearer-token`), and
+    uncompressed SSE streaming.
   license:
     name: MIT
     url: https://github.com/jb381/brouter-rust/blob/main/LICENSE
@@ -65,6 +66,10 @@ paths:
         - $ref: '#/components/parameters/ExportCorrectedWaypoints'
         - $ref: '#/components/parameters/Heading'
         - $ref: '#/components/parameters/EngineMode'
+        - $ref: '#/components/parameters/RoundtripDistance'
+        - $ref: '#/components/parameters/RoundtripDirection'
+        - $ref: '#/components/parameters/RoundtripPoints'
+        - $ref: '#/components/parameters/AllowSameway'
       responses:
         '200':
           $ref: '#/components/responses/RouteSuccess'
@@ -102,6 +107,10 @@ paths:
         - $ref: '#/components/parameters/ExportCorrectedWaypoints'
         - $ref: '#/components/parameters/Heading'
         - $ref: '#/components/parameters/EngineMode'
+        - $ref: '#/components/parameters/RoundtripDistance'
+        - $ref: '#/components/parameters/RoundtripDirection'
+        - $ref: '#/components/parameters/RoundtripPoints'
+        - $ref: '#/components/parameters/AllowSameway'
       requestBody:
         required: false
         content:
@@ -143,6 +152,10 @@ paths:
         - $ref: '#/components/parameters/ExportCorrectedWaypoints'
         - $ref: '#/components/parameters/Heading'
         - $ref: '#/components/parameters/EngineMode'
+        - $ref: '#/components/parameters/RoundtripDistance'
+        - $ref: '#/components/parameters/RoundtripDirection'
+        - $ref: '#/components/parameters/RoundtripPoints'
+        - $ref: '#/components/parameters/AllowSameway'
       requestBody:
         required: false
         content:
@@ -329,6 +342,151 @@ paths:
               schema:
                 type: string
 
+  /api/docs:
+    get:
+      tags: [Meta]
+      operationId: getApiDocs
+      summary: Self-contained interactive API explorer
+      description: Offline-capable HTML OpenAPI 3.1 explorer with same-origin request runner and MCP session negotiation.
+      responses:
+        '200':
+          description: Interactive API explorer HTML page
+          content:
+            text/html:
+              schema:
+                type: string
+
+  /mcp:
+    post:
+      tags: [Meta]
+      operationId: mcpStreamableHttpPost
+      summary: Streamable HTTP Model Context Protocol JSON-RPC request/notification
+      description: |
+        Mounted by default on `brouter serve` (disable with `--no-mcp`). Enforces `Host`
+        and `Origin` allowlists plus optional `Authorization: Bearer <token>` authentication
+        (required for non-loopback `--mcp-allowed-host` deployments). Clients must include
+        `Accept: application/json, text/event-stream`.
+      security:
+        - {}
+        - McpBearerAuth: []
+      parameters:
+        - name: Accept
+          in: header
+          required: true
+          description: Must include both `application/json` and `text/event-stream` per MCP Streamable HTTP transport.
+          schema:
+            type: string
+            example: application/json, text/event-stream
+        - name: Mcp-Session-Id
+          in: header
+          required: false
+          description: Negotiated session ID returned on `initialize` (required on post-init legacy session calls).
+          schema:
+            type: string
+        - name: MCP-Protocol-Version
+          in: header
+          required: false
+          description: Negotiated MCP protocol version (e.g. `2025-03-26` or `2025-11-25`).
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [jsonrpc, method]
+              properties:
+                jsonrpc:
+                  type: string
+                  const: '2.0'
+                id:
+                  oneOf:
+                    - type: string
+                    - type: integer
+                method:
+                  type: string
+                params:
+                  type: object
+      responses:
+        '200':
+          description: JSON-RPC 2.0 response or SSE event stream
+          headers:
+            Mcp-Session-Id:
+              description: Assigned MCP session identifier on `initialize` responses
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                type: object
+            text/event-stream:
+              schema:
+                type: string
+        '202':
+          description: Notification or response accepted with no body
+        '401':
+          $ref: '#/components/responses/PlainTextError'
+        '403':
+          $ref: '#/components/responses/PlainTextError'
+    get:
+      tags: [Meta]
+      operationId: mcpStreamableHttpGet
+      summary: Open standalone Streamable HTTP MCP server-to-client SSE stream
+      security:
+        - {}
+        - McpBearerAuth: []
+      parameters:
+        - name: Accept
+          in: header
+          required: true
+          schema:
+            type: string
+            example: text/event-stream
+        - name: Mcp-Session-Id
+          in: header
+          required: true
+          schema:
+            type: string
+        - name: Last-Event-ID
+          in: header
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Server-sent event stream for an active MCP session
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/PlainTextError'
+        '403':
+          $ref: '#/components/responses/PlainTextError'
+    delete:
+      tags: [Meta]
+      operationId: mcpStreamableHttpDelete
+      summary: Terminate an active Streamable HTTP MCP session
+      security:
+        - {}
+        - McpBearerAuth: []
+      parameters:
+        - name: Mcp-Session-Id
+          in: header
+          required: true
+          schema:
+            type: string
+      responses:
+        '202':
+          description: MCP session terminated
+        '204':
+          description: MCP session terminated
+        '401':
+          $ref: '#/components/responses/PlainTextError'
+        '403':
+          $ref: '#/components/responses/PlainTextError'
+
   /robots.txt:
     get:
       tags: [Meta]
@@ -501,6 +659,46 @@ components:
         type: integer
         default: 0
 
+    RoundtripDistance:
+      name: roundtripDistance
+      in: query
+      required: false
+      description: Roundtrip loop radius / excursion distance in meters (`> 0` and `<= 100000`, default `1500`; used when `engineMode=4`)
+      schema:
+        type: number
+        format: double
+        exclusiveMinimum: 0
+        maximum: 100000
+
+    RoundtripDirection:
+      name: roundtripDirection
+      in: query
+      required: false
+      description: Initial compass bearing in degrees (`-360..=360`; falls back to `heading` if omitted, then default `45`; used when `engineMode=4`)
+      schema:
+        type: number
+        format: double
+        minimum: -360
+        maximum: 360
+
+    RoundtripPoints:
+      name: roundtripPoints
+      in: query
+      required: false
+      description: Number of loop shaping vertices (`3..=12`, default `5`; used when `engineMode=4`)
+      schema:
+        type: integer
+        minimum: 3
+        maximum: 12
+
+    AllowSameway:
+      name: allowSameway
+      in: query
+      required: false
+      description: Non-zero integer allows out-and-back along the same roads when `engineMode=4`
+      schema:
+        type: integer
+
   responses:
     RouteSuccess:
       description: Computed route or point query output
@@ -547,6 +745,12 @@ components:
             type: string
           example: "operation killed by thread-priority-watchdog after timeout\n"
 
+  securitySchemes:
+    McpBearerAuth:
+      type: http
+      scheme: bearer
+      description: Optional Bearer token configured via `--mcp-bearer-token` or `BROUTER_MCP_TOKEN` for `/mcp`.
+
   schemas:
     RouteFormBody:
       type: object
@@ -583,6 +787,20 @@ components:
         heading:
           type: number
         engineMode:
+          type: integer
+        roundtripDistance:
+          type: number
+          exclusiveMinimum: 0
+          maximum: 100000
+        roundtripDirection:
+          type: number
+          minimum: -360
+          maximum: 360
+        roundtripPoints:
+          type: integer
+          minimum: 3
+          maximum: 12
+        allowSameway:
           type: integer
       additionalProperties:
         type: string

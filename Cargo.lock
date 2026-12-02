@@ -195,7 +195,7 @@ dependencies = [
 
 [[package]]
 name = "brouter-codec"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "brouter-util",
  "thiserror",
@@ -203,7 +203,7 @@ dependencies = [
 
 [[package]]
 name = "brouter-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "brouter-codec",
  "brouter-expressions",
@@ -216,7 +216,7 @@ dependencies = [
 
 [[package]]
 name = "brouter-expressions"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "brouter-codec",
  "brouter-util",
@@ -226,7 +226,7 @@ dependencies = [
 
 [[package]]
 name = "brouter-map-creator"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "brouter-codec",
  "brouter-core",
@@ -241,7 +241,7 @@ dependencies = [
 
 [[package]]
 name = "brouter-mapaccess"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "brouter-codec",
  "brouter-expressions",
@@ -252,7 +252,7 @@ dependencies = [
 
 [[package]]
 name = "brouter-mcp"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "brouter-core",
  "brouter-expressions",
@@ -272,7 +272,7 @@ dependencies = [
 
 [[package]]
 name = "brouter-server"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "axum",
  "brouter-codec",
@@ -299,7 +299,7 @@ dependencies = [
 
 [[package]]
 name = "brouter-util"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "thiserror",
