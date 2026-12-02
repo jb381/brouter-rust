@@ -330,11 +330,10 @@ impl Expr {
                 1
             }
             Expr::VariableGet(maybe_idx) => {
-                if let Some(idx) = *maybe_idx {
-                    if let Some(slot) = used.get_mut(idx) {
+                if let Some(idx) = *maybe_idx
+                    && let Some(slot) = used.get_mut(idx) {
                         *slot = true;
                     }
-                }
                 1
             }
             Expr::Not(a) | Expr::Assign { value: a, .. } => 1 + a.mark_lookups_used(used),

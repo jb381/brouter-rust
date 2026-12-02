@@ -117,8 +117,8 @@ pub fn format_gpx(track: &OsmTrack) -> String {
         .voice_hints
         .as_ref()
         .map_or(TurnInstructionMode::None, |v| v.turn_instruction_mode);
-    if let Some(vhl) = &track.voice_hints {
-        if !vhl.list.is_empty()
+    if let Some(vhl) = &track.voice_hints
+        && !vhl.list.is_empty()
             && matches!(
                 ti_mode,
                 TurnInstructionMode::AutoChoose
@@ -173,7 +173,6 @@ pub fn format_gpx(track: &OsmTrack) -> String {
                 let _ = writeln!(s, " </wpt>");
             }
         }
-    }
 
     let _ = writeln!(s, " <trk>");
     let _ = writeln!(s, "  <name>{}</name>", escape_xml10(&track.name));
@@ -234,8 +233,8 @@ pub fn format_geojson(track: &OsmTrack) -> String {
     let _ = writeln!(s, "        \"total-energy\": \"{}\",", track.energy);
     let _ = writeln!(s, "        \"cost\": \"{}\",", track.cost);
 
-    if let Some(vhl) = &track.voice_hints {
-        if !vhl.list.is_empty() {
+    if let Some(vhl) = &track.voice_hints
+        && !vhl.list.is_empty() {
             s.push_str("        \"voicehints\": [\n");
             for (i, hint) in vhl.list.iter().enumerate() {
                 let _ = write!(
@@ -261,7 +260,6 @@ pub fn format_geojson(track: &OsmTrack) -> String {
             }
             s.push_str("        ],\n");
         }
-    }
 
     // Aggregated messages table
     let msgs = track.aggregate_messages();
@@ -539,19 +537,18 @@ pub fn format_waypoint_geojson(
     selev: i16,
     desc: Option<&str>,
 ) -> String {
-    let elev = if selev == i16::MIN {
-        0.0
+    let coords = if selev == i16::MIN {
+        format!("[{}, {}]", coord.format_lon(), coord.format_lat())
     } else {
-        f64::from(selev) / 4.0
+        let elev = f64::from(selev) / 4.0;
+        format!("[{}, {}, {elev:.2}]", coord.format_lon(), coord.format_lat())
     };
     let msg_line = match desc {
         Some(d) => format!(",\n        \"message\": \"{}\"", escape_json(d)),
         None => String::new(),
     };
     format!(
-        "{{\n  \"type\": \"FeatureCollection\",\n  \"features\": [\n    {{\n      \"type\": \"Feature\",\n      \"properties\": {{\n        \"creator\": \"BRouter-{BROUTER_VERSION}\",\n        \"name\": \"{}\",\n        \"type\": \"info\"{msg_line}\n      }},\n      \"geometry\": {{\n        \"type\": \"Point\",\n        \"coordinates\": [{}, {}, {elev:.2}]\n      }}\n    }}\n  ]\n}}\n",
+        "{{\n  \"type\": \"FeatureCollection\",\n  \"features\": [\n    {{\n      \"type\": \"Feature\",\n      \"properties\": {{\n        \"creator\": \"BRouter-{BROUTER_VERSION}\",\n        \"name\": \"{}\",\n        \"type\": \"info\"{msg_line}\n      }},\n      \"geometry\": {{\n        \"type\": \"Point\",\n        \"coordinates\": {coords}\n      }}\n    }}\n  ]\n}}\n",
         escape_json(name),
-        coord.format_lon(),
-        coord.format_lat()
     )
 }

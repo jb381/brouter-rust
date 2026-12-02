@@ -26,6 +26,9 @@ use tower_http::trace::TraceLayer;
 use crate::params::{parse_form_urlencoded, parse_route_params};
 use crate::profiles::{ProfileStore, ProfileStoreError};
 
+/// Embedded OpenAPI 3.1 YAML specification served at `GET /api/openapi.yaml`.
+pub const OPENAPI_YAML: &str = include_str!("../../../docs/openapi.yaml");
+
 /// Shared server state passed to Axum handlers.
 #[derive(Debug, Clone)]
 pub struct AppState {
@@ -82,6 +85,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/profiles", get(handle_list_profiles))
         .route("/api/profiles/{name}", get(handle_get_profile_source))
         .route("/api/segments", get(handle_list_segments))
+        .route("/api/openapi.yaml", get(handle_openapi_yaml))
         .route("/robots.txt", get(handle_robots))
         .with_state(state);
 
@@ -92,6 +96,15 @@ pub fn build_router(state: AppState) -> Router {
     app.layer(CompressionLayer::new())
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
+}
+
+async fn handle_openapi_yaml() -> Response {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/yaml; charset=utf-8"),
+    );
+    (StatusCode::OK, headers, OPENAPI_YAML).into_response()
 }
 
 async fn handle_robots() -> &'static str {
@@ -202,19 +215,24 @@ async fn execute_route(state: AppState, raw_params: HashMap<String, String>) -> 
             );
             let mut headers = HeaderMap::new();
             let mime = match explicit_format {
-                Some(f) => f.mime_type(use_rfc_mime),
+                Some(_) => {
+                    if use_rfc_mime && output.mime_type == "application/vnd.geo+json" {
+                        "application/geo+json"
+                    } else {
+                        output.mime_type
+                    }
+                }
                 None => "text/plain",
             };
             if let Ok(val) = HeaderValue::from_str(&format!("{mime}; charset=utf-8")) {
                 headers.insert(CONTENT_TYPE, val);
             }
-            if explicit_format.is_some() {
-                if let Ok(val) =
+            if explicit_format.is_some()
+                && let Ok(val) =
                     HeaderValue::from_str(&format!("attachment; filename=\"{}\"", output.file_name))
                 {
                     headers.insert(CONTENT_DISPOSITION, val);
                 }
-            }
             (StatusCode::OK, headers, output.formatted).into_response()
         }
         Ok(Err(RoutingError::Cancelled)) => {
@@ -268,7 +286,17 @@ async fn upload_profile_inner(
     let permit = match state.concurrency.clone().acquire_owned().await {
         Ok(p) => p,
         Err(_) => {
-            return (StatusCode::SERVICE_UNAVAILABLE, "{\"error\":\"shutting down\"}").into_response();
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                CONTENT_TYPE,
+                HeaderValue::from_static("application/json; charset=utf-8"),
+            );
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                headers,
+                "{\"error\":\"shutting down\"}",
+            )
+                .into_response();
         }
     };
     let text = String::from_utf8_lossy(&body).into_owned();

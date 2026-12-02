@@ -7,6 +7,7 @@ members = [
     "crates/brouter-mapaccess",
     "crates/brouter-core",
     "crates/brouter-map-creator",
+    "crates/brouter-mcp",
     "crates/brouter-server",
 ]
 exclude = [
@@ -14,10 +15,10 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
-rust-version = "1.85"
+rust-version = "1.89"
 repository = "https://github.com/jb381/brouter-rust"
 
 [workspace.dependencies]
@@ -27,6 +28,7 @@ brouter-expressions = { path = "crates/brouter-expressions" }
 brouter-mapaccess = { path = "crates/brouter-mapaccess" }
 brouter-core = { path = "crates/brouter-core" }
 brouter-map-creator = { path = "crates/brouter-map-creator" }
+brouter-mcp = { path = "crates/brouter-mcp" }
 
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
@@ -41,6 +43,8 @@ tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["cors", "compression-gzip", "fs", "trace"] }
 clap = { version = "4", features = ["derive"] }
 prost = "0.13"
+rmcp = { version = "3.12", default-features = false, features = ["base64", "macros", "server", "transport-io"] }
+schemars = "1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

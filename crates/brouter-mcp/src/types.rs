@@ -1,0 +1,741 @@
+//! Strongly typed MCP tool request/response schemas and route summarization helpers.
+
+use std::collections::HashMap;
+
+use brouter_core::{OsmTrack, OutputFormat, RouteOutput, format_track};
+use brouter_mapaccess::SegmentBounds;
+use brouter_util::RawCoord;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::repository::ProfileInfo;
+
+/// Geographic coordinate in WGS84 decimal degrees.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct Coordinate {
+    /// Longitude in degrees (`-180.0..=180.0`, East positive).
+    #[schemars(range(min = -180.0, max = 180.0))]
+    pub lon: f64,
+    /// Latitude in degrees (`-90.0..=90.0`, North positive).
+    #[schemars(range(min = -90.0, max = 90.0))]
+    pub lat: f64,
+    /// Optional label for this waypoint (e.g. `"Start"`, `"Cafe"`, `"Destination"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// When `true`, connect directly (beeline) from this waypoint to the next.
+    #[serde(default)]
+    pub direct: bool,
+}
+
+impl Coordinate {
+    pub fn validate(&self, field: &str) -> Result<(), String> {
+        if !self.lon.is_finite()
+            || !self.lat.is_finite()
+            || !(-180.0..=180.0).contains(&self.lon)
+            || !(-90.0..=90.0).contains(&self.lat)
+        {
+            return Err(format!(
+                "invalid {field} coordinate ({}, {}): lon must be in [-180, 180] and lat in [-90, 90]",
+                self.lon, self.lat
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Circular no-go zone to avoid or penalize during routing.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct NogoCircleInput {
+    /// Center longitude in degrees (`-180.0..=180.0`).
+    #[schemars(range(min = -180.0, max = 180.0))]
+    pub lon: f64,
+    /// Center latitude in degrees (`-90.0..=90.0`).
+    #[schemars(range(min = -90.0, max = 90.0))]
+    pub lat: f64,
+    /// Radius in meters (`> 0` and `<= 100000`).
+    #[schemars(range(min = 1.0, max = 100_000.0))]
+    pub radius_m: f64,
+    /// Optional penalty weight (`>= 0`). Omit for a strict hard-avoid no-go area.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0.0))]
+    pub weight: Option<f64>,
+}
+
+impl NogoCircleInput {
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.lon.is_finite()
+            || !self.lat.is_finite()
+            || !(-180.0..=180.0).contains(&self.lon)
+            || !(-90.0..=90.0).contains(&self.lat)
+        {
+            return Err(format!("invalid nogo center ({}, {})", self.lon, self.lat));
+        }
+        if !self.radius_m.is_finite() || self.radius_m <= 0.0 || self.radius_m > 100_000.0 {
+            return Err(format!(
+                "invalid nogo radius_m {}: must be in (0, 100000]",
+                self.radius_m
+            ));
+        }
+        if let Some(w) = self.weight
+            && (!w.is_finite() || w < 0.0)
+        {
+            return Err(format!("invalid nogo weight {w}: must be finite and >= 0"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+pub struct ListProfilesRequest {
+    /// Optional transport mode filter: `"bike"`, `"car"`, or `"foot"`.
+    #[serde(default)]
+    pub mode: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct ListProfilesResponse {
+    pub count: usize,
+    pub profiles: Vec<ProfileInfo>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct GetProfileSourceRequest {
+    /// Profile name without `.brf` extension (e.g. `"trekking"`, `"gravel"`, `"fastbike"`).
+    #[schemars(length(min = 1, max = 128))]
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct GetProfileSourceResponse {
+    pub name: String,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct SegmentTileInfo {
+    pub name: String,
+    pub min_lon: i32,
+    pub min_lat: i32,
+    pub max_lon: i32,
+    pub max_lat: i32,
+    pub size_bytes: u64,
+}
+
+impl From<SegmentBounds> for SegmentTileInfo {
+    fn from(b: SegmentBounds) -> Self {
+        Self {
+            name: b.name,
+            min_lon: b.lon_min,
+            min_lat: b.lat_min,
+            max_lon: b.lon_max,
+            max_lat: b.lat_max,
+            size_bytes: b.size_bytes,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct ListSegmentsResponse {
+    pub count: usize,
+    pub segments: Vec<SegmentTileInfo>,
+}
+
+fn default_profile() -> String {
+    "trekking".to_owned()
+}
+
+fn default_max_turns() -> usize {
+    30
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct PlanRouteRequest {
+    /// Ordered list of 2..=50 waypoints (`[start, ...vias, destination]`).
+    #[schemars(length(min = 2, max = 50))]
+    pub waypoints: Vec<Coordinate>,
+    /// Routing profile name (default `"trekking"`). Call `list_profiles` to see available profiles.
+    #[serde(default = "default_profile")]
+    pub profile: String,
+    /// Alternative route index: `0` = primary route, `1..=3` = alternatives.
+    #[serde(default)]
+    #[schemars(range(min = 0, max = 3))]
+    pub alternative_idx: u8,
+    /// Optional circular no-go areas to avoid or penalize (max 50).
+    #[serde(default)]
+    #[schemars(length(max = 50))]
+    pub nogos: Vec<NogoCircleInput>,
+    /// Optional `.brf` `%param%` overrides (e.g. `{"avoid_unsafe": "1"}`).
+    #[serde(default)]
+    pub profile_overrides: HashMap<String, String>,
+    /// Optional turn instruction mode (`0..=9`, default `3`).
+    #[serde(default)]
+    #[schemars(range(min = 0, max = 9))]
+    pub turn_instruction_mode: Option<i32>,
+    /// Optional initial travel heading in degrees (`-360.0..=360.0`, rounded to integer degrees).
+    #[serde(default)]
+    #[schemars(range(min = -360.0, max = 360.0))]
+    pub heading_deg: Option<f32>,
+    /// Maximum turn instructions returned in the summary (default `30`, set `0` to omit).
+    #[serde(default = "default_max_turns")]
+    pub max_turns: usize,
+    /// Include full GPX XML payload in the response (default `false` to keep responses concise).
+    #[serde(default)]
+    pub include_gpx: bool,
+    /// Include full GeoJSON payload in the response (default `false`).
+    #[serde(default)]
+    pub include_geojson: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct PlanRoundtripRequest {
+    /// Start and end coordinate for the circular loop.
+    pub start: Coordinate,
+    /// Approximate loop radius / excursion distance in kilometers (default `5.0`, max `100.0`).
+    #[serde(default)]
+    #[schemars(range(min = 0.1, max = 100.0))]
+    pub radius_km: Option<f64>,
+    /// Initial compass bearing in degrees (`-360.0..=360.0`; `0` = North, `90` = East).
+    #[serde(default)]
+    #[schemars(range(min = -360.0, max = 360.0))]
+    pub direction_deg: Option<f64>,
+    /// Number of loop shaping vertices (`3..=12`, default `5`).
+    #[serde(default)]
+    #[schemars(range(min = 3, max = 12))]
+    pub loop_points: Option<usize>,
+    /// Allow out-and-back along the same roads instead of a loop (default `false`).
+    #[serde(default)]
+    pub allow_same_way_back: bool,
+    /// Routing profile name (default `"trekking"`).
+    #[serde(default = "default_profile")]
+    pub profile: String,
+    /// Alternative route index (`0..=3`, default `0`).
+    #[serde(default)]
+    #[schemars(range(min = 0, max = 3))]
+    pub alternative_idx: u8,
+    /// Optional circular no-go areas (max 50).
+    #[serde(default)]
+    #[schemars(length(max = 50))]
+    pub nogos: Vec<NogoCircleInput>,
+    /// Optional `.brf` `%param%` overrides.
+    #[serde(default)]
+    pub profile_overrides: HashMap<String, String>,
+    /// Maximum turn instructions returned (default `30`).
+    #[serde(default = "default_max_turns")]
+    pub max_turns: usize,
+    /// Include full GPX XML payload (default `false`).
+    #[serde(default)]
+    pub include_gpx: bool,
+    /// Include full GeoJSON payload (default `false`).
+    #[serde(default)]
+    pub include_geojson: bool,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct BoundingBox {
+    pub min_lon: f64,
+    pub min_lat: f64,
+    pub max_lon: f64,
+    pub max_lat: f64,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct TurnInstruction {
+    pub instruction: String,
+    pub distance_m: i32,
+    pub angle_deg: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lon: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lat: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct TagDistanceShare {
+    pub value: String,
+    pub distance_m: i32,
+    /// Percentage of total route `distance_m`.
+    pub percent: f64,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct RouteSummaryResponse {
+    pub profile: String,
+    pub alternative_idx: u8,
+    pub distance_m: i32,
+    pub distance_km: f64,
+    pub filtered_ascend_m: i32,
+    /// Net elevation change (end minus start) in meters.
+    pub plain_ascend_m: i32,
+    pub total_time_s: i32,
+    pub total_energy_j: i32,
+    pub cost: i32,
+    pub track_point_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elevation_min_m: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elevation_max_m: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bbox: Option<BoundingBox>,
+    /// Distance breakdown by OSM `highway` tag as a percentage of `distance_m`.
+    pub highway_breakdown: Vec<TagDistanceShare>,
+    /// Distance breakdown by OSM `surface` tag as a percentage of `distance_m`.
+    pub surface_breakdown: Vec<TagDistanceShare>,
+    pub total_turns: usize,
+    pub turns: Vec<TurnInstruction>,
+    /// Ready-to-open web UI permalink if `--ui-url` is configured and the route parameters
+    /// can be faithfully represented in the web UI URL hash.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ui_permalink: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpx: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub geojson: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct GetPointInfoRequest {
+    /// One or more coordinates to query for elevation and snapped OSM road metadata (`1..=50`).
+    #[schemars(length(min = 1, max = 50))]
+    pub points: Vec<Coordinate>,
+    /// Routing profile used for snapping to routable ways (default `"trekking"`).
+    #[serde(default = "default_profile")]
+    pub profile: String,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct PointInfoItem {
+    pub input_lon: f64,
+    pub input_lat: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapped_lon: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapped_lat: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elevation_m: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub way_tags: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct GetPointInfoResponse {
+    pub profile: String,
+    pub results: Vec<PointInfoItem>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct ValidateProfileRequest {
+    /// Complete `.brf` profile text to validate against `lookups.dat`.
+    #[schemars(length(min = 1))]
+    pub source: String,
+    /// When `true`, save the validated profile as a custom profile (may overwrite `existing_id`).
+    #[serde(default)]
+    pub save: bool,
+    /// Optional existing `custom_<id>` to overwrite when `save` is `true`.
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 128))]
+    pub existing_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct ValidateProfileResponse {
+    pub valid: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saved_profile_id: Option<String>,
+    pub profile: ProfileInfo,
+}
+
+/// Builds a `brouter-ui` permalink URL if `ui_base_url` is configured and every active routing
+/// parameter can be faithfully reproduced by the web UI hash decoder.
+#[allow(clippy::too_many_arguments)]
+pub fn build_ui_permalink(
+    ui_base_url: Option<&str>,
+    waypoints: &[Coordinate],
+    nogos: &[NogoCircleInput],
+    profile: &str,
+    alternative_idx: u8,
+    has_profile_overrides: bool,
+    has_heading: bool,
+    bbox: Option<&BoundingBox>,
+) -> Option<String> {
+    let base = ui_base_url?.trim().trim_end_matches('/');
+    if base.is_empty() || waypoints.len() < 2 {
+        return None;
+    }
+    // Omit permalink when the route uses options the UI URL hash cannot represent faithfully
+    if has_profile_overrides
+        || has_heading
+        || waypoints.iter().any(|w| w.direct)
+        || nogos
+            .iter()
+            .any(|n| n.weight.is_some() || n.radius_m < 10.0 || n.radius_m > 50_000.0)
+    {
+        return None;
+    }
+
+    let mut parts = Vec::new();
+    if let Some(bb) = bbox {
+        let mid_lat = (bb.min_lat + bb.max_lat) * 0.5;
+        let mid_lon = (bb.min_lon + bb.max_lon) * 0.5;
+        let span = (bb.max_lat - bb.min_lat).max(bb.max_lon - bb.min_lon);
+        let zoom: u8 = if span < 0.02 {
+            14
+        } else if span < 0.08 {
+            12
+        } else if span < 0.3 {
+            10
+        } else if span < 1.2 {
+            8
+        } else {
+            6
+        };
+        parts.push(format!("map={zoom}/{mid_lat:.4}/{mid_lon:.4}"));
+    }
+    let lonlats: Vec<String> = waypoints
+        .iter()
+        .map(|w| format!("{:.6},{:.6}", w.lon, w.lat))
+        .collect();
+    parts.push(format!("lonlats={}", lonlats.join(";")));
+    if !nogos.is_empty() {
+        let ns: Vec<String> = nogos
+            .iter()
+            .map(|n| format!("{:.6},{:.6},{:.0}", n.lon, n.lat, n.radius_m))
+            .collect();
+        parts.push(format!("nogos={}", ns.join(";")));
+    }
+    parts.push(format!("profile={}", percent_encode(profile)));
+    if alternative_idx > 0 {
+        parts.push(format!("alt={alternative_idx}"));
+    }
+    Some(format!("{base}/#{}", parts.join("&")))
+}
+
+fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Aggregates distance by a specific `key=value` tag across track segment messages,
+/// using `track.distance` as the consistent denominator and placing uncovered distance
+/// into `"unspecified"`.
+fn aggregate_tag_breakdown(track: &OsmTrack, key: &str, limit: usize) -> Vec<TagDistanceShare> {
+    let mut totals: HashMap<String, i32> = HashMap::new();
+    let mut covered_dist = 0i32;
+    let prefix = format!("{key}=");
+
+    for node in &track.nodes {
+        let Some(msg) = &node.message else {
+            continue;
+        };
+        if msg.linkdist <= 0 {
+            continue;
+        }
+        covered_dist = covered_dist.saturating_add(msg.linkdist);
+        let val = msg
+            .way_key_values
+            .as_deref()
+            .and_then(|tags| {
+                tags.split_whitespace()
+                    .find_map(|tok| tok.strip_prefix(&prefix))
+            })
+            .unwrap_or("unspecified");
+        *totals.entry(val.to_owned()).or_insert(0) += msg.linkdist;
+    }
+
+    let denom = track.distance.max(covered_dist);
+    if denom <= 0 {
+        return Vec::new();
+    }
+    let uncovered = denom.saturating_sub(covered_dist);
+    if uncovered > 0 {
+        *totals.entry("unspecified".to_owned()).or_insert(0) += uncovered;
+    }
+
+    let mut items: Vec<(String, i32)> = totals.into_iter().collect();
+    items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    items
+        .into_iter()
+        .take(limit)
+        .map(|(value, distance_m)| TagDistanceShare {
+            value,
+            distance_m,
+            percent: ((f64::from(distance_m) / f64::from(denom)) * 1000.0).round() / 10.0,
+        })
+        .collect()
+}
+
+/// Converts a computed `RouteOutput` (whose `formatted` field is already GeoJSON) into a
+/// concise, structured `RouteSummaryResponse`.
+#[allow(clippy::too_many_arguments)]
+pub fn summarize_route(
+    output: &RouteOutput,
+    profile: &str,
+    alternative_idx: u8,
+    waypoints: &[Coordinate],
+    nogos: &[NogoCircleInput],
+    has_profile_overrides: bool,
+    has_heading: bool,
+    max_turns: usize,
+    include_gpx: bool,
+    include_geojson: bool,
+    ui_base_url: Option<&str>,
+) -> Result<RouteSummaryResponse, String> {
+    let track = output
+        .track
+        .as_ref()
+        .ok_or_else(|| "routing engine returned no track".to_owned())?;
+
+    let mut min_lon = f64::INFINITY;
+    let mut min_lat = f64::INFINITY;
+    let mut max_lon = f64::NEG_INFINITY;
+    let mut max_lat = f64::NEG_INFINITY;
+    let mut ele_min = f64::INFINITY;
+    let mut ele_max = f64::NEG_INFINITY;
+
+    for node in &track.nodes {
+        let ll = node.coord.to_lon_lat();
+        min_lon = min_lon.min(ll.lon);
+        min_lat = min_lat.min(ll.lat);
+        max_lon = max_lon.max(ll.lon);
+        max_lat = max_lat.max(ll.lat);
+        if node.selev != i16::MIN {
+            let e = f64::from(node.selev) / 4.0;
+            ele_min = ele_min.min(e);
+            ele_max = ele_max.max(e);
+        }
+    }
+
+    let bbox = if !track.nodes.is_empty() {
+        Some(BoundingBox {
+            min_lon,
+            min_lat,
+            max_lon,
+            max_lat,
+        })
+    } else {
+        None
+    };
+
+    let mut turns = Vec::new();
+    let total_turns = track.voice_hints.as_ref().map_or(0, |vh| vh.list.len());
+    if max_turns > 0
+        && let Some(vh_list) = &track.voice_hints
+    {
+        for vh in vh_list.list.iter().take(max_turns) {
+            let pos = vh.coord.to_lon_lat();
+            turns.push(TurnInstruction {
+                instruction: vh.cmd.human_label(vh.roundabout_exit),
+                distance_m: vh.distance_to_next.round() as i32,
+                angle_deg: vh.angle.round() as i32,
+                lon: Some(pos.lon),
+                lat: Some(pos.lat),
+            });
+        }
+    }
+
+    let gpx = if include_gpx {
+        Some(format_track(track, OutputFormat::Gpx))
+    } else {
+        None
+    };
+    // Reuse already-formatted GeoJSON from RoutingEngine instead of formatting twice
+    let geojson = if include_geojson {
+        Some(output.formatted.clone())
+    } else {
+        None
+    };
+
+    // For roundtrips where only 1 input start waypoint was provided, reconstruct the loop
+    // waypoints from `track.matched_waypoints` so the UI permalink reopens the actual loop.
+    let reconstructed_wpts: Vec<Coordinate>;
+    let permalink_wpts: &[Coordinate] = if waypoints.len() >= 2 {
+        waypoints
+    } else if track.matched_waypoints.len() >= 2 {
+        reconstructed_wpts = track
+            .matched_waypoints
+            .iter()
+            .map(|m| {
+                let ll = m.waypoint.to_lon_lat();
+                Coordinate {
+                    lon: ll.lon,
+                    lat: ll.lat,
+                    name: Some(m.name.clone()),
+                    direct: false,
+                }
+            })
+            .collect();
+        &reconstructed_wpts
+    } else {
+        waypoints
+    };
+
+    let ui_permalink = build_ui_permalink(
+        ui_base_url,
+        permalink_wpts,
+        nogos,
+        profile,
+        alternative_idx,
+        has_profile_overrides,
+        has_heading,
+        bbox.as_ref(),
+    );
+
+    Ok(RouteSummaryResponse {
+        profile: profile.to_owned(),
+        alternative_idx,
+        distance_m: track.distance,
+        distance_km: (f64::from(track.distance) / 10.0).round() / 100.0,
+        filtered_ascend_m: track.ascend,
+        plain_ascend_m: track.plain_ascend,
+        total_time_s: track.total_seconds(),
+        total_energy_j: track.energy,
+        cost: track.cost,
+        track_point_count: track.nodes.len(),
+        elevation_min_m: ele_min
+            .is_finite()
+            .then_some((ele_min * 10.0).round() / 10.0),
+        elevation_max_m: ele_max
+            .is_finite()
+            .then_some((ele_max * 10.0).round() / 10.0),
+        bbox,
+        highway_breakdown: aggregate_tag_breakdown(track, "highway", 8),
+        surface_breakdown: aggregate_tag_breakdown(track, "surface", 8),
+        total_turns,
+        turns,
+        ui_permalink,
+        gpx,
+        geojson,
+    })
+}
+
+/// Converts a `Coordinate` into a `brouter_core::WaypointInput`.
+pub fn to_waypoint_input(coord: &Coordinate, default_name: String) -> brouter_core::WaypointInput {
+    let mut wp = brouter_core::WaypointInput::from_coord(
+        coord.name.clone().unwrap_or(default_name),
+        RawCoord::from_lon_lat(coord.lon, coord.lat),
+    );
+    wp.is_direct = coord.direct;
+    wp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coordinate_and_nogo_validation() {
+        let ok = Coordinate {
+            lon: 8.68,
+            lat: 50.11,
+            name: None,
+            direct: false,
+        };
+        assert!(ok.validate("start").is_ok());
+
+        let bad_lon = Coordinate {
+            lon: 181.0,
+            lat: 50.0,
+            name: None,
+            direct: false,
+        };
+        assert!(bad_lon.validate("start").is_err());
+
+        let bad_nogo = NogoCircleInput {
+            lon: 8.68,
+            lat: 50.11,
+            radius_m: 0.0,
+            weight: None,
+        };
+        assert!(bad_nogo.validate().is_err());
+
+        let bad_weight = NogoCircleInput {
+            lon: 8.68,
+            lat: 50.11,
+            radius_m: 100.0,
+            weight: Some(-1.0),
+        };
+        assert!(bad_weight.validate().is_err());
+    }
+
+    #[test]
+    fn ui_permalink_encodes_and_omits_unrepresentable_routes() {
+        let wpts = vec![
+            Coordinate {
+                lon: 8.6821,
+                lat: 50.1109,
+                name: None,
+                direct: false,
+            },
+            Coordinate {
+                lon: 8.2473,
+                lat: 50.0782,
+                name: None,
+                direct: false,
+            },
+        ];
+        let nogos = vec![NogoCircleInput {
+            lon: 8.5,
+            lat: 50.1,
+            radius_m: 200.0,
+            weight: None,
+        }];
+        let bbox = BoundingBox {
+            min_lon: 8.2473,
+            min_lat: 50.0782,
+            max_lon: 8.6821,
+            max_lat: 50.1109,
+        };
+        let url = build_ui_permalink(
+            Some("http://127.0.0.1:17777/"),
+            &wpts,
+            &nogos,
+            "fastbike-verylowtraffic",
+            2,
+            false,
+            false,
+            Some(&bbox),
+        )
+        .expect("permalink generated");
+        assert!(url.starts_with("http://127.0.0.1:17777/#map="));
+        assert!(url.contains("lonlats=8.682100,50.110900;8.247300,50.078200"));
+        assert!(url.contains("nogos=8.500000,50.100000,200"));
+        assert!(url.contains("profile=fastbike-verylowtraffic"));
+        assert!(url.contains("alt=2"));
+
+        // Single waypoint or unrepresentable overrides/weights omit permalink
+        assert!(
+            build_ui_permalink(
+                Some("http://127.0.0.1:17777"),
+                &wpts[..1],
+                &[],
+                "trekking",
+                0,
+                false,
+                false,
+                None,
+            )
+            .is_none()
+        );
+        assert!(
+            build_ui_permalink(
+                Some("http://127.0.0.1:17777"),
+                &wpts,
+                &[],
+                "trekking",
+                0,
+                true,
+                false,
+                None,
+            )
+            .is_none()
+        );
+    }
+}

@@ -38,6 +38,27 @@ jobs:
       - name: Check brouter-core on wasm32
         run: cargo check --target wasm32-unknown-unknown -p brouter-core
 
+      - name: Validate OpenAPI 3.1 YAML & local $refs
+        run: |
+          python3 - <<'PY'
+          import yaml
+          doc = yaml.safe_load(open("docs/openapi.yaml"))
+          assert doc["openapi"] == "3.1.0"
+          def check_refs(obj):
+              if isinstance(obj, dict):
+                  if "$ref" in obj:
+                      cur = doc
+                      for p in obj["$ref"].lstrip("#/").split("/"):
+                          cur = cur[p]
+                  for v in obj.values():
+                      check_refs(v)
+              elif isinstance(obj, list):
+                  for v in obj:
+                      check_refs(v)
+          check_refs(doc)
+          print(f"OpenAPI {doc['openapi']} valid ({len(doc['paths'])} paths, {len(doc['components']['schemas'])} schemas)")
+          PY
+
   ui-bundle:
     name: Build Leptos WASM Bundle
     runs-on: ubuntu-latest

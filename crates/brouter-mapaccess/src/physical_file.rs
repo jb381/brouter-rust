@@ -39,15 +39,14 @@ impl PhysicalFile {
             let read_version = (lv >> 48) as i16;
             if i == 0 {
                 lookup_version = read_version;
-                if let Some(expected) = expected_lookup_version {
-                    if expected != -1 && read_version != expected {
+                if let Some(expected) = expected_lookup_version
+                    && expected != -1 && read_version != expected {
                         return Err(MapAccessError::LookupVersionMismatch {
                             file: reader.name().to_owned(),
                             expected,
                             found: read_version,
                         });
                     }
-                }
             }
             let offset = lv & 0x0000_ffff_ffff_ffff;
             if offset < prev_offset || offset > len {

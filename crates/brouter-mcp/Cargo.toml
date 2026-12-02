@@ -1,0 +1,27 @@
+[package]
+name = "brouter-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Model Context Protocol (MCP) server for BRouter Rust built with rmcp"
+
+[dependencies]
+brouter-util.workspace = true
+brouter-expressions = { workspace = true, features = ["serde"] }
+brouter-mapaccess = { workspace = true, features = ["serde"] }
+brouter-core = { workspace = true, features = ["serde"] }
+rmcp.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+rmcp = { version = "3.12", default-features = false, features = ["base64", "server", "client", "macros", "transport-io"] }
+brouter-map-creator.workspace = true
+
+[lints]
+workspace = true

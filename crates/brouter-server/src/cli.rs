@@ -1,4 +1,4 @@
-//! Unified `brouter` CLI subcommands (`serve`, `route`, `check`, `build-segments`, `diff`, `patch`).
+//! Unified `brouter` CLI subcommands (`serve`, `route`, `check`, `build-segments`, `diff`, `patch`, `mcp`).
 
 use std::collections::HashMap;
 use std::fs;
@@ -11,12 +11,13 @@ use brouter_core::{OutputFormat, RoutingEngine, RoutingRequest, TurnInstructionM
 use brouter_expressions::{CompiledProfile, LookupMetadata};
 use brouter_map_creator::{MapCreatorConfig, build_segments};
 use brouter_mapaccess::rd5_diff::{apply_rd5_diff, diff_rd5};
-use brouter_mapaccess::{FileSegmentSource, PhysicalFile, SegmentReader};
+use brouter_mapaccess::{FileSegmentSource, PhysicalFile, SegmentReader, SegmentSource};
+use brouter_mcp::{BrouterMcpServer, McpConfig, ProfileRepository, serve_stdio};
 use clap::{Parser, Subcommand};
 use tokio::sync::Semaphore;
 use tracing::info;
 
-use crate::http::{AppState, build_router};
+use crate::http::{AppState, OPENAPI_YAML, build_router};
 use crate::params::parse_lonlats;
 use crate::profiles::ProfileStore;
 
@@ -143,6 +144,34 @@ pub enum Commands {
         base_rd5: PathBuf,
         patch_df5: PathBuf,
         out_rd5: PathBuf,
+    },
+
+    /// Start the Model Context Protocol (MCP) server over stdio
+    Mcp {
+        /// Directory containing 5°×5° `.rd5` segment files
+        #[arg(long)]
+        segments: PathBuf,
+        /// Directory containing `.brf` profiles and `lookups.dat`
+        #[arg(long)]
+        profiles: PathBuf,
+        /// Explicit path to `lookups.dat` (defaults to `<profiles>/lookups.dat`)
+        #[arg(long)]
+        lookups: Option<PathBuf>,
+        /// Optional directory for saving validated custom profiles
+        #[arg(long)]
+        custom_profiles: Option<PathBuf>,
+        /// Optional directory for shared profiles
+        #[arg(long)]
+        shared_profiles: Option<PathBuf>,
+        /// Optional base URL of a running BRouter Web UI (e.g. `http://127.0.0.1:17777`) for clickable route permalinks
+        #[arg(long)]
+        ui_url: Option<String>,
+        /// Max concurrent routing tasks
+        #[arg(long, default_value_t = 4)]
+        threads: usize,
+        /// Max routing time per tool call in seconds
+        #[arg(long, default_value_t = 60)]
+        timeout_secs: u64,
     },
 }
 
@@ -360,6 +389,40 @@ pub async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let patched = apply_rd5_diff(base_bytes, patch_bytes)?;
             fs::write(&out_rd5, &patched)?;
             println!("Wrote {} bytes to {}", patched.len(), out_rd5.display());
+        }
+
+        Commands::Mcp {
+            segments,
+            profiles,
+            lookups,
+            custom_profiles,
+            shared_profiles,
+            ui_url,
+            threads,
+            timeout_secs,
+        } => {
+            let lookups_path = lookups.unwrap_or_else(|| profiles.join("lookups.dat"));
+            let store = Arc::new(ProfileStore::new(
+                &lookups_path,
+                &profiles,
+                custom_profiles,
+                shared_profiles,
+            )?) as Arc<dyn ProfileRepository>;
+            let seg_source = Arc::new(FileSegmentSource::new(&segments)) as Arc<dyn SegmentSource>;
+            let server = BrouterMcpServer::new(
+                seg_source,
+                store,
+                McpConfig {
+                    max_concurrency: threads.max(1),
+                    timeout: Duration::from_secs(timeout_secs.max(1)),
+                    ui_base_url: ui_url,
+                    openapi_yaml: Some(OPENAPI_YAML.to_owned()),
+                },
+            );
+            info!("BRouter MCP server starting on stdio");
+            serve_stdio(server)
+                .await
+                .map_err(|e| -> Box<dyn std::error::Error> { e })?;
         }
     }
     Ok(())

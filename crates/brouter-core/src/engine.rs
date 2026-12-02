@@ -79,6 +79,21 @@ impl Ord for OpenEntry {
     }
 }
 
+/// Typed result returned by [`RoutingEngine::point_info`].
+#[derive(Debug, Clone)]
+pub struct PointInfo {
+    pub snapped: RawCoord,
+    pub selev: i16,
+    pub way_tags: Option<String>,
+}
+
+impl PointInfo {
+    /// Returns elevation in meters, or `None` when elevation data is unavailable (`i16::MIN`).
+    pub fn elevation_m(&self) -> Option<f64> {
+        (self.selev != i16::MIN).then(|| f64::from(self.selev) / 4.0)
+    }
+}
+
 /// Result returned by `RoutingEngine::route`.
 #[derive(Debug, Clone)]
 pub struct RouteOutput {
@@ -170,6 +185,111 @@ impl RoutingEngine {
         self.do_routing(&rt_req)
     }
 
+    /// Snaps `coord` to the nearest routable edge and returns its crosspoint,
+    /// interpolated elevation (preserving missing elevation as `i16::MIN`), and matched way tags.
+    pub fn point_info(&self, coord: RawCoord, catching_range: f64) -> Result<PointInfo> {
+        if self.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(RoutingError::Cancelled);
+        }
+        let mut way_eval = WayEvaluator::new(Arc::clone(&self.profile));
+        let mut cache = NodesCache::new(
+            Arc::clone(&self.source),
+            self.profile.lookups.lookup_version,
+            true,
+        );
+        let mut matched = vec![MatchedWaypoint::new("wpt_info", coord)];
+        let island_pairs = NodePairSet::new();
+        if !cache.match_waypoints_to_nodes(
+            &mut matched,
+            catching_range,
+            &island_pairs,
+            &mut way_eval,
+        )? {
+            return Err(RoutingError::WaypointNotMapped("wpt_info".into()));
+        }
+        if self.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(RoutingError::Cancelled);
+        }
+
+        let mwp = &matched[0];
+        let n1_coord = mwp
+            .node1
+            .ok_or_else(|| RoutingError::WaypointNotMapped("wpt_info".into()))?;
+        let n1_id = cache
+            .get_start_node(n1_coord, &mut way_eval)?
+            .ok_or_else(|| RoutingError::WaypointNotMapped("wpt_info".into()))?;
+        let n2_id = match mwp.node2 {
+            Some(c2) => cache.get_start_node(c2, &mut way_eval)?,
+            None => None,
+        };
+
+        let cp = mwp.crosspoint.unwrap_or(coord);
+
+        // Locate the exact matched edge (n1 -> n2) instead of arbitrarily taking first_link
+        let mut matched_desc: Option<&[u8]> = None;
+        let mut link_opt = cache.arena.node(n1_id).first_link;
+        while let Some(lid) = link_opt {
+            let link = cache.arena.link(lid);
+            if Some(link.target(n1_id)) == n2_id {
+                matched_desc = link.description.as_deref();
+                break;
+            }
+            link_opt = link.next(n1_id);
+        }
+        if matched_desc.is_none() {
+            matched_desc = cache
+                .arena
+                .node(n1_id)
+                .first_link
+                .and_then(|lid| cache.arena.link(lid).description.as_deref());
+        }
+        let way_tags = matched_desc
+            .map(|d| self.profile.lookups.way.key_value_description(false, d));
+
+        // Interpolate elevation along (n1 -> n2) at crosspoint, preserving missing elevation
+        let e1 = cache.arena.node(n1_id).selev;
+        let selev = match n2_id {
+            Some(id2) => {
+                let e2 = cache.arena.node(id2).selev;
+                let c2 = cache.arena.node(id2).coord;
+                match (e1 != i16::MIN, e2 != i16::MIN) {
+                    (true, true) => {
+                        let d_total = distance(n1_coord.ilon, n1_coord.ilat, c2.ilon, c2.ilat);
+                        if d_total > 0.0 {
+                            let d_cp = distance(n1_coord.ilon, n1_coord.ilat, cp.ilon, cp.ilat);
+                            let frac = (d_cp / d_total).clamp(0.0, 1.0);
+                            (f64::from(e1) + (f64::from(e2) - f64::from(e1)) * frac).round() as i16
+                        } else {
+                            e1
+                        }
+                    }
+                    (true, false) => e1,
+                    (false, true) => e2,
+                    (false, false) => i16::MIN,
+                }
+            }
+            None => e1,
+        };
+
+        Ok(PointInfo {
+            snapped: cp,
+            selev,
+            way_tags,
+        })
+    }
+
+    /// Queries point elevation and matched way tags using an externally owned cancellation flag.
+    pub fn point_info_with_cancel(
+        mut self,
+        coord: RawCoord,
+        req: &RoutingRequest,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<PointInfo> {
+        self.cancel = cancel;
+        let cfg = RoutingConfig::from_profile(&self.profile, req);
+        self.point_info(coord, cfg.waypoint_catching_range)
+    }
+
     fn do_get_info(&self, req: &RoutingRequest) -> Result<RouteOutput> {
         if req.waypoints.is_empty() {
             return Err(RoutingError::InvalidRequest(
@@ -177,49 +297,33 @@ impl RoutingEngine {
             ));
         }
         let cfg = RoutingConfig::from_profile(&self.profile, req);
-        let mut way_eval = WayEvaluator::new(Arc::clone(&self.profile));
-        let mut cache = NodesCache::new(
-            Arc::clone(&self.source),
-            self.profile.lookups.lookup_version,
-            true,
-        );
-        let mut matched = vec![MatchedWaypoint::new("wpt_info", req.waypoints[0].coord)];
-        let island_pairs = NodePairSet::new();
-        if !cache.match_waypoints_to_nodes(
-            &mut matched,
-            cfg.waypoint_catching_range,
-            &island_pairs,
-            &mut way_eval,
-        )? {
-            return Err(RoutingError::WaypointNotMapped("wpt_info".into()));
-        }
+        let info = self.point_info(req.waypoints[0].coord, cfg.waypoint_catching_range)?;
 
-        let mwp = &matched[0];
-        let n1_coord = mwp.node1.ok_or_else(|| RoutingError::WaypointNotMapped("wpt_info".into()))?;
-        let n1_id = cache
-            .get_start_node(n1_coord, &mut way_eval)?
-            .ok_or_else(|| RoutingError::WaypointNotMapped("wpt_info".into()))?;
-        let node = cache.arena.node(n1_id);
-        let way_desc = node.first_link.and_then(|lid| {
-            cache.arena.link(lid).description.as_deref().map(|d| {
-                self.profile.lookups.way.key_value_description(false, d)
-            })
-        });
-        let cp = mwp.crosspoint.unwrap_or(req.waypoints[0].coord);
-
-        let formatted = match req.format {
-            crate::config::OutputFormat::GeoJson => {
-                format_waypoint_geojson("wpt_info", cp, node.selev, way_desc.as_deref())
-            }
-            _ => format_waypoint_gpx("wpt_info", cp, node.selev, way_desc.as_deref()),
+        let actual_format = match req.format {
+            crate::config::OutputFormat::GeoJson => crate::config::OutputFormat::GeoJson,
+            _ => crate::config::OutputFormat::Gpx,
+        };
+        let formatted = match actual_format {
+            crate::config::OutputFormat::GeoJson => format_waypoint_geojson(
+                "wpt_info",
+                info.snapped,
+                info.selev,
+                info.way_tags.as_deref(),
+            ),
+            _ => format_waypoint_gpx(
+                "wpt_info",
+                info.snapped,
+                info.selev,
+                info.way_tags.as_deref(),
+            ),
         };
 
         let name = req.track_name.as_deref().unwrap_or("getinfo");
         Ok(RouteOutput {
             track: None,
             formatted,
-            mime_type: req.format.mime_type(false),
-            file_name: format!("{name}.{}", req.format.extension()),
+            mime_type: actual_format.mime_type(false),
+            file_name: format!("{name}.{}", actual_format.extension()),
         })
     }
 
@@ -484,11 +588,10 @@ impl RoutingEngine {
             )?;
         }
 
-        if !ok {
-            if let Some(missing) = matched.iter().find(|m| m.crosspoint.is_none()) {
+        if !ok
+            && let Some(missing) = matched.iter().find(|m| m.crosspoint.is_none()) {
                 return Err(RoutingError::WaypointNotMapped(missing.name.clone()));
             }
-        }
         Ok(matched)
     }
 
@@ -729,17 +832,15 @@ impl RoutingEngine {
                     return Err(RoutingError::Cancelled);
                 }
                 #[cfg(not(target_arch = "wasm32"))]
-                if let Some(limit_ms) = timeout_ms {
-                    if pass_start.elapsed().as_millis() as u64 > limit_ms {
+                if let Some(limit_ms) = timeout_ms
+                    && pass_start.elapsed().as_millis() as u64 > limit_ms {
                         return Err(RoutingError::Timeout(limit_ms));
                     }
-                }
             }
-            if let Some(limit) = node_limit {
-                if nodes_visited >= limit {
+            if let Some(limit) = node_limit
+                && nodes_visited >= limit {
                     return Ok(AstarOutcome::NodeLimitReached);
                 }
-            }
 
             let entry_idx = entry.path_idx as usize;
             let (cur_link, source_node, current_node, path_cost, path_airdist, path_depth, path_snapped, path_entered_dest) = {
@@ -790,8 +891,8 @@ impl RoutingEngine {
                     return Ok(AstarOutcome::Found(Box::new(track)));
                 }
 
-                if let Some(cct) = cost_cutting_track {
-                    if let Some(pe_cost) = cct.link_cost(source_id64, current_id64) {
+                if let Some(cct) = cost_cutting_track
+                    && let Some(pe_cost) = cct.link_cost(source_id64, current_id64) {
                         let est = path_cost
                             + paths[entry_idx].model_state.elevation_correction()
                             + (cct.cost - pe_cost);
@@ -802,7 +903,6 @@ impl RoutingEngine {
                             max_total_cost = est;
                         }
                     }
-                }
             }
 
             // Collect all undominated paths on this directed link and mark it closed
@@ -929,8 +1029,7 @@ impl RoutingEngine {
                         if ctx.config.turn_instruction_mode.code() > 0
                             && next_id64 != start_id1
                             && next_id64 != start_id2
-                        {
-                            if let Some(detour) = advance_link(
+                            && let Some(detour) = advance_link(
                                 &paths[entry_idx],
                                 lid,
                                 &cache.arena,
@@ -948,7 +1047,6 @@ impl RoutingEngine {
                                     detours.entry(current_id64).or_default().push(*msg);
                                 }
                             }
-                        }
                         continue;
                     }
                 }
@@ -1050,13 +1148,12 @@ impl RoutingEngine {
         }
 
         // If cost-cutting pruned the suffix, splice best matching prefix onto `cost_cutting_track`
-        if let (Some(cct), Some((mp_idx, src_id, cur_id))) = (cost_cutting_track, match_path) {
-            if let Some(spliced) =
+        if let (Some(cct), Some((mp_idx, src_id, cur_id))) = (cost_cutting_track, match_path)
+            && let Some(spliced) =
                 splice_with_cost_cutting(&paths, mp_idx as usize, src_id, cur_id, cct, &cache.arena)
             {
                 return Ok(AstarOutcome::Found(Box::new(spliced)));
             }
-        }
 
         if nodes_visited < MAX_NODES_ISLAND_CHECK && island_pairs.freeze_count() < 5 {
             return Ok(AstarOutcome::Island);

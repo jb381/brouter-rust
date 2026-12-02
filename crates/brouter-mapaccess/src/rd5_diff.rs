@@ -45,14 +45,13 @@ pub fn write_rd5_container_with_minor(
             let mut offset = sub_index_bytes as u32;
 
             for (sub_idx, pos_slot) in pos_idx.iter_mut().enumerate().take(ncaches) {
-                if let Some(Some(encoded)) = sub_tiles.get(sub_idx) {
-                    if !encoded.is_empty() {
+                if let Some(Some(encoded)) = sub_tiles.get(sub_idx)
+                    && !encoded.is_empty() {
                         let c = crc32(encoded) ^ 2;
                         tile_payload.write_bytes(encoded);
                         tile_payload.write_i32(c);
                         offset += encoded.len() as u32 + 4;
                     }
-                }
                 *pos_slot = offset;
             }
 

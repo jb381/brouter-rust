@@ -381,8 +381,8 @@ impl MicroCache {
                     let ilat_target = ilat + dlat_remaining;
 
                     let mut active_matcher = false;
-                    if let (Some(wt), Some(m)) = (way_tags, waypoint_matcher.as_deref_mut()) {
-                        if wt.access_type >= AccessType::Normal {
+                    if let (Some(wt), Some(m)) = (way_tags, waypoint_matcher.as_deref_mut())
+                        && wt.access_type >= AccessType::Normal {
                             let use_as_start = match way_validator.as_deref_mut() {
                                 Some(v) => v.check_start_way(&wt.data),
                                 None => true,
@@ -391,7 +391,6 @@ impl MicroCache {
                                 active_matcher = true;
                             }
                         }
-                    }
 
                     let trans_count = bc.decode_var_bits() as usize;
                     let mut count = (trans_count + 1) as i32;
@@ -408,20 +407,18 @@ impl MicroCache {
                             writer.write_var_i32(dlat);
                             writer.write_var_i32(ele_diff);
                         }
-                        if active_matcher {
-                            if let Some(m) = waypoint_matcher.as_deref_mut() {
+                        if active_matcher
+                            && let Some(m) = waypoint_matcher.as_deref_mut() {
                                 m.transfer_node(
                                     ilon_target - dlon_remaining,
                                     ilat_target - dlat_remaining,
                                 );
                             }
-                        }
                     }
-                    if active_matcher {
-                        if let Some(m) = waypoint_matcher.as_deref_mut() {
+                    if active_matcher
+                        && let Some(m) = waypoint_matcher.as_deref_mut() {
                             m.end();
                         }
-                    }
                 }
 
                 if link_valid {

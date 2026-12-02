@@ -181,7 +181,26 @@ mod tests {
         let err_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert!(err_json["error"].as_str().is_some());
 
-        // 7. Path traversal rejection
+        // 7. GET /api/openapi.yaml
+        let resp = app
+            .clone()
+            .oneshot(Request::get("/api/openapi.yaml").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let ct = resp
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(ct.starts_with("application/yaml"));
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let yaml = String::from_utf8(body.to_vec()).unwrap();
+        assert!(yaml.contains("openapi: 3.1.0"));
+        assert!(yaml.contains("/brouter:"));
+        assert!(yaml.contains("/api/segments:"));
+
+        // 8. Path traversal rejection
         let resp = app
             .oneshot(
                 Request::get("/api/profiles/..%2F..%2Fetc%2Fpasswd")

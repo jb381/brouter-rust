@@ -28,12 +28,13 @@ An idiomatic, zero-`unsafe` Rust port of [`abrensch/brouter`](https://github.com
 | [`brouter-mapaccess`](crates/brouter-mapaccess) | `.rd5` reader/writer, cross-request header cache, arena-backed `GraphArena` & `NodesCache`, waypoint snapping, turn restrictions, `.df5` diff/patch | Yes |
 | [`brouter-core`](crates/brouter-core) | 2-pass guided A\*, `StdModel` & `KinematicModel`, no-go geometry, voice hints, roundtrips, GPX/GeoJSON/KML/CSV formatters | Yes |
 | [`brouter-map-creator`](crates/brouter-map-creator) | Pure-Rust OSM `.pbf` + DEM (`.bef`/`.hgt`) → 5°×5° `.rd5` segment compiler | Native |
-| [`brouter-server`](crates/brouter-server) | Axum HTTP server (`/brouter`, `/brouter/profile`, `/api/*`, static UI) & unified `brouter` CLI | Native |
+| [`brouter-mcp`](crates/brouter-mcp) | Model Context Protocol (MCP) server built on `rmcp` (tools + resources for AI trip planning) | Native |
+| [`brouter-server`](crates/brouter-server) | Axum HTTP server (`/brouter`, `/brouter/profile`, `/api/*`, OpenAPI 3.1, static UI) & unified `brouter` CLI | Native |
 | [`brouter-ui`](crates/brouter-ui) | Leptos 0.7 CSR WASM + Leaflet web UI (excluded from native workspace; built with `trunk`) | WASM |
 
 ## Prerequisites
 
-- **Rust 1.85+** (Edition 2024)
+- **Rust 1.89+** (Edition 2024)
 - Optional (for building the Web UI):
   ```bash
   rustup target add wasm32-unknown-unknown
@@ -106,6 +107,7 @@ All operations are exposed via the single `brouter` binary (`./target/release/br
 | `build-segments` | Compile an OSM `.pbf` + optional `.bef`/`.hgt` DEM tiles into `.rd5` segments |
 | `diff <old> <new> <out.df5>` | Generate a `.df5` delta patch between two `.rd5` segment files |
 | `patch <base> <patch.df5> <out.rd5>` | Apply a `.df5` delta patch to a base `.rd5` file |
+| `mcp` | Run the Model Context Protocol (MCP) server over stdio (`--segments`, `--profiles`, `--custom-profiles`, `--ui-url`, `--threads`, `--timeout-secs`) |
 
 Example CLI route:
 
@@ -127,12 +129,60 @@ Example CLI route:
 | `GET /api/profiles` | List available profiles with parsed `%param%` UI metadata |
 | `GET /api/profiles/{name}` | Fetch raw `.brf` source for a profile |
 | `GET /api/segments` | List installed `.rd5` tiles with bounding boxes and file sizes |
+| `GET /api/openapi.yaml` | OpenAPI 3.1 YAML specification (also checked in at [`docs/openapi.yaml`](docs/openapi.yaml)) |
 
 Example query:
 
 ```bash
 curl "http://127.0.0.1:17777/brouter?lonlats=8.720897,50.002515|8.723658,49.997510&profile=trekking&alternativeidx=0&format=geojson&timode=3"
 ```
+
+## Model Context Protocol (MCP) Server
+
+`brouter mcp` runs an `rmcp`-based MCP server over stdio (logging strictly to `stderr`), exposing 7 structured tools (`list_profiles`, `get_profile_source`, `list_segments`, `plan_route`, `plan_roundtrip`, `get_point_info`, `validate_profile`) and 3 resources (`brouter://profiles`, `brouter://segments`, `brouter://openapi`).
+
+**Codex CLI:**
+
+```bash
+codex mcp add brouter -- \
+  /path/to/brouter-rust/target/release/brouter mcp \
+  --segments /path/to/brouter-rust/segments \
+  --profiles /path/to/brouter-rust/fixtures/profiles2 \
+  --custom-profiles /path/to/brouter-rust/custom-profiles \
+  --ui-url http://127.0.0.1:17777
+```
+
+**`pi` coding agent:**
+
+```bash
+pi mcp add brouter -l --exposure direct -- \
+  /path/to/brouter-rust/target/release/brouter mcp \
+  --segments /path/to/brouter-rust/segments \
+  --profiles /path/to/brouter-rust/fixtures/profiles2 \
+  --custom-profiles /path/to/brouter-rust/custom-profiles \
+  --ui-url http://127.0.0.1:17777
+```
+
+**Claude Desktop / Cursor / VS Code (`mcp.json`):**
+
+```json
+{
+  "mcpServers": {
+    "brouter": {
+      "command": "/path/to/brouter-rust/target/release/brouter",
+      "args": [
+        "mcp",
+        "--segments", "/path/to/brouter-rust/segments",
+        "--profiles", "/path/to/brouter-rust/fixtures/profiles2",
+        "--custom-profiles", "/path/to/brouter-rust/custom-profiles",
+        "--ui-url", "http://127.0.0.1:17777"
+      ]
+    }
+  }
+}
+```
+
+When `--ui-url` is set, route and roundtrip responses include clickable `ui_permalink` URLs that reopen the computed route directly in the interactive web UI. See [`docs/mcp.md`](docs/mcp.md) for the full tool/resource reference and MCP operational best practices.
 
 ## Development & Verification
 

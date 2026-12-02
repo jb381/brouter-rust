@@ -256,14 +256,13 @@ impl NogoPolygon {
                             - i128::from(d_edge) * i128::from(ydiff_seg))
                             / i128::from(div)) as i32,
                     );
-                    if let Some(prev) = prev_inter {
-                        if self.is_within(
+                    if let Some(prev) = prev_inter
+                        && self.is_within(
                             i64::from((inter.ilon + prev.ilon) >> 1),
                             i64::from((inter.ilat + prev.ilat) >> 1),
                         ) {
                             dist += distance(prev.ilon, prev.ilat, inter.ilon, inter.ilat);
                         }
-                    }
                     prev_inter = Some(inter);
                 }
             } else if kind == 2 {
@@ -276,11 +275,10 @@ impl NogoPolygon {
             }
         }
 
-        if let Some(prev) = prev_inter {
-            if self.is_within(i64::from(lon2), i64::from(lat2)) {
+        if let Some(prev) = prev_inter
+            && self.is_within(i64::from(lon2), i64::from(lat2)) {
                 dist += distance(prev.ilon, prev.ilat, lon2, lat2);
             }
-        }
         dist
     }
 }

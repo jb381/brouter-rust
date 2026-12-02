@@ -126,11 +126,10 @@ impl RawRestriction {
         } else {
             return false;
         };
-        if self.restriction_key.ends_with(":conditional") {
-            if let Some(idx) = t.find('@') {
+        if self.restriction_key.ends_with(":conditional")
+            && let Some(idx) = t.find('@') {
                 t = t[..idx].trim();
             }
-        }
         match t {
             "left_turn" => a < -5.0 && a > -175.0,
             "right_turn" => a > 5.0 && a < 175.0,
@@ -204,18 +203,16 @@ fn generate_pseudo_tags(tags: &[(String, String)], out: &mut Vec<(String, String
         if k == "concrete" {
             has_concrete = true;
         }
-        if k == "surface" {
-            if let Some(rest) = v.strip_prefix("concrete:") {
+        if k == "surface"
+            && let Some(rest) = v.strip_prefix("concrete:") {
                 derived_concrete = Some(rest.to_owned());
             }
-        }
         out.push((k.clone(), v.clone()));
     }
-    if !has_concrete {
-        if let Some(c) = derived_concrete {
+    if !has_concrete
+        && let Some(c) = derived_concrete {
             out.push(("concrete".to_owned(), c));
         }
-    }
 }
 
 fn except_bit(tag: &str, bitpos: u8, s: &str) -> i16 {
@@ -339,10 +336,10 @@ impl PbfVisitor for CutCollector {
                     self.route_ways_all.insert(wid);
                 }
             }
-            if val == 2 && cycle_highway {
-                if let Some(name_idx) = self.lookups.way.name_idx("cycle_highway") {
-                    if let Some(val_idx) = self.lookups.way.value_idx(name_idx, "yes") {
-                        if val_idx > 1 {
+            if val == 2 && cycle_highway
+                && let Some(name_idx) = self.lookups.way.name_idx("cycle_highway")
+                    && let Some(val_idx) = self.lookups.way.value_idx(name_idx, "yes")
+                        && val_idx > 1 {
                             let set = self
                                 .extra_route_tags
                                 .entry(("cycle_highway".to_owned(), val_idx as i32))
@@ -351,9 +348,6 @@ impl PbfVisitor for CutCollector {
                                 set.insert(wid);
                             }
                         }
-                    }
-                }
-            }
         }
 
         // Turn restriction relation (matching OsmParser.addRelation + OsmCutter.nextRestriction)
@@ -584,12 +578,11 @@ pub fn build_segments(config: &MapCreatorConfig) -> Result<BuildStats> {
             let mut ok = true;
             if let Some(re) = report_eval.as_mut() {
                 let r = re.evaluate(false, &way.description);
-                if r.cost_factor >= 10_000.0 {
-                    if let Some(ce) = check_eval.as_mut() {
+                if r.cost_factor >= 10_000.0
+                    && let Some(ce) = check_eval.as_mut() {
                         let c = ce.evaluate(false, &way.description);
                         ok = c.cost_factor < 10_000.0;
                     }
-                }
             }
             if !ok {
                 continue;
@@ -630,21 +623,18 @@ pub fn build_segments(config: &MapCreatorConfig) -> Result<BuildStats> {
 
         for &nid in &way.nodes {
             let tk = node_tile.get(&nid).copied();
-            if let Some(t) = tk {
-                if !hit_tiles.contains(&t) {
+            if let Some(t) = tk
+                && !hit_tiles.contains(&t) {
                     hit_tiles.push(t);
                 }
-            }
-            if let (Some(pt), Some(pn)) = (prev_tk, prev_nid) {
-                if tk != Some(pt) {
+            if let (Some(pt), Some(pn)) = (prev_tk, prev_nid)
+                && tk != Some(pt) {
                     border_nids.insert(pn);
                 }
-            }
-            if let Some(t) = tk {
-                if prev_nid.is_some() && prev_tk != Some(t) {
+            if let Some(t) = tk
+                && prev_nid.is_some() && prev_tk != Some(t) {
                     border_nids.insert(nid);
                 }
-            }
             prev_tk = tk;
             prev_nid = Some(nid);
         }
@@ -732,8 +722,8 @@ pub fn build_segments(config: &MapCreatorConfig) -> Result<BuildStats> {
         // Insert external border nodes referenced by ways touching this tile
         for &w_idx in way_indices {
             for &nid in &collector.ways[w_idx].nodes {
-                if !nid_to_idx.contains_key(&nid) && border_nids.contains(&nid) {
-                    if let Some(rn) = collector.nodes.get(&nid) {
+                if !nid_to_idx.contains_key(&nid) && border_nids.contains(&nid)
+                    && let Some(rn) = collector.nodes.get(&nid) {
                         let idx = arena_nodes.len();
                         arena_nodes.push(LinkerNode {
                             ilon: rn.ilon,
@@ -746,7 +736,6 @@ pub fn build_segments(config: &MapCreatorConfig) -> Result<BuildStats> {
                         });
                         nid_to_idx.insert(nid, idx);
                     }
-                }
             }
         }
 
@@ -780,8 +769,8 @@ pub fn build_segments(config: &MapCreatorConfig) -> Result<BuildStats> {
             let mut prev_idx: Option<usize> = None;
             for &nid in &way.nodes {
                 let cur_idx = nid_to_idx.get(&nid).copied();
-                if let (Some(n1), Some(n2)) = (prev_idx, cur_idx) {
-                    if n1 != n2 {
+                if let (Some(n1), Some(n2)) = (prev_idx, cur_idx)
+                    && n1 != n2 {
                         // Resolve turn restrictions on both ends
                         resolve_restriction(&mut arena_nodes, n1, n2, way.wid, true, first_idx, last_idx);
                         resolve_restriction(&mut arena_nodes, n2, n1, way.wid, false, first_idx, last_idx);
@@ -803,7 +792,6 @@ pub fn build_segments(config: &MapCreatorConfig) -> Result<BuildStats> {
                             arena_nodes[n2].inc_way_count();
                         }
                     }
-                }
                 if let Some(n2) = cur_idx {
                     arena_nodes[n2].bits |= way_bits;
                     arena_nodes[n2].inc_way_count();

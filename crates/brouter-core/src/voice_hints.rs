@@ -531,9 +531,9 @@ pub fn process_voice_hints(
         let mut input = results[i].clone();
         let next_opt = results.get(i + 1).cloned();
 
-        if catching_range > 0.0 {
-            if let Some(next_input) = next_opt {
-                if input.distance_to_next < catching_range {
+        if catching_range > 0.0
+            && let Some(next_input) = next_opt
+                && input.distance_to_next < catching_range {
                     let angles = input.angle + next_input.angle;
                     let mut save = false;
                     let mut skip_next = false;
@@ -579,8 +579,6 @@ pub fn process_voice_hints(
                     i += if skip_next { 2 } else { 1 };
                     continue;
                 }
-            }
-        }
 
         if input.cmd == VoiceCmd::Continue && input.bad_ways.is_empty() && catching_range > 0.0 {
             if let Some(last_saved) = final_list.last_mut() {

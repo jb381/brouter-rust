@@ -17,6 +17,7 @@
 !fixtures/**
 
 # Temporary files, logs, and OS/editor artifacts
+.pi/
 *.tmp
 *.log
 **/*.rs.bk

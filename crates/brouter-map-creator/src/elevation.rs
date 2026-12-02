@@ -115,7 +115,7 @@ impl ElevationRaster {
         };
         let total = (n as usize) * (n as usize);
         let mut eval_array = Vec::with_capacity(total);
-        for chunk in bytes.chunks_exact(2) {
+        for chunk in bytes.as_chunks::<2>().0 {
             let v = i16::from_be_bytes([chunk[0], chunk[1]]);
             eval_array.push(if v == -32_767 { i16::MIN } else { v });
         }
@@ -293,13 +293,11 @@ impl ElevationProvider {
             .flatten()
         {
             let path = dir.join(&filename);
-            if path.is_file() {
-                if let Ok(bytes) = fs::read(&path) {
-                    if let Ok(raster) = ElevationRaster::decode_bef(&bytes) {
+            if path.is_file()
+                && let Ok(bytes) = fs::read(&path)
+                    && let Ok(raster) = ElevationRaster::decode_bef(&bytes) {
                         return Some(raster);
                     }
-                }
-            }
         }
         None
     }
@@ -311,13 +309,11 @@ impl ElevationProvider {
             .flatten()
         {
             let path = dir.join(&filename);
-            if path.is_file() {
-                if let Ok(bytes) = fs::read(&path) {
-                    if let Ok(raster) = ElevationRaster::decode_hgt(&bytes, lat_deg, lon_deg) {
+            if path.is_file()
+                && let Ok(bytes) = fs::read(&path)
+                    && let Ok(raster) = ElevationRaster::decode_hgt(&bytes, lat_deg, lon_deg) {
                         return Some(raster);
                     }
-                }
-            }
         }
         None
     }

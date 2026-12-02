@@ -1,0 +1,829 @@
+openapi: 3.1.0
+info:
+  title: BRouter Rust HTTP API
+  version: 0.2.0
+  summary: Upstream-compatible BRouter routing API and auxiliary UI/metadata endpoints.
+  description: |
+    HTTP API served by `brouter serve` (`brouter-server`). Implements the upstream
+    `abrensch/brouter` `/brouter` and `/brouter/profile` endpoints alongside JSON
+    metadata endpoints (`/api/profiles`, `/api/segments`, `/api/openapi.yaml`) used by
+    the built-in Leptos web UI and external clients.
+
+    The server also enables permissive CORS, gzip response compression, automatic `HEAD`
+    handling for `GET` routes, and an optional static UI fallback at `/` when `--ui-dir`
+    is configured.
+  license:
+    name: MIT
+    url: https://github.com/jb381/brouter-rust/blob/main/LICENSE
+
+servers:
+  - url: http://127.0.0.1:17777
+    description: Default local BRouter server
+
+tags:
+  - name: Routing
+    description: Upstream-compatible route, elevation, node info, and roundtrip computation
+  - name: Profiles
+    description: Built-in and custom `.brf` routing profile discovery and upload
+  - name: Segments
+    description: Installed 5°×5° `.rd5` routing data tile metadata
+  - name: Meta
+    description: API specification and crawler metadata
+
+paths:
+  /brouter:
+    get:
+      tags: [Routing]
+      operationId: computeRouteGet
+      summary: Compute a route, elevation lookup, node info, or roundtrip (GET)
+      description: |
+        Computes a route or point query using the specified `.brf` profile and installed `.rd5`
+        segment tiles. Dynamic `.brf` profile variables may be overridden with additional
+        query parameters of the form `profile:<var>=<value>`.
+
+        Minimum waypoint count depends on `engineMode`:
+        - `0` (Routing) / `1` (Seed): at least 2 waypoints
+        - `2` (GetElev) / `3` (GetInfo) / `4` (Roundtrip): at least 1 waypoint
+
+        For `engineMode=2` (`GetElev`) and `engineMode=3` (`GetInfo`), only GeoJSON
+        (`format=geojson` or `json`) and GPX (default / all other format values) are emitted;
+        the `Content-Type` header and `Content-Disposition` extension match the actual format
+        emitted.
+      parameters:
+        - $ref: '#/components/parameters/LonLats'
+        - $ref: '#/components/parameters/Profile'
+        - $ref: '#/components/parameters/AlternativeIdx'
+        - $ref: '#/components/parameters/Format'
+        - $ref: '#/components/parameters/TurnInstructionMode'
+        - $ref: '#/components/parameters/Nogos'
+        - $ref: '#/components/parameters/Polylines'
+        - $ref: '#/components/parameters/Polygons'
+        - $ref: '#/components/parameters/Pois'
+        - $ref: '#/components/parameters/Straight'
+        - $ref: '#/components/parameters/TrackName'
+        - $ref: '#/components/parameters/ExportWaypoints'
+        - $ref: '#/components/parameters/ExportCorrectedWaypoints'
+        - $ref: '#/components/parameters/Heading'
+        - $ref: '#/components/parameters/EngineMode'
+      responses:
+        '200':
+          $ref: '#/components/responses/RouteSuccess'
+        '400':
+          $ref: '#/components/responses/PlainTextError'
+        '408':
+          $ref: '#/components/responses/TimeoutError'
+        '500':
+          $ref: '#/components/responses/PlainTextError'
+        '503':
+          $ref: '#/components/responses/PlainTextError'
+
+    post:
+      tags: [Routing]
+      operationId: computeRoutePost
+      summary: Compute a route with merged query and form-urlencoded parameters (POST)
+      description: |
+        Accepts every `GET /brouter` parameter in the query string, an optional
+        `application/x-www-form-urlencoded` body (up to 1 MB), or any mix of both.
+        When a parameter appears in both places, the body value wins. After merging,
+        `lonlats` and `profile` are required.
+      parameters:
+        - $ref: '#/components/parameters/LonLatsOptional'
+        - $ref: '#/components/parameters/ProfileOptional'
+        - $ref: '#/components/parameters/AlternativeIdx'
+        - $ref: '#/components/parameters/Format'
+        - $ref: '#/components/parameters/TurnInstructionMode'
+        - $ref: '#/components/parameters/Nogos'
+        - $ref: '#/components/parameters/Polylines'
+        - $ref: '#/components/parameters/Polygons'
+        - $ref: '#/components/parameters/Pois'
+        - $ref: '#/components/parameters/Straight'
+        - $ref: '#/components/parameters/TrackName'
+        - $ref: '#/components/parameters/ExportWaypoints'
+        - $ref: '#/components/parameters/ExportCorrectedWaypoints'
+        - $ref: '#/components/parameters/Heading'
+        - $ref: '#/components/parameters/EngineMode'
+      requestBody:
+        required: false
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/RouteFormBody'
+      responses:
+        '200':
+          $ref: '#/components/responses/RouteSuccess'
+        '400':
+          $ref: '#/components/responses/PlainTextError'
+        '408':
+          $ref: '#/components/responses/TimeoutError'
+        '413':
+          $ref: '#/components/responses/PlainTextError'
+        '500':
+          $ref: '#/components/responses/PlainTextError'
+        '503':
+          $ref: '#/components/responses/PlainTextError'
+
+    put:
+      tags: [Routing]
+      operationId: computeRoutePut
+      summary: Compute a route with merged query and form-urlencoded parameters (PUT)
+      description: Alias for `POST /brouter` matching upstream `brouter-server` behavior.
+      parameters:
+        - $ref: '#/components/parameters/LonLatsOptional'
+        - $ref: '#/components/parameters/ProfileOptional'
+        - $ref: '#/components/parameters/AlternativeIdx'
+        - $ref: '#/components/parameters/Format'
+        - $ref: '#/components/parameters/TurnInstructionMode'
+        - $ref: '#/components/parameters/Nogos'
+        - $ref: '#/components/parameters/Polylines'
+        - $ref: '#/components/parameters/Polygons'
+        - $ref: '#/components/parameters/Pois'
+        - $ref: '#/components/parameters/Straight'
+        - $ref: '#/components/parameters/TrackName'
+        - $ref: '#/components/parameters/ExportWaypoints'
+        - $ref: '#/components/parameters/ExportCorrectedWaypoints'
+        - $ref: '#/components/parameters/Heading'
+        - $ref: '#/components/parameters/EngineMode'
+      requestBody:
+        required: false
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/RouteFormBody'
+      responses:
+        '200':
+          $ref: '#/components/responses/RouteSuccess'
+        '400':
+          $ref: '#/components/responses/PlainTextError'
+        '408':
+          $ref: '#/components/responses/TimeoutError'
+        '413':
+          $ref: '#/components/responses/PlainTextError'
+        '500':
+          $ref: '#/components/responses/PlainTextError'
+        '503':
+          $ref: '#/components/responses/PlainTextError'
+
+  /brouter/profile:
+    post:
+      tags: [Profiles]
+      operationId: uploadCustomProfile
+      summary: Upload and compile a new custom `.brf` profile
+      description: |
+        Validates and compiles the posted `.brf` profile against `lookups.dat` (max 512 KB).
+        Matches upstream BRouter semantics by returning HTTP 200 with either
+        `{"profileid": "custom_..."}` or `{"error": "..."}`.
+      requestBody:
+        required: true
+        content:
+          text/plain:
+            schema:
+              type: string
+            example: |
+              ---context:global
+              assign validForBikes = true
+              ---context:way
+              assign costfactor = 1.0
+              ---context:node
+              assign initialcost = 0
+      responses:
+        '200':
+          description: Profile upload result (either `profileid` or `error`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProfileUploadResponse'
+        '413':
+          $ref: '#/components/responses/PlainTextError'
+        '500':
+          description: Internal worker failure
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProfileUploadError'
+        '503':
+          description: Server shutting down
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProfileUploadError'
+
+  /brouter/profile/{id}:
+    post:
+      tags: [Profiles]
+      operationId: upsertCustomProfile
+      summary: Create or replace a named custom `.brf` profile by ID
+      description: |
+        Creates or replaces the custom profile identified by `{id}` (prefixing `custom_`
+        when omitted; final prefixed ID must be `<= 128` safe ASCII characters).
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Custom profile identifier (e.g. `custom_1730000000000_1` or `my_gravel`)
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          text/plain:
+            schema:
+              type: string
+      responses:
+        '200':
+          description: Profile upsert result (either `profileid` or `error`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProfileUploadResponse'
+        '400':
+          $ref: '#/components/responses/PlainTextError'
+        '413':
+          $ref: '#/components/responses/PlainTextError'
+        '500':
+          description: Internal worker failure
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProfileUploadError'
+        '503':
+          description: Server shutting down
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProfileUploadError'
+
+  /api/profiles:
+    get:
+      tags: [Profiles]
+      operationId: listProfiles
+      summary: List compilable built-in `.brf` profiles and parsed `%param%` metadata
+      description: |
+        Returns all compilable built-in `.brf` profiles in `--profiles` (excluding internal
+        map-creator helper profiles `all`, `dummy`, `softaccess`, as well as custom/shared
+        profiles).
+      responses:
+        '200':
+          description: Sorted list of built-in profiles
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ProfileSummary'
+        '500':
+          $ref: '#/components/responses/PlainTextError'
+
+  /api/profiles/{name}:
+    get:
+      tags: [Profiles]
+      operationId: getProfileSource
+      summary: Fetch raw `.brf` source text for a named profile
+      parameters:
+        - name: name
+          in: path
+          required: true
+          description: Profile name (without `.brf` extension, e.g. `trekking`, `custom_...`, or `shared_...`)
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Raw `.brf` profile source
+          content:
+            text/plain:
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/PlainTextError'
+        '404':
+          $ref: '#/components/responses/PlainTextError'
+        '500':
+          $ref: '#/components/responses/PlainTextError'
+
+  /api/segments:
+    get:
+      tags: [Segments]
+      operationId: listSegments
+      summary: List installed 5°×5° `.rd5` segment files and geographic bounding boxes
+      responses:
+        '200':
+          description: Sorted list of installed `.rd5` tiles
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/SegmentInfo'
+        '500':
+          $ref: '#/components/responses/PlainTextError'
+
+  /api/openapi.yaml:
+    get:
+      tags: [Meta]
+      operationId: getOpenApiSpec
+      summary: Download this OpenAPI 3.1 specification (YAML)
+      responses:
+        '200':
+          description: OpenAPI 3.1 YAML document
+          content:
+            application/yaml:
+              schema:
+                type: string
+
+  /robots.txt:
+    get:
+      tags: [Meta]
+      operationId: getRobotsTxt
+      summary: Crawler disallow policy
+      responses:
+        '200':
+          description: Plain-text robots.txt
+          content:
+            text/plain:
+              schema:
+                type: string
+
+components:
+  parameters:
+    LonLats:
+      name: lonlats
+      in: query
+      required: true
+      description: |
+        Pipe- or semicolon-separated waypoints: `lon,lat[,d|m]|lon,lat|...`.
+        Optional per-waypoint flags: `d` (direct beeline outgoing leg), `m` (meeting point).
+      schema:
+        type: string
+      example: '8.720897,50.002515|8.723658,49.997510'
+
+    LonLatsOptional:
+      name: lonlats
+      in: query
+      required: false
+      description: Optional query-string `lonlats` (may instead be provided in form body)
+      schema:
+        type: string
+
+    Profile:
+      name: profile
+      in: query
+      required: true
+      description: Profile name (e.g. `trekking`, `fastbike`, `car-vario`, `gravel`, `custom_<id>`, `shared_<id>`)
+      schema:
+        type: string
+      example: trekking
+
+    ProfileOptional:
+      name: profile
+      in: query
+      required: false
+      description: Optional query-string `profile` (may instead be provided in form body)
+      schema:
+        type: string
+
+    AlternativeIdx:
+      name: alternativeidx
+      in: query
+      required: false
+      description: Alternative route index (`0` = primary route, `1..=3` = alternatives; out-of-range integers are clamped to `0..=3`)
+      schema:
+        type: integer
+        default: 0
+
+    Format:
+      name: format
+      in: query
+      required: false
+      description: |
+        Track serialization format: `gpx`, `geojson` (alias `json`), `kml`, or `csv`
+        (unrecognized values fall back to `gpx`). When omitted, defaults to `gpx` returned
+        as `text/plain` without a `Content-Disposition` attachment header (upstream behavior).
+      schema:
+        type: string
+        enum: [gpx, geojson, json, kml, csv]
+
+    TurnInstructionMode:
+      name: timode
+      in: query
+      required: false
+      description: |
+        Turn instruction generation mode:
+        `0` = none, `1` = auto, `2` = locus-style, `3` = osmand-style,
+        `4` = comment-style, `5` = gpsies-style, `6` = orux-style, `7` = locus-old-style,
+        `8` = cruiser-style, `9` = gpx-routes. Unknown codes fall back to `0` (none).
+      schema:
+        type: integer
+        minimum: 0
+        maximum: 9
+
+    Nogos:
+      name: nogos
+      in: query
+      required: false
+      description: Pipe-separated circular no-go areas (`lon,lat,radius_m[,weight]|...`)
+      schema:
+        type: string
+      example: '8.722,50.000,150'
+
+    Polylines:
+      name: polylines
+      in: query
+      required: false
+      description: Pipe-separated no-go polylines (`lon,lat,lon,lat,...[,weight]|...`)
+      schema:
+        type: string
+
+    Polygons:
+      name: polygons
+      in: query
+      required: false
+      description: Pipe-separated closed no-go polygons (`lon,lat,lon,lat,lon,lat,...[,weight]|...`)
+      schema:
+        type: string
+
+    Pois:
+      name: pois
+      in: query
+      required: false
+      description: Pipe-separated points of interest to embed in GPX/GeoJSON (`lon,lat,name|...`)
+      schema:
+        type: string
+
+    Straight:
+      name: straight
+      in: query
+      required: false
+      description: Comma-separated 0-based waypoint indices marking the start of direct beeline outgoing legs
+      schema:
+        type: string
+
+    TrackName:
+      name: trackname
+      in: query
+      required: false
+      description: Custom track name embedded in output and attachment filename (sanitized to `[A-Za-z0-9 ._-]`)
+      schema:
+        type: string
+
+    ExportWaypoints:
+      name: exportWaypoints
+      in: query
+      required: false
+      description: Any non-zero integer enables exporting waypoints in the output track
+      schema:
+        type: integer
+
+    ExportCorrectedWaypoints:
+      name: exportCorrectedWaypoints
+      in: query
+      required: false
+      description: Any non-zero integer enables exporting snapped/corrected waypoints
+      schema:
+        type: integer
+
+    Heading:
+      name: heading
+      in: query
+      required: false
+      description: Initial travel heading in degrees (finite float rounded to nearest integer degree)
+      schema:
+        type: number
+        format: float
+
+    EngineMode:
+      name: engineMode
+      in: query
+      required: false
+      description: |
+        Routing engine mode (matches upstream Java BRouter codes; unknown codes fall back to `0`):
+        `0` = standard routing, `1` = seed, `2` = elevation lookup (`GetElev`),
+        `3` = node/way info (`GetInfo`), `4` = roundtrip loop (`Roundtrip`).
+      schema:
+        type: integer
+        default: 0
+
+  responses:
+    RouteSuccess:
+      description: Computed route or point query output
+      headers:
+        Content-Disposition:
+          description: |
+            Present when `format` is explicitly supplied (`attachment; filename="<name>.<ext>"`),
+            where `<name>` is sanitized `trackname` or default (`brouter` for routes, `getinfo`
+            for `GetElev`/`GetInfo`).
+          schema:
+            type: string
+      content:
+        application/vnd.geo+json:
+          schema:
+            $ref: '#/components/schemas/RouteGeoJson'
+        application/geo+json:
+          schema:
+            $ref: '#/components/schemas/RouteGeoJson'
+        application/gpx+xml:
+          schema:
+            type: string
+        application/vnd.google-earth.kml+xml:
+          schema:
+            type: string
+        text/tab-separated-values:
+          schema:
+            type: string
+        text/plain:
+          schema:
+            type: string
+
+    PlainTextError:
+      description: Human-readable error message
+      content:
+        text/plain:
+          schema:
+            type: string
+
+    TimeoutError:
+      description: Routing timed out or was cancelled
+      content:
+        text/plain:
+          schema:
+            type: string
+          example: "operation killed by thread-priority-watchdog after timeout\n"
+
+  schemas:
+    RouteFormBody:
+      type: object
+      properties:
+        lonlats:
+          type: string
+        profile:
+          type: string
+        alternativeidx:
+          type: integer
+        format:
+          type: string
+          enum: [gpx, geojson, json, kml, csv]
+        timode:
+          type: integer
+          minimum: 0
+          maximum: 9
+        nogos:
+          type: string
+        polylines:
+          type: string
+        polygons:
+          type: string
+        pois:
+          type: string
+        straight:
+          type: string
+        trackname:
+          type: string
+        exportWaypoints:
+          type: integer
+        exportCorrectedWaypoints:
+          type: integer
+        heading:
+          type: number
+        engineMode:
+          type: integer
+      additionalProperties:
+        type: string
+        description: Dynamic `.brf` overrides using keys of the form `profile:<name>`
+
+    GeoPosition:
+      type: array
+      description: Position tuple `[lon, lat]` or `[lon, lat, elevation_m]`
+      items:
+        type: number
+      minItems: 2
+      maxItems: 3
+
+    VoiceHintTuple:
+      type: array
+      description: |
+        Turn instruction tuple `[index, cmd, exit, dist_m, angle]` with an optional 6th
+        comment-style string element when `timode=4` (comment-style).
+      prefixItems:
+        - type: number
+        - type: number
+        - type: number
+        - type: number
+        - type: number
+        - type: string
+      minItems: 5
+      maxItems: 6
+
+    RouteFeature:
+      type: object
+      required: [type, properties, geometry]
+      properties:
+        type:
+          type: string
+          const: Feature
+        properties:
+          type: object
+          properties:
+            creator:
+              type: string
+            name:
+              type: string
+            track-length:
+              type: string
+              description: Total distance in meters (stringified integer)
+            filtered ascend:
+              type: string
+              description: Filtered cumulative elevation gain in meters
+            plain-ascend:
+              type: string
+              description: Net elevation change (end minus start) in meters
+            total-time:
+              type: string
+              description: Estimated travel time in seconds
+            total-energy:
+              type: string
+              description: Estimated energy expenditure in joules
+            cost:
+              type: string
+              description: Total routing cost
+            times:
+              type: array
+              description: Cumulative travel times per track vertex (when enabled by profile)
+              items:
+                type: number
+            speedprofile:
+              type: array
+              description: Speed profile segments (when enabled by profile)
+              items:
+                type: array
+                items:
+                  type: number
+            voicehints:
+              type: array
+              items:
+                $ref: '#/components/schemas/VoiceHintTuple'
+            messages:
+              type: array
+              description: Tabular per-segment way/tag log (row 0 = column headers)
+              items:
+                type: array
+                items:
+                  type: string
+        geometry:
+          type: object
+          required: [type, coordinates]
+          properties:
+            type:
+              type: string
+              const: LineString
+            coordinates:
+              type: array
+              items:
+                $ref: '#/components/schemas/GeoPosition'
+
+    PointFeature:
+      type: object
+      required: [type, properties, geometry]
+      properties:
+        type:
+          type: string
+          const: Feature
+        properties:
+          type: object
+          properties:
+            creator:
+              type: string
+            name:
+              type: string
+            type:
+              type: string
+              description: Point feature role (e.g. `from`, `via`, `to`, `poi`, `info`)
+            message:
+              type: string
+              description: Matched OSM way tags for `GetElev`/`GetInfo` point queries
+        geometry:
+          type: object
+          required: [type, coordinates]
+          properties:
+            type:
+              type: string
+              const: Point
+            coordinates:
+              $ref: '#/components/schemas/GeoPosition'
+
+    RouteGeoJson:
+      type: object
+      required: [type, features]
+      properties:
+        type:
+          type: string
+          const: FeatureCollection
+        features:
+          type: array
+          items:
+            oneOf:
+              - $ref: '#/components/schemas/RouteFeature'
+              - $ref: '#/components/schemas/PointFeature'
+
+    ParamType:
+      oneOf:
+        - type: object
+          required: [kind]
+          properties:
+            kind:
+              type: string
+              const: boolean
+        - type: object
+          required: [kind]
+          properties:
+            kind:
+              type: string
+              const: number
+        - type: object
+          required: [kind, options]
+          properties:
+            kind:
+              type: string
+              const: choice
+            options:
+              type: array
+              items:
+                type: array
+                prefixItems:
+                  - type: string
+                  - type: string
+                minItems: 2
+                maxItems: 2
+
+    ProfileParamMeta:
+      type: object
+      required: [name, description, default_value, param_type]
+      properties:
+        name:
+          type: string
+        description:
+          type: string
+        default_value:
+          type: number
+          format: float
+        param_type:
+          $ref: '#/components/schemas/ParamType'
+
+    ProfileSummary:
+      type: object
+      required: [name, model, valid_for_bikes, valid_for_cars, valid_for_foot, params]
+      properties:
+        name:
+          type: string
+        model:
+          type: string
+        valid_for_bikes:
+          type: boolean
+        valid_for_cars:
+          type: boolean
+        valid_for_foot:
+          type: boolean
+        params:
+          type: array
+          items:
+            $ref: '#/components/schemas/ProfileParamMeta'
+
+    SegmentInfo:
+      type: object
+      required: [name, min_lon, min_lat, max_lon, max_lat, size_bytes]
+      properties:
+        name:
+          type: string
+          example: E5_N50.rd5
+        min_lon:
+          type: integer
+          example: 5
+        min_lat:
+          type: integer
+          example: 50
+        max_lon:
+          type: integer
+          example: 10
+        max_lat:
+          type: integer
+          example: 55
+        size_bytes:
+          type: integer
+          format: int64
+
+    ProfileUploadSuccess:
+      type: object
+      required: [profileid]
+      properties:
+        profileid:
+          type: string
+          example: custom_1730000000000_1
+
+    ProfileUploadError:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+
+    ProfileUploadResponse:
+      oneOf:
+        - $ref: '#/components/schemas/ProfileUploadSuccess'
+        - $ref: '#/components/schemas/ProfileUploadError'

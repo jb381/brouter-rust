@@ -406,8 +406,8 @@ pub fn direct_weave(
 
             if !is_reverse {
                 let mut active_matcher = false;
-                if matchable {
-                    if let (Some(wt), Some(m)) = (way_tags, waypoint_matcher.as_deref_mut()) {
+                if matchable
+                    && let (Some(wt), Some(m)) = (way_tags, waypoint_matcher.as_deref_mut()) {
                         let use_as_start = match way_validator.as_deref_mut() {
                             Some(v) => v.check_start_way(&wt.data),
                             None => true,
@@ -416,7 +416,6 @@ pub fn direct_weave(
                             active_matcher = true;
                         }
                     }
-                }
 
                 let trans_count = bc.decode_var_bits() as usize;
                 let mut count = (trans_count + 1) as i32;
@@ -433,22 +432,20 @@ pub fn direct_weave(
                         geom_writer.write_var_i32(dlat);
                         geom_writer.write_var_i32(ele_diff);
                     }
-                    if active_matcher {
-                        if let Some(m) = waypoint_matcher.as_deref_mut() {
+                    if active_matcher
+                        && let Some(m) = waypoint_matcher.as_deref_mut() {
                             m.transfer_node(
                                 link_coord.ilon - dlon_remaining,
                                 link_coord.ilat - dlat_remaining,
                             );
                         }
-                    }
                 }
-                if active_matcher {
-                    if let Some(m) = waypoint_matcher.as_deref_mut() {
+                if active_matcher
+                    && let Some(m) = waypoint_matcher.as_deref_mut() {
                         m.end();
                     }
-                }
-            } else if matchable {
-                if let (Some(wt), Some(m)) = (way_tags, waypoint_matcher.as_deref_mut()) {
+            } else if matchable
+                && let (Some(wt), Some(m)) = (way_tags, waypoint_matcher.as_deref_mut()) {
                     let use_as_start = match way_validator.as_deref_mut() {
                         Some(v) => v.check_start_way(&wt.data),
                         None => true,
@@ -458,8 +455,8 @@ pub fn direct_weave(
                         if let Some(lid) = arena.node(nid).first_link {
                             let link = arena.link(lid);
                             let t = link.target(nid);
-                            if arena.node(t).coord == link_coord {
-                                if let Some(geom) = &link.geometry {
+                            if arena.node(t).coord == link_coord
+                                && let Some(geom) = &link.geometry {
                                     let _ = decode_geometry(
                                         geom,
                                         coord,
@@ -473,12 +470,10 @@ pub fn direct_weave(
                                         m.transfer_node(tn.coord.ilon, tn.coord.ilat);
                                     }
                                 }
-                            }
                         }
                         m.end();
                     }
                 }
-            }
 
             if let Some(wt) = way_tags {
                 let geometry: Option<Arc<[u8]>> = if !geom_writer.is_empty() {

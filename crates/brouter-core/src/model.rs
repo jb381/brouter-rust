@@ -638,9 +638,9 @@ pub fn advance_link(
         }
 
         // Rotate MessageData per section in detail mode
-        if detail_mode {
-            if let Some(m) = path.message.as_deref() {
-                if m.way_key_values.is_some() {
+        if detail_mode
+            && let Some(m) = path.message.as_deref()
+                && m.way_key_values.is_some() {
                     if let Some(prev_node) = parent_chain.take() {
                         let mut updated = (*prev_node).clone();
                         updated.elem.message = path.message.take().map(|b| *b);
@@ -648,8 +648,6 @@ pub fn advance_link(
                     }
                     path.message = Some(Box::new(MessageData::default()));
                 }
-            }
-        }
 
         let mut seg = ctx.calc_distance(lon1, lat1, lon2, lat2, nogo_cost);
         nogo_cost = seg.nogo_cost;
@@ -858,13 +856,12 @@ pub fn advance_link(
 
         if nsection + 1 == n_sections {
             // Reference track penalty for alternative routes
-            if let Some(rt) = ref_track {
-                if rt.contains_node(target_node.coord.pack_id())
+            if let Some(rt) = ref_track
+                && rt.contains_node(target_node.coord.pack_id())
                     && rt.contains_node(source_node.coord.pack_id())
                 {
                     path.cost += link_dist_total;
                 }
-            }
             path.selev = ele2;
             break;
         }
@@ -998,13 +995,12 @@ fn process_std_section(
         && nsection == 0
         && old_prio >= cfg.crossing_prio_h
         && new_prio <= cfg.crossing_prio_l
-    {
-        if let Some(ndesc) = source_node_desc {
+        && let Some(ndesc) = source_node_desc {
             let nag = wb.node_access_granted != 0.0;
             let node_tags = profile.lookups.node.key_value_description(nag, ndesc);
-            if let Some(pos) = node_tags.find("estimated_crossing_class=") {
-                if let Some(ch) = node_tags[pos + 25..].chars().next() {
-                    if let Some(class_idx) = ch.to_digit(10).and_then(|d| d.checked_sub(1)) {
+            if let Some(pos) = node_tags.find("estimated_crossing_class=")
+                && let Some(ch) = node_tags[pos + 25..].chars().next()
+                    && let Some(class_idx) = ch.to_digit(10).and_then(|d| d.checked_sub(1)) {
                         let ci = class_idx as usize;
                         if ci < 6 {
                             if angle < 0.0 {
@@ -1014,10 +1010,7 @@ fn process_std_section(
                             }
                         }
                     }
-                }
-            }
         }
-    }
 
     if let Some(m) = message.as_deref_mut() {
         m.linkturncost += turncost;

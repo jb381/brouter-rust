@@ -147,11 +147,10 @@ pub fn parse_lonlats(raw: &str) -> Result<Vec<WaypointInput>, ParamError> {
         waypoints.push(wp);
     }
 
-    if waypoints.len() >= 2 {
-        if let Some(last) = waypoints.last_mut() {
+    if waypoints.len() >= 2
+        && let Some(last) = waypoints.last_mut() {
             last.name = "to".to_owned();
         }
-    }
     Ok(waypoints)
 }
 
@@ -246,7 +245,7 @@ pub fn parse_nogo_shapes(raw: &str, closed: bool) -> Result<Vec<NogoArea>, Param
             });
         }
         let mut points = Vec::with_capacity(coord_nums.len() / 2);
-        for pair in coord_nums.chunks_exact(2) {
+        for pair in coord_nums.as_chunks::<2>().0 {
             check_lon_lat(name_key, pair[0], pair[1])?;
             points.push(RawCoord::from_lon_lat(pair[0], pair[1]));
         }
@@ -402,11 +401,10 @@ pub fn parse_route_params(params: &HashMap<String, String>) -> Result<ParsedRout
     // Collect `profile:<key>=<val>` dynamic overrides
     let mut profile_overrides = HashMap::new();
     for (k, v) in params {
-        if let Some(key) = k.strip_prefix("profile:") {
-            if !key.is_empty() {
+        if let Some(key) = k.strip_prefix("profile:")
+            && !key.is_empty() {
                 profile_overrides.insert(key.to_owned(), v.clone());
             }
-        }
     }
 
     Ok(ParsedRouteParams {
