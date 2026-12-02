@@ -2,6 +2,8 @@
   let map = null;
   let waypointLayer = null;
   let nogoLayer = null;
+  let nogoPolygonLayer = null;
+  let draftPolygonLayer = null;
   let routeLayer = null;
   let referenceLayer = null;
   let segmentLayer = null;
@@ -11,6 +13,7 @@
     onWaypointDrag: null,
     onWaypointRightClick: null,
     onNogoRightClick: null,
+    onNogoPolygonRightClick: null,
     onRouteClick: null,
     onViewChange: null,
   };
@@ -23,6 +26,7 @@
       onWaypointDrag,
       onWaypointRightClick,
       onNogoRightClick,
+      onNogoPolygonRightClick,
       onRouteClick,
       onViewChange,
       initialLat,
@@ -33,6 +37,7 @@
       callbacks.onWaypointDrag = onWaypointDrag;
       callbacks.onWaypointRightClick = onWaypointRightClick;
       callbacks.onNogoRightClick = onNogoRightClick;
+      callbacks.onNogoPolygonRightClick = onNogoPolygonRightClick;
       callbacks.onRouteClick = onRouteClick;
       callbacks.onViewChange = onViewChange;
 
@@ -84,6 +89,8 @@
       segmentLayer = L.layerGroup();
       referenceLayer = L.layerGroup().addTo(map);
       nogoLayer = L.layerGroup().addTo(map);
+      nogoPolygonLayer = L.layerGroup().addTo(map);
+      draftPolygonLayer = L.layerGroup().addTo(map);
       routeLayer = L.layerGroup().addTo(map);
       waypointLayer = L.layerGroup().addTo(map);
 
@@ -203,6 +210,69 @@
             callbacks.onNogoRightClick(idx);
           }
         });
+      });
+    },
+
+    setNogoPolygons(jsonStr) {
+      if (!map || !nogoPolygonLayer) return;
+      nogoPolygonLayer.clearLayers();
+      const polys = JSON.parse(jsonStr);
+      polys.forEach((p, idx) => {
+        if (!p.points || p.points.length < 3) return;
+        const latlngs = p.points.map((pt) => [pt[1], pt[0]]);
+        const poly = L.polygon(latlngs, {
+          color: "#b91c1c",
+          fillColor: "#ef4444",
+          fillOpacity: 0.24,
+          weight: 2,
+          dashArray: "6 4",
+        }).addTo(nogoPolygonLayer);
+        poly.bindTooltip(
+          `Nogo polygon (${p.points.length} vertices — right-click to remove)`,
+          { sticky: true }
+        );
+        poly.on("contextmenu", (ev) => {
+          L.DomEvent.preventDefault(ev);
+          L.DomEvent.stopPropagation(ev);
+          if (callbacks.onNogoPolygonRightClick) {
+            callbacks.onNogoPolygonRightClick(idx);
+          }
+        });
+      });
+    },
+
+    setDraftPolygon(jsonStr) {
+      if (!map || !draftPolygonLayer) return;
+      draftPolygonLayer.clearLayers();
+      const pts = JSON.parse(jsonStr);
+      if (!pts || pts.length === 0) return;
+      const latlngs = pts.map((pt) => [pt[1], pt[0]]);
+      if (latlngs.length >= 3) {
+        L.polygon(latlngs, {
+          color: "#ea580c",
+          fillColor: "#fb923c",
+          fillOpacity: 0.18,
+          weight: 2,
+          dashArray: "4 4",
+          interactive: false,
+        }).addTo(draftPolygonLayer);
+      } else if (latlngs.length === 2) {
+        L.polyline(latlngs, {
+          color: "#ea580c",
+          weight: 2,
+          dashArray: "4 4",
+          interactive: false,
+        }).addTo(draftPolygonLayer);
+      }
+      latlngs.forEach((ll) => {
+        L.circleMarker(ll, {
+          radius: 5,
+          color: "#ffffff",
+          weight: 2,
+          fillColor: "#ea580c",
+          fillOpacity: 1,
+          interactive: false,
+        }).addTo(draftPolygonLayer);
       });
     },
 

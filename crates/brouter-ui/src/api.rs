@@ -45,6 +45,39 @@ pub struct SegmentInfo {
 pub struct WaypointPt {
     pub lon: f64,
     pub lat: f64,
+    #[serde(default)]
+    pub direct: bool,
+}
+
+impl WaypointPt {
+    pub fn new(lon: f64, lat: f64) -> Self {
+        Self {
+            lon,
+            lat,
+            direct: false,
+        }
+    }
+}
+
+/// Reverses waypoint order while preserving outgoing `direct` leg flags on their corresponding
+/// reversed legs (so `A,d -> B -> C` reverses to `C -> B,d -> A` and the terminal point never keeps `direct`).
+pub fn reverse_waypoints(wpts: &mut [WaypointPt]) {
+    if wpts.len() < 2 {
+        if let Some(only) = wpts.first_mut() {
+            only.direct = false;
+        }
+        return;
+    }
+    let leg_flags: Vec<bool> = wpts[..wpts.len() - 1].iter().map(|w| w.direct).collect();
+    wpts.reverse();
+    let n_legs = leg_flags.len();
+    for (i, wp) in wpts.iter_mut().enumerate() {
+        wp.direct = if i < n_legs {
+            leg_flags[n_legs - 1 - i]
+        } else {
+            false
+        };
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -52,6 +85,19 @@ pub struct NogoCircle {
     pub lon: f64,
     pub lat: f64,
     pub radius: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NogoPolygon {
+    pub points: Vec<(f64, f64)>, // (lon, lat)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TagShare {
+    pub label: String,
+    pub distance_m: i32,
+    pub percent: f64,
+    pub color: &'static str,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -127,6 +173,8 @@ pub struct ComputedRoute {
     pub voice_hints: Vec<VoiceHintItem>,
     pub message_headers: Vec<String>,
     pub message_rows: Vec<Vec<String>>,
+    pub highway_breakdown: Vec<TagShare>,
+    pub surface_breakdown: Vec<TagShare>,
 }
 
 fn encode_uri_component(s: &str) -> String {
@@ -141,9 +189,11 @@ fn encode_uri_component(s: &str) -> String {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_route_url(
     waypoints: &[WaypointPt],
     nogos: &[NogoCircle],
+    nogo_polygons: &[NogoPolygon],
     profile: &str,
     overrides: &HashMap<String, String>,
     alternative_idx: u8,
@@ -171,6 +221,17 @@ pub fn build_route_url(
         encode_uri_component(format),
         effective_timode,
     );
+    let straight_indices: Vec<String> = waypoints
+        .iter()
+        .enumerate()
+        .take(waypoints.len().saturating_sub(1))
+        .filter(|(_, w)| w.direct)
+        .map(|(i, _)| i.to_string())
+        .collect();
+    if !straight_indices.is_empty() {
+        url.push_str("&straight=");
+        url.push_str(&straight_indices.join(","));
+    }
     if !nogos.is_empty() {
         let n_str: Vec<String> = nogos
             .iter()
@@ -178,6 +239,21 @@ pub fn build_route_url(
             .collect();
         url.push_str("&nogos=");
         url.push_str(&n_str.join("|"));
+    }
+    let valid_polys: Vec<String> = nogo_polygons
+        .iter()
+        .filter(|p| p.points.len() >= 3)
+        .map(|p| {
+            p.points
+                .iter()
+                .map(|&(lon, lat)| format!("{lon:.6},{lat:.6}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .collect();
+    if !valid_polys.is_empty() {
+        url.push_str("&polygons=");
+        url.push_str(&valid_polys.join("|"));
     }
     let mut sorted_keys: Vec<&String> = overrides.keys().collect();
     sorted_keys.sort();
@@ -193,6 +269,66 @@ pub fn build_route_url(
         ));
     }
     url
+}
+
+/// Builds a server-side roundtrip (`engineMode=4`) request URL.
+#[allow(clippy::too_many_arguments)]
+pub fn build_roundtrip_url(
+    start: &WaypointPt,
+    radius_km: f64,
+    direction_deg: f64,
+    loop_points: usize,
+    nogos: &[NogoCircle],
+    nogo_polygons: &[NogoPolygon],
+    profile: &str,
+    overrides: &HashMap<String, String>,
+    alternative_idx: u8,
+) -> String {
+    let mut url = build_route_url(
+        std::slice::from_ref(start),
+        nogos,
+        nogo_polygons,
+        profile,
+        overrides,
+        alternative_idx,
+        "geojson",
+        3,
+    );
+    url.push_str(&format!(
+        "&engineMode=4&exportWaypoints=1&roundtripDistance={:.0}&roundtripDirection={:.1}&roundtripPoints={}",
+        radius_km.clamp(0.1, 100.0) * 1000.0,
+        direction_deg,
+        loop_points.clamp(3, 12),
+    ));
+    url
+}
+
+/// Triggers a client-side file download via an ephemeral Blob URL (used in offline WASM mode).
+pub fn trigger_blob_download(filename: &str, mime_type: &str, content: &str) {
+    use wasm_bindgen::JsCast;
+    let Some(win) = web_sys::window() else {
+        return;
+    };
+    let Some(doc) = win.document() else {
+        return;
+    };
+    let parts = js_sys::Array::of1(&wasm_bindgen::JsValue::from_str(content));
+    let opts = web_sys::BlobPropertyBag::new();
+    opts.set_type(mime_type);
+    let Ok(blob) = web_sys::Blob::new_with_str_sequence_and_options(&parts, &opts) else {
+        return;
+    };
+    let Ok(url) = web_sys::Url::create_object_url_with_blob(&blob) else {
+        return;
+    };
+    if let Ok(el) = doc.create_element("a")
+        && let Ok(anchor) = el.dyn_into::<web_sys::HtmlAnchorElement>()
+    {
+        anchor.set_href(&url);
+        anchor.set_download(filename);
+        anchor.click();
+    }
+    let _ = web_sys::Url::revoke_object_url(&url);
 }
 
 pub fn parse_lat_lon_query(input: &str) -> Option<(f64, f64)> {
@@ -448,7 +584,7 @@ fn haversine_m(lon1: f64, lat1: f64, lon2: f64, lat2: f64) -> f64 {
     2.0 * r * a.sqrt().atan2((1.0 - a).sqrt())
 }
 
-fn parse_route_geojson(raw: &str) -> Result<ComputedRoute, String> {
+pub fn parse_route_geojson(raw: &str) -> Result<ComputedRoute, String> {
     let val: serde_json::Value =
         serde_json::from_str(raw).map_err(|e| format!("GeoJSON parse error: {e}"))?;
     let feat = val
@@ -617,8 +753,14 @@ fn parse_route_geojson(raw: &str) -> Result<ComputedRoute, String> {
         }
     }
 
+    let distance_m = parse_i32_prop(props, "track-length");
+    let highway_breakdown =
+        aggregate_message_tag_breakdown(&message_rows, "highway", distance_m, 6);
+    let surface_breakdown =
+        aggregate_message_tag_breakdown(&message_rows, "surface", distance_m, 6);
+
     Ok(ComputedRoute {
-        distance_m: parse_i32_prop(props, "track-length"),
+        distance_m,
         filtered_ascend_m: parse_i32_prop(props, "filtered ascend"),
         plain_ascend_m: parse_i32_prop(props, "plain-ascend"),
         total_time_s: parse_i32_prop(props, "total-time"),
@@ -630,16 +772,163 @@ fn parse_route_geojson(raw: &str) -> Result<ComputedRoute, String> {
         voice_hints,
         message_headers,
         message_rows,
+        highway_breakdown,
+        surface_breakdown,
     })
 }
 
-/// Shareable URL hash state (`#map=12/50.05/8.68&lonlats=...&nogos=...&profile=trekking&alt=0`).
+/// Extracts exported waypoint Point features from a roundtrip GeoJSON FeatureCollection.
+pub fn parse_roundtrip_geojson(raw: &str) -> Result<(ComputedRoute, Vec<WaypointPt>), String> {
+    let route = parse_route_geojson(raw)?;
+    let val: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("GeoJSON parse error: {e}"))?;
+    let mut wpts = Vec::new();
+    if let Some(feats) = val.get("features").and_then(|v| v.as_array()) {
+        for f in feats.iter().skip(1) {
+            if f.get("geometry")
+                .and_then(|g| g.get("type"))
+                .and_then(|t| t.as_str())
+                == Some("Point")
+                && let Some(coords) = f
+                    .get("geometry")
+                    .and_then(|g| g.get("coordinates"))
+                    .and_then(|c| c.as_array())
+                && let (Some(lon), Some(lat)) = (
+                    coords.first().and_then(|v| v.as_f64()),
+                    coords.get(1).and_then(|v| v.as_f64()),
+                )
+                && lon.is_finite()
+                && lat.is_finite()
+                && (-180.0..=180.0).contains(&lon)
+                && (-90.0..=90.0).contains(&lat)
+            {
+                wpts.push(WaypointPt::new(lon, lat));
+            }
+        }
+    }
+    Ok((route, wpts))
+}
+
+fn tag_palette_color(key: &str, value: &str, rank: usize) -> &'static str {
+    if value == "unspecified" {
+        return "#94a3b8";
+    }
+    if key == "surface" {
+        return match value {
+            "asphalt" | "paved" => "#2563eb",
+            "concrete" | "concrete:plates" | "paving_stones" => "#0284c7",
+            "compacted" | "fine_gravel" => "#f59e0b",
+            "gravel" | "pebblestone" => "#d97706",
+            "unpaved" | "dirt" | "earth" | "ground" | "grass" | "mud" | "sand" => "#16a34a",
+            "cobblestone" | "sett" => "#7c3aed",
+            _ => match rank % 6 {
+                0 => "#0ea5e9",
+                1 => "#10b981",
+                2 => "#f59e0b",
+                3 => "#8b5cf6",
+                4 => "#ec4899",
+                _ => "#64748b",
+            },
+        };
+    }
+    match value {
+        "cycleway" => "#059669",
+        "path" | "footway" | "bridleway" => "#16a34a",
+        "track" => "#ca8a04",
+        "residential" | "living_street" | "service" => "#3b82f6",
+        "unclassified" | "tertiary" | "tertiary_link" => "#6366f1",
+        "secondary" | "secondary_link" => "#f97316",
+        "primary" | "primary_link" | "trunk" | "motorway" => "#dc2626",
+        _ => match rank % 6 {
+            0 => "#2563eb",
+            1 => "#10b981",
+            2 => "#f59e0b",
+            3 => "#8b5cf6",
+            4 => "#ec4899",
+            _ => "#64748b",
+        },
+    }
+}
+
+/// Aggregates distance shares by `key=value` from GeoJSON `messages` rows (col 3 = Distance, col 9 = WayTags).
+pub fn aggregate_message_tag_breakdown(
+    message_rows: &[Vec<String>],
+    key: &str,
+    track_distance_m: i32,
+    limit: usize,
+) -> Vec<TagShare> {
+    let mut totals: HashMap<String, i32> = HashMap::new();
+    let mut covered_dist = 0i32;
+    let prefix = format!("{key}=");
+
+    for cols in message_rows {
+        let dist = cols
+            .get(3)
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .unwrap_or(0);
+        if dist <= 0 {
+            continue;
+        }
+        covered_dist = covered_dist.saturating_add(dist);
+        let val = cols
+            .get(9)
+            .and_then(|tags| {
+                tags.split_whitespace()
+                    .find_map(|tok| tok.strip_prefix(&prefix))
+            })
+            .unwrap_or("unspecified");
+        *totals.entry(val.to_owned()).or_insert(0) += dist;
+    }
+
+    let denom = track_distance_m.max(covered_dist);
+    if denom <= 0 {
+        return Vec::new();
+    }
+    let uncovered = denom.saturating_sub(covered_dist);
+    if uncovered > 0 {
+        *totals.entry("unspecified".to_owned()).or_insert(0) += uncovered;
+    }
+
+    let mut items: Vec<(String, i32)> = totals.into_iter().collect();
+    items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let mut out = Vec::new();
+    let mut other_dist = 0i32;
+    for (idx, (label, dist)) in items.into_iter().enumerate() {
+        if idx < limit {
+            let pct = ((f64::from(dist) / f64::from(denom)) * 1000.0).round() / 10.0;
+            let color = tag_palette_color(key, &label, idx);
+            out.push(TagShare {
+                label,
+                distance_m: dist,
+                percent: pct,
+                color,
+            });
+        } else {
+            other_dist = other_dist.saturating_add(dist);
+        }
+    }
+    if other_dist > 0 {
+        let pct = ((f64::from(other_dist) / f64::from(denom)) * 1000.0).round() / 10.0;
+        out.push(TagShare {
+            label: "other".to_owned(),
+            distance_m: other_dist,
+            percent: pct,
+            color: "#cbd5e1",
+        });
+    }
+    out
+}
+
+/// Shareable URL hash state (`#map=12/50.05/8.68&lonlats=...&nogos=...&polygons=...&profile=trekking&profile:k=v&alt=0`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PermalinkState {
     pub map_view: Option<(u8, f64, f64)>, // (zoom, lat, lon)
     pub waypoints: Vec<WaypointPt>,
     pub nogos: Vec<NogoCircle>,
+    pub nogo_polygons: Vec<NogoPolygon>,
     pub profile: Option<String>,
+    pub profile_overrides: HashMap<String, String>,
     pub alternative_idx: Option<u8>,
 }
 
@@ -654,6 +943,14 @@ pub fn parse_permalink_hash(hash: &str) -> PermalinkState {
         let Some((k, v)) = part.split_once('=') else {
             continue;
         };
+        if let Some(ov_key) = k.strip_prefix("profile:") {
+            let dk = decode_uri_component(ov_key);
+            let dv = decode_uri_component(v);
+            if !dk.is_empty() && !dv.is_empty() {
+                out.profile_overrides.insert(dk, dv);
+            }
+            continue;
+        }
         match k {
             "map" => {
                 let segs: Vec<&str> = v.split('/').collect();
@@ -673,15 +970,19 @@ pub fn parse_permalink_hash(hash: &str) -> PermalinkState {
             }
             "lonlats" => {
                 for pt in v.split([';', '|']) {
-                    let mut it = pt.split(',');
-                    if let (Some(lon_s), Some(lat_s)) = (it.next(), it.next())
-                        && let (Ok(lon), Ok(lat)) = (lon_s.parse::<f64>(), lat_s.parse::<f64>())
+                    let parts: Vec<&str> = pt.split(',').collect();
+                    if parts.len() >= 2
+                        && let (Ok(lon), Ok(lat)) =
+                            (parts[0].parse::<f64>(), parts[1].parse::<f64>())
                         && lon.is_finite()
                         && lat.is_finite()
                         && (-180.0..=180.0).contains(&lon)
                         && (-90.0..=90.0).contains(&lat)
                     {
-                        out.waypoints.push(WaypointPt { lon, lat });
+                        let direct = parts
+                            .get(2)
+                            .is_some_and(|flag| flag.eq_ignore_ascii_case("d"));
+                        out.waypoints.push(WaypointPt { lon, lat, direct });
                     }
                 }
             }
@@ -704,6 +1005,34 @@ pub fn parse_permalink_hash(hash: &str) -> PermalinkState {
                             lat,
                             radius: r.clamp(10.0, 50_000.0),
                         });
+                    }
+                }
+            }
+            "polygons" => {
+                for poly_str in v.split([';', '|']) {
+                    let parsed_nums: Result<Vec<f64>, _> =
+                        poly_str.split(',').map(|s| s.parse::<f64>()).collect();
+                    let Ok(nums) = parsed_nums else {
+                        continue;
+                    };
+                    if nums.len() >= 6 && nums.len().is_multiple_of(2) {
+                        let mut pts = Vec::with_capacity(nums.len() / 2);
+                        let mut valid = true;
+                        for &[lon, lat] in nums.as_chunks::<2>().0 {
+                            if lon.is_finite()
+                                && lat.is_finite()
+                                && (-180.0..=180.0).contains(&lon)
+                                && (-90.0..=90.0).contains(&lat)
+                            {
+                                pts.push((lon, lat));
+                            } else {
+                                valid = false;
+                                break;
+                            }
+                        }
+                        if valid && pts.len() >= 3 {
+                            out.nogo_polygons.push(NogoPolygon { points: pts });
+                        }
                     }
                 }
             }
@@ -731,10 +1060,18 @@ pub fn format_permalink_hash(state: &PermalinkState) -> String {
         parts.push(format!("map={zoom}/{lat:.4}/{lon:.4}"));
     }
     if !state.waypoints.is_empty() {
+        let last_idx = state.waypoints.len().saturating_sub(1);
         let w: Vec<String> = state
             .waypoints
             .iter()
-            .map(|p| format!("{:.6},{:.6}", p.lon, p.lat))
+            .enumerate()
+            .map(|(i, p)| {
+                if p.direct && i < last_idx {
+                    format!("{:.6},{:.6},d", p.lon, p.lat)
+                } else {
+                    format!("{:.6},{:.6}", p.lon, p.lat)
+                }
+            })
             .collect();
         parts.push(format!("lonlats={}", w.join(";")));
     }
@@ -746,10 +1083,38 @@ pub fn format_permalink_hash(state: &PermalinkState) -> String {
             .collect();
         parts.push(format!("nogos={}", n.join(";")));
     }
+    let valid_polys: Vec<String> = state
+        .nogo_polygons
+        .iter()
+        .filter(|p| p.points.len() >= 3)
+        .map(|p| {
+            p.points
+                .iter()
+                .map(|&(lon, lat)| format!("{lon:.6},{lat:.6}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .collect();
+    if !valid_polys.is_empty() {
+        parts.push(format!("polygons={}", valid_polys.join(";")));
+    }
     if let Some(prof) = &state.profile
         && !prof.is_empty()
     {
         parts.push(format!("profile={}", encode_uri_component(prof)));
+    }
+    let mut ov_keys: Vec<&String> = state.profile_overrides.keys().collect();
+    ov_keys.sort();
+    for k in ov_keys {
+        if let Some(v) = state.profile_overrides.get(k)
+            && !v.is_empty()
+        {
+            parts.push(format!(
+                "profile:{}={}",
+                encode_uri_component(k),
+                encode_uri_component(v)
+            ));
+        }
     }
     if let Some(alt) = state.alternative_idx
         && alt > 0
@@ -922,29 +1287,84 @@ mod tests {
 
     #[test]
     fn permalink_round_trip() {
+        let mut overrides = HashMap::new();
+        overrides.insert("avoid_unsafe".to_owned(), "1".to_owned());
         let state = PermalinkState {
             map_view: Some((13, 50.1109, 8.6821)),
             waypoints: vec![
-                WaypointPt { lon: 8.6821, lat: 50.1109 },
-                WaypointPt { lon: 8.2473, lat: 50.0782 },
+                WaypointPt {
+                    lon: 8.6821,
+                    lat: 50.1109,
+                    direct: true,
+                },
+                WaypointPt::new(8.2473, 50.0782),
             ],
             nogos: vec![NogoCircle {
                 lon: 8.5,
                 lat: 50.1,
                 radius: 150.0,
             }],
+            nogo_polygons: vec![NogoPolygon {
+                points: vec![(8.4, 50.0), (8.45, 50.0), (8.45, 50.05)],
+            }],
             profile: Some("fastbike-lowtraffic".to_owned()),
+            profile_overrides: overrides,
             alternative_idx: Some(2),
         };
         let hash = format_permalink_hash(&state);
         let parsed = parse_permalink_hash(&hash);
         assert_eq!(parsed.map_view, Some((13, 50.1109, 8.6821)));
         assert_eq!(parsed.waypoints.len(), 2);
+        assert!(parsed.waypoints[0].direct);
+        assert!(!parsed.waypoints[1].direct);
         assert!((parsed.waypoints[0].lon - 8.6821).abs() < 1e-5);
         assert_eq!(parsed.nogos.len(), 1);
         assert!((parsed.nogos[0].radius - 150.0).abs() < 1e-5);
+        assert_eq!(parsed.nogo_polygons.len(), 1);
+        assert_eq!(parsed.nogo_polygons[0].points.len(), 3);
         assert_eq!(parsed.profile.as_deref(), Some("fastbike-lowtraffic"));
+        assert_eq!(
+            parsed.profile_overrides.get("avoid_unsafe").map(String::as_str),
+            Some("1")
+        );
         assert_eq!(parsed.alternative_idx, Some(2));
+    }
+
+    #[test]
+    fn tag_breakdown_aggregates_highway_and_surface() {
+        let rows = vec![
+            vec![
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "600".into(),
+                "1000".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "highway=cycleway surface=asphalt".into(),
+            ],
+            vec![
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "300".into(),
+                "1000".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "highway=track surface=gravel".into(),
+            ],
+        ];
+        let hw = aggregate_message_tag_breakdown(&rows, "highway", 1000, 6);
+        assert_eq!(hw[0].label, "cycleway");
+        assert_eq!(hw[0].distance_m, 600);
+        assert!((hw[0].percent - 60.0).abs() < 0.01);
+        assert_eq!(hw[1].label, "track");
+        assert_eq!(hw[2].label, "unspecified");
+        assert_eq!(hw[2].distance_m, 100);
     }
 
     #[test]
@@ -1002,9 +1422,9 @@ mod tests {
     #[test]
     fn via_insert_index_finds_correct_leg() {
         let wpts = vec![
-            WaypointPt { lon: 8.0, lat: 50.0 },
-            WaypointPt { lon: 8.5, lat: 50.0 },
-            WaypointPt { lon: 9.0, lat: 50.0 },
+            WaypointPt::new(8.0, 50.0),
+            WaypointPt::new(8.5, 50.0),
+            WaypointPt::new(9.0, 50.0),
         ];
         let pts: Vec<RoutePoint> = (0..=10)
             .map(|i| RoutePoint {
@@ -1049,14 +1469,43 @@ mod tests {
     #[test]
     fn build_route_url_encodes_params_and_overrides() {
         let wpts = vec![
-            WaypointPt { lon: 8.6821, lat: 50.1109 },
-            WaypointPt { lon: 8.2473, lat: 50.0782 },
+            WaypointPt {
+                lon: 8.6821,
+                lat: 50.1109,
+                direct: true,
+            },
+            WaypointPt::new(8.2473, 50.0782),
         ];
+        let polys = vec![NogoPolygon {
+            points: vec![(8.4, 50.0), (8.45, 50.0), (8.45, 50.05)],
+        }];
         let mut ov = HashMap::new();
         ov.insert("avoid_unsafe".to_owned(), "1".to_owned());
-        let url = build_route_url(&wpts, &[], "trekking", &ov, 1, "geojson", 3);
+        let url = build_route_url(&wpts, &[], &polys, "trekking", &ov, 1, "geojson", 3);
         assert!(url.contains("profile=trekking"));
         assert!(url.contains("alternativeidx=1"));
+        assert!(url.contains("straight=0"));
+        assert!(url.contains("polygons=8.400000,50.000000,8.450000,50.000000,8.450000,50.050000"));
         assert!(url.contains("profile:avoid_unsafe=1"));
+    }
+
+    #[test]
+    fn reverse_waypoints_preserves_direct_legs_and_rejects_bad_polygons() {
+        let mut wpts = vec![
+            WaypointPt { lon: 1.0, lat: 1.0, direct: true },
+            WaypointPt { lon: 2.0, lat: 2.0, direct: false },
+            WaypointPt { lon: 3.0, lat: 3.0, direct: false },
+        ];
+        reverse_waypoints(&mut wpts);
+        assert_eq!(wpts[0].lon, 3.0);
+        assert!(!wpts[0].direct);
+        assert_eq!(wpts[1].lon, 2.0);
+        assert!(wpts[1].direct);
+        assert_eq!(wpts[2].lon, 1.0);
+        assert!(!wpts[2].direct);
+
+        // Two invalid fields inside a polygon must reject the entire polygon instead of shifting pairs
+        let parsed = parse_permalink_hash("#polygons=8.4,bad,8.45,50.0,bad,50.05,8.4,50.05");
+        assert!(parsed.nogo_polygons.is_empty());
     }
 }

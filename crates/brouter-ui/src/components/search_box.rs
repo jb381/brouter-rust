@@ -167,7 +167,7 @@ pub fn SearchBox(state: UiState) -> impl IntoView {
                                         title="Add as route waypoint"
                                         on:click=move |_| {
                                             state.push_history();
-                                            state.waypoints.update(|v| v.push(WaypointPt { lon, lat }));
+                                            state.waypoints.update(|v| v.push(WaypointPt::new(lon, lat)));
                                             map_bridge::pan_to_zoom(lon, lat, 13);
                                             open.set(false);
                                         }

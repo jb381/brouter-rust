@@ -5,6 +5,7 @@ mod app;
 mod components;
 mod map_bridge;
 mod state;
+mod wasm_engine;
 
 use app::App;
 use leptos::mount::mount_to_body;

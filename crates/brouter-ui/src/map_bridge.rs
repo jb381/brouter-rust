@@ -5,7 +5,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
 use wasm_bindgen::closure::Closure;
 
-use crate::api::{NogoCircle, SegmentInfo, WaypointPt};
+use crate::api::{NogoCircle, NogoPolygon, SegmentInfo, WaypointPt};
 
 fn bridge_obj() -> Option<JsValue> {
     let win = web_sys::window()?;
@@ -33,22 +33,24 @@ fn call_bridge(method: &str, args: &Array) {
 /// Initializes the Leaflet map and registers Rust callbacks for map clicks, waypoint drags,
 /// right-clicks, route line clicks (via-point insertion), and viewport changes.
 #[allow(clippy::too_many_arguments)]
-pub fn init_map<F1, F2, F3, F4, F5, F6>(
+pub fn init_map<F1, F2, F3, F4, F5, F6, F7>(
     container_id: &str,
     on_click: F1,
     on_drag: F2,
     on_right_click: F3,
     on_nogo_right_click: F4,
-    on_route_click: F5,
-    on_view_change: F6,
+    on_nogo_polygon_right_click: F5,
+    on_route_click: F6,
+    on_view_change: F7,
     initial_view: Option<(f64, f64, u8)>,
 ) where
     F1: Fn(f64, f64) + 'static,
     F2: Fn(usize, f64, f64) + 'static,
     F3: Fn(usize) + 'static,
     F4: Fn(usize) + 'static,
-    F5: Fn(f64, f64) + 'static,
-    F6: Fn(u8, f64, f64) + 'static,
+    F5: Fn(usize) + 'static,
+    F6: Fn(f64, f64) + 'static,
+    F7: Fn(u8, f64, f64) + 'static,
 {
     let cb_click = Closure::<dyn Fn(f64, f64)>::new(on_click);
     let cb_drag = Closure::<dyn Fn(u32, f64, f64)>::new(move |idx, lon, lat| {
@@ -59,6 +61,9 @@ pub fn init_map<F1, F2, F3, F4, F5, F6>(
     });
     let cb_nogo_rc = Closure::<dyn Fn(u32)>::new(move |idx| {
         on_nogo_right_click(idx as usize);
+    });
+    let cb_nogo_poly_rc = Closure::<dyn Fn(u32)>::new(move |idx| {
+        on_nogo_polygon_right_click(idx as usize);
     });
     let cb_route_click = Closure::<dyn Fn(f64, f64)>::new(on_route_click);
     let cb_view = Closure::<dyn Fn(f64, f64, f64)>::new(move |zoom: f64, lat: f64, lon: f64| {
@@ -72,6 +77,7 @@ pub fn init_map<F1, F2, F3, F4, F5, F6>(
     args.push(cb_drag.as_ref());
     args.push(cb_rc.as_ref());
     args.push(cb_nogo_rc.as_ref());
+    args.push(cb_nogo_poly_rc.as_ref());
     args.push(cb_route_click.as_ref());
     args.push(cb_view.as_ref());
     if let Some((lat, lon, zoom)) = initial_view {
@@ -86,6 +92,7 @@ pub fn init_map<F1, F2, F3, F4, F5, F6>(
     cb_drag.forget();
     cb_rc.forget();
     cb_nogo_rc.forget();
+    cb_nogo_poly_rc.forget();
     cb_route_click.forget();
     cb_view.forget();
 }
@@ -109,6 +116,20 @@ pub fn sync_nogos(nogos: &[NogoCircle]) {
     if let Ok(json) = serde_json::to_string(nogos) {
         let args = Array::of1(&JsValue::from_str(&json));
         call_bridge("setNogos", &args);
+    }
+}
+
+pub fn sync_nogo_polygons(polygons: &[NogoPolygon]) {
+    if let Ok(json) = serde_json::to_string(polygons) {
+        let args = Array::of1(&JsValue::from_str(&json));
+        call_bridge("setNogoPolygons", &args);
+    }
+}
+
+pub fn sync_draft_polygon(points: &[(f64, f64)]) {
+    if let Ok(json) = serde_json::to_string(points) {
+        let args = Array::of1(&JsValue::from_str(&json));
+        call_bridge("setDraftPolygon", &args);
     }
 }
 

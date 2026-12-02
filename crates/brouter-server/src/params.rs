@@ -398,6 +398,64 @@ pub fn parse_route_params(params: &HashMap<String, String>) -> Result<ParsedRout
         request.engine_mode = EngineMode::from_code(code);
     }
 
+    if let Some(rd) = params
+        .get("roundtripDistance")
+        .filter(|s| !s.trim().is_empty())
+    {
+        let dist_m: f64 = rd.trim().parse().map_err(|_| ParamError::Invalid {
+            name: "roundtripDistance",
+            message: format!("invalid float `{rd}`"),
+        })?;
+        if !dist_m.is_finite() || dist_m <= 0.0 || dist_m > 100_000.0 {
+            return Err(ParamError::Invalid {
+                name: "roundtripDistance",
+                message: format!("must be finite and in (0, 100000] meters, got `{rd}`"),
+            });
+        }
+        request.roundtrip_distance_m = Some(dist_m);
+    }
+
+    if let Some(rdir) = params
+        .get("roundtripDirection")
+        .filter(|s| !s.trim().is_empty())
+    {
+        let deg: f64 = rdir.trim().parse().map_err(|_| ParamError::Invalid {
+            name: "roundtripDirection",
+            message: format!("invalid float `{rdir}`"),
+        })?;
+        if !deg.is_finite() || !(-360.0..=360.0).contains(&deg) {
+            return Err(ParamError::Invalid {
+                name: "roundtripDirection",
+                message: format!("must be finite and in [-360, 360], got `{rdir}`"),
+            });
+        }
+        request.roundtrip_direction_deg = Some(deg);
+    }
+
+    if let Some(rpts) = params
+        .get("roundtripPoints")
+        .filter(|s| !s.trim().is_empty())
+    {
+        let pts: usize = rpts.trim().parse().map_err(|_| ParamError::Invalid {
+            name: "roundtripPoints",
+            message: format!("invalid integer `{rpts}`"),
+        })?;
+        if !(3..=12).contains(&pts) {
+            return Err(ParamError::Invalid {
+                name: "roundtripPoints",
+                message: format!("must be between 3 and 12, got `{rpts}`"),
+            });
+        }
+        request.roundtrip_points = Some(pts);
+    }
+
+    if let Some(same) = params
+        .get("allowSameway")
+        .filter(|s| !s.trim().is_empty())
+    {
+        request.allow_same_way_back = same.trim().parse::<i32>().unwrap_or(0) != 0;
+    }
+
     // Collect `profile:<key>=<val>` dynamic overrides
     let mut profile_overrides = HashMap::new();
     for (k, v) in params {
@@ -493,5 +551,33 @@ mod tests {
         let parsed = parse_form_urlencoded("lonlats=8.6%2C50.1%7C8.2%2C50.0&trackname=My+Track");
         assert_eq!(parsed.get("lonlats").map(String::as_str), Some("8.6,50.1|8.2,50.0"));
         assert_eq!(parsed.get("trackname").map(String::as_str), Some("My Track"));
+    }
+
+    #[test]
+    fn parses_roundtrip_parameters_from_ui_url() {
+        let map = params_from(&[
+            ("lonlats", "8.682100,50.110900"),
+            ("profile", "trekking"),
+            ("engineMode", "4"),
+            ("exportWaypoints", "1"),
+            ("roundtripDistance", "7500"),
+            ("roundtripDirection", "135.5"),
+            ("roundtripPoints", "6"),
+            ("allowSameway", "1"),
+        ]);
+        let parsed = parse_route_params(&map).expect("valid roundtrip params");
+        assert_eq!(parsed.request.engine_mode, EngineMode::Roundtrip);
+        assert!(parsed.request.export_waypoints);
+        assert_eq!(parsed.request.roundtrip_distance_m, Some(7500.0));
+        assert_eq!(parsed.request.roundtrip_direction_deg, Some(135.5));
+        assert_eq!(parsed.request.roundtrip_points, Some(6));
+        assert!(parsed.request.allow_same_way_back);
+
+        let bad = params_from(&[
+            ("lonlats", "8.6821,50.1109"),
+            ("engineMode", "4"),
+            ("roundtripPoints", "99"),
+        ]);
+        assert!(parse_route_params(&bad).is_err());
     }
 }

@@ -106,11 +106,21 @@ pub struct RouteOutput {
 }
 
 /// BRouter core routing engine.
-#[derive(Debug)]
 pub struct RoutingEngine {
     source: Arc<dyn SegmentSource>,
     profile: Arc<CompiledProfile>,
     cancel: Arc<AtomicBool>,
+    now_ms: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
+}
+
+impl std::fmt::Debug for RoutingEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RoutingEngine")
+            .field("source", &self.source)
+            .field("profile", &self.profile)
+            .field("cancel", &self.cancel)
+            .finish_non_exhaustive()
+    }
 }
 
 impl RoutingEngine {
@@ -119,7 +129,15 @@ impl RoutingEngine {
             source,
             profile,
             cancel: Arc::new(AtomicBool::new(false)),
+            now_ms: None,
         }
+    }
+
+    /// Supplies a monotonic millisecond clock used to enforce `timeout_ms` on targets without
+    /// `std::time::Instant` (such as `wasm32-unknown-unknown`).
+    pub fn with_now_ms(mut self, now_ms: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
+        self.now_ms = Some(now_ms);
+        self
     }
 
     pub fn cancel_handle(&self) -> Arc<AtomicBool> {
@@ -797,8 +815,10 @@ impl RoutingEngine {
         }
         island_pairs.clear_temp_pairs();
         let _ = last_air_distance_cost_factor;
+        let timeout_ms = ctx.config.timeout_ms;
         #[cfg(not(target_arch = "wasm32"))]
-        let (pass_start, timeout_ms) = (Instant::now(), ctx.config.timeout_ms);
+        let pass_start = Instant::now();
+        let clock_start_ms = self.now_ms.as_ref().map(|f| f());
 
         let s1_coord = start_wp.node1.ok_or_else(|| RoutingError::WaypointNotMapped(start_wp.name.clone()))?;
         let s2_coord = start_wp.node2.ok_or_else(|| RoutingError::WaypointNotMapped(start_wp.name.clone()))?;
@@ -900,11 +920,18 @@ impl RoutingEngine {
                 if self.cancel.load(AtomicOrdering::Relaxed) {
                     return Err(RoutingError::Cancelled);
                 }
-                #[cfg(not(target_arch = "wasm32"))]
-                if let Some(limit_ms) = timeout_ms
-                    && pass_start.elapsed().as_millis() as u64 > limit_ms {
-                        return Err(RoutingError::Timeout(limit_ms));
+                if let Some(limit_ms) = timeout_ms {
+                    if let (Some(clock), Some(start_ms)) = (&self.now_ms, clock_start_ms) {
+                        if clock().saturating_sub(start_ms) > limit_ms {
+                            return Err(RoutingError::Timeout(limit_ms));
+                        }
+                    } else {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if pass_start.elapsed().as_millis() as u64 > limit_ms {
+                            return Err(RoutingError::Timeout(limit_ms));
+                        }
                     }
+                }
             }
             if let Some(limit) = node_limit
                 && nodes_visited >= limit {

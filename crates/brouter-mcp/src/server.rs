@@ -336,7 +336,8 @@ impl BrouterMcpServer {
         mut req: RoutingRequest,
         permalink_waypoints: Vec<Coordinate>,
         nogos_input: Vec<NogoCircleInput>,
-        has_shape_nogos: bool,
+        nogo_polygons_input: Vec<NogoShapeInput>,
+        has_polylines: bool,
         max_turns: usize,
         include_gpx: bool,
         include_geojson: bool,
@@ -345,7 +346,6 @@ impl BrouterMcpServer {
         let segments = Arc::clone(&self.segments);
         let ui_url = self.ui_base_url.clone();
         let alt = req.alternative_idx;
-        let has_overrides = !overrides.is_empty();
         let has_heading = req.heading.is_some();
 
         self.run_blocking_cancellable(ctx, move |cancel, remaining| {
@@ -368,9 +368,10 @@ impl BrouterMcpServer {
                 alt,
                 &permalink_waypoints,
                 &nogos_input,
-                has_overrides,
+                &nogo_polygons_input,
+                &overrides,
                 has_heading,
-                has_shape_nogos,
+                has_polylines,
                 max_turns,
                 include_gpx,
                 include_geojson,
@@ -656,7 +657,7 @@ impl BrouterMcpServer {
                 "invalid turn_instruction_mode `{timode}`: must be between 0 and 9"
             ));
         }
-        let has_shape_nogos = !req.nogo_polylines.is_empty() || !req.nogo_polygons.is_empty();
+        let has_polylines = !req.nogo_polylines.is_empty();
         let nogos = Self::convert_nogos(&req.nogos, &req.nogo_polylines, &req.nogo_polygons)?;
 
         let last_idx = req.waypoints.len() - 1;
@@ -696,7 +697,8 @@ impl BrouterMcpServer {
                 routing_req,
                 req.waypoints,
                 req.nogos,
-                has_shape_nogos,
+                req.nogo_polygons,
+                has_polylines,
                 req.max_turns,
                 req.include_gpx,
                 req.include_geojson,
@@ -740,7 +742,7 @@ impl BrouterMcpServer {
         {
             return Err("loop_points must be between 3 and 12".to_owned());
         }
-        let has_shape_nogos = !req.nogo_polylines.is_empty() || !req.nogo_polygons.is_empty();
+        let has_polylines = !req.nogo_polylines.is_empty();
         let nogos = Self::convert_nogos(&req.nogos, &req.nogo_polylines, &req.nogo_polygons)?;
 
         let mut routing_req =
@@ -763,7 +765,8 @@ impl BrouterMcpServer {
                 routing_req,
                 vec![req.start],
                 req.nogos,
-                has_shape_nogos,
+                req.nogo_polygons,
+                has_polylines,
                 req.max_turns,
                 req.include_gpx,
                 req.include_geojson,
@@ -986,7 +989,7 @@ impl BrouterMcpServer {
                 "invalid turn_instruction_mode `{timode}`: must be between 0 and 9"
             ));
         }
-        let has_shape_nogos = !req.nogo_polylines.is_empty() || !req.nogo_polygons.is_empty();
+        let has_polylines = !req.nogo_polylines.is_empty();
         let nogos = Self::convert_nogos(&req.nogos, &req.nogo_polylines, &req.nogo_polygons)?;
 
         let last_idx = req.waypoints.len() - 1;
@@ -1022,12 +1025,12 @@ impl BrouterMcpServer {
         let profiles = Arc::clone(&self.profiles);
         let segments = Arc::clone(&self.segments);
         let ui_url = self.ui_base_url.clone();
-        let has_overrides = !req.profile_overrides.is_empty();
         let has_heading = routing_req.heading.is_some();
         let profile_name = req.profile;
         let overrides = req.profile_overrides;
         let waypoints = req.waypoints;
         let nogos_input = req.nogos;
+        let nogo_polygons_input = req.nogo_polygons;
         let filename = req.filename;
         let overwrite = req.overwrite;
         let alt = req.alternative_idx;
@@ -1081,11 +1084,12 @@ impl BrouterMcpServer {
                     ui_url.as_deref(),
                     &waypoints,
                     &nogos_input,
+                    &nogo_polygons_input,
                     &profile_name,
+                    &overrides,
                     alt,
-                    has_overrides,
                     has_heading,
-                    has_shape_nogos,
+                    has_polylines,
                     bbox.as_ref(),
                 );
                 let distance_m = track.distance;

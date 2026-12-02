@@ -7,6 +7,10 @@ repository = "https://github.com/jb381/brouter-rust"
 description = "BRouter interactive Leptos CSR WASM routing web UI with Leaflet"
 
 [dependencies]
+brouter-util = { path = "../brouter-util" }
+brouter-expressions = { path = "../brouter-expressions" }
+brouter-mapaccess = { path = "../brouter-mapaccess" }
+brouter-core = { path = "../brouter-core" }
 leptos = { version = "0.7", features = ["csr"] }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
@@ -16,6 +20,7 @@ web-sys = { version = "0.3", features = [
     "Document",
     "Element",
     "EventTarget",
+    "HtmlAnchorElement",
     "HtmlElement",
     "HtmlInputElement",
     "HtmlSelectElement",
@@ -26,6 +31,9 @@ web-sys = { version = "0.3", features = [
     "DataTransfer",
     "File",
     "FileList",
+    "Blob",
+    "BlobPropertyBag",
+    "Url",
     "DomRect",
     "AbortController",
     "AbortSignal",

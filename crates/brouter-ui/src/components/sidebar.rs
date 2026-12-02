@@ -3,11 +3,15 @@
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
-use crate::api::{ParamType, build_route_url, fetch_profile_source};
-use crate::components::icons::{IconBan, IconClose, IconDownload, IconReverse};
+use crate::api::{
+    ParamType, TagShare, build_route_url, fetch_profile_source, reverse_waypoints,
+    trigger_blob_download,
+};
+use crate::components::icons::{IconBan, IconClose, IconDownload, IconPolygon, IconReverse};
 use crate::components::instructions::{DataTab, TurnsTab};
 use crate::map_bridge;
-use crate::state::{SidebarTab, UiState};
+use crate::state::{EngineBackend, SidebarTab, UiState};
+use crate::wasm_engine::WasmRouterStore;
 
 pub fn format_duration(secs: i32) -> String {
     let s = secs.max(0);
@@ -49,7 +53,43 @@ pub fn format_thousands(n: i32) -> String {
 }
 
 #[component]
-pub fn Sidebar(state: UiState) -> impl IntoView {
+fn BreakdownBar(title: &'static str, items: Vec<TagShare>) -> impl IntoView {
+    if items.is_empty() {
+        return view! { <div style="display:none"></div> }.into_any();
+    }
+    let bar_items = items.clone();
+    view! {
+        <div class="breakdown-block">
+            <div class="breakdown-title">{title}</div>
+            <div class="breakdown-bar" role="img" aria-label=title>
+                {bar_items.into_iter().map(|it| {
+                    let w = format!("{:.2}%", it.percent.max(0.5));
+                    let style = format!("width:{w}; background:{};", it.color);
+                    let tip = format!("{}: {:.1}% ({})", it.label, it.percent, format_distance(it.distance_m));
+                    view! { <div class="breakdown-seg" style=style title=tip></div> }
+                }).collect_view()}
+            </div>
+            <div class="breakdown-legend">
+                {items.into_iter().map(|it| {
+                    let dot_style = format!("background:{};", it.color);
+                    view! {
+                        <span class="breakdown-pill" title=format_distance(it.distance_m)>
+                            <span class="breakdown-dot" style=dot_style></span>
+                            <span>{format!("{} {:.0}%", it.label, it.percent)}</span>
+                        </span>
+                    }
+                }).collect_view()}
+            </div>
+        </div>
+    }
+    .into_any()
+}
+
+#[component]
+pub fn Sidebar(
+    state: UiState,
+    wasm_store: StoredValue<WasmRouterStore, LocalStorage>,
+) -> impl IntoView {
     let open_editor = move |_| {
         let name = state.active_profile_name();
         let seq = state.editor_seq.get_untracked() + 1;
@@ -152,14 +192,18 @@ pub fn Sidebar(state: UiState) -> impl IntoView {
                             {move || state.route.get().map(|r| {
                                 let wpts = state.waypoints.get();
                                 let nogos = state.nogos.get();
+                                let polys = state.nogo_polygons.get();
                                 let prof = state.active_profile_name();
                                 let ov = state.param_overrides.get();
                                 let alt = state.alternative_idx.get();
-                                let gpx_url = build_route_url(&wpts, &nogos, &prof, &ov, alt, "gpx", 3);
-                                let json_url = build_route_url(&wpts, &nogos, &prof, &ov, alt, "geojson", 3);
-                                let kml_url = build_route_url(&wpts, &nogos, &prof, &ov, alt, "kml", 0);
-                                let csv_url = build_route_url(&wpts, &nogos, &prof, &ov, alt, "csv", 0);
+                                let is_local = state.engine_backend.get() == EngineBackend::LocalWasm;
+                                let gpx_url = build_route_url(&wpts, &nogos, &polys, &prof, &ov, alt, "gpx", 3);
+                                let json_url = build_route_url(&wpts, &nogos, &polys, &prof, &ov, alt, "geojson", 3);
+                                let kml_url = build_route_url(&wpts, &nogos, &polys, &prof, &ov, alt, "kml", 0);
+                                let csv_url = build_route_url(&wpts, &nogos, &polys, &prof, &ov, alt, "csv", 0);
                                 let coords_fit = r.coords_json.clone();
+                                let hw_shares = r.highway_breakdown.clone();
+                                let sf_shares = r.surface_breakdown.clone();
 
                                 view! {
                                     <div class="subcard">
@@ -185,12 +229,43 @@ pub fn Sidebar(state: UiState) -> impl IntoView {
                                                 <div class="val">{format!("{} · {:.2} kWh", format_thousands(r.cost), f64::from(r.total_energy_j) / 3_600_000.0)}</div>
                                             </div>
                                         </div>
-                                        <div class="btn-row">
-                                            <a class="btn-link" href=gpx_url download="route.gpx"><IconDownload />"GPX"</a>
-                                            <a class="btn-link" href=json_url download="route.geojson"><IconDownload />"GeoJSON"</a>
-                                            <a class="btn-link" href=kml_url download="route.kml"><IconDownload />"KML"</a>
-                                            <a class="btn-link" href=csv_url download="route.csv"><IconDownload />"CSV"</a>
-                                        </div>
+                                        <BreakdownBar title="Way Types (highway)" items=hw_shares />
+                                        <BreakdownBar title="Surfaces (surface)" items=sf_shares />
+                                        {if is_local {
+                                            view! {
+                                                <div class="btn-row">
+                                                    <button class="btn-link" on:click=move |_| {
+                                                        if let Some(exp) = state.local_exports.get_untracked() {
+                                                            trigger_blob_download("route.gpx", "application/gpx+xml", &exp.gpx());
+                                                        }
+                                                    }><IconDownload />"GPX"</button>
+                                                    <button class="btn-link" on:click=move |_| {
+                                                        if let Some(exp) = state.local_exports.get_untracked() {
+                                                            trigger_blob_download("route.geojson", "application/geo+json", exp.geojson());
+                                                        }
+                                                    }><IconDownload />"GeoJSON"</button>
+                                                    <button class="btn-link" on:click=move |_| {
+                                                        if let Some(exp) = state.local_exports.get_untracked() {
+                                                            trigger_blob_download("route.kml", "application/vnd.google-earth.kml+xml", &exp.kml());
+                                                        }
+                                                    }><IconDownload />"KML"</button>
+                                                    <button class="btn-link" on:click=move |_| {
+                                                        if let Some(exp) = state.local_exports.get_untracked() {
+                                                            trigger_blob_download("route.csv", "text/tab-separated-values", &exp.csv());
+                                                        }
+                                                    }><IconDownload />"CSV"</button>
+                                                </div>
+                                            }.into_any()
+                                        } else {
+                                            view! {
+                                                <div class="btn-row">
+                                                    <a class="btn-link" href=gpx_url download="route.gpx"><IconDownload />"GPX"</a>
+                                                    <a class="btn-link" href=json_url download="route.geojson"><IconDownload />"GeoJSON"</a>
+                                                    <a class="btn-link" href=kml_url download="route.kml"><IconDownload />"KML"</a>
+                                                    <a class="btn-link" href=csv_url download="route.csv"><IconDownload />"CSV"</a>
+                                                </div>
+                                            }.into_any()
+                                        }}
                                     </div>
                                 }
                             })}
@@ -327,7 +402,10 @@ pub fn Sidebar(state: UiState) -> impl IntoView {
                                         {move || format!("Waypoints ({})", state.waypoints.get().len())}
                                     </span>
                                     <div class="btn-row">
-                                        <button on:click=move |_| state.waypoints.update(|v| v.reverse())>
+                                        <button on:click=move |_| {
+                                            state.push_history();
+                                            state.waypoints.update(|v| reverse_waypoints(v));
+                                        }>
                                             <IconReverse />
                                             <span>"Reverse"</span>
                                         </button>
@@ -359,6 +437,8 @@ pub fn Sidebar(state: UiState) -> impl IntoView {
                                                 } else {
                                                     (format!("{i}"), "wpt-dot via")
                                                 };
+                                                let is_last = i + 1 == len;
+                                                let is_direct = wp.direct;
                                                 view! {
                                                     <div class="wpt-row">
                                                         <button
@@ -369,10 +449,26 @@ pub fn Sidebar(state: UiState) -> impl IntoView {
                                                             <span class=badge_cls>{tag}</span>
                                                             <span class="mono">{format!("{:.5}, {:.5}", wp.lon, wp.lat)}</span>
                                                         </button>
+                                                        {(!is_last).then(|| view! {
+                                                            <button
+                                                                class="wpt-direct-btn"
+                                                                class:active=is_direct
+                                                                title="Toggle direct beeline leg to next waypoint"
+                                                                on:click=move |_| {
+                                                                    state.push_history();
+                                                                    state.waypoints.update(|list| {
+                                                                        if let Some(item) = list.get_mut(i) {
+                                                                            item.direct = !item.direct;
+                                                                        }
+                                                                    });
+                                                                }
+                                                            >{if is_direct { "Direct" } else { "Route" }}</button>
+                                                        })}
                                                         <button
                                                             class="icon-del"
                                                             title="Remove waypoint"
                                                             on:click=move |_| {
+                                                                state.push_history();
                                                                 state.waypoints.update(|list| {
                                                                     if i < list.len() {
                                                                         list.remove(i);
@@ -448,11 +544,75 @@ pub fn Sidebar(state: UiState) -> impl IntoView {
                                     }.into_any()
                                 }}
                             </div>
+
+                            <div class="subcard">
+                                <div class="subcard-header">
+                                    <span class="subcard-title">
+                                        {move || format!("No-Go Polygons ({})", state.nogo_polygons.get().len())}
+                                    </span>
+                                    <button
+                                        class="danger"
+                                        on:click=move |_| {
+                                            state.push_history();
+                                            state.nogo_polygons.set(Vec::new());
+                                            state.draft_polygon.set(Vec::new());
+                                        }
+                                    >"Clear Polygons"</button>
+                                </div>
+                                {move || {
+                                    let polys = state.nogo_polygons.get();
+                                    if polys.is_empty() {
+                                        return view! {
+                                            <p class="hint-sub">"Select the No-Go Polygon tool on the left map toolbar to draw multi-vertex avoidance polygons."</p>
+                                        }.into_any();
+                                    }
+                                    view! {
+                                        <div class="wpt-list">
+                                            {polys.into_iter().enumerate().map(|(i, p)| {
+                                                let count = p.points.len();
+                                                let centroid = if count > 0 {
+                                                    let (sx, sy) = p.points.iter().fold((0.0, 0.0), |(ax, ay), &(x, y)| (ax + x, ay + y));
+                                                    Some((sx / count as f64, sy / count as f64))
+                                                } else {
+                                                    None
+                                                };
+                                                view! {
+                                                    <div class="wpt-row nogo-row">
+                                                        <button
+                                                            class="wpt-jump"
+                                                            on:click=move |_| {
+                                                                if let Some((lon, lat)) = centroid {
+                                                                    map_bridge::pan_to(lon, lat);
+                                                                }
+                                                            }
+                                                        >
+                                                            <span class="nogo-row-icon"><IconPolygon /></span>
+                                                            <span class="mono">{format!("Polygon #{} ({count} vertices)", i + 1)}</span>
+                                                        </button>
+                                                        <button
+                                                            class="icon-del"
+                                                            title="Remove polygon"
+                                                            on:click=move |_| {
+                                                                state.push_history();
+                                                                state.nogo_polygons.update(|list| {
+                                                                    if i < list.len() {
+                                                                        list.remove(i);
+                                                                    }
+                                                                });
+                                                            }
+                                                        >"×"</button>
+                                                    </div>
+                                                }
+                                            }).collect_view()}
+                                        </div>
+                                    }.into_any()
+                                }}
+                            </div>
                         </div>
                     }.into_any(),
 
                     SidebarTab::Turns => view! { <TurnsTab state=state /> }.into_any(),
-                    SidebarTab::Data => view! { <DataTab state=state /> }.into_any(),
+                    SidebarTab::Data => view! { <DataTab state=state wasm_store=wasm_store /> }.into_any(),
                 }}
             </div>
         </aside>

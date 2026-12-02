@@ -559,11 +559,12 @@ pub fn build_ui_permalink(
     ui_base_url: Option<&str>,
     waypoints: &[Coordinate],
     nogos: &[NogoCircleInput],
+    nogo_polygons: &[NogoShapeInput],
     profile: &str,
+    profile_overrides: &HashMap<String, String>,
     alternative_idx: u8,
-    has_profile_overrides: bool,
     has_heading: bool,
-    has_shape_nogos: bool,
+    has_polylines: bool,
     bbox: Option<&BoundingBox>,
 ) -> Option<String> {
     let base = ui_base_url?.trim().trim_end_matches('/');
@@ -571,13 +572,14 @@ pub fn build_ui_permalink(
         return None;
     }
     // Omit permalink when the route uses options the UI URL hash cannot represent faithfully
-    if has_profile_overrides
-        || has_heading
-        || has_shape_nogos
-        || waypoints.iter().any(|w| w.direct)
+    if has_heading
+        || has_polylines
         || nogos
             .iter()
             .any(|n| n.weight.is_some() || n.radius_m < 10.0 || n.radius_m > 50_000.0)
+        || nogo_polygons
+            .iter()
+            .any(|p| p.weight.is_some() || p.points.len() < 3)
     {
         return None;
     }
@@ -600,9 +602,17 @@ pub fn build_ui_permalink(
         };
         parts.push(format!("map={zoom}/{mid_lat:.4}/{mid_lon:.4}"));
     }
+    let last_idx = waypoints.len().saturating_sub(1);
     let lonlats: Vec<String> = waypoints
         .iter()
-        .map(|w| format!("{:.6},{:.6}", w.lon, w.lat))
+        .enumerate()
+        .map(|(i, w)| {
+            if w.direct && i < last_idx {
+                format!("{:.6},{:.6},d", w.lon, w.lat)
+            } else {
+                format!("{:.6},{:.6}", w.lon, w.lat)
+            }
+        })
         .collect();
     parts.push(format!("lonlats={}", lonlats.join(";")));
     if !nogos.is_empty() {
@@ -612,7 +622,33 @@ pub fn build_ui_permalink(
             .collect();
         parts.push(format!("nogos={}", ns.join(";")));
     }
+    if !nogo_polygons.is_empty() {
+        let ps: Vec<String> = nogo_polygons
+            .iter()
+            .map(|p| {
+                p.points
+                    .iter()
+                    .map(|c| format!("{:.6},{:.6}", c.lon, c.lat))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .collect();
+        parts.push(format!("polygons={}", ps.join(";")));
+    }
     parts.push(format!("profile={}", percent_encode(profile)));
+    let mut ov_keys: Vec<&String> = profile_overrides.keys().collect();
+    ov_keys.sort();
+    for k in ov_keys {
+        if let Some(v) = profile_overrides.get(k)
+            && !v.is_empty()
+        {
+            parts.push(format!(
+                "profile:{}={}",
+                percent_encode(k),
+                percent_encode(v)
+            ));
+        }
+    }
     if alternative_idx > 0 {
         parts.push(format!("alt={alternative_idx}"));
     }
@@ -689,9 +725,10 @@ pub fn summarize_route(
     alternative_idx: u8,
     waypoints: &[Coordinate],
     nogos: &[NogoCircleInput],
-    has_profile_overrides: bool,
+    nogo_polygons: &[NogoShapeInput],
+    profile_overrides: &HashMap<String, String>,
     has_heading: bool,
-    has_shape_nogos: bool,
+    has_polylines: bool,
     max_turns: usize,
     include_gpx: bool,
     include_geojson: bool,
@@ -790,11 +827,12 @@ pub fn summarize_route(
         ui_base_url,
         permalink_wpts,
         nogos,
+        nogo_polygons,
         profile,
+        profile_overrides,
         alternative_idx,
-        has_profile_overrides,
         has_heading,
-        has_shape_nogos,
+        has_polylines,
         bbox.as_ref(),
     );
 
@@ -903,13 +941,24 @@ mod tests {
             max_lon: 8.6821,
             max_lat: 50.1109,
         };
+        let mut overrides = HashMap::new();
+        overrides.insert("avoid_unsafe".to_owned(), "1".to_owned());
+        let polys = vec![NogoShapeInput {
+            points: vec![
+                Coordinate { lon: 8.4, lat: 50.0, name: None, direct: false },
+                Coordinate { lon: 8.45, lat: 50.0, name: None, direct: false },
+                Coordinate { lon: 8.45, lat: 50.05, name: None, direct: false },
+            ],
+            weight: None,
+        }];
         let url = build_ui_permalink(
             Some("http://127.0.0.1:17777/"),
             &wpts,
             &nogos,
+            &polys,
             "fastbike-verylowtraffic",
+            &overrides,
             2,
-            false,
             false,
             false,
             Some(&bbox),
@@ -918,18 +967,22 @@ mod tests {
         assert!(url.starts_with("http://127.0.0.1:17777/#map="));
         assert!(url.contains("lonlats=8.682100,50.110900;8.247300,50.078200"));
         assert!(url.contains("nogos=8.500000,50.100000,200"));
+        assert!(url.contains("polygons=8.400000,50.000000,8.450000,50.000000,8.450000,50.050000"));
         assert!(url.contains("profile=fastbike-verylowtraffic"));
+        assert!(url.contains("profile:avoid_unsafe=1"));
         assert!(url.contains("alt=2"));
 
-        // Single waypoint or unrepresentable overrides/weights/shapes omit permalink
+        // Single waypoint or unrepresentable heading/polylines omit permalink
+        let empty_ov = HashMap::new();
         assert!(
             build_ui_permalink(
                 Some("http://127.0.0.1:17777"),
                 &wpts[..1],
                 &[],
+                &[],
                 "trekking",
+                &empty_ov,
                 0,
-                false,
                 false,
                 false,
                 None,
@@ -941,11 +994,12 @@ mod tests {
                 Some("http://127.0.0.1:17777"),
                 &wpts,
                 &[],
+                &[],
                 "trekking",
+                &empty_ov,
                 0,
                 true,
                 false,
-                false,
                 None,
             )
             .is_none()
@@ -955,9 +1009,10 @@ mod tests {
                 Some("http://127.0.0.1:17777"),
                 &wpts,
                 &[],
+                &[],
                 "trekking",
+                &empty_ov,
                 0,
-                false,
                 false,
                 true,
                 None,

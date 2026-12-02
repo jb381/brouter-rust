@@ -1,13 +1,18 @@
-//! Live `.brf` profile editor modal uploading custom profiles to `POST /brouter/profile`.
+//! Live `.brf` profile editor modal uploading custom profiles to `POST /brouter/profile`
+//! (or validating locally in browser WASM mode) and caching applied source separately from drafts.
 
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::api::upload_custom_profile;
-use crate::state::UiState;
+use crate::state::{EngineBackend, UiState};
+use crate::wasm_engine::{WasmRouterStore, validate_profile_locally};
 
 #[component]
-pub fn ProfileEditorModal(state: UiState) -> impl IntoView {
+pub fn ProfileEditorModal(
+    state: UiState,
+    wasm_store: StoredValue<WasmRouterStore, LocalStorage>,
+) -> impl IntoView {
     let close_editor = move |_| {
         state.editor_seq.update(|s| *s += 1);
         state.editor_open.set(false);
@@ -17,13 +22,38 @@ pub fn ProfileEditorModal(state: UiState) -> impl IntoView {
         let seq = state.editor_seq.get_untracked() + 1;
         state.editor_seq.set(seq);
         let src = state.editor_source.get();
+        let backend = state.engine_backend.get_untracked();
+
+        if backend == EngineBackend::LocalWasm {
+            match validate_profile_locally(&src) {
+                Ok(()) => {
+                    let local_id = format!("custom_local_{seq}");
+                    wasm_store
+                        .update_value(|s| s.cache_profile_source(local_id.clone(), src.clone()));
+                    state.custom_profile_id.set(Some(local_id.clone()));
+                    state
+                        .editor_status
+                        .set(Some(format!("Applied offline custom profile: {local_id}")));
+                    state.editor_open.set(false);
+                }
+                Err(e) => {
+                    state.editor_status.set(Some(format!("Compile error: {e}")));
+                }
+            }
+            return;
+        }
+
         state.editor_status.set(Some("Compiling & uploading...".into()));
         spawn_local(async move {
             match upload_custom_profile(&src).await {
                 Ok(id) => {
                     if state.editor_seq.get_untracked() == seq && state.editor_open.get_untracked() {
+                        wasm_store
+                            .update_value(|s| s.cache_profile_source(id.clone(), src.clone()));
                         state.custom_profile_id.set(Some(id.clone()));
-                        state.editor_status.set(Some(format!("Applied custom profile: {id}")));
+                        state
+                            .editor_status
+                            .set(Some(format!("Applied custom profile: {id}")));
                         state.editor_open.set(false);
                     }
                 }

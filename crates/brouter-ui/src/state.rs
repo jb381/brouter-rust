@@ -4,12 +4,20 @@ use std::collections::HashMap;
 
 use leptos::prelude::*;
 
-use crate::api::{ComputedRoute, NogoCircle, ProfileSummary, SegmentInfo, WaypointPt};
+use crate::api::{ComputedRoute, NogoCircle, NogoPolygon, ProfileSummary, SegmentInfo, WaypointPt};
+use crate::wasm_engine::LocalExports;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrawMode {
     Waypoint,
     Nogo,
+    NogoPolygon,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineBackend {
+    Server,
+    LocalWasm,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +38,7 @@ pub enum RouteColorMode {
 pub struct HistorySnapshot {
     pub waypoints: Vec<WaypointPt>,
     pub nogos: Vec<NogoCircle>,
+    pub nogo_polygons: Vec<NogoPolygon>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -44,14 +53,26 @@ const MAX_HISTORY: usize = 50;
 pub struct UiState {
     pub profiles: RwSignal<Vec<ProfileSummary>>,
     pub segments: RwSignal<Vec<SegmentInfo>>,
+    pub local_segments: RwSignal<Vec<SegmentInfo>>,
+    pub engine_backend: RwSignal<EngineBackend>,
+    pub local_exports: RwSignal<Option<LocalExports>>,
+    pub wasm_upload_gen: RwSignal<u64>,
+    pub backend_user_gen: RwSignal<u64>,
+    pub skip_next_route_calc: RwSignal<bool>,
     pub selected_profile: RwSignal<String>,
     pub custom_profile_id: RwSignal<Option<String>>,
     pub param_overrides: RwSignal<HashMap<String, String>>,
     pub alternative_idx: RwSignal<u8>,
     pub waypoints: RwSignal<Vec<WaypointPt>>,
     pub nogos: RwSignal<Vec<NogoCircle>>,
+    pub nogo_polygons: RwSignal<Vec<NogoPolygon>>,
+    pub draft_polygon: RwSignal<Vec<(f64, f64)>>,
     pub nogo_radius_m: RwSignal<f64>,
     pub draw_mode: RwSignal<DrawMode>,
+    pub roundtrip_open: RwSignal<bool>,
+    pub roundtrip_radius_km: RwSignal<f64>,
+    pub roundtrip_dir_deg: RwSignal<f64>,
+    pub roundtrip_points: RwSignal<usize>,
     pub sidebar_tab: RwSignal<SidebarTab>,
     pub sidebar_open: RwSignal<bool>,
     pub elevation_open: RwSignal<bool>,
@@ -77,14 +98,26 @@ impl UiState {
         Self {
             profiles: RwSignal::new(Vec::new()),
             segments: RwSignal::new(Vec::new()),
+            local_segments: RwSignal::new(Vec::new()),
+            engine_backend: RwSignal::new(EngineBackend::Server),
+            local_exports: RwSignal::new(None),
+            wasm_upload_gen: RwSignal::new(0),
+            backend_user_gen: RwSignal::new(0),
+            skip_next_route_calc: RwSignal::new(false),
             selected_profile: RwSignal::new("trekking".to_owned()),
             custom_profile_id: RwSignal::new(None),
             param_overrides: RwSignal::new(HashMap::new()),
             alternative_idx: RwSignal::new(0),
             waypoints: RwSignal::new(Vec::new()),
             nogos: RwSignal::new(Vec::new()),
+            nogo_polygons: RwSignal::new(Vec::new()),
+            draft_polygon: RwSignal::new(Vec::new()),
             nogo_radius_m: RwSignal::new(80.0),
             draw_mode: RwSignal::new(DrawMode::Waypoint),
+            roundtrip_open: RwSignal::new(false),
+            roundtrip_radius_km: RwSignal::new(5.0),
+            roundtrip_dir_deg: RwSignal::new(45.0),
+            roundtrip_points: RwSignal::new(5),
             sidebar_tab: RwSignal::new(SidebarTab::Profile),
             sidebar_open: RwSignal::new(true),
             elevation_open: RwSignal::new(true),
@@ -117,6 +150,7 @@ impl UiState {
         let snap = HistorySnapshot {
             waypoints: self.waypoints.get_untracked(),
             nogos: self.nogos.get_untracked(),
+            nogo_polygons: self.nogo_polygons.get_untracked(),
         };
         self.undo_stack.update(|stack| {
             if stack.last() == Some(&snap) {
@@ -139,6 +173,7 @@ impl UiState {
             let current = HistorySnapshot {
                 waypoints: self.waypoints.get_untracked(),
                 nogos: self.nogos.get_untracked(),
+                nogo_polygons: self.nogo_polygons.get_untracked(),
             };
             self.redo_stack.update(|stack| {
                 stack.push(current);
@@ -148,6 +183,7 @@ impl UiState {
             });
             self.waypoints.set(prev.waypoints);
             self.nogos.set(prev.nogos);
+            self.nogo_polygons.set(prev.nogo_polygons);
         }
     }
 
@@ -160,6 +196,7 @@ impl UiState {
             let current = HistorySnapshot {
                 waypoints: self.waypoints.get_untracked(),
                 nogos: self.nogos.get_untracked(),
+                nogo_polygons: self.nogo_polygons.get_untracked(),
             };
             self.undo_stack.update(|stack| {
                 stack.push(current);
@@ -169,6 +206,7 @@ impl UiState {
             });
             self.waypoints.set(next.waypoints);
             self.nogos.set(next.nogos);
+            self.nogo_polygons.set(next.nogo_polygons);
         }
     }
 }

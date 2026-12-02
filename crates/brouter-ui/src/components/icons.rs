@@ -221,6 +221,35 @@ pub fn IconPanelRight() -> impl IntoView {
     }
 }
 
+#[component]
+pub fn IconPolygon() -> impl IntoView {
+    view! {
+        <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polygon points="12 3 21 9 18 20 6 20 3 9 12 3" />
+        </svg>
+    }
+}
+
+#[component]
+pub fn IconLoop() -> impl IntoView {
+    view! {
+        <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12a9 9 0 1 1-3-6.7L21 8" />
+            <polyline points="21 3 21 8 16 8" />
+        </svg>
+    }
+}
+
+#[component]
+pub fn IconCpu() -> impl IntoView {
+    view! {
+        <svg class="ui-icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="6" y="6" width="12" height="12" rx="2" />
+            <path d="M9 1v5M15 1v5M9 18v5M15 18v5M1 9h5M1 15h5M18 9h5M18 15h5" />
+        </svg>
+    }
+}
+
 /// Crisp vector directional icon for turn-by-turn voice instructions.
 #[component]
 pub fn TurnArrow(cmd_idx: u8) -> impl IntoView {
