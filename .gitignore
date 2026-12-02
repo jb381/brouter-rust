@@ -1,0 +1,28 @@
+# Cargo / Trunk build outputs
+/target
+/crates/brouter-ui/target
+/crates/brouter-ui/dist
+
+# Runtime routing data & uploaded custom profiles
+/segments
+/segments-full
+/custom-profiles
+*.rd5
+*.df5
+*.bef
+*.hgt
+*.pbf
+
+# Keep test fixtures tracked even though binary map extensions are ignored above
+!fixtures/**
+
+# Temporary files, logs, and OS/editor artifacts
+*.tmp
+*.log
+**/*.rs.bk
+.env
+.env.*
+.DS_Store
+Thumbs.db
+*.swp
+*~

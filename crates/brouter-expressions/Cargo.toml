@@ -1,0 +1,20 @@
+[package]
+name = "brouter-expressions"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "BRouter lookups.dat parser and .brf routing profile compiler & evaluator"
+
+[lints]
+workspace = true
+
+[dependencies]
+brouter-util.workspace = true
+brouter-codec.workspace = true
+thiserror.workspace = true
+serde = { workspace = true, optional = true }
+
+[features]
+default = ["serde"]
+serde = ["dep:serde", "brouter-util/serde"]

@@ -1,0 +1,18 @@
+[package]
+name = "brouter-util"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Low-level bit/byte coders, CRC32, CheapRuler geometry, and utilities for BRouter"
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror.workspace = true
+serde = { workspace = true, optional = true }
+
+[features]
+default = ["serde"]
+serde = ["dep:serde"]

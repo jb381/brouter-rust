@@ -1,0 +1,619 @@
+//! `lookups.dat` metadata parser and compact tag-vector encoder/decoder
+//! matching `BExpressionMetaData`, `BExpressionLookupValue`, and `BExpressionContext`.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use brouter_util::{BitReader, BitWriter};
+
+use crate::error::{ExprError, Result};
+
+const CONTEXT_TAG: &str = "---context:";
+const VERSION_TAG: &str = "---lookupversion:";
+const MINOR_VERSION_TAG: &str = "---minorversion:";
+const MIN_APP_VERSION_TAG: &str = "---minappversion:";
+const VARLENGTH_TAG: &str = "---readvarlength";
+
+/// A single lookup value with optional aliases (matching `BExpressionLookupValue`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LookupValue {
+    pub primary: String,
+    pub aliases: Vec<String>,
+}
+
+impl LookupValue {
+    pub fn new(primary: impl Into<String>) -> Self {
+        Self {
+            primary: primary.into(),
+            aliases: Vec::new(),
+        }
+    }
+
+    pub fn add_alias(&mut self, alias: impl Into<String>) {
+        self.aliases.push(alias.into());
+    }
+
+    /// Matches primary value OR any alias (used when encoding OSM tags).
+    #[inline]
+    pub fn matches(&self, s: &str) -> bool {
+        self.primary == s || self.aliases.iter().any(|a| a == s)
+    }
+
+    /// Matches ONLY primary value (used when compiling `.brf` expressions).
+    #[inline]
+    pub fn equals_primary(&self, s: &str) -> bool {
+        self.primary == s
+    }
+}
+
+/// Tag-value lookup table for a single context (`way`, `node`, or `global`).
+#[derive(Debug, Clone)]
+pub struct LookupTable {
+    pub context: String,
+    name_to_idx: HashMap<String, usize>,
+    names: Vec<String>,
+    values: Vec<Vec<LookupValue>>,
+    fixed_tags_written: bool,
+    parsed_lines: usize,
+}
+
+impl LookupTable {
+    pub fn new(context: impl Into<String>) -> Self {
+        Self {
+            context: context.into(),
+            name_to_idx: HashMap::new(),
+            names: Vec::new(),
+            values: Vec::new(),
+            fixed_tags_written: false,
+            parsed_lines: 0,
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.names.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
+    #[inline]
+    pub fn name_idx(&self, name: &str) -> Option<usize> {
+        self.name_to_idx.get(name).copied()
+    }
+
+    #[inline]
+    pub fn name(&self, idx: usize) -> &str {
+        &self.names[idx]
+    }
+
+    #[inline]
+    pub fn values(&self, name_idx: usize) -> &[LookupValue] {
+        &self.values[name_idx]
+    }
+
+    /// Finds the exact primary value index for `.brf` compilation (`getLookupValueIdx`).
+    pub fn value_idx(&self, name_idx: usize, value: &str) -> Option<usize> {
+        self.values[name_idx]
+            .iter()
+            .position(|v| v.equals_primary(value))
+    }
+
+    /// Creates a zero-initialized lookup-data vector sized for this table.
+    pub fn new_lookup_data(&self) -> Vec<i32> {
+        vec![0; self.values.len()]
+    }
+
+    fn parse_meta_line(&mut self, line: &str) -> Result<()> {
+        self.parsed_lines += 1;
+        let mut parts = line.split(' ').filter(|s| !s.is_empty());
+        let raw_name = parts
+            .next()
+            .ok_or_else(|| ExprError::InvalidLookups(format!("empty line: {line}")))?;
+        let value = parts
+            .next()
+            .ok_or_else(|| ExprError::InvalidLookups(format!("missing value on line: {line}")))?;
+        let name = raw_name.split(';').next().unwrap_or(raw_name);
+
+        if !self.fixed_tags_written {
+            self.fixed_tags_written = true;
+            if self.context == "way" {
+                self.add_meta_value("reversedirection", "yes");
+            } else if self.context == "node" {
+                self.add_meta_value("nodeaccessgranted", "yes");
+            }
+        }
+        if name == "reversedirection" || name == "nodeaccessgranted" {
+            return Ok(());
+        }
+
+        if let Some((n_idx, v_idx)) = self.add_meta_value(name, value) {
+            for alias in parts {
+                self.values[n_idx][v_idx].add_alias(alias);
+            }
+        }
+        Ok(())
+    }
+
+    fn add_meta_value(&mut self, name: &str, value: &str) -> Option<(usize, usize)> {
+        let num = match self.name_to_idx.get(name).copied() {
+            Some(n) => n,
+            None => {
+                let n = self.values.len();
+                self.name_to_idx.insert(name.to_owned(), n);
+                self.names.push(name.to_owned());
+                self.values.push(vec![
+                    LookupValue::new(""),
+                    LookupValue::new("unknown"),
+                ]);
+                n
+            }
+        };
+
+        let vals = &mut self.values[num];
+        if vals.iter().any(|v| v.matches(value)) {
+            return None;
+        }
+        if vals.len() >= 500 {
+            return None;
+        }
+        let v_idx = vals.len();
+        vals.push(LookupValue::new(value));
+        Some((num, v_idx))
+    }
+
+    /// Populates `ld` for an OSM `(name, value)` tag pair (matching `addLookupValue(name, value, ld)`).
+    pub fn add_tag_to_data(&self, name: &str, value: &str, ld: &mut [i32]) {
+        let Some(num) = self.name_to_idx.get(name).copied() else {
+            return;
+        };
+        let vals = &self.values[num];
+        let mut found_asterisk = false;
+        for (i, v) in vals.iter().enumerate() {
+            if v.primary == "*" {
+                found_asterisk = true;
+            }
+            if v.matches(value) {
+                ld[num] = i as i32;
+                return;
+            }
+        }
+
+        // Not directly matched -> mark as unknown (1), or parse numeric value if wildcard "*" present.
+        ld[num] = 1;
+        if found_asterisk {
+            ld[num] = parse_numeric_wildcard(value).unwrap_or(0);
+        }
+    }
+
+    /// Sets a lookup slot directly by numeric index (used for pseudo-tags / relations).
+    pub fn set_value_index(&self, name: &str, value_index: i32, ld: &mut [i32]) {
+        let Some(num) = self.name_to_idx.get(name).copied() else {
+            return;
+        };
+        if value_index >= 0 && (value_index as usize) < self.values[num].len() {
+            ld[num] = value_index;
+        }
+    }
+
+    /// Special relation helper matching `BExpressionContext.addSmallestLookupValue`.
+    pub fn add_smallest_value_index(&self, name: &str, mut value_index: i32, ld: &mut [i32]) {
+        let Some(num) = self.name_to_idx.get(name).copied() else {
+            return;
+        };
+        let nvalues = self.values[num].len() as i32;
+        let old = ld[num];
+        if old > 1 && old < value_index {
+            return;
+        }
+        if value_index >= nvalues {
+            value_index = nvalues - 1;
+        }
+        if value_index >= 0 {
+            ld[num] = value_index;
+        }
+    }
+
+    /// Encodes a lookup-data array into BRouter's compact bit-packed tag byte vector
+    /// (exact port of `BExpressionContext.encode(int[] ld)`).
+    pub fn encode(&self, ld: &[i32]) -> Option<Vec<u8>> {
+        let mut w = BitWriter::with_capacity(64);
+        let mut skipped_tags = 0u32;
+        let mut non_null_tags = 0u32;
+
+        // Skip index 0 ("reversedirection" / "nodeaccessgranted")
+        for &d in ld.iter().skip(1).take(self.values.len().saturating_sub(1)) {
+            if d == 0 {
+                skipped_tags += 1;
+                continue;
+            }
+            w.encode_var_bits(skipped_tags + 1);
+            non_null_tags += 1;
+            skipped_tags = 0;
+
+            // Rotate 1 (unknown) to 7 so 2..=8 map to 0..=6
+            let dd = if d < 2 {
+                7
+            } else if d < 9 {
+                (d - 2) as u32
+            } else {
+                (d - 1) as u32
+            };
+            w.encode_var_bits(dd);
+        }
+        w.encode_var_bits(0);
+
+        if non_null_tags == 0 {
+            return None;
+        }
+        Some(w.finish())
+    }
+
+    /// Decodes a bit-packed `.rd5` tag byte vector into `ld`
+    /// (exact port of `BExpressionContext.decode(int[] ld, boolean inverseDirection, byte[] ab)`).
+    pub fn decode(&self, ld: &mut [i32], inverse_direction: bool, ab: &[u8]) {
+        if ld.is_empty() {
+            return;
+        }
+        ld[0] = if inverse_direction { 2 } else { 0 };
+
+        let mut r = BitReader::new(ab);
+        let mut inum = 1usize;
+        loop {
+            let delta = r.decode_var_bits() as usize;
+            if delta == 0 {
+                break;
+            }
+            if inum + delta > ld.len() {
+                break; // higher minor version is allowed
+            }
+            for _ in 1..delta {
+                ld[inum] = 0;
+                inum += 1;
+            }
+            let dd = r.decode_var_bits();
+            let mut d = if dd == 7 {
+                1i32
+            } else if dd < 7 {
+                (dd + 2) as i32
+            } else {
+                (dd + 1) as i32
+            };
+            if inum < self.values.len() && d >= self.values[inum].len() as i32 && d < 1000 {
+                d = 1; // map out-of-range to unknown
+            }
+            ld[inum] = d;
+            inum += 1;
+        }
+        while inum < ld.len() {
+            ld[inum] = 0;
+            inum += 1;
+        }
+    }
+
+    /// Evaluates numeric lookup value for `v:<name>` expressions (`getLookupValue`).
+    pub fn lookup_numeric_value(&self, ld: &[i32], key: usize) -> f32 {
+        let val = ld[key];
+        if val == 0 {
+            return f32::NAN;
+        }
+        if val < 900 {
+            self.values[key]
+                .get(val as usize)
+                .and_then(|v| v.primary.parse::<f32>().ok())
+                .unwrap_or(0.0)
+        } else {
+            (val - 1000) as f32 / 100.0
+        }
+    }
+
+    /// Formats a space-separated `k=v` description string matching `getKeyValueDescription`.
+    pub fn key_value_description(&self, inverse_direction: bool, ab: &[u8]) -> String {
+        let mut ld = self.new_lookup_data();
+        self.decode(&mut ld, inverse_direction, ab);
+        let mut out = String::with_capacity(128);
+        for (inum, &val) in ld.iter().enumerate().take(self.values.len()) {
+            let s = if val >= 1000 {
+                format_java_float((val - 1000) as f32 / 100.0)
+            } else {
+                self.values[inum]
+                    .get(val as usize)
+                    .map(|v| v.primary.clone())
+                    .unwrap_or_default()
+            };
+            if !s.is_empty() {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(&self.names[inum]);
+                out.push('=');
+                out.push_str(&s);
+            }
+        }
+        out
+    }
+
+    /// Returns alternating `[key, value, ...]` pairs matching `getKeyValueList`.
+    pub fn key_value_list(&self, inverse_direction: bool, ab: &[u8]) -> Vec<(String, String)> {
+        let mut ld = self.new_lookup_data();
+        self.decode(&mut ld, inverse_direction, ab);
+        let mut out = Vec::new();
+        for (inum, &val) in ld.iter().enumerate().take(self.values.len()) {
+            let s = if val >= 1000 {
+                format_java_float((val - 1000) as f32 / 100.0)
+            } else {
+                self.values[inum]
+                    .get(val as usize)
+                    .map(|v| v.primary.clone())
+                    .unwrap_or_default()
+            };
+            if !s.is_empty() {
+                out.push((self.names[inum].clone(), s));
+            }
+        }
+        out
+    }
+}
+
+fn format_java_float(v: f32) -> String {
+    let s = format!("{v}");
+    if !s.contains('.') && !s.contains('e') && !s.contains('E') {
+        format!("{s}.0")
+    } else {
+        s
+    }
+}
+
+/// Formats a float to 1 decimal place using Java's HALF_UP rounding (matching `String.format("%3.1f", v)`).
+fn format_half_up_1(v: f32) -> String {
+    let scaled = (f64::from(v) * 10.0).round() / 10.0;
+    format!("{scaled:.1}")
+}
+
+/// Port of BRouter's unit-converting wildcard numeric tag parser (`addLookupValue` lines 576-692).
+fn parse_numeric_wildcard(raw: &str) -> Option<i32> {
+    let mut value = raw
+        .replace(',', ".")
+        .replace(['>', '_', ' ', '~'], "")
+        .replace('\u{2019}', "'")
+        .replace('\u{201d}', "\"");
+
+    if let Some(stripped) = value.strip_prefix('-') {
+        value = stripped.to_owned();
+    }
+    if let Some(dash) = value.find('-') {
+        let unit: String = value[dash + 1..]
+            .chars()
+            .filter(|c| !matches!(c, '0'..='9' | '.' | ',' | '-'))
+            .collect();
+        let prefix = &value[..dash];
+        let is_plain_num = !prefix.is_empty()
+            && prefix.as_bytes()[0].is_ascii_digit()
+            && prefix.as_bytes()[prefix.len() - 1].is_ascii_digit()
+            && prefix.chars().all(|c| c.is_ascii_digit() || c == '.')
+            && prefix.matches('.').count() <= 1;
+        value = if is_plain_num {
+            format!("{prefix}{unit}")
+        } else {
+            prefix.to_owned()
+        };
+    }
+    value = value.to_ascii_lowercase();
+
+    let converted = if let Some((ft_s, rest)) = value.split_once("ft") {
+        let mut feet: f32 = ft_s.parse().ok()?;
+        if !rest.is_empty() {
+            let in_s = rest.split("in").next().unwrap_or(rest);
+            let inch: i32 = in_s.parse().ok()?;
+            feet += inch as f32 / 12.0;
+        }
+        format_half_up_1(feet * 0.3048)
+    } else if let Some((ft_s, rest)) = value.split_once('\'') {
+        let mut feet: f32 = ft_s.parse().ok()?;
+        if !rest.is_empty() {
+            let in_s = rest
+                .split("''")
+                .next()
+                .unwrap_or(rest)
+                .split('"')
+                .next()
+                .unwrap_or(rest);
+            let inch: i32 = in_s.parse().ok()?;
+            feet += inch as f32 / 12.0;
+        }
+        format_half_up_1(feet * 0.3048)
+    } else if value.contains("in") || value.contains('"') {
+        let s = value
+            .split("in")
+            .next()
+            .unwrap_or(&value)
+            .split('"')
+            .next()
+            .unwrap_or(&value);
+        let inch: f32 = s.parse().ok()?;
+        format_half_up_1(inch * 0.0254)
+    } else if value.contains("feet") || value.contains("foot") {
+        let idx = value.find('f')?;
+        let feet: f32 = value[..idx].parse().ok()?;
+        format_half_up_1(feet * 0.3048)
+    } else if value.contains("fathom") || value.contains("fm") {
+        let idx = value.find('f')?;
+        let fathom: f32 = value[..idx].parse().ok()?;
+        format_half_up_1(fathom * 1.8288)
+    } else if let Some((cm_s, _)) = value.split_once("cm") {
+        let cm: f32 = cm_s.parse().ok()?;
+        format_half_up_1(cm / 100.0)
+    } else if value.contains("metre") || value.contains("meter") {
+        let idx = value.find('m')?;
+        value[..idx].to_owned()
+    } else if let Some((mph_s, _)) = value.split_once("mph") {
+        let mph: f32 = mph_s.parse().ok()?;
+        format_half_up_1(mph * 1.609_344)
+    } else if let Some((kn_s, _)) = value.split_once("knot") {
+        let nm: f32 = kn_s.parse().ok()?;
+        format_half_up_1(nm * 1.852)
+    } else if value.contains("kmh") || value.contains("km/h") || value.contains("kph") {
+        let idx = value.find('k')?;
+        value[..idx].to_owned()
+    } else if let Some(idx) = value.find('m') {
+        value[..idx].to_owned()
+    } else if let Some(idx) = value.find('(') {
+        value[..idx].to_owned()
+    } else if let Some((st_s, _)) = value.split_once("st") {
+        let st: f32 = st_s.parse().ok()?;
+        format_half_up_1(st * 0.907)
+    } else if let Some((kg_s, _)) = value.split_once("kg") {
+        let kg: f32 = kg_s.parse().ok()?;
+        format_half_up_1(kg / 1000.0)
+    } else if let Some((lbs_s, _)) = value.split_once("lbs") {
+        let lbs: f32 = lbs_s.parse().ok()?;
+        format_half_up_1(lbs / 2204.0)
+    } else if let Some((t_s, _)) = value.split_once('t') {
+        t_s.to_owned()
+    } else {
+        value
+    };
+
+    let parsed: f32 = converted.trim().parse().ok()?;
+    if !parsed.is_finite() {
+        return None;
+    }
+    let scaled_f32 = parsed.abs() * 100.0f32;
+    if f64::from(scaled_f32) >= (i32::MAX - 1000) as f64 {
+        return None;
+    }
+    Some(1000 + scaled_f32 as i32)
+}
+
+/// Complete parsed `lookups.dat` metadata (versions + `way` and `node` lookup tables).
+#[derive(Debug, Clone)]
+pub struct LookupMetadata {
+    pub lookup_version: i16,
+    pub lookup_minor_version: i16,
+    pub min_app_version: i16,
+    pub way: LookupTable,
+    pub node: LookupTable,
+}
+
+impl LookupMetadata {
+    pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
+        let content = std::fs::read_to_string(path)?;
+        Self::parse(&content)
+    }
+
+    pub fn parse(content: &str) -> Result<Self> {
+        let mut lookup_version = -1i16;
+        let mut lookup_minor_version = -1i16;
+        let mut min_app_version = -1i16;
+        let mut way = LookupTable::new("way");
+        let mut node = LookupTable::new("node");
+
+        enum ActiveCtx {
+            None,
+            Way,
+            Node,
+        }
+        let mut active = ActiveCtx::None;
+
+        for raw_line in content.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some(ctx) = line.strip_prefix(CONTEXT_TAG) {
+                active = match ctx.trim() {
+                    "way" => ActiveCtx::Way,
+                    "node" => ActiveCtx::Node,
+                    _ => ActiveCtx::None,
+                };
+                continue;
+            }
+            if let Some(v) = line.strip_prefix(VERSION_TAG) {
+                lookup_version = v.trim().parse().map_err(|_| {
+                    ExprError::InvalidLookups(format!("invalid lookupversion: {v}"))
+                })?;
+                continue;
+            }
+            if let Some(v) = line.strip_prefix(MINOR_VERSION_TAG) {
+                lookup_minor_version = v.trim().parse().map_err(|_| {
+                    ExprError::InvalidLookups(format!("invalid minorversion: {v}"))
+                })?;
+                continue;
+            }
+            if let Some(v) = line.strip_prefix(MIN_APP_VERSION_TAG) {
+                min_app_version = v.trim().parse().map_err(|_| {
+                    ExprError::InvalidLookups(format!("invalid minappversion: {v}"))
+                })?;
+                continue;
+            }
+            if line.starts_with(VARLENGTH_TAG) {
+                continue;
+            }
+            match active {
+                ActiveCtx::Way => way.parse_meta_line(line)?,
+                ActiveCtx::Node => node.parse_meta_line(line)?,
+                ActiveCtx::None => {}
+            }
+        }
+
+        if way.parsed_lines == 0 {
+            return Err(ExprError::InvalidLookups(
+                "lookup table does not contain data for context way".into(),
+            ));
+        }
+        if node.parsed_lines == 0 {
+            return Err(ExprError::InvalidLookups(
+                "lookup table does not contain data for context node".into(),
+            ));
+        }
+
+        Ok(Self {
+            lookup_version,
+            lookup_minor_version,
+            min_app_version,
+            way,
+            node,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_upstream_lookups_and_encode_decode() {
+        let meta = LookupMetadata::from_file("../../fixtures/profiles2/lookups.dat").unwrap();
+        assert_eq!(meta.lookup_version, 11);
+        assert!(meta.way.len() > 20);
+        assert!(meta.node.len() > 5);
+        assert_eq!(meta.way.name(0), "reversedirection");
+        assert_eq!(meta.node.name(0), "nodeaccessgranted");
+
+        let mut ld = meta.way.new_lookup_data();
+        meta.way.add_tag_to_data("highway", "cycleway", &mut ld);
+        meta.way.add_tag_to_data("surface", "asphalt", &mut ld);
+        meta.way.add_tag_to_data("oneway", "yes", &mut ld);
+        meta.way.add_tag_to_data("maxspeed", "30", &mut ld);
+
+        let encoded = meta.way.encode(&ld).expect("non-empty encoding");
+        let mut decoded = meta.way.new_lookup_data();
+        meta.way.decode(&mut decoded, false, &encoded);
+        assert_eq!(decoded, ld);
+
+        let desc = meta.way.key_value_description(true, &encoded);
+        assert!(desc.contains("reversedirection=yes"));
+        assert!(desc.contains("highway=cycleway"));
+        assert!(desc.contains("surface=asphalt"));
+    }
+
+    #[test]
+    fn wildcard_unit_conversions() {
+        assert_eq!(parse_numeric_wildcard("3.5 m"), Some(1350));
+        assert_eq!(parse_numeric_wildcard("30 mph"), Some(1000 + (48.3f32 * 100.0) as i32));
+        assert_eq!(parse_numeric_wildcard("150 cm"), Some(1150));
+        assert_eq!(parse_numeric_wildcard("3500 kg"), Some(1350));
+    }
+}

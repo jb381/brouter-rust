@@ -1,0 +1,379 @@
+//! Route track representation, message aggregation, and elevation ascent filtering
+//! matching `MessageData`, `OsmPathElement`, and `OsmTrack`.
+
+use std::collections::{HashMap, HashSet};
+
+use brouter_mapaccess::MatchedWaypoint;
+use brouter_util::{RawCoord, distance};
+
+use crate::config::Poi;
+use crate::voice_hints::VoiceHintList;
+
+pub const BROUTER_VERSION: &str = "1.7.7-rs";
+pub const MESSAGES_HEADER: &str =
+    "Longitude\tLatitude\tElevation\tDistance\tCostPerKm\tElevCost\tTurnCost\tNodeCost\tInitialCost\tWayTags\tNodeTags\tTime\tEnergy";
+
+/// Per-section routing cost & tag telemetry (port of `btools.router.MessageData`).
+#[derive(Debug, Clone, Default)]
+pub struct MessageData {
+    pub linkdist: i32,
+    pub linkelevationcost: i32,
+    pub linkturncost: i32,
+    pub linknodecost: i32,
+    pub linkinitcost: i32,
+    pub costfactor: f32,
+    pub priorityclassifier: i32,
+    pub classifiermask: i32,
+    pub turnangle: f32,
+    pub way_key_values: Option<String>,
+    pub node_key_values: Option<String>,
+    pub lon: i32,
+    pub lat: i32,
+    pub ele: i16,
+    pub time: f32,
+    pub energy: f32,
+    pub vmax: i32,
+    pub vmax_explicit: i32,
+    pub vmin: i32,
+    pub vnode0: i32,
+    pub vnode1: i32,
+    pub extra_time: i32,
+}
+
+impl MessageData {
+    #[inline]
+    pub fn prio(&self) -> i32 {
+        self.priorityclassifier
+    }
+
+    #[inline]
+    pub fn is_bad_oneway(&self) -> bool {
+        (self.classifiermask & 1) != 0
+    }
+
+    #[inline]
+    pub fn is_good_oneway(&self) -> bool {
+        (self.classifiermask & 2) != 0
+    }
+
+    #[inline]
+    pub fn is_roundabout(&self) -> bool {
+        (self.classifiermask & 4) != 0
+    }
+
+    #[inline]
+    pub fn is_link_type(&self) -> bool {
+        (self.classifiermask & 8) != 0
+    }
+
+    #[inline]
+    pub fn is_good_for_cars(&self) -> bool {
+        (self.classifiermask & 16) != 0
+    }
+
+    pub fn add_from(&mut self, other: &Self) {
+        self.linkdist += other.linkdist;
+        self.linkelevationcost += other.linkelevationcost;
+        self.linkturncost += other.linkturncost;
+        self.linknodecost += other.linknodecost;
+        self.linkinitcost += other.linkinitcost;
+    }
+
+    pub fn to_tsv_row(&self) -> String {
+        let cost_per_km = ((self.costfactor * 1000.0) + 0.5) as i32;
+        format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            self.lon - RawCoord::LON_OFFSET,
+            self.lat - RawCoord::LAT_OFFSET,
+            if self.ele == i16::MIN {
+                0
+            } else {
+                i32::from(self.ele) / 4
+            },
+            self.linkdist,
+            cost_per_km,
+            self.linkelevationcost,
+            self.linkturncost,
+            self.linknodecost,
+            self.linkinitcost,
+            self.way_key_values.as_deref().unwrap_or(""),
+            self.node_key_values.as_deref().unwrap_or(""),
+            self.time as i32,
+            self.energy as i32,
+        )
+    }
+}
+
+/// A single point along a computed route (port of `btools.router.OsmPathElement`).
+#[derive(Debug, Clone)]
+pub struct PathElement {
+    pub coord: RawCoord,
+    pub selev: i16,
+    pub cost: i32,
+    pub message: Option<MessageData>,
+}
+
+impl PathElement {
+    pub fn new(coord: RawCoord, selev: i16, cost: i32, message: Option<MessageData>) -> Self {
+        Self {
+            coord,
+            selev,
+            cost,
+            message,
+        }
+    }
+
+    #[inline]
+    pub fn elev_meters(&self) -> f64 {
+        f64::from(self.selev) / 4.0
+    }
+
+    #[inline]
+    pub fn time(&self) -> f32 {
+        self.message.as_ref().map_or(0.0, |m| m.time)
+    }
+
+    #[inline]
+    pub fn energy(&self) -> f32 {
+        self.message.as_ref().map_or(0.0, |m| m.energy)
+    }
+
+    #[inline]
+    pub fn calc_distance(&self, other: &Self) -> i32 {
+        distance(
+            self.coord.ilon,
+            self.coord.ilat,
+            other.coord.ilon,
+            other.coord.ilat,
+        )
+        .round()
+        .max(1.0) as i32
+    }
+}
+
+/// Complete computed route track with statistics, messages, voice hints, and detours.
+#[derive(Debug, Clone, Default)]
+pub struct OsmTrack {
+    pub name: String,
+    pub nodes: Vec<PathElement>,
+    pub distance: i32,
+    pub ascend: i32,
+    pub plain_ascend: i32,
+    pub cost: i32,
+    pub energy: i32,
+    pub showspeed: bool,
+    pub show_speed_profile: bool,
+    pub show_time: bool,
+    pub export_waypoints: bool,
+    pub export_corrected_waypoints: bool,
+    pub matched_waypoints: Vec<MatchedWaypoint>,
+    pub pois: Vec<Poi>,
+    pub voice_hints: Option<VoiceHintList>,
+    /// Detour branches indexed by junction packed node ID (for voice hint generation).
+    pub detour_map: HashMap<u64, Vec<MessageData>>,
+    /// Fast lookup of node IDs present in this track (for alternative-route penalization).
+    pub node_set: HashSet<u64>,
+    /// Directed link cost table `(from_id, to_id) -> cost` (for pass-2 cost-cutting).
+    pub link_costs: HashMap<(u64, u64), i32>,
+}
+
+impl OsmTrack {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            ..Default::default()
+        }
+    }
+
+    pub fn build_indices(&mut self) {
+        self.node_set.clear();
+        self.link_costs.clear();
+        for (i, n) in self.nodes.iter().enumerate() {
+            let id = n.coord.pack_id();
+            self.node_set.insert(id);
+            if i > 0 {
+                let prev_id = self.nodes[i - 1].coord.pack_id();
+                self.link_costs.entry((prev_id, id)).or_insert(n.cost);
+            }
+        }
+    }
+
+    pub fn contains_node(&self, id64: u64) -> bool {
+        self.node_set.contains(&id64)
+    }
+
+    pub fn link_cost(&self, from_id: u64, to_id: u64) -> Option<i32> {
+        self.link_costs.get(&(from_id, to_id)).copied()
+    }
+
+    pub fn add_nodes_from(&mut self, other: &Self) {
+        for n in &other.nodes {
+            self.node_set.insert(n.coord.pack_id());
+        }
+    }
+
+    /// Appends a subsequent leg `seg` onto this multi-waypoint track, adjusting cumulative time/energy.
+    pub fn append_track(&mut self, mut seg: Self) {
+        if seg.nodes.is_empty() {
+            return;
+        }
+        let time_offset = self.nodes.last().map_or(0.0, PathElement::time);
+        let energy_offset = self.nodes.last().map_or(0.0, PathElement::energy);
+        let cost_offset = self.cost;
+
+        let skip_first = !self.nodes.is_empty()
+            && self
+                .nodes
+                .last()
+                .is_some_and(|last| last.coord == seg.nodes[0].coord);
+
+        for (i, mut elem) in seg.nodes.drain(..).enumerate() {
+            if skip_first && i == 0 {
+                continue;
+            }
+            elem.cost += cost_offset;
+            if let Some(m) = elem.message.as_mut() {
+                m.time += time_offset;
+                m.energy += energy_offset;
+            }
+            self.nodes.push(elem);
+        }
+        for (k, v) in seg.detour_map {
+            self.detour_map.entry(k).or_default().extend(v);
+        }
+        self.cost += seg.cost;
+    }
+
+    /// Recomputes total distance, filtered ascent, plain ascent, and energy
+    /// (exact port of `RoutingEngine.recalcTrack` with per-point elevation filter).
+    pub fn recalc_stats_with_filter<F>(&mut self, filter_for_point: F)
+    where
+        F: Fn(RawCoord) -> f64,
+    {
+        if self.nodes.is_empty() {
+            self.distance = 0;
+            self.ascend = 0;
+            self.plain_ascend = 0;
+            self.energy = 0;
+            return;
+        }
+
+        let mut total_dist = 0i32;
+        let mut ehb = 0.0f64;
+        let mut ascend = 0.0f64;
+        let mut ele_start: Option<i16> = None;
+        let mut ele_end: Option<i16> = None;
+
+        for i in 0..self.nodes.len() {
+            let selev = self.nodes[i].selev;
+            if selev != i16::MIN {
+                if ele_start.is_none() {
+                    ele_start = Some(selev);
+                }
+                ele_end = Some(selev);
+            }
+            if i > 0 {
+                total_dist += self.nodes[i].calc_distance(&self.nodes[i - 1]);
+                let ele_last = self.nodes[i - 1].selev;
+                if ele_last != i16::MIN && selev != i16::MIN {
+                    // Java: ehb += (ele_last - ele) * (-0.25) == (ele - ele_last) * 0.25
+                    ehb += f64::from(i32::from(selev) - i32::from(ele_last)) * 0.25;
+                }
+                let filter = -filter_for_point(self.nodes[i].coord).abs();
+                if ehb > 0.0 {
+                    ascend += ehb;
+                    ehb = 0.0;
+                } else if ehb < filter {
+                    ehb = filter;
+                }
+            }
+        }
+
+        self.distance = total_dist;
+        self.ascend = ascend as i32;
+        self.plain_ascend = match (ele_start, ele_end) {
+            (Some(s), Some(e)) => (f64::from(i32::from(e) - i32::from(s)) * 0.25 + 0.5).floor() as i32,
+            _ => 0,
+        };
+        self.energy = self.nodes.last().map_or(0, |n| n.energy() as i32);
+    }
+
+    /// Convenience wrapper using a constant elevation filter (meters).
+    pub fn recalc_stats(&mut self, elevation_filter_m: f64) {
+        self.recalc_stats_with_filter(|_| elevation_filter_m);
+    }
+
+    /// Computes speed-profile rows (`[index, vmaxExplicit, vmax, vmin, vnode, extraTime]`)
+    /// matching `OsmTrack.aggregateSpeedProfile`.
+    pub fn aggregate_speed_profile(&self) -> Vec<[i32; 6]> {
+        let mut res = Vec::new();
+        let mut vmax = -1;
+        let mut vmaxe = -1;
+        let mut vmin = -1;
+        let mut extra_time = 0;
+        for i in (1..self.nodes.len()).rev() {
+            let Some(m) = &self.nodes[i].message else {
+                continue;
+            };
+            let vnode = m.vnode0.min(m.vnode1);
+            if vmax != m.vmax
+                || vmin != m.vmin
+                || vmaxe != m.vmax_explicit
+                || (vnode > 0 && vnode < m.vmax)
+                || extra_time != m.extra_time
+            {
+                vmax = m.vmax;
+                vmin = m.vmin;
+                vmaxe = m.vmax_explicit;
+                extra_time = m.extra_time;
+                res.push([i as i32, vmaxe, vmax, vmin, vnode, extra_time]);
+            }
+        }
+        res
+    }
+
+    pub fn total_seconds(&self) -> i32 {
+        if self.nodes.len() < 2 {
+            return 0;
+        }
+        let dt = self.nodes.last().unwrap().time() - self.nodes[0].time();
+        (dt + 0.5) as i32
+    }
+
+    /// Aggregates consecutive identical way-tag messages into summary TSV rows.
+    pub fn aggregate_messages(&self) -> Vec<String> {
+        let mut res = Vec::new();
+        let mut current: Option<MessageData> = None;
+
+        for n in &self.nodes {
+            let Some(m) = &n.message else {
+                continue;
+            };
+            if m.way_key_values.is_none() {
+                continue;
+            }
+            let mut md = m.clone();
+            if let Some(prev) = current.take() {
+                if prev.node_key_values.is_some() || prev.way_key_values != md.way_key_values {
+                    res.push(prev.to_tsv_row());
+                } else {
+                    md.add_from(&prev);
+                }
+            }
+            current = Some(md);
+        }
+        if let Some(last) = current {
+            res.push(last.to_tsv_row());
+        }
+        res
+    }
+
+    pub fn equals_coords(&self, other: &Self) -> bool {
+        self.nodes.len() == other.nodes.len()
+            && self
+                .nodes
+                .iter()
+                .zip(&other.nodes)
+                .all(|(a, b)| a.coord == b.coord)
+    }
+}

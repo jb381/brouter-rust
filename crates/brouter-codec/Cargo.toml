@@ -1,0 +1,14 @@
+[package]
+name = "brouter-codec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "BRouter MicroCache2, StatCoder, NoisyDiffCoder, and TagValueCoder binary codecs"
+
+[lints]
+workspace = true
+
+[dependencies]
+brouter-util.workspace = true
+thiserror.workspace = true

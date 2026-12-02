@@ -1,0 +1,21 @@
+[package]
+name = "brouter-mapaccess"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "BRouter .rd5 segment storage, arena-backed OSM routing graph, and .df5 diff/patch"
+
+[lints]
+workspace = true
+
+[dependencies]
+brouter-util.workspace = true
+brouter-codec.workspace = true
+brouter-expressions.workspace = true
+thiserror.workspace = true
+serde = { workspace = true, optional = true }
+
+[features]
+default = ["serde"]
+serde = ["dep:serde", "brouter-util/serde"]

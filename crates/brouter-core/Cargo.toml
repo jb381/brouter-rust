@@ -1,0 +1,25 @@
+[package]
+name = "brouter-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "BRouter 2-pass guided A* routing engine, cost models, voice hints, and track formatters"
+
+[lints]
+workspace = true
+
+[dependencies]
+brouter-util.workspace = true
+brouter-codec.workspace = true
+brouter-expressions.workspace = true
+brouter-mapaccess.workspace = true
+thiserror.workspace = true
+serde = { workspace = true, optional = true }
+
+[features]
+default = ["serde"]
+serde = ["dep:serde", "brouter-util/serde", "brouter-expressions/serde", "brouter-mapaccess/serde"]
+
+[dev-dependencies]
+serde_json.workspace = true

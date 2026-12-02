@@ -1,0 +1,174 @@
+//! Reactive Leptos signals and undo/redo history for the BRouter Web UI.
+
+use std::collections::HashMap;
+
+use leptos::prelude::*;
+
+use crate::api::{ComputedRoute, NogoCircle, ProfileSummary, SegmentInfo, WaypointPt};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrawMode {
+    Waypoint,
+    Nogo,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarTab {
+    Profile,
+    Waypoints,
+    Turns,
+    Data,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteColorMode {
+    Classic,
+    Slope,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct HistorySnapshot {
+    pub waypoints: Vec<WaypointPt>,
+    pub nogos: Vec<NogoCircle>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReferenceTrack {
+    pub name: String,
+    pub coords: Vec<(f64, f64)>,
+}
+
+const MAX_HISTORY: usize = 50;
+
+#[derive(Clone, Copy)]
+pub struct UiState {
+    pub profiles: RwSignal<Vec<ProfileSummary>>,
+    pub segments: RwSignal<Vec<SegmentInfo>>,
+    pub selected_profile: RwSignal<String>,
+    pub custom_profile_id: RwSignal<Option<String>>,
+    pub param_overrides: RwSignal<HashMap<String, String>>,
+    pub alternative_idx: RwSignal<u8>,
+    pub waypoints: RwSignal<Vec<WaypointPt>>,
+    pub nogos: RwSignal<Vec<NogoCircle>>,
+    pub nogo_radius_m: RwSignal<f64>,
+    pub draw_mode: RwSignal<DrawMode>,
+    pub sidebar_tab: RwSignal<SidebarTab>,
+    pub sidebar_open: RwSignal<bool>,
+    pub elevation_open: RwSignal<bool>,
+    pub route_color_mode: RwSignal<RouteColorMode>,
+    pub route: RwSignal<Option<ComputedRoute>>,
+    pub loading: RwSignal<bool>,
+    pub error: RwSignal<Option<String>>,
+    pub hovered_point_idx: RwSignal<Option<usize>>,
+    pub editor_open: RwSignal<bool>,
+    pub editor_source: RwSignal<String>,
+    pub editor_status: RwSignal<Option<String>>,
+    pub editor_seq: RwSignal<u64>,
+    pub map_view: RwSignal<Option<(u8, f64, f64)>>,
+    pub undo_stack: RwSignal<Vec<HistorySnapshot>>,
+    pub redo_stack: RwSignal<Vec<HistorySnapshot>>,
+    pub reference_track: RwSignal<Option<ReferenceTrack>>,
+    pub link_copied: RwSignal<bool>,
+    pub gpx_dragging: RwSignal<bool>,
+}
+
+impl UiState {
+    pub fn new() -> Self {
+        Self {
+            profiles: RwSignal::new(Vec::new()),
+            segments: RwSignal::new(Vec::new()),
+            selected_profile: RwSignal::new("trekking".to_owned()),
+            custom_profile_id: RwSignal::new(None),
+            param_overrides: RwSignal::new(HashMap::new()),
+            alternative_idx: RwSignal::new(0),
+            waypoints: RwSignal::new(Vec::new()),
+            nogos: RwSignal::new(Vec::new()),
+            nogo_radius_m: RwSignal::new(80.0),
+            draw_mode: RwSignal::new(DrawMode::Waypoint),
+            sidebar_tab: RwSignal::new(SidebarTab::Profile),
+            sidebar_open: RwSignal::new(true),
+            elevation_open: RwSignal::new(true),
+            route_color_mode: RwSignal::new(RouteColorMode::Slope),
+            route: RwSignal::new(None),
+            loading: RwSignal::new(false),
+            error: RwSignal::new(None),
+            hovered_point_idx: RwSignal::new(None),
+            editor_open: RwSignal::new(false),
+            editor_source: RwSignal::new(String::new()),
+            editor_status: RwSignal::new(None),
+            editor_seq: RwSignal::new(0),
+            map_view: RwSignal::new(None),
+            undo_stack: RwSignal::new(Vec::new()),
+            redo_stack: RwSignal::new(Vec::new()),
+            reference_track: RwSignal::new(None),
+            link_copied: RwSignal::new(false),
+            gpx_dragging: RwSignal::new(false),
+        }
+    }
+
+    pub fn active_profile_name(&self) -> String {
+        self.custom_profile_id
+            .get()
+            .unwrap_or_else(|| self.selected_profile.get())
+    }
+
+    /// Saves the current waypoints & nogos onto the undo stack before a mutation.
+    pub fn push_history(&self) {
+        let snap = HistorySnapshot {
+            waypoints: self.waypoints.get_untracked(),
+            nogos: self.nogos.get_untracked(),
+        };
+        self.undo_stack.update(|stack| {
+            if stack.last() == Some(&snap) {
+                return;
+            }
+            stack.push(snap);
+            if stack.len() > MAX_HISTORY {
+                stack.remove(0);
+            }
+        });
+        self.redo_stack.update(|stack| stack.clear());
+    }
+
+    pub fn undo(&self) {
+        let mut popped = None;
+        self.undo_stack.update(|stack| {
+            popped = stack.pop();
+        });
+        if let Some(prev) = popped {
+            let current = HistorySnapshot {
+                waypoints: self.waypoints.get_untracked(),
+                nogos: self.nogos.get_untracked(),
+            };
+            self.redo_stack.update(|stack| {
+                stack.push(current);
+                if stack.len() > MAX_HISTORY {
+                    stack.remove(0);
+                }
+            });
+            self.waypoints.set(prev.waypoints);
+            self.nogos.set(prev.nogos);
+        }
+    }
+
+    pub fn redo(&self) {
+        let mut popped = None;
+        self.redo_stack.update(|stack| {
+            popped = stack.pop();
+        });
+        if let Some(next) = popped {
+            let current = HistorySnapshot {
+                waypoints: self.waypoints.get_untracked(),
+                nogos: self.nogos.get_untracked(),
+            };
+            self.undo_stack.update(|stack| {
+                stack.push(current);
+                if stack.len() > MAX_HISTORY {
+                    stack.remove(0);
+                }
+            });
+            self.waypoints.set(next.waypoints);
+            self.nogos.set(next.nogos);
+        }
+    }
+}

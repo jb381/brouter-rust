@@ -1,0 +1,193 @@
+//! Fast geodesic approximations matching `CheapRuler` and `CheapAngleMeter`.
+
+use std::sync::LazyLock;
+
+const ILATLNG_TO_LATLNG: f64 = 1e-6;
+const KILOMETERS_TO_METERS: f64 = 1000.0;
+const DEG_TO_RAD: f64 = std::f64::consts::PI / 180.0;
+
+const SCALE_CACHE_LENGTH: usize = 1800;
+const SCALE_CACHE_INCREMENT: i32 = 100_000;
+
+static SCALE_CACHE: LazyLock<[[f64; 2]; SCALE_CACHE_LENGTH]> = LazyLock::new(|| {
+    let mut cache = [[0.0f64; 2]; SCALE_CACHE_LENGTH];
+    for (i, slot) in cache.iter_mut().enumerate() {
+        *slot = calc_kx_ky_from_ilat(i as i32 * SCALE_CACHE_INCREMENT + SCALE_CACHE_INCREMENT / 2);
+    }
+    cache
+});
+
+fn calc_kx_ky_from_ilat(ilat: i32) -> [f64; 2] {
+    let lat = DEG_TO_RAD * (f64::from(ilat) * ILATLNG_TO_LATLNG - 90.0);
+    let cos = lat.cos();
+    let cos2 = 2.0 * cos * cos - 1.0;
+    let cos3 = 2.0 * cos * cos2 - cos;
+    let cos4 = 2.0 * cos * cos3 - cos2;
+    let cos5 = 2.0 * cos * cos4 - cos3;
+
+    let kx =
+        (111.41513 * cos - 0.09455 * cos3 + 0.00012 * cos5) * ILATLNG_TO_LATLNG * KILOMETERS_TO_METERS;
+    let ky = (111.13209 - 0.56605 * cos2 + 0.0012 * cos4) * ILATLNG_TO_LATLNG * KILOMETERS_TO_METERS;
+    [kx, ky]
+}
+
+/// Returns `[lon_to_meters, lat_to_meters]` multipliers for a given integer `ilat`.
+#[inline]
+pub fn lon_lat_to_meter_scales(ilat: i32) -> [f64; 2] {
+    let idx = (ilat / SCALE_CACHE_INCREMENT).clamp(0, (SCALE_CACHE_LENGTH - 1) as i32) as usize;
+    SCALE_CACHE[idx]
+}
+
+/// Computes geodesic distance in meters between two integer coordinates.
+#[inline]
+pub fn distance(ilon1: i32, ilat1: i32, ilon2: i32, ilat2: i32) -> f64 {
+    let [kx, ky] = lon_lat_to_meter_scales((ilat1 + ilat2) >> 1);
+    let dlon = f64::from(ilon1 - ilon2) * kx;
+    let dlat = f64::from(ilat1 - ilat2) * ky;
+    (dlat * dlat + dlon * dlon).sqrt()
+}
+
+/// Computes the destination integer coordinate `(ilon, ilat)` given start point,
+/// distance in meters, and compass bearing in degrees.
+#[inline]
+pub fn destination(lon1: i32, lat1: i32, distance_m: f64, angle_deg: f64) -> (i32, i32) {
+    let [lon2m, lat2m] = lon_lat_to_meter_scales(lat1);
+    let rad = (90.0 - angle_deg) * DEG_TO_RAD;
+    let st = rad.sin();
+    let ct = rad.cos();
+    let lon2 = (0.5 + f64::from(lon1) + ct * distance_m / lon2m) as i32;
+    let lat2 = (0.5 + f64::from(lat1) + st * distance_m / lat2m) as i32;
+    (lon2, lat2)
+}
+
+/// Result of `calc_angle`, returning both the turn angle in degrees and its cosine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AngleResult {
+    pub angle_deg: f64,
+    pub cos_angle: f64,
+}
+
+/// Calculates the turn angle in degrees (`-180..=180`) and cosine defined by three
+/// integer coordinates `(lon0, lat0) -> (lon1, lat1) -> (lon2, lat2)`.
+#[inline]
+pub fn calc_angle(
+    lon0: i32,
+    lat0: i32,
+    lon1: i32,
+    lat1: i32,
+    lon2: i32,
+    lat2: i32,
+) -> AngleResult {
+    let [lon2m, lat2m] = lon_lat_to_meter_scales(lat1);
+    let dx10 = f64::from(lon1 - lon0) * lon2m;
+    let dy10 = f64::from(lat1 - lat0) * lat2m;
+    let dx21 = f64::from(lon2 - lon1) * lon2m;
+    let dy21 = f64::from(lat2 - lat1) * lat2m;
+
+    let dd = ((dx10 * dx10 + dy10 * dy10) * (dx21 * dx21 + dy21 * dy21)).sqrt();
+    if dd == 0.0 {
+        return AngleResult {
+            angle_deg: 0.0,
+            cos_angle: 1.0,
+        };
+    }
+
+    let mut sinp = (dy10 * dx21 - dx10 * dy21) / dd;
+    let cosp = (dy10 * dy21 + dx10 * dx21) / dd;
+
+    let mut offset = 0.0;
+    let mut s2 = sinp * sinp;
+    if s2 > 0.5 {
+        if sinp > 0.0 {
+            offset = 90.0;
+            sinp = -cosp;
+        } else {
+            offset = -90.0;
+            sinp = cosp;
+        }
+        s2 = cosp * cosp;
+    } else if cosp < 0.0 {
+        sinp = -sinp;
+        offset = if sinp > 0.0 { -180.0 } else { 180.0 };
+    }
+    let angle_deg = offset + sinp * (57.4539 + s2 * (9.57565 + s2 * (4.30904 + s2 * 2.56491)));
+    AngleResult {
+        angle_deg,
+        cos_angle: cosp,
+    }
+}
+
+/// Bearing angle in degrees (`-180..=180`) from point 1 to point 2 (matching `CheapAngleMeter.getAngle`).
+#[inline]
+pub fn bearing_angle(lon1: i32, lat1: i32, lon2: i32, lat2: i32) -> f64 {
+    let xdiff = f64::from(lat2 - lat1);
+    let ydiff = f64::from(lon2 - lon1);
+    ydiff.atan2(xdiff).to_degrees()
+}
+
+/// Compass direction in `[0, 360)`.
+#[inline]
+pub fn direction(lon1: i32, lat1: i32, lon2: i32, lat2: i32) -> f64 {
+    normalize_angle(bearing_angle(lon1, lat1, lon2, lat2))
+}
+
+#[inline]
+pub fn normalize_angle(a: f64) -> f64 {
+    let r = a.rem_euclid(360.0);
+    if r == 360.0 { 0.0 } else { r }
+}
+
+#[inline]
+pub fn direction_diff(b1: f64, b2: f64) -> f64 {
+    let mut r = (b2 - b1) % 360.0;
+    if r < -180.0 {
+        r += 360.0;
+    }
+    if r >= 180.0 {
+        r -= 360.0;
+    }
+    r.abs()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::coord::RawCoord;
+
+    #[test]
+    fn cheap_ruler_distance() {
+        let a = RawCoord::from_lon_lat(8.720897, 50.002515);
+        let b = RawCoord::from_lon_lat(8.723658, 49.997510);
+        let d = distance(a.ilon, a.ilat, b.ilon, b.ilat);
+        // Straight-line distance is ~590 m
+        assert!((d - 590.0).abs() < 5.0, "d={d}");
+    }
+
+    #[test]
+    fn cheap_angle_cardinal_turns() {
+        let c = RawCoord::from_lon_lat(8.7, 50.0);
+        let s = RawCoord::new(c.ilon, c.ilat - 10_000);
+        let n = RawCoord::new(c.ilon, c.ilat + 10_000);
+        let e = RawCoord::new(c.ilon + 10_000, c.ilat);
+        let w = RawCoord::new(c.ilon - 10_000, c.ilat);
+
+        // Straight north
+        let straight = calc_angle(s.ilon, s.ilat, c.ilon, c.ilat, n.ilon, n.ilat);
+        assert!(straight.angle_deg.abs() < 0.01);
+        assert!((straight.cos_angle - 1.0).abs() < 1e-6);
+
+        // Right turn (north -> east) => +90 deg
+        let right = calc_angle(s.ilon, s.ilat, c.ilon, c.ilat, e.ilon, e.ilat);
+        assert!((right.angle_deg - 90.0).abs() < 0.2, "right={}", right.angle_deg);
+
+        // Left turn (north -> west) => -90 deg
+        let left = calc_angle(s.ilon, s.ilat, c.ilon, c.ilat, w.ilon, w.ilat);
+        assert!((left.angle_deg + 90.0).abs() < 0.2, "left={}", left.angle_deg);
+    }
+
+    #[test]
+    fn direction_normalization() {
+        assert!((direction_diff(10.0, 350.0) - 20.0).abs() < 1e-9);
+        assert!((direction_diff(350.0, 10.0) - 20.0).abs() < 1e-9);
+    }
+}

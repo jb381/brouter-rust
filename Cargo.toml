@@ -1,0 +1,50 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/brouter-util",
+    "crates/brouter-codec",
+    "crates/brouter-expressions",
+    "crates/brouter-mapaccess",
+    "crates/brouter-core",
+    "crates/brouter-map-creator",
+    "crates/brouter-server",
+]
+exclude = [
+    "crates/brouter-ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.85"
+repository = "https://github.com/jb381/brouter-rust"
+
+[workspace.dependencies]
+brouter-util = { path = "crates/brouter-util" }
+brouter-codec = { path = "crates/brouter-codec" }
+brouter-expressions = { path = "crates/brouter-expressions" }
+brouter-mapaccess = { path = "crates/brouter-mapaccess" }
+brouter-core = { path = "crates/brouter-core" }
+brouter-map-creator = { path = "crates/brouter-map-creator" }
+
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+bytes = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+flate2 = "1"
+axum = "0.8"
+tokio = { version = "1", features = ["full"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["cors", "compression-gzip", "fs", "trace"] }
+clap = { version = "4", features = ["derive"] }
+prost = "0.13"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

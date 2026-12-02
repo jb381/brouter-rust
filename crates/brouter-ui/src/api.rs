@@ -1,0 +1,1062 @@
+//! HTTP API client & DTOs communicating with `brouter-server`.
+
+use std::collections::HashMap;
+
+use gloo_net::http::Request;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum ParamType {
+    Boolean,
+    Number,
+    Choice { options: Vec<(String, String)> },
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ProfileParamMeta {
+    pub name: String,
+    pub description: String,
+    pub default_value: f32,
+    pub param_type: ParamType,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ProfileSummary {
+    pub name: String,
+    pub model: String,
+    pub valid_for_bikes: bool,
+    pub valid_for_cars: bool,
+    pub valid_for_foot: bool,
+    pub params: Vec<ProfileParamMeta>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SegmentInfo {
+    pub name: String,
+    pub min_lon: i32,
+    pub min_lat: i32,
+    pub max_lon: i32,
+    pub max_lat: i32,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WaypointPt {
+    pub lon: f64,
+    pub lat: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NogoCircle {
+    pub lon: f64,
+    pub lat: f64,
+    pub radius: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoutePoint {
+    pub lon: f64,
+    pub lat: f64,
+    pub ele: Option<f64>,
+    pub cum_dist_m: f64,
+    pub grade_pct: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VoiceHintItem {
+    pub index_in_track: usize,
+    pub cmd_idx: u8,
+    pub exit: i32,
+    pub dist_m: f64,
+    pub angle: i32,
+}
+
+impl VoiceHintItem {
+    pub fn label(&self) -> String {
+        match self.cmd_idx {
+            1 => "Continue straight".into(),
+            2 => "Turn left".into(),
+            3 => "Turn slightly left".into(),
+            4 => "Turn sharp left".into(),
+            5 => "Turn right".into(),
+            6 => "Turn slightly right".into(),
+            7 => "Turn sharp right".into(),
+            8 => "Keep left".into(),
+            9 => "Keep right".into(),
+            10 | 11 | 15 => "Make a U-turn".into(),
+            12 => "Off route".into(),
+            13 | 14 => format!("Roundabout exit {}", self.exit.unsigned_abs()),
+            16 => "Proceed directly (beeline)".into(),
+            17 => "Exit left".into(),
+            18 => "Exit right".into(),
+            100 => "Arrive at destination".into(),
+            _ => "Proceed".into(),
+        }
+    }
+}
+
+/// Classic BRouter-web slope color ramp (green downhill -> blue flat -> yellow/orange/red climb).
+pub fn slope_color(grade_pct: f64) -> &'static str {
+    if grade_pct <= -6.0 {
+        "#15803d"
+    } else if grade_pct <= -2.0 {
+        "#22c55e"
+    } else if grade_pct < 2.0 {
+        "#2563eb"
+    } else if grade_pct < 5.0 {
+        "#eab308"
+    } else if grade_pct < 8.0 {
+        "#f97316"
+    } else {
+        "#dc2626"
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ComputedRoute {
+    pub distance_m: i32,
+    pub filtered_ascend_m: i32,
+    pub plain_ascend_m: i32,
+    pub total_time_s: i32,
+    pub total_energy_j: i32,
+    pub cost: i32,
+    pub coords_json: String,
+    pub slope_segments_json: String,
+    pub points: Vec<RoutePoint>,
+    pub voice_hints: Vec<VoiceHintItem>,
+    pub message_headers: Vec<String>,
+    pub message_rows: Vec<Vec<String>>,
+}
+
+fn encode_uri_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+pub fn build_route_url(
+    waypoints: &[WaypointPt],
+    nogos: &[NogoCircle],
+    profile: &str,
+    overrides: &HashMap<String, String>,
+    alternative_idx: u8,
+    format: &str,
+    default_timode: i32,
+) -> String {
+    let lonlats: Vec<String> = waypoints
+        .iter()
+        .map(|w| format!("{:.6},{:.6}", w.lon, w.lat))
+        .collect();
+    // Respect explicit `turnInstructionMode` override from Profile Parameters
+    let effective_timode = if default_timode > 0 {
+        overrides
+            .get("turnInstructionMode")
+            .and_then(|s| s.parse::<i32>().ok())
+            .unwrap_or(default_timode)
+    } else {
+        default_timode
+    };
+    let mut url = format!(
+        "/brouter?lonlats={}&profile={}&alternativeidx={}&format={}&timode={}",
+        lonlats.join("|"),
+        encode_uri_component(profile),
+        alternative_idx,
+        encode_uri_component(format),
+        effective_timode,
+    );
+    if !nogos.is_empty() {
+        let n_str: Vec<String> = nogos
+            .iter()
+            .map(|n| format!("{:.6},{:.6},{:.0}", n.lon, n.lat, n.radius))
+            .collect();
+        url.push_str("&nogos=");
+        url.push_str(&n_str.join("|"));
+    }
+    let mut sorted_keys: Vec<&String> = overrides.keys().collect();
+    sorted_keys.sort();
+    for k in sorted_keys {
+        if k == "turnInstructionMode" {
+            continue;
+        }
+        let v = &overrides[k];
+        url.push_str(&format!(
+            "&profile:{}={}",
+            encode_uri_component(k),
+            encode_uri_component(v)
+        ));
+    }
+    url
+}
+
+pub fn parse_lat_lon_query(input: &str) -> Option<(f64, f64)> {
+    let trimmed = input.trim();
+    let parts: Vec<&str> = if trimmed.contains(',') {
+        trimmed.split(',').map(str::trim).collect()
+    } else {
+        trimmed.split_whitespace().collect()
+    };
+    if parts.len() != 2 {
+        return None;
+    }
+    let lat: f64 = parts[0].parse().ok()?;
+    let lon: f64 = parts[1].parse().ok()?;
+    if lat.is_finite() && lon.is_finite() && (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon) {
+        Some((lon, lat))
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchResult {
+    pub title: String,
+    pub subtitle: String,
+    pub lon: f64,
+    pub lat: f64,
+}
+
+/// Searches places via OSM Photon (with automatic Nominatim fallback) plus instant offline `lat, lon`.
+pub async fn search_places(query: &str) -> Result<Vec<SearchResult>, String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Ok(Vec::new());
+    }
+    if let Some((lon, lat)) = parse_lat_lon_query(q) {
+        return Ok(vec![SearchResult {
+            title: format!("{lat:.5}, {lon:.5}"),
+            subtitle: "Direct coordinates (lat, lon)".to_owned(),
+            lon,
+            lat,
+        }]);
+    }
+
+    let encoded = encode_uri_component(q);
+    let photon_url = format!("https://photon.komoot.io/api/?q={encoded}&limit=6");
+    if let Ok(resp) = Request::get(&photon_url).send().await
+        && resp.ok()
+        && let Ok(val) = resp.json::<serde_json::Value>().await
+        && let Some(feats) = val.get("features").and_then(|v| v.as_array())
+    {
+        let mut out = Vec::with_capacity(feats.len());
+        for f in feats {
+            let Some(coords) = f
+                .get("geometry")
+                .and_then(|g| g.get("coordinates"))
+                .and_then(|c| c.as_array())
+            else {
+                continue;
+            };
+            let (Some(lon), Some(lat)) = (
+                coords.first().and_then(|v| v.as_f64()),
+                coords.get(1).and_then(|v| v.as_f64()),
+            ) else {
+                continue;
+            };
+            let props = f.get("properties");
+            let get_s = |k: &str| {
+                props
+                    .and_then(|p| p.get(k))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            };
+            let street_line = match (get_s("street"), get_s("housenumber")) {
+                (Some(st), Some(hn)) => Some(format!("{st} {hn}")),
+                (Some(st), None) => Some(st),
+                _ => None,
+            };
+            let title = get_s("name")
+                .or_else(|| street_line.clone())
+                .or_else(|| get_s("city"))
+                .unwrap_or_else(|| format!("{lat:.4}, {lon:.4}"));
+            let mut sub_parts = Vec::new();
+            if let Some(st) = street_line
+                && st != title
+            {
+                sub_parts.push(st);
+            }
+            for k in ["postcode", "city", "state", "country"] {
+                if let Some(v) = get_s(k)
+                    && v != title
+                    && !sub_parts.contains(&v)
+                {
+                    sub_parts.push(v);
+                }
+            }
+            out.push(SearchResult {
+                title,
+                subtitle: sub_parts.join(", "),
+                lon,
+                lat,
+            });
+        }
+        return Ok(out);
+    }
+
+    // Fallback to OSM Nominatim
+    let nom_url = format!(
+        "https://nominatim.openstreetmap.org/search?format=jsonv2&limit=6&q={encoded}"
+    );
+    let resp = Request::get(&nom_url)
+        .send()
+        .await
+        .map_err(|e| format!("geocoder unavailable: {e}"))?;
+    if !resp.ok() {
+        return Err(format!("geocoder HTTP {}", resp.status()));
+    }
+    let arr = resp
+        .json::<Vec<serde_json::Value>>()
+        .await
+        .map_err(|e| format!("geocoder parse error: {e}"))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let (Some(lon), Some(lat)) = (
+            item.get("lon").and_then(|v| v.as_str()).and_then(|s| s.parse::<f64>().ok()),
+            item.get("lat").and_then(|v| v.as_str()).and_then(|s| s.parse::<f64>().ok()),
+        ) else {
+            continue;
+        };
+        let display = item
+            .get("display_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let mut split = display.splitn(2, ',');
+        let title = split.next().unwrap_or("").trim().to_owned();
+        let subtitle = split.next().unwrap_or("").trim().to_owned();
+        out.push(SearchResult {
+            title: if title.is_empty() {
+                format!("{lat:.4}, {lon:.4}")
+            } else {
+                title
+            },
+            subtitle,
+            lon,
+            lat,
+        });
+    }
+    Ok(out)
+}
+
+pub async fn fetch_profiles() -> Result<Vec<ProfileSummary>, String> {
+    let resp = Request::get("/api/profiles")
+        .send()
+        .await
+        .map_err(|e| format!("network error: {e}"))?;
+    if !resp.ok() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    resp.json::<Vec<ProfileSummary>>()
+        .await
+        .map_err(|e| format!("JSON decode error: {e}"))
+}
+
+pub async fn fetch_profile_source(name: &str) -> Result<String, String> {
+    let resp = Request::get(&format!("/api/profiles/{}", encode_uri_component(name)))
+        .send()
+        .await
+        .map_err(|e| format!("network error: {e}"))?;
+    if !resp.ok() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    resp.text()
+        .await
+        .map_err(|e| format!("read error: {e}"))
+}
+
+pub async fn upload_custom_profile(body: &str) -> Result<String, String> {
+    let resp = Request::post("/brouter/profile")
+        .header("Content-Type", "text/plain; charset=utf-8")
+        .body(body)
+        .map_err(|e| format!("request build error: {e}"))?
+        .send()
+        .await
+        .map_err(|e| format!("network error: {e}"))?;
+    let json: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("invalid JSON response: {e}"))?;
+    if let Some(err) = json.get("error").and_then(|v| v.as_str()) {
+        return Err(err.to_owned());
+    }
+    json.get("profileid")
+        .and_then(|v| v.as_str())
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| "missing profileid in response".to_owned())
+}
+
+pub async fn fetch_segments() -> Result<Vec<SegmentInfo>, String> {
+    let resp = Request::get("/api/segments")
+        .send()
+        .await
+        .map_err(|e| format!("network error: {e}"))?;
+    if !resp.ok() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    resp.json::<Vec<SegmentInfo>>()
+        .await
+        .map_err(|e| format!("JSON decode error: {e}"))
+}
+
+pub async fn fetch_route(
+    url: &str,
+    abort_signal: Option<&web_sys::AbortSignal>,
+) -> Result<ComputedRoute, String> {
+    let mut req = Request::get(url);
+    if let Some(sig) = abort_signal {
+        req = req.abort_signal(Some(sig));
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("network error: {e}"))?;
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("read error: {e}"))?;
+    if !resp.ok() {
+        return Err(text.trim().to_owned());
+    }
+    parse_route_geojson(&text)
+}
+
+fn parse_i32_prop(props: &serde_json::Value, key: &str) -> i32 {
+    props
+        .get(key)
+        .and_then(|v| {
+            v.as_i64()
+                .map(|n| n as i32)
+                .or_else(|| v.as_str().and_then(|s| s.parse::<i32>().ok()))
+        })
+        .unwrap_or(0)
+}
+
+fn haversine_m(lon1: f64, lat1: f64, lon2: f64, lat2: f64) -> f64 {
+    let r = 6_371_000.0;
+    let dlat = (lat2 - lat1).to_radians();
+    let dlon = (lon2 - lon1).to_radians();
+    let a = (dlat * 0.5).sin().powi(2)
+        + lat1.to_radians().cos() * lat2.to_radians().cos() * (dlon * 0.5).sin().powi(2);
+    2.0 * r * a.sqrt().atan2((1.0 - a).sqrt())
+}
+
+fn parse_route_geojson(raw: &str) -> Result<ComputedRoute, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("GeoJSON parse error: {e}"))?;
+    let feat = val
+        .get("features")
+        .and_then(|f| f.as_array())
+        .and_then(|arr| arr.first())
+        .ok_or_else(|| "missing route feature".to_owned())?;
+    let props = feat
+        .get("properties")
+        .ok_or_else(|| "missing feature properties".to_owned())?;
+    let coords_val = feat
+        .get("geometry")
+        .and_then(|g| g.get("coordinates"))
+        .ok_or_else(|| "missing geometry coordinates".to_owned())?;
+    let coords_arr = coords_val
+        .as_array()
+        .ok_or_else(|| "coordinates is not an array".to_owned())?;
+
+    let mut points = Vec::with_capacity(coords_arr.len());
+    let mut clean_coords: Vec<[f64; 2]> = Vec::with_capacity(coords_arr.len());
+    let mut cum_dist = 0.0f64;
+    for (i, c) in coords_arr.iter().enumerate() {
+        let arr = c.as_array().ok_or_else(|| "invalid coord".to_owned())?;
+        let lon = arr
+            .first()
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite() && (-180.0..=180.0).contains(v))
+            .ok_or_else(|| format!("invalid longitude at point {i}"))?;
+        let lat = arr
+            .get(1)
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite() && (-90.0..=90.0).contains(v))
+            .ok_or_else(|| format!("invalid latitude at point {i}"))?;
+        let ele = arr.get(2).and_then(|v| v.as_f64()).filter(|v| v.is_finite());
+
+        if i > 0 {
+            let prev: &RoutePoint = &points[i - 1];
+            cum_dist += haversine_m(prev.lon, prev.lat, lon, lat);
+        }
+        clean_coords.push([lon, lat]);
+        points.push(RoutePoint {
+            lon,
+            lat,
+            ele,
+            cum_dist_m: cum_dist,
+            grade_pct: 0.0,
+        });
+    }
+
+    // Linearly interpolate missing elevations (bridges/tunnels/border nodes) so the chart has no vertical drop spikes
+    let n_pts = points.len();
+    let mut i = 0;
+    while i < n_pts {
+        if points[i].ele.is_none() {
+            let start = i;
+            while i < n_pts && points[i].ele.is_none() {
+                i += 1;
+            }
+            let prev_ele = start.checked_sub(1).and_then(|p| points[p].ele);
+            let next_ele = if i < n_pts { points[i].ele } else { None };
+            match (prev_ele, next_ele) {
+                (Some(e0), Some(e1)) => {
+                    let d0 = points[start - 1].cum_dist_m;
+                    let span_d = (points[i].cum_dist_m - d0).max(1.0);
+                    for p in &mut points[start..i] {
+                        let t = ((p.cum_dist_m - d0) / span_d).clamp(0.0, 1.0);
+                        p.ele = Some(e0 + (e1 - e0) * t);
+                    }
+                }
+                (Some(e), None) | (None, Some(e)) => {
+                    for p in &mut points[start..i] {
+                        p.ele = Some(e);
+                    }
+                }
+                (None, None) => {}
+            }
+        } else {
+            i += 1;
+        }
+    }
+
+    // Compute smoothed terrain grade (%) over a ~60 m rolling window for clean slope coloring
+    let mut win_start = 0usize;
+    let mut win_end = 0usize;
+    for idx in 0..n_pts {
+        let cur_d = points[idx].cum_dist_m;
+        while win_start + 1 < idx && cur_d - points[win_start].cum_dist_m > 30.0 {
+            win_start += 1;
+        }
+        while win_end + 1 < n_pts && points[win_end].cum_dist_m - cur_d < 30.0 {
+            win_end += 1;
+        }
+        let span_d = points[win_end].cum_dist_m - points[win_start].cum_dist_m;
+        if span_d > 5.0
+            && let (Some(e0), Some(e1)) = (points[win_start].ele, points[win_end].ele)
+        {
+            points[idx].grade_pct = ((e1 - e0) / span_d * 100.0).clamp(-35.0, 35.0);
+        }
+    }
+
+    // Group contiguous slope-colored polyline runs (downsampling on very long tracks to keep Leaflet crisp)
+    #[derive(Serialize)]
+    struct SlopeRun {
+        color: &'static str,
+        pts: Vec<[f64; 2]>,
+    }
+    let mut slope_runs: Vec<SlopeRun> = Vec::new();
+    let step = (n_pts / 2500).max(1);
+    let mut sampled_indices: Vec<usize> = (0..n_pts).step_by(step).collect();
+    if n_pts > 0 && *sampled_indices.last().unwrap() != n_pts - 1 {
+        sampled_indices.push(n_pts - 1);
+    }
+    for pair in sampled_indices.windows(2) {
+        let a = &points[pair[0]];
+        let b = &points[pair[1]];
+        let col = slope_color((a.grade_pct + b.grade_pct) * 0.5);
+        if let Some(last) = slope_runs.last_mut()
+            && last.color == col
+        {
+            last.pts.push([b.lon, b.lat]);
+        } else {
+            slope_runs.push(SlopeRun {
+                color: col,
+                pts: vec![[a.lon, a.lat], [b.lon, b.lat]],
+            });
+        }
+    }
+
+    let coords_json =
+        serde_json::to_string(&clean_coords).map_err(|e| format!("coord encode error: {e}"))?;
+    let slope_segments_json =
+        serde_json::to_string(&slope_runs).map_err(|e| format!("slope encode error: {e}"))?;
+
+    let mut voice_hints = Vec::new();
+    if let Some(vh_arr) = props.get("voicehints").and_then(|v| v.as_array()) {
+        for item in vh_arr {
+            if let Some(a) = item.as_array()
+                && a.len() >= 5
+            {
+                voice_hints.push(VoiceHintItem {
+                    index_in_track: a[0].as_u64().unwrap_or(0) as usize,
+                    cmd_idx: a[1].as_u64().unwrap_or(0) as u8,
+                    exit: a[2].as_i64().unwrap_or(0) as i32,
+                    dist_m: a[3].as_f64().unwrap_or(0.0),
+                    angle: a[4].as_i64().unwrap_or(0) as i32,
+                });
+            }
+        }
+    }
+
+    let mut message_headers = Vec::new();
+    let mut message_rows = Vec::new();
+    if let Some(msgs) = props.get("messages").and_then(|v| v.as_array()) {
+        for (idx, row) in msgs.iter().enumerate() {
+            if let Some(cols) = row.as_array() {
+                let strs: Vec<String> = cols
+                    .iter()
+                    .map(|c| c.as_str().unwrap_or("").to_owned())
+                    .collect();
+                if idx == 0 {
+                    message_headers = strs;
+                } else {
+                    message_rows.push(strs);
+                }
+            }
+        }
+    }
+
+    Ok(ComputedRoute {
+        distance_m: parse_i32_prop(props, "track-length"),
+        filtered_ascend_m: parse_i32_prop(props, "filtered ascend"),
+        plain_ascend_m: parse_i32_prop(props, "plain-ascend"),
+        total_time_s: parse_i32_prop(props, "total-time"),
+        total_energy_j: parse_i32_prop(props, "total-energy"),
+        cost: parse_i32_prop(props, "cost"),
+        coords_json,
+        slope_segments_json,
+        points,
+        voice_hints,
+        message_headers,
+        message_rows,
+    })
+}
+
+/// Shareable URL hash state (`#map=12/50.05/8.68&lonlats=...&nogos=...&profile=trekking&alt=0`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PermalinkState {
+    pub map_view: Option<(u8, f64, f64)>, // (zoom, lat, lon)
+    pub waypoints: Vec<WaypointPt>,
+    pub nogos: Vec<NogoCircle>,
+    pub profile: Option<String>,
+    pub alternative_idx: Option<u8>,
+}
+
+/// Parses a `location.hash` string (with or without leading `#`) into `PermalinkState`.
+pub fn parse_permalink_hash(hash: &str) -> PermalinkState {
+    let mut out = PermalinkState::default();
+    let trimmed = hash.trim().trim_start_matches('#').trim_start_matches('?');
+    if trimmed.is_empty() {
+        return out;
+    }
+    for part in trimmed.split('&') {
+        let Some((k, v)) = part.split_once('=') else {
+            continue;
+        };
+        match k {
+            "map" => {
+                let segs: Vec<&str> = v.split('/').collect();
+                if segs.len() >= 3
+                    && let (Ok(z), Ok(lat), Ok(lon)) = (
+                        segs[0].parse::<u8>(),
+                        segs[1].parse::<f64>(),
+                        segs[2].parse::<f64>(),
+                    )
+                    && lat.is_finite()
+                    && lon.is_finite()
+                    && (-90.0..=90.0).contains(&lat)
+                    && (-180.0..=180.0).contains(&lon)
+                {
+                    out.map_view = Some((z.clamp(1, 20), lat, lon));
+                }
+            }
+            "lonlats" => {
+                for pt in v.split([';', '|']) {
+                    let mut it = pt.split(',');
+                    if let (Some(lon_s), Some(lat_s)) = (it.next(), it.next())
+                        && let (Ok(lon), Ok(lat)) = (lon_s.parse::<f64>(), lat_s.parse::<f64>())
+                        && lon.is_finite()
+                        && lat.is_finite()
+                        && (-180.0..=180.0).contains(&lon)
+                        && (-90.0..=90.0).contains(&lat)
+                    {
+                        out.waypoints.push(WaypointPt { lon, lat });
+                    }
+                }
+            }
+            "nogos" => {
+                for ng in v.split([';', '|']) {
+                    let parts: Vec<&str> = ng.split(',').collect();
+                    if parts.len() >= 3
+                        && let (Ok(lon), Ok(lat), Ok(r)) = (
+                            parts[0].parse::<f64>(),
+                            parts[1].parse::<f64>(),
+                            parts[2].parse::<f64>(),
+                        )
+                        && lon.is_finite()
+                        && lat.is_finite()
+                        && r.is_finite()
+                        && r > 0.0
+                    {
+                        out.nogos.push(NogoCircle {
+                            lon,
+                            lat,
+                            radius: r.clamp(10.0, 50_000.0),
+                        });
+                    }
+                }
+            }
+            "profile" => {
+                let decoded = decode_uri_component(v);
+                if !decoded.is_empty() {
+                    out.profile = Some(decoded);
+                }
+            }
+            "alt" | "alternativeidx" => {
+                if let Ok(a) = v.parse::<u8>() {
+                    out.alternative_idx = Some(a.min(3));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Formats current UI state into a compact `brouter-web`-compatible URL hash fragment.
+pub fn format_permalink_hash(state: &PermalinkState) -> String {
+    let mut parts = Vec::new();
+    if let Some((zoom, lat, lon)) = state.map_view {
+        parts.push(format!("map={zoom}/{lat:.4}/{lon:.4}"));
+    }
+    if !state.waypoints.is_empty() {
+        let w: Vec<String> = state
+            .waypoints
+            .iter()
+            .map(|p| format!("{:.6},{:.6}", p.lon, p.lat))
+            .collect();
+        parts.push(format!("lonlats={}", w.join(";")));
+    }
+    if !state.nogos.is_empty() {
+        let n: Vec<String> = state
+            .nogos
+            .iter()
+            .map(|g| format!("{:.6},{:.6},{:.0}", g.lon, g.lat, g.radius))
+            .collect();
+        parts.push(format!("nogos={}", n.join(";")));
+    }
+    if let Some(prof) = &state.profile
+        && !prof.is_empty()
+    {
+        parts.push(format!("profile={}", encode_uri_component(prof)));
+    }
+    if let Some(alt) = state.alternative_idx
+        && alt > 0
+    {
+        parts.push(format!("alt={alt}"));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("#{}", parts.join("&"))
+    }
+}
+
+fn decode_uri_component(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(h), Some(l)) = (from_hex(bytes[i + 1]), from_hex(bytes[i + 2]))
+        {
+            out.push((h << 4) | l);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn from_hex(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Computes the insertion index inside `waypoints` when the user clicks `(click_lon, click_lat)`
+/// on the rendered route polyline. Walks the route polyline monotonically to locate each waypoint
+/// along the track, then inserts the new via-point into the leg containing the nearest track vertex.
+pub fn find_via_insert_index(
+    waypoints: &[WaypointPt],
+    route_points: &[RoutePoint],
+    click_lon: f64,
+    click_lat: f64,
+) -> usize {
+    if waypoints.len() < 2 {
+        return waypoints.len();
+    }
+    if route_points.len() < 2 {
+        return waypoints.len() - 1;
+    }
+
+    let cos_lat = click_lat.to_radians().cos().max(0.1);
+    let sq_dist = |lon1: f64, lat1: f64, lon2: f64, lat2: f64| -> f64 {
+        let dx = (lon1 - lon2) * cos_lat;
+        let dy = lat1 - lat2;
+        dx * dx + dy * dy
+    };
+
+    // Find nearest point on the route polyline to the click
+    let mut best_click_idx = 0usize;
+    let mut best_click_d = f64::INFINITY;
+    for (idx, pt) in route_points.iter().enumerate() {
+        let d = sq_dist(pt.lon, pt.lat, click_lon, click_lat);
+        if d < best_click_d {
+            best_click_d = d;
+            best_click_idx = idx;
+        }
+    }
+
+    // Locate each waypoint monotonically along the route polyline
+    let mut wp_track_indices = Vec::with_capacity(waypoints.len());
+    let mut search_start = 0usize;
+    for (w_idx, wp) in waypoints.iter().enumerate() {
+        if w_idx == 0 {
+            wp_track_indices.push(0);
+            continue;
+        }
+        if w_idx == waypoints.len() - 1 {
+            wp_track_indices.push(route_points.len() - 1);
+            continue;
+        }
+        let mut best_i = search_start;
+        let mut best_d = f64::INFINITY;
+        for (i, pt) in route_points.iter().enumerate().skip(search_start) {
+            let d = sq_dist(pt.lon, pt.lat, wp.lon, wp.lat);
+            if d < best_d {
+                best_d = d;
+                best_i = i;
+            }
+        }
+        wp_track_indices.push(best_i);
+        search_start = best_i;
+    }
+
+    // Find the leg [wp_i, wp_{i+1}] that contains `best_click_idx`
+    for i in 0..(wp_track_indices.len() - 1) {
+        if best_click_idx <= wp_track_indices[i + 1] {
+            return i + 1;
+        }
+    }
+    waypoints.len() - 1
+}
+
+/// Parses `<trkpt>`, `<rtept>`, or `<wpt>` coordinates `(lon, lat)` from GPX XML text.
+pub fn parse_gpx_coords(xml: &str) -> Vec<(f64, f64)> {
+    let mut out = Vec::new();
+    for tag in ["<trkpt", "<rtept", "<wpt"] {
+        let mut rest = xml;
+        while let Some(pos) = rest.find(tag) {
+            let after = &rest[pos + tag.len()..];
+            let Some(end) = after.find('>') else {
+                break;
+            };
+            let attrs = &after[..end];
+            if let (Some(lat), Some(lon)) = (extract_xml_attr(attrs, "lat"), extract_xml_attr(attrs, "lon"))
+                && let (Ok(lat_f), Ok(lon_f)) = (lat.parse::<f64>(), lon.parse::<f64>())
+                && lat_f.is_finite()
+                && lon_f.is_finite()
+                && (-90.0..=90.0).contains(&lat_f)
+                && (-180.0..=180.0).contains(&lon_f)
+            {
+                out.push((lon_f, lat_f));
+            }
+            rest = &after[end + 1..];
+        }
+        if !out.is_empty() {
+            break;
+        }
+    }
+    out
+}
+
+fn extract_xml_attr<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
+    for quote in ['"', '\''] {
+        let needle = format!("{name}={quote}");
+        if let Some(start) = attrs.find(&needle) {
+            let val_start = start + needle.len();
+            let rest = &attrs[val_start..];
+            if let Some(end) = rest.find(quote) {
+                return Some(rest[..end].trim());
+            }
+        }
+    }
+    None
+}
+
+/// Detects a missing `.rd5` datafile name from a `brouter-server` error string.
+pub fn extract_missing_segment(err: &str) -> Option<&str> {
+    let marker = "datafile ";
+    let start = err.find(marker)? + marker.len();
+    let rest = &err[start..];
+    let end = rest.find(".rd5")? + 4;
+    let name = &rest[..end];
+    if !name.is_empty() && !name.contains(char::is_whitespace) {
+        Some(name)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permalink_round_trip() {
+        let state = PermalinkState {
+            map_view: Some((13, 50.1109, 8.6821)),
+            waypoints: vec![
+                WaypointPt { lon: 8.6821, lat: 50.1109 },
+                WaypointPt { lon: 8.2473, lat: 50.0782 },
+            ],
+            nogos: vec![NogoCircle {
+                lon: 8.5,
+                lat: 50.1,
+                radius: 150.0,
+            }],
+            profile: Some("fastbike-lowtraffic".to_owned()),
+            alternative_idx: Some(2),
+        };
+        let hash = format_permalink_hash(&state);
+        let parsed = parse_permalink_hash(&hash);
+        assert_eq!(parsed.map_view, Some((13, 50.1109, 8.6821)));
+        assert_eq!(parsed.waypoints.len(), 2);
+        assert!((parsed.waypoints[0].lon - 8.6821).abs() < 1e-5);
+        assert_eq!(parsed.nogos.len(), 1);
+        assert!((parsed.nogos[0].radius - 150.0).abs() < 1e-5);
+        assert_eq!(parsed.profile.as_deref(), Some("fastbike-lowtraffic"));
+        assert_eq!(parsed.alternative_idx, Some(2));
+    }
+
+    #[test]
+    fn voice_hint_labels_match_core_commands() {
+        let mk = |cmd_idx, exit| VoiceHintItem {
+            index_in_track: 0,
+            cmd_idx,
+            exit,
+            dist_m: 100.0,
+            angle: 90,
+        };
+        assert_eq!(mk(2, 0).label(), "Turn left");
+        assert_eq!(mk(3, 0).label(), "Turn slightly left");
+        assert_eq!(mk(5, 0).label(), "Turn right");
+        assert_eq!(mk(6, 0).label(), "Turn slightly right");
+        assert_eq!(mk(13, 2).label(), "Roundabout exit 2");
+        assert_eq!(mk(100, 0).label(), "Arrive at destination");
+    }
+
+    #[test]
+    fn geojson_parser_interpolates_missing_elevation() {
+        let sample = r#"{
+            "type": "FeatureCollection",
+            "features": [{
+                "type": "Feature",
+                "properties": {
+                    "track-length": "200",
+                    "filtered ascend": "10",
+                    "plain-ascend": "10",
+                    "total-time": "40",
+                    "total-energy": "5000",
+                    "cost": "250",
+                    "voicehints": [[1, 5, 0, 100, 90]],
+                    "messages": [["Longitude","Latitude"],["8680000","50110000"]]
+                },
+                "geometry": {
+                    "type": "LineString",
+                    "coordinates": [
+                        [8.680, 50.110, 100.0],
+                        [8.681, 50.110],
+                        [8.682, 50.110, 120.0]
+                    ]
+                }
+            }]
+        }"#;
+        let route = parse_route_geojson(sample).expect("parse geojson");
+        assert_eq!(route.distance_m, 200);
+        assert_eq!(route.points.len(), 3);
+        let mid_ele = route.points[1].ele.expect("interpolated mid elevation");
+        assert!((mid_ele - 110.0).abs() < 1.0, "expected ~110m, got {mid_ele}");
+        assert_eq!(route.voice_hints.len(), 1);
+        assert_eq!(route.voice_hints[0].cmd_idx, 5);
+    }
+
+    #[test]
+    fn via_insert_index_finds_correct_leg() {
+        let wpts = vec![
+            WaypointPt { lon: 8.0, lat: 50.0 },
+            WaypointPt { lon: 8.5, lat: 50.0 },
+            WaypointPt { lon: 9.0, lat: 50.0 },
+        ];
+        let pts: Vec<RoutePoint> = (0..=10)
+            .map(|i| RoutePoint {
+                lon: 8.0 + (i as f64) * 0.1,
+                lat: 50.0,
+                ele: Some(100.0),
+                cum_dist_m: (i as f64) * 1000.0,
+                grade_pct: 0.0,
+            })
+            .collect();
+        // Click near 8.2 -> between wpt 0 (8.0) and wpt 1 (8.5) => insert at index 1
+        assert_eq!(find_via_insert_index(&wpts, &pts, 8.2, 50.0), 1);
+        // Click near 8.8 -> between wpt 1 (8.5) and wpt 2 (9.0) => insert at index 2
+        assert_eq!(find_via_insert_index(&wpts, &pts, 8.8, 50.0), 2);
+    }
+
+    #[test]
+    fn gpx_parser_extracts_track_points() {
+        let gpx = r#"<?xml version="1.0"?>
+        <gpx version="1.1">
+          <trk><trkseg>
+            <trkpt lat="50.1109" lon="8.6821"><ele>112</ele></trkpt>
+            <trkpt lon='8.6900' lat='50.1200'/>
+          </trkseg></trk>
+        </gpx>"#;
+        let coords = parse_gpx_coords(gpx);
+        assert_eq!(coords.len(), 2);
+        assert!((coords[0].0 - 8.6821).abs() < 1e-6);
+        assert!((coords[0].1 - 50.1109).abs() < 1e-6);
+        assert!((coords[1].0 - 8.69).abs() < 1e-6);
+    }
+
+    #[test]
+    fn missing_segment_detection() {
+        assert_eq!(
+            extract_missing_segment("map access error: datafile E10_N50.rd5 not found"),
+            Some("E10_N50.rd5")
+        );
+        assert_eq!(extract_missing_segment("no route found"), None);
+    }
+
+    #[test]
+    fn build_route_url_encodes_params_and_overrides() {
+        let wpts = vec![
+            WaypointPt { lon: 8.6821, lat: 50.1109 },
+            WaypointPt { lon: 8.2473, lat: 50.0782 },
+        ];
+        let mut ov = HashMap::new();
+        ov.insert("avoid_unsafe".to_owned(), "1".to_owned());
+        let url = build_route_url(&wpts, &[], "trekking", &ov, 1, "geojson", 3);
+        assert!(url.contains("profile=trekking"));
+        assert!(url.contains("alternativeidx=1"));
+        assert!(url.contains("profile:avoid_unsafe=1"));
+    }
+}
