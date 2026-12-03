@@ -1,0 +1,237 @@
+//! Concurrency/cancellation storm tests, live atomic tile hot-swap & corruption rejection,
+//! and adversarial `.rd5` / `.df5` / geometry fuzz-resilience tests.
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use brouter_map_creator::{MapCreatorConfig, build_segments};
+use brouter_mapaccess::{
+    FileSegmentSource, PhysicalFile, SegmentReader, SegmentSource, decode_geometry,
+    rd5_diff::apply_rd5_diff, source::MemorySegmentReader,
+};
+use brouter_server::http::{AppState, McpHttpConfig, build_router};
+use brouter_server::profiles::ProfileStore;
+use brouter_util::RawCoord;
+use tokio::sync::Semaphore;
+
+#[tokio::test]
+async fn concurrency_cancellation_storm_and_atomic_tile_hotswap() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let tmp = std::env::temp_dir().join(format!("brouter_stress_{nonce}"));
+    let seg_dir = tmp.join("segments");
+    let custom_dir = tmp.join("custom");
+
+    build_segments(&MapCreatorConfig {
+        pbf_path: PathBuf::from("../../fixtures/map-creator/dreieich.pbf"),
+        lookups_path: PathBuf::from("../../fixtures/profiles2/lookups.dat"),
+        filter_profile_path: PathBuf::from("../../fixtures/profiles2/all.brf"),
+        report_profile_path: Some(PathBuf::from("../../fixtures/profiles2/trekking.brf")),
+        check_profile_path: Some(PathBuf::from("../../fixtures/profiles2/softaccess.brf")),
+        elevation_dir: Some(PathBuf::from("../../fixtures/map-creator")),
+        elevation_fallback_dir: None,
+        output_dir: seg_dir.clone(),
+        skip_encoding_check: true,
+    })
+    .expect("build_segments");
+
+    let profiles = Arc::new(
+        ProfileStore::new(
+            &PathBuf::from("../../fixtures/profiles2/lookups.dat"),
+            PathBuf::from("../../fixtures/profiles2"),
+            Some(custom_dir),
+            None,
+        )
+        .expect("ProfileStore"),
+    );
+
+    let concurrency = Arc::new(Semaphore::new(2));
+    let app = build_router(AppState {
+        segments: Arc::new(FileSegmentSource::new(&seg_dir)),
+        profiles,
+        concurrency: Arc::clone(&concurrency),
+        max_running_time: Duration::from_secs(30),
+        use_rfc_mime_type: false,
+        ui_dist_dir: None,
+        mcp: Some(McpHttpConfig::default()),
+    });
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .unwrap();
+    let route_url = format!(
+        "http://{addr}/brouter?lonlats=8.720897,50.002515|8.723658,49.997510&profile=trekking&format=geojson"
+    );
+
+    // 1. Storm: 20 concurrent requests where half are aborted mid-flight via short client timeout
+    let mut handles = Vec::new();
+    for i in 0..20 {
+        let url = route_url.clone();
+        let c = if i % 2 == 0 {
+            reqwest::Client::builder()
+                .timeout(Duration::from_millis(2 + (i % 5) as u64))
+                .build()
+                .unwrap()
+        } else {
+            client.clone()
+        };
+        handles.push(tokio::spawn(async move {
+            let res = c.get(&url).send().await;
+            (i % 2 == 0, res)
+        }));
+    }
+
+    let mut long_ok = 0usize;
+    for h in handles {
+        let (was_short_timeout, res) = h.await.unwrap();
+        match res {
+            Ok(resp) => {
+                assert_ne!(
+                    resp.status().as_u16(),
+                    500,
+                    "server must never return 500 under cancellation storm"
+                );
+                if !was_short_timeout {
+                    assert!(
+                        resp.status().is_success(),
+                        "non-aborted request returned {}",
+                        resp.status()
+                    );
+                    long_ok += 1;
+                }
+            }
+            Err(_) => {
+                assert!(
+                    was_short_timeout,
+                    "non-aborted request unexpectedly failed during storm"
+                );
+            }
+        }
+    }
+    assert_eq!(long_ok, 10, "all 10 non-aborted requests must succeed");
+
+    // 1b. Deterministic permit-acquired cancellation: saturate both permits with slow/long
+    //     routes, wait until both permits are actually held, then abort the in-flight HTTP
+    //     futures and verify both permits are released cleanly.
+    let mut held_handles = Vec::new();
+    for _ in 0..4 {
+        let c = client.clone();
+        let url = format!(
+            "http://{addr}/brouter?lonlats=8.720897,50.002515|8.723658,49.997510&profile=trekking&alternativeidx=2&format=geojson"
+        );
+        held_handles.push(tokio::spawn(async move {
+            let _ = c.get(&url).send().await;
+        }));
+    }
+    let acquire_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while concurrency.available_permits() == 2 && tokio::time::Instant::now() < acquire_deadline {
+        tokio::task::yield_now().await;
+    }
+    for h in held_handles {
+        h.abort();
+    }
+
+    // 2. Verify zero semaphore permit leaks after storm & explicit aborts settle
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while concurrency.available_permits() < 2 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        concurrency.available_permits(),
+        2,
+        "semaphore permits leaked after cancellation storm"
+    );
+
+    // 3. Atomic tile hot-swap while serving live traffic
+    let tile_path = seg_dir.join("E5_N50.rd5");
+    let valid_bytes = fs::read(&tile_path).unwrap();
+    let swap_tmp = seg_dir.join("E5_N50.rd5.swap");
+    fs::write(&swap_tmp, &valid_bytes).unwrap();
+    fs::rename(&swap_tmp, &tile_path).unwrap();
+
+    let resp = client.get(&route_url).send().await.unwrap();
+    assert_eq!(resp.status().as_u16(), 200, "route must succeed after atomic tile swap");
+
+    // 4. Corrupted tile replacement (bit flip in top index header -> CRC mismatch) is rejected cleanly
+    let mut corrupt = valid_bytes.clone();
+    corrupt[0] ^= 0xFF;
+    fs::write(&swap_tmp, &corrupt).unwrap();
+    fs::rename(&swap_tmp, &tile_path).unwrap();
+
+    let bad_resp = client.get(&route_url).send().await.unwrap();
+    assert!(
+        bad_resp.status().is_client_error() || bad_resp.status().is_server_error(),
+        "corrupted tile should be rejected cleanly, got {}",
+        bad_resp.status()
+    );
+
+    // Restoring valid tile recovers cleanly
+    fs::write(&swap_tmp, &valid_bytes).unwrap();
+    fs::rename(&swap_tmp, &tile_path).unwrap();
+    let ok_again = client.get(&route_url).send().await.unwrap();
+    assert_eq!(ok_again.status().as_u16(), 200, "route must recover after restoring valid tile");
+
+    server_handle.abort();
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn adversarial_rd5_delta_and_geometry_fuzz_never_panics() {
+    let mut seed: u64 = 0xD00D_F00D;
+    let mut next_u64 = || {
+        seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = seed;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    };
+
+    let mut transfer_buf = Vec::new();
+    let src = RawCoord::new(188_500_000, 140_500_000);
+    let dst = RawCoord::new(188_501_000, 140_501_000);
+
+    // 250 random adversarial byte buffers across OsmFile, verify_rd5_bytes, decode_geometry, apply_delta
+    for i in 0..250 {
+        let len = match i {
+            0 => 0,
+            1 => 1,
+            2 => 4,
+            3 => 199,
+            4 => 200,
+            5 => 204,
+            _ => (next_u64() % 512) as usize,
+        };
+        let buf: Vec<u8> = (0..len).map(|_| (next_u64() & 0xFF) as u8).collect();
+
+        let reader: Arc<dyn SegmentReader> = Arc::new(MemorySegmentReader::new("fuzz.rd5", buf.clone()));
+        if let Ok(pf) = PhysicalFile::open(Arc::clone(&reader), None) {
+            let _ = pf.check_integrity();
+        }
+        let _ = decode_geometry(&buf, src, 400, dst, 420, i % 2 == 0, &mut transfer_buf);
+        let _ = apply_rd5_diff(Arc::clone(&reader), reader);
+    }
+
+    // Verify FileSegmentSource + PhysicalFile safely reject truncated files on disk
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let tmp = std::env::temp_dir().join(format!("brouter_fuzz_seg_{nonce}"));
+    fs::create_dir_all(&tmp).unwrap();
+    fs::write(tmp.join("E5_N50.rd5"), vec![0xFFu8; 64]).unwrap();
+    let fs_src = FileSegmentSource::new(&tmp);
+    let reader = fs_src.open_segment("E5_N50").unwrap().expect("segment exists");
+    assert!(PhysicalFile::open(reader, None).is_err());
+    let _ = fs::remove_dir_all(&tmp);
+}

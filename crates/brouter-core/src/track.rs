@@ -212,23 +212,36 @@ impl OsmTrack {
         }
     }
 
-    /// Appends a subsequent leg `seg` onto this multi-waypoint track, adjusting cumulative time/energy.
+    /// Appends a subsequent leg `seg` onto this multi-waypoint track, adjusting cumulative time/energy
+    /// and backfilling missing junction elevations (matching `OsmTrack.appendTrack`).
     pub fn append_track(&mut self, mut seg: Self) {
         if seg.nodes.is_empty() {
             return;
         }
+        let our_size = self.nodes.len();
         let time_offset = self.nodes.last().map_or(0.0, PathElement::time);
         let energy_offset = self.nodes.last().map_or(0.0, PathElement::energy);
-        let cost_offset = self.cost;
+        let cost_offset = self.nodes.last().map_or(0, |n| n.cost);
 
-        let skip_first = !self.nodes.is_empty()
-            && self
-                .nodes
-                .last()
-                .is_some_and(|last| last.coord == seg.nodes[0].coord);
+        // Merge the junction vertex only when it represents the same snapped point (<= 1.5 m snap radius)
+        let merge_junction = self.nodes.last().is_some_and(|last| {
+            let first = &seg.nodes[0];
+            last.coord == first.coord
+                || distance(
+                    last.coord.ilon,
+                    last.coord.ilat,
+                    first.coord.ilon,
+                    first.coord.ilat,
+                ) <= 1.5
+        });
 
         for (i, mut elem) in seg.nodes.drain(..).enumerate() {
-            if skip_first && i == 0 {
+            if i == 0 && our_size > 0 && merge_junction {
+                if let Some(last) = self.nodes.last_mut()
+                    && last.selev == i16::MIN
+                {
+                    last.selev = elem.selev;
+                }
                 continue;
             }
             elem.cost += cost_offset;
@@ -242,6 +255,153 @@ impl OsmTrack {
             self.detour_map.entry(k).or_default().extend(v);
         }
         self.cost += seg.cost;
+    }
+
+    /// Interpolates missing (`i16::MIN`) elevations across bridges, tunnels, and start/end
+    /// beeline segments (port of `RoutingEngine.postElevationCheck`).
+    pub fn post_elevation_check(&mut self) {
+        let our_size = self.nodes.len();
+        if our_size == 0 {
+            return;
+        }
+        let mut last_elev = i16::MIN;
+        let mut last_valid_elev = i16::MIN;
+        let mut start_elev = i16::MIN;
+        let mut start_idx: usize = 0;
+        let mut dist: i32 = 0;
+
+        for idx in 0..our_size {
+            let cur_elev = self.nodes[idx].selev;
+            if cur_elev != i16::MIN {
+                last_valid_elev = cur_elev;
+            }
+            if cur_elev == i16::MIN && last_elev != i16::MIN && idx < our_size - 1 {
+                start_elev = if idx > 1 {
+                    self.nodes[idx - 2].selev
+                } else {
+                    i16::MIN
+                };
+                if start_elev == i16::MIN {
+                    start_elev = last_elev;
+                }
+                start_idx = idx;
+                dist = if idx > 0 {
+                    self.nodes[idx].calc_distance(&self.nodes[idx - 1])
+                } else {
+                    0
+                };
+            } else if cur_elev != i16::MIN && last_elev == i16::MIN && start_elev != i16::MIN {
+                let mut end_elev = if idx + 1 < our_size {
+                    self.nodes[idx + 1].selev
+                } else {
+                    i16::MIN
+                };
+                if end_elev == i16::MIN {
+                    end_elev = cur_elev;
+                }
+                let end_idx = idx;
+                let anchor_idx = if start_idx > 1 {
+                    start_idx - 2
+                } else {
+                    start_idx - 1
+                };
+                let diff_elev = i32::from(end_elev) - i32::from(start_elev);
+                if start_idx > 0 {
+                    dist += self.nodes[anchor_idx].calc_distance(&self.nodes[start_idx - 1]);
+                }
+                if idx > 0 {
+                    dist += self.nodes[idx].calc_distance(&self.nodes[idx - 1]);
+                }
+                let mut dist_rest = dist;
+                let mut incline = if dist > 0 {
+                    f64::from(diff_elev) / (f64::from(dist) / 100.0)
+                } else {
+                    0.0
+                };
+                let mut last_msg = String::new();
+                let mut tmp_incline = 0.0f64;
+                let mut start_incline = 0.0f64;
+                let mut selev = f64::from(self.nodes[anchor_idx].selev);
+                let mut has_incline_tags = false;
+                let mut prev_coord = self.nodes[anchor_idx].coord;
+
+                let range_start = start_idx.saturating_sub(1);
+                for node in &mut self.nodes[range_start..=end_idx] {
+                    if let Some(msg) = node
+                        .message
+                        .as_ref()
+                        .and_then(|m| m.way_key_values.as_deref())
+                        && msg != last_msg
+                    {
+                        let revers = msg.contains("reversedirection=yes");
+                        if let Some(pos) = msg.find("incline=") {
+                            has_incline_tags = true;
+                            let rest = &msg[pos + 8..];
+                            let tok = rest.split(' ').next().unwrap_or("");
+                            let tok = tok
+                                .split('%')
+                                .next()
+                                .unwrap_or(tok)
+                                .split('°')
+                                .next()
+                                .unwrap_or(tok)
+                                .trim();
+                            tmp_incline = tok.parse::<f64>().unwrap_or(0.0);
+                            if revers {
+                                tmp_incline = -tmp_incline;
+                            }
+                        } else {
+                            tmp_incline = 0.0;
+                        }
+                        if start_incline == 0.0 {
+                            start_incline = tmp_incline;
+                        } else if start_incline < 0.0 && tmp_incline > 0.0 && dist_rest > 0 {
+                            let diff = f64::from(end_elev) - selev;
+                            tmp_incline = diff / (f64::from(dist_rest) / 100.0);
+                        }
+                        last_msg.clear();
+                        last_msg.push_str(msg);
+                    }
+                    let cur_coord = node.coord;
+                    let tmp_dist = distance(
+                        cur_coord.ilon,
+                        cur_coord.ilat,
+                        prev_coord.ilon,
+                        prev_coord.ilat,
+                    )
+                    .round()
+                    .max(1.0) as i32;
+                    dist_rest -= tmp_dist;
+                    if has_incline_tags {
+                        incline = tmp_incline;
+                    }
+                    selev += f64::from(tmp_dist) / 100.0 * incline;
+                    let rounded = selev as i16;
+                    node.selev = rounded;
+                    if let Some(m) = node.message.as_mut() {
+                        m.ele = rounded;
+                    }
+                    prev_coord = cur_coord;
+                }
+                dist = 0;
+            } else if cur_elev != i16::MIN && last_elev == i16::MIN && start_idx == 0 {
+                // Fill missing elevations at track start (e.g. leading beeline legs)
+                for node in &mut self.nodes[..idx] {
+                    node.selev = cur_elev;
+                }
+            } else if cur_elev == i16::MIN && idx == our_size - 1 && last_valid_elev != i16::MIN {
+                // Fill one or more consecutive missing elevations at track end (e.g. trailing beeline legs)
+                for node in self.nodes.iter_mut().rev() {
+                    if node.selev != i16::MIN {
+                        break;
+                    }
+                    node.selev = last_valid_elev;
+                }
+            } else if cur_elev == i16::MIN && idx > 0 {
+                dist += self.nodes[idx].calc_distance(&self.nodes[idx - 1]);
+            }
+            last_elev = self.nodes[idx].selev;
+        }
     }
 
     /// Recomputes total distance, filtered ascent, plain ascent, and energy

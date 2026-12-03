@@ -1,6 +1,7 @@
 //! Arena-backed OSM routing graph, `DirectWeaver`, and `NodesCache`.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, Hasher};
 use std::sync::Arc;
 
 use brouter_codec::{
@@ -20,6 +21,106 @@ use crate::waypoint::{MatchedWaypoint, NodePairSet, WaypointMatcherImpl, Waypoin
 const RETRY_RANGE: f64 = 250.0;
 const MAX_DYNAMIC_CATCHES: i32 = 20;
 
+/// Sentinel for absent `LinkId` stored in compact `u32` slots.
+pub const NO_LINK: u32 = u32::MAX;
+/// Sentinel for absent byte-blob offset in `GraphArena::blobs`.
+const NO_BLOB: u32 = u32::MAX;
+/// Length sentinel indicating the blob lives in `GraphArena::overflow_blobs[off]`.
+const OVERFLOW_BLOB_LEN: u16 = u16::MAX;
+
+const NODE_HOLLOW_BIT: u8 = 1;
+const NODE_HAS_RESTRICTIONS_BIT: u8 = 2;
+
+/// Fast non-cryptographic integer hasher for trusted internal `u64` / `u32` graph keys.
+#[derive(Debug, Default, Clone, Copy)]
+struct FastIntBuildHasher;
+
+#[derive(Default)]
+struct FastIntHasher {
+    state: u64,
+}
+
+impl Hasher for FastIntHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        // SplitMix64 finalizer mixes upper (lon) and lower (lat) 32-bit halves uniformly
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.state = self
+                .state
+                .rotate_left(5)
+                .bitxor(u64::from(b))
+                .wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.state = (self.state ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.state = (self.state ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+}
+
+trait BitXorExt {
+    fn bitxor(self, rhs: Self) -> Self;
+}
+
+impl BitXorExt for u64 {
+    #[inline]
+    fn bitxor(self, rhs: Self) -> Self {
+        self ^ rhs
+    }
+}
+
+impl BuildHasher for FastIntBuildHasher {
+    type Hasher = FastIntHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastIntHasher { state: 0 }
+    }
+}
+
+/// Compact handle to an immutable byte slice stored in `GraphArena::blobs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlobRef {
+    off: u32,
+    len: u16,
+}
+
+impl BlobRef {
+    pub const NONE: Self = Self {
+        off: NO_BLOB,
+        len: 0,
+    };
+
+    #[inline]
+    pub const fn is_some(self) -> bool {
+        self.off != NO_BLOB
+    }
+
+    #[inline]
+    pub const fn is_none(self) -> bool {
+        self.off == NO_BLOB
+    }
+}
+
 /// Dense index into `GraphArena::nodes`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NodeId(pub u32);
@@ -28,41 +129,70 @@ pub struct NodeId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LinkId(pub u32);
 
-/// One node in the routing graph arena (idiomatic replacement for Java's `OsmNode extends OsmLink`).
-#[derive(Debug, Clone)]
+/// One node in the routing graph arena (24 bytes, `Copy`, zero per-node heap allocations).
+#[derive(Debug, Clone, Copy)]
 pub struct OsmNode {
     pub coord: RawCoord,
+    pub first_link: u32,
+    desc_off: u32,
     pub selev: i16,
-    pub hollow: bool,
-    pub node_description: Option<Arc<[u8]>>,
-    pub restrictions: Vec<TurnRestriction>,
-    pub first_link: Option<LinkId>,
-    pub visit_id: u32,
+    desc_len: u16,
+    pub visit_id: u16,
+    flags: u8,
 }
 
 impl OsmNode {
     pub fn new(coord: RawCoord) -> Self {
         Self {
             coord,
+            first_link: NO_LINK,
+            desc_off: NO_BLOB,
             selev: i16::MIN,
-            hollow: false,
-            node_description: None,
-            restrictions: Vec::new(),
-            first_link: None,
+            desc_len: 0,
             visit_id: 0,
+            flags: 0,
         }
     }
 
     pub fn new_hollow(coord: RawCoord) -> Self {
         Self {
             coord,
+            first_link: NO_LINK,
+            desc_off: NO_BLOB,
             selev: -12345,
-            hollow: true,
-            node_description: None,
-            restrictions: Vec::new(),
-            first_link: None,
+            desc_len: 0,
             visit_id: 0,
+            flags: NODE_HOLLOW_BIT,
         }
+    }
+
+    #[inline]
+    pub fn is_hollow(&self) -> bool {
+        (self.flags & NODE_HOLLOW_BIT) != 0
+    }
+
+    #[inline]
+    pub fn set_hollow(&mut self, hollow: bool) {
+        if hollow {
+            self.flags |= NODE_HOLLOW_BIT;
+        } else {
+            self.flags &= !NODE_HOLLOW_BIT;
+        }
+    }
+
+    #[inline]
+    pub fn has_restrictions(&self) -> bool {
+        (self.flags & NODE_HAS_RESTRICTIONS_BIT) != 0
+    }
+
+    #[inline]
+    pub fn has_links(&self) -> bool {
+        self.first_link != NO_LINK
+    }
+
+    #[inline]
+    pub fn first_link_id(&self) -> Option<LinkId> {
+        (self.first_link != NO_LINK).then_some(LinkId(self.first_link))
     }
 
     #[inline]
@@ -72,14 +202,17 @@ impl OsmNode {
 }
 
 /// Shared undirected/bidirectional link connecting `n1` (forward source) to `n2` (forward target).
-#[derive(Debug, Clone)]
+/// Compact 28-byte `Copy` layout with zero per-link heap allocations.
+#[derive(Debug, Clone, Copy)]
 pub struct OsmLink {
     pub n1: NodeId,
     pub n2: NodeId,
-    pub next_n1: Option<LinkId>,
-    pub next_n2: Option<LinkId>,
-    pub description: Option<Arc<[u8]>>,
-    pub geometry: Option<Arc<[u8]>>,
+    pub next_n1: u32,
+    pub next_n2: u32,
+    desc_off: u32,
+    geom_off: u32,
+    desc_len: u16,
+    geom_len: u16,
 }
 
 impl OsmLink {
@@ -95,20 +228,29 @@ impl OsmLink {
 
     #[inline]
     pub fn next(&self, source: NodeId) -> Option<LinkId> {
-        if self.n1 == source {
+        let raw = if self.n1 == source {
             self.next_n1
         } else {
             self.next_n2
-        }
+        };
+        (raw != NO_LINK).then_some(LinkId(raw))
+    }
+
+    #[inline]
+    pub fn has_description(&self) -> bool {
+        self.desc_off != NO_BLOB
     }
 }
 
-/// Contiguous arena storing all woven OSM nodes and links with O(1) coordinate lookup.
+/// Contiguous arena storing all woven OSM nodes, links, and byte blobs with O(1) coordinate lookup.
 #[derive(Debug, Default)]
 pub struct GraphArena {
     nodes: Vec<OsmNode>,
     links: Vec<OsmLink>,
-    by_pos: HashMap<u64, NodeId>,
+    blobs: Vec<u8>,
+    overflow_blobs: Vec<Box<[u8]>>,
+    by_pos: HashMap<u64, NodeId, FastIntBuildHasher>,
+    restrictions: HashMap<NodeId, Vec<TurnRestriction>, FastIntBuildHasher>,
 }
 
 impl GraphArena {
@@ -119,7 +261,10 @@ impl GraphArena {
     pub fn clear(&mut self) {
         self.nodes.clear();
         self.links.clear();
+        self.blobs.clear();
+        self.overflow_blobs.clear();
         self.by_pos.clear();
+        self.restrictions.clear();
     }
 
     #[inline]
@@ -152,6 +297,74 @@ impl GraphArena {
         &mut self.links[id.0 as usize]
     }
 
+    /// Appends an immutable byte slice into the contiguous blob arena (with overflow fallback).
+    pub fn push_blob(&mut self, data: &[u8]) -> BlobRef {
+        if data.len() < usize::from(OVERFLOW_BLOB_LEN)
+            && let Ok(off) = u32::try_from(self.blobs.len())
+            && off != NO_BLOB
+        {
+            self.blobs.extend_from_slice(data);
+            return BlobRef {
+                off,
+                len: data.len() as u16,
+            };
+        }
+        let idx = self.overflow_blobs.len() as u32;
+        self.overflow_blobs.push(data.to_vec().into_boxed_slice());
+        BlobRef {
+            off: idx,
+            len: OVERFLOW_BLOB_LEN,
+        }
+    }
+
+    #[inline]
+    fn blob_slice(&self, off: u32, len: u16) -> Option<&[u8]> {
+        if off == NO_BLOB {
+            return None;
+        }
+        if len == OVERFLOW_BLOB_LEN {
+            return self.overflow_blobs.get(off as usize).map(AsRef::as_ref);
+        }
+        let start = off as usize;
+        let end = start + usize::from(len);
+        self.blobs.get(start..end)
+    }
+
+    #[inline]
+    pub fn link_description(&self, link: &OsmLink) -> Option<&[u8]> {
+        self.blob_slice(link.desc_off, link.desc_len)
+    }
+
+    #[inline]
+    pub fn link_geometry(&self, link: &OsmLink) -> Option<&[u8]> {
+        self.blob_slice(link.geom_off, link.geom_len)
+    }
+
+    #[inline]
+    pub fn node_description(&self, node: &OsmNode) -> Option<&[u8]> {
+        self.blob_slice(node.desc_off, node.desc_len)
+    }
+
+    #[inline]
+    pub fn set_node_description(&mut self, id: NodeId, blob: BlobRef) {
+        let node = &mut self.nodes[id.0 as usize];
+        node.desc_off = blob.off;
+        node.desc_len = blob.len;
+    }
+
+    pub fn add_restriction(&mut self, id: NodeId, tr: TurnRestriction) {
+        self.nodes[id.0 as usize].flags |= NODE_HAS_RESTRICTIONS_BIT;
+        self.restrictions.entry(id).or_default().push(tr);
+    }
+
+    #[inline]
+    pub fn node_restrictions(&self, id: NodeId) -> &[TurnRestriction] {
+        if !self.nodes[id.0 as usize].has_restrictions() {
+            return &[];
+        }
+        self.restrictions.get(&id).map_or(&[], Vec::as_slice)
+    }
+
     #[inline]
     pub fn get_by_coord(&self, coord: RawCoord) -> Option<NodeId> {
         self.by_pos.get(&coord.pack_id()).copied()
@@ -176,13 +389,13 @@ impl GraphArena {
 
     /// Allocates a new link between `source` and `target` (forward: `n1=source, n2=target`,
     /// reverse: `n1=target, n2=source`).
-    pub fn push_link(
+    pub fn push_link_blobs(
         &mut self,
         source: NodeId,
         target: NodeId,
         is_reverse: bool,
-        description: Option<Arc<[u8]>>,
-        geometry: Option<Arc<[u8]>>,
+        description: BlobRef,
+        geometry: BlobRef,
     ) -> LinkId {
         let (n1, n2) = if is_reverse {
             (target, source)
@@ -197,22 +410,42 @@ impl GraphArena {
             n2,
             next_n1,
             next_n2,
-            description,
-            geometry,
+            desc_off: description.off,
+            geom_off: geometry.off,
+            desc_len: description.len,
+            geom_len: geometry.len,
         });
-        self.nodes[n1.0 as usize].first_link = Some(link_id);
-        self.nodes[n2.0 as usize].first_link = Some(link_id);
+        self.nodes[n1.0 as usize].first_link = link_id.0;
+        self.nodes[n2.0 as usize].first_link = link_id.0;
         link_id
     }
 
+    /// Convenience wrapper accepting optional byte slices (used by tests & synthetic graphs).
+    pub fn push_link(
+        &mut self,
+        source: NodeId,
+        target: NodeId,
+        is_reverse: bool,
+        description: Option<Arc<[u8]>>,
+        geometry: Option<Arc<[u8]>>,
+    ) -> LinkId {
+        let desc = description
+            .as_deref()
+            .map_or(BlobRef::NONE, |b| self.push_blob(b));
+        let geom = geometry
+            .as_deref()
+            .map_or(BlobRef::NONE, |b| self.push_blob(b));
+        self.push_link_blobs(source, target, is_reverse, desc, geom)
+    }
+
     /// Adds or completes an external link from `source` to `target_coord`, matching `OsmNode.addLink`.
-    pub fn add_external_link(
+    pub fn add_external_link_blobs(
         &mut self,
         source: NodeId,
         target_coord: RawCoord,
         is_reverse: bool,
-        description: Option<Arc<[u8]>>,
-        geometry: Option<Arc<[u8]>>,
+        description: BlobRef,
+        geometry: BlobRef,
     ) {
         if self.nodes[source.0 as usize].coord == target_coord {
             return; // skip self-ref
@@ -220,12 +453,12 @@ impl GraphArena {
 
         // Check if a link to target_coord already exists on `source`
         let mut existing_link: Option<LinkId> = None;
-        let mut cur = self.nodes[source.0 as usize].first_link;
+        let mut cur = self.nodes[source.0 as usize].first_link_id();
         while let Some(lid) = cur {
             let link = &self.links[lid.0 as usize];
             let t = link.target(source);
             if self.nodes[t.0 as usize].coord == target_coord
-                && (is_reverse || (link.description.is_none() && !link.is_reverse(source)))
+                && (is_reverse || (!link.has_description() && !link.is_reverse(source)))
             {
                 existing_link = Some(lid);
                 break;
@@ -236,26 +469,28 @@ impl GraphArena {
         if let Some(lid) = existing_link {
             if !is_reverse {
                 let link = &mut self.links[lid.0 as usize];
-                link.description = description;
-                link.geometry = geometry;
+                link.desc_off = description.off;
+                link.desc_len = description.len;
+                link.geom_off = geometry.off;
+                link.geom_len = geometry.len;
             }
             return;
         }
 
         let target = self.get_or_create_hollow(target_coord);
         if is_reverse {
-            self.push_link(source, target, true, None, None);
+            self.push_link_blobs(source, target, true, BlobRef::NONE, BlobRef::NONE);
         } else {
-            self.push_link(source, target, false, description, geometry);
+            self.push_link_blobs(source, target, false, description, geometry);
         }
     }
 
-    /// Iterates all `(LinkId, target NodeId, is_reverse)` incident to `source`.
+    /// Iterates all `(LinkId, &OsmLink, target NodeId, is_reverse)` incident to `source`.
     pub fn links_of(&self, source: NodeId) -> LinkIter<'_> {
         LinkIter {
             arena: self,
             source,
-            next: self.nodes[source.0 as usize].first_link,
+            next: self.nodes[source.0 as usize].first_link_id(),
         }
     }
 }
@@ -319,8 +554,8 @@ pub fn direct_weave(
         let coord = expand_morton(lon_base, lat_base, id32);
         let nid = arena.get_or_create_hollow(coord);
         let node = arena.node_mut(nid);
-        if node.hollow {
-            node.hollow = false;
+        if node.is_hollow() {
+            node.set_hollow(false);
             node.visit_id = 1;
         }
         node_ids.push(nid);
@@ -329,6 +564,8 @@ pub fn direct_weave(
     let _net_data_size = bc.decode_noisy_number(10);
     let mut geom_writer = ByteWriter::with_capacity(128);
     let mut trans_scratch: Vec<TransferNode> = Vec::new();
+    let mut way_desc_blobs: HashMap<usize, BlobRef, FastIntBuildHasher> = HashMap::default();
+    let mut node_desc_blobs: HashMap<usize, BlobRef, FastIntBuildHasher> = HashMap::default();
     let mut selev: i32 = 0;
 
     for n in 0..size {
@@ -360,7 +597,7 @@ pub fn direct_weave(
                     to_lat: ilat + bc.decode_noisy_diff(10),
                 };
                 tr_exceptions = 0;
-                arena.node_mut(nid).restrictions.push(tr);
+                arena.add_restriction(nid, tr);
             } else {
                 for _ in 0..bit_size {
                     bc.decode_bit();
@@ -370,11 +607,17 @@ pub fn direct_weave(
 
         selev = selev.wrapping_add(node_ele_diff.decode_signed(&mut bc));
         let node_tags = node_tag_coder.decode_tag_value_set(bc.inner_mut());
-        {
-            let node = arena.node_mut(nid);
-            node.selev = selev as i16;
-            node.node_description = node_tags.map(|w| Arc::clone(&w.data));
-        }
+        let node_blob = match node_tags {
+            Some(w) => {
+                let ptr_key = w.data.as_ptr() as usize;
+                *node_desc_blobs
+                    .entry(ptr_key)
+                    .or_insert_with(|| arena.push_blob(&w.data))
+            }
+            None => BlobRef::NONE,
+        };
+        arena.node_mut(nid).selev = selev as i16;
+        arena.set_node_description(nid, node_blob);
 
         let links = bc.decode_noisy_number(1);
         for _ in 0..links {
@@ -452,11 +695,11 @@ pub fn direct_weave(
                     };
                     if m.start(ilon, ilat, link_coord.ilon, link_coord.ilat, use_as_start) {
                         // Match existing forward geometry if already linked
-                        if let Some(lid) = arena.node(nid).first_link {
+                        if let Some(lid) = arena.node(nid).first_link_id() {
                             let link = arena.link(lid);
                             let t = link.target(nid);
                             if arena.node(t).coord == link_coord
-                                && let Some(geom) = &link.geometry {
+                                && let Some(geom) = arena.link_geometry(link) {
                                     let _ = decode_geometry(
                                         geom,
                                         coord,
@@ -476,18 +719,21 @@ pub fn direct_weave(
                 }
 
             if let Some(wt) = way_tags {
-                let geometry: Option<Arc<[u8]>> = if !geom_writer.is_empty() {
-                    Some(Arc::from(geom_writer.as_slice()))
+                let geometry = if !geom_writer.is_empty() {
+                    arena.push_blob(geom_writer.as_slice())
                 } else {
-                    None
+                    BlobRef::NONE
                 };
-                let desc = Some(Arc::clone(&wt.data));
+                let ptr_key = wt.data.as_ptr() as usize;
+                let desc = *way_desc_blobs
+                    .entry(ptr_key)
+                    .or_insert_with(|| arena.push_blob(&wt.data));
 
                 if target_idx != n {
                     let target_nid = node_ids[target_idx];
-                    arena.push_link(nid, target_nid, is_reverse, desc, geometry);
+                    arena.push_link_blobs(nid, target_nid, is_reverse, desc, geometry);
                 } else {
-                    arena.add_external_link(nid, link_coord, is_reverse, desc, geometry);
+                    arena.add_external_link_blobs(nid, link_coord, is_reverse, desc, geometry);
                     arena.node_mut(nid).visit_id = 1;
                 }
             }
@@ -646,12 +892,12 @@ impl NodesCache {
         node_id: NodeId,
         way_eval: &mut WayEvaluator,
     ) -> Result<bool> {
-        if !self.arena.node(node_id).hollow {
+        if !self.arena.node(node_id).is_hollow() {
             return Ok(true);
         }
         let c = self.arena.node(node_id).coord;
         self.load_tile_for(c.ilon, c.ilat, way_eval, None, false)?;
-        Ok(!self.arena.node(node_id).hollow)
+        Ok(!self.arena.node(node_id).is_hollow())
     }
 
     /// Ensures all link targets of `node_id` are non-hollow (zero allocations on fast path).
@@ -663,14 +909,14 @@ impl NodesCache {
         if !self
             .arena
             .links_of(node_id)
-            .any(|(_, _, t, _)| self.arena.node(t).hollow)
+            .any(|(_, _, t, _)| self.arena.node(t).is_hollow())
         {
             return Ok(());
         }
         let targets: Vec<NodeId> = self
             .arena
             .links_of(node_id)
-            .filter_map(|(_, _, t, _)| self.arena.node(t).hollow.then_some(t))
+            .filter_map(|(_, _, t, _)| self.arena.node(t).is_hollow().then_some(t))
             .collect();
         for t in targets {
             self.obtain_non_hollow(t, way_eval)?;

@@ -29,11 +29,10 @@ use crate::voice_hints::process_voice_hints;
 const MAX_NODES_ISLAND_CHECK: usize = 500;
 const MAX_DYNAMIC_RANGE: f64 = 60_000.0;
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 struct OpenEntry {
     f_cost: i32,
     path_idx: u32,
-    seq: u64,
 }
 
 const NO_HOLDER: u32 = u32::MAX;
@@ -44,10 +43,31 @@ fn directed_link_idx(arena: &GraphArena, lid: LinkId, target: NodeId) -> usize {
     (lid.0 as usize) * 2 + rev
 }
 
-#[inline]
-fn ensure_dir_capacity(vec: &mut Vec<bool>, idx: usize) {
-    if idx >= vec.len() {
-        vec.resize((idx + 1).next_power_of_two().max(1024), false);
+#[derive(Debug)]
+struct ClosedBitset {
+    words: Vec<u64>,
+}
+
+impl ClosedBitset {
+    fn with_bits(bits: usize) -> Self {
+        Self {
+            words: vec![0u64; bits.div_ceil(64)],
+        }
+    }
+
+    #[inline]
+    fn get(&self, idx: usize) -> bool {
+        let w = idx >> 6;
+        w < self.words.len() && ((self.words[w] >> (idx & 63)) & 1) != 0
+    }
+
+    #[inline]
+    fn set(&mut self, idx: usize) {
+        let w = idx >> 6;
+        if w >= self.words.len() {
+            self.words.resize((w + 1).next_power_of_two().max(64), 0);
+        }
+        self.words[w] |= 1u64 << (idx & 63);
     }
 }
 
@@ -60,7 +80,7 @@ fn ensure_head_capacity(vec: &mut Vec<u32>, idx: usize) {
 
 impl PartialEq for OpenEntry {
     fn eq(&self, other: &Self) -> bool {
-        self.f_cost == other.f_cost && self.seq == other.seq
+        self.f_cost == other.f_cost && self.path_idx == other.path_idx
     }
 }
 impl Eq for OpenEntry {}
@@ -73,11 +93,11 @@ impl PartialOrd for OpenEntry {
 
 impl Ord for OpenEntry {
     fn cmp(&self, other: &Self) -> Ordering {
-        // Min-heap by f_cost, tie-break FIFO
+        // Min-heap by f_cost, tie-break FIFO via monotonically assigned path_idx
         other
             .f_cost
             .cmp(&self.f_cost)
-            .then_with(|| other.seq.cmp(&self.seq))
+            .then_with(|| other.path_idx.cmp(&self.path_idx))
     }
 }
 
@@ -247,11 +267,11 @@ impl RoutingEngine {
         let way_tags = if include_way_tags {
             // Locate the exact matched edge (n1 -> n2) instead of arbitrarily taking first_link
             let mut matched_desc: Option<&[u8]> = None;
-            let mut link_opt = cache.arena.node(n1_id).first_link;
+            let mut link_opt = cache.arena.node(n1_id).first_link_id();
             while let Some(lid) = link_opt {
                 let link = cache.arena.link(lid);
                 if Some(link.target(n1_id)) == n2_id {
-                    matched_desc = link.description.as_deref();
+                    matched_desc = cache.arena.link_description(link);
                     break;
                 }
                 link_opt = link.next(n1_id);
@@ -260,8 +280,8 @@ impl RoutingEngine {
                 matched_desc = cache
                     .arena
                     .node(n1_id)
-                    .first_link
-                    .and_then(|lid| cache.arena.link(lid).description.as_deref());
+                    .first_link_id()
+                    .and_then(|lid| cache.arena.link_description(cache.arena.link(lid)));
             }
             matched_desc.map(|d| self.profile.lookups.way.key_value_description(false, d))
         } else {
@@ -588,6 +608,9 @@ impl RoutingEngine {
                     continue 'island_retry;
                 }
 
+                // Interpolate missing bridge/tunnel/beeline elevations before recalc
+                total_track.post_elevation_check();
+
                 // Per-point elevation filter (1-sec LiDAR => 5m, 3-sec SRTM => 10m)
                 total_track.recalc_stats_with_filter(|c| {
                     if cache.elevation_type(c.ilon, c.ilat) == 1 {
@@ -882,17 +905,16 @@ impl RoutingEngine {
         // Flat O(1) per-directed-link arrays indexed by `directed_link_idx(arena, lid, target)`
         let initial_dirs = (cache.arena.link_count() * 2).max(4096);
         let mut link_head: Vec<u32> = vec![NO_HOLDER; initial_dirs];
-        let mut closed_links: Vec<bool> = vec![false; initial_dirs];
+        let mut closed_links = ClosedBitset::with_bits(initial_dirs);
         let mut detours: HashMap<u64, Vec<MessageData>> = HashMap::new();
         let mut outgoing: Vec<(LinkId, NodeId)> = Vec::with_capacity(16);
         let mut holder_buf: Vec<u32> = Vec::with_capacity(8);
-        let mut seq = 0u64;
 
         for sp in [start_path1, start_path2].into_iter().flatten() {
             let f_cost = sp
                 .cost
                 .saturating_add((f64::from(sp.airdistance) * air_distance_cost_factor) as i32);
-            let lid = sp.link.unwrap();
+            let lid = sp.link_id().unwrap();
             let target = sp.target_node;
             let d_idx = directed_link_idx(&cache.arena, lid, target);
             ensure_head_capacity(&mut link_head, d_idx);
@@ -903,9 +925,7 @@ impl RoutingEngine {
             open_set.push(OpenEntry {
                 f_cost,
                 path_idx: idx,
-                seq,
             });
-            seq += 1;
         }
 
         let mut max_total_cost: i32 = guide_track
@@ -944,7 +964,7 @@ impl RoutingEngine {
                 if p.airdistance == -1 {
                     continue;
                 }
-                let (Some(cl), Some(sn)) = (p.link, p.source_node) else {
+                let (Some(cl), Some(sn)) = (p.link_id(), p.source_node()) else {
                     continue;
                 };
                 (
@@ -960,7 +980,7 @@ impl RoutingEngine {
             };
 
             let d_idx = directed_link_idx(&cache.arena, cur_link, current_node);
-            if d_idx < closed_links.len() && closed_links[d_idx] {
+            if closed_links.get(d_idx) {
                 continue;
             }
 
@@ -1012,15 +1032,13 @@ impl RoutingEngine {
                     h = next_holder[h as usize];
                 }
             }
-            ensure_dir_capacity(&mut closed_links, d_idx);
-            closed_links[d_idx] = true;
+            closed_links.set(d_idx);
 
             if path_depth > 1 && !ctx.config.consider_turn_restrictions {
                 let rev_idx = d_idx ^ 1;
                 let rev_empty = rev_idx >= link_head.len() || link_head[rev_idx] == NO_HOLDER;
                 if rev_empty {
-                    ensure_dir_capacity(&mut closed_links, rev_idx);
-                    closed_links[rev_idx] = true;
+                    closed_links.set(rev_idx);
                 }
             }
 
@@ -1049,14 +1067,14 @@ impl RoutingEngine {
                         continue;
                     }
                     let next_node = cache.arena.node(next_nid);
-                    if next_node.hollow || next_node.first_link.is_none() {
+                    if next_node.is_hollow() || !next_node.has_links() {
                         continue;
                     }
                     let link = cache.arena.link(lid);
-                    if let Some(desc) = link.description.as_deref() {
+                    if let Some(desc) = cache.arena.link_description(link) {
                         let is_rev = link.is_reverse(current_node);
                         let wb = way_eval.evaluate(ctx.inverse_direction ^ is_rev, desc);
-                        let first_coord = if let Some(geom) = link.geometry.as_deref() {
+                        let first_coord = if let Some(geom) = cache.arena.link_geometry(link) {
                             pre_transfer_buf.clear();
                             if brouter_mapaccess::decode_geometry(
                                 geom,
@@ -1103,12 +1121,12 @@ impl RoutingEngine {
                     continue;
                 }
                 let next_node = cache.arena.node(next_nid);
-                if next_node.hollow || next_node.first_link.is_none() {
+                if next_node.is_hollow() || !next_node.has_links() {
                     continue;
                 }
 
                 let next_d_idx = directed_link_idx(&cache.arena, lid, next_nid);
-                if next_d_idx < closed_links.len() && closed_links[next_d_idx] {
+                if closed_links.get(next_d_idx) {
                     continue;
                 }
 
@@ -1125,7 +1143,7 @@ impl RoutingEngine {
                         if ctx.config.turn_instruction_mode.code() > 0
                             && next_id64 != start_id1
                             && next_id64 != start_id2
-                            && let Some(detour) = advance_link(
+                            && let Some(mut detour) = advance_link(
                                 &paths[entry_idx],
                                 lid,
                                 &cache.arena,
@@ -1139,8 +1157,8 @@ impl RoutingEngine {
                                 &mut transfer_buf,
                             ) {
                                 // Use first section message so curved branches report the junction angle
-                                if let Some(msg) = detour.first_section_message.or(detour.message) {
-                                    detours.entry(current_id64).or_default().push(*msg);
+                                if let Some(msg) = detour.take_detour_message() {
+                                    detours.entry(current_id64).or_default().push(msg);
                                 }
                             }
                         continue;
@@ -1236,9 +1254,7 @@ impl RoutingEngine {
                     open_set.push(OpenEntry {
                         f_cost,
                         path_idx: idx,
-                        seq,
                     });
-                    seq += 1;
                 }
             }
         }
@@ -1323,7 +1339,7 @@ fn build_start_path(
             continue;
         }
         let target_node = arena.node(target);
-        if target_node.hollow || target_node.first_link.is_none() {
+        if target_node.is_hollow() || !target_node.has_links() {
             continue;
         }
 
@@ -1389,8 +1405,8 @@ fn build_beeline_segment(start_wp: &MatchedWaypoint, end_wp: &MatchedWaypoint, s
 
     let mut t = OsmTrack::new("beeline");
     t.nodes.push(PathElement::new(c1, i16::MIN, 0, None));
-    t.nodes.push(PathElement::new(c2, i16::MIN, dist, Some(msg)));
-    t.cost = dist;
+    t.nodes.push(PathElement::new(c2, i16::MIN, 0, Some(msg)));
+    t.cost = 0;
     t.build_indices();
     t
 }

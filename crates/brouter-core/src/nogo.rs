@@ -154,8 +154,7 @@ impl NogoPolygon {
         let last = self.points.len() - 1;
         let mut p2 = self.points[if self.closed { last } else { 0 }];
         let start_i = if self.closed { 0 } else { 1 };
-        for i in start_i..=last {
-            let p3 = self.points[i];
+        for &p3 in &self.points[start_i..] {
             if intersect_2d_segments(p0, p1, p2, p3) > 0 {
                 return true;
             }
@@ -194,9 +193,9 @@ impl NogoPolygon {
         let mut p0y = i64::from(first.ilat);
         let start_i = if self.closed { 0 } else { 1 };
 
-        for i in start_i..=last {
-            let p1x = i64::from(self.points[i].ilon);
-            let p1y = i64::from(self.points[i].ilat);
+        for &pt in &self.points[start_i..] {
+            let p1x = i64::from(pt.ilon);
+            let p1y = i64::from(pt.ilat);
 
             if is_on_line(px, py, p0x, p0y, p1x, p1y) {
                 return true;
@@ -229,13 +228,12 @@ impl NogoPolygon {
             };
 
         let last = self.points.len() - 1;
-        let mut j = if self.closed { last } else { 0 };
+        let mut prev_ep = self.points[if self.closed { last } else { 0 }];
         let start_i = if self.closed { 0 } else { 1 };
 
-        for i in start_i..=last {
-            let ep1 = self.points[j];
-            let ep2 = self.points[i];
-            j = i;
+        for &ep2 in &self.points[start_i..] {
+            let ep1 = prev_ep;
+            prev_ep = ep2;
 
             let kind = intersect_2d_segments(p1, p2, ep1, ep2);
             if self.closed && kind == 1 {
