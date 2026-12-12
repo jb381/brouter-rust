@@ -1508,4 +1508,247 @@ mod tests {
         let parsed = parse_permalink_hash("#polygons=8.4,bad,8.45,50.0,bad,50.05,8.4,50.05");
         assert!(parsed.nogo_polygons.is_empty());
     }
+
+    #[test]
+    fn parse_lat_lon_query_handles_valid_and_invalid_inputs() {
+        assert_eq!(parse_lat_lon_query("50.1109, 8.6821"), Some((8.6821, 50.1109)));
+        assert_eq!(parse_lat_lon_query("  -33.8688  151.2093 "), Some((151.2093, -33.8688)));
+        assert_eq!(parse_lat_lon_query("90, -180"), Some((-180.0, 90.0)));
+        assert_eq!(parse_lat_lon_query("91.0, 8.0"), None);
+        assert_eq!(parse_lat_lon_query("50.0, 181.0"), None);
+        assert_eq!(parse_lat_lon_query("Frankfurt"), None);
+        assert_eq!(parse_lat_lon_query("50.1, 8.6, 100"), None);
+        assert_eq!(parse_lat_lon_query("NaN, 8.6"), None);
+    }
+
+    #[test]
+    fn slope_color_covers_full_gradient_ramp() {
+        assert_eq!(slope_color(-10.0), "#15803d");
+        assert_eq!(slope_color(-6.0), "#15803d");
+        assert_eq!(slope_color(-4.0), "#22c55e");
+        assert_eq!(slope_color(-2.0), "#22c55e");
+        assert_eq!(slope_color(0.0), "#2563eb");
+        assert_eq!(slope_color(1.9), "#2563eb");
+        assert_eq!(slope_color(2.0), "#eab308");
+        assert_eq!(slope_color(4.9), "#eab308");
+        assert_eq!(slope_color(5.0), "#f97316");
+        assert_eq!(slope_color(7.9), "#f97316");
+        assert_eq!(slope_color(8.0), "#dc2626");
+        assert_eq!(slope_color(15.0), "#dc2626");
+    }
+
+    #[test]
+    fn build_roundtrip_url_clamps_bounds_and_includes_nogos() {
+        let start = WaypointPt::new(8.6821, 50.1109);
+        let nogos = vec![NogoCircle {
+            lon: 8.67,
+            lat: 50.11,
+            radius: 250.0,
+        }];
+        let mut ov = HashMap::new();
+        ov.insert("stick_to_cycleroutes".to_owned(), "1".to_owned());
+
+        let url = build_roundtrip_url(&start, 200.0, 135.5, 20, &nogos, &[], "trekking", &ov, 0);
+        assert!(url.contains("engineMode=4"));
+        assert!(url.contains("exportWaypoints=1"));
+        assert!(url.contains("roundtripDistance=100000")); // clamped to 100 km
+        assert!(url.contains("roundtripDirection=135.5"));
+        assert!(url.contains("roundtripPoints=12")); // clamped to 12
+        assert!(url.contains("nogos=8.670000,50.110000,250"));
+        assert!(url.contains("profile:stick_to_cycleroutes=1"));
+
+        let low = build_roundtrip_url(&start, 0.01, 0.0, 1, &[], &[], "fastbike", &HashMap::new(), 1);
+        assert!(low.contains("roundtripDistance=100")); // clamped to 0.1 km
+        assert!(low.contains("roundtripPoints=3")); // clamped to 3
+    }
+
+    #[test]
+    fn permalink_handles_malformed_empty_and_multi_feature_hashes() {
+        let empty = parse_permalink_hash("");
+        assert!(empty.waypoints.is_empty());
+        assert!(empty.map_view.is_none());
+        assert!(empty.profile.is_none());
+
+        let bare = parse_permalink_hash("#");
+        assert!(bare.waypoints.is_empty());
+
+        // Negative hemispheres, multiple nogos, multiple overrides, malformed entries skipped safely
+        let mut ov = HashMap::new();
+        ov.insert("avoid_unsafe".to_owned(), "1".to_owned());
+        ov.insert("totalMass".to_owned(), "95".to_owned());
+        let state = PermalinkState {
+            map_view: Some((11, -33.8688, -70.6693)),
+            waypoints: vec![
+                WaypointPt::new(-70.6693, -33.8688),
+                WaypointPt {
+                    lon: -70.6500,
+                    lat: -33.8500,
+                    direct: true,
+                },
+                WaypointPt::new(-70.6300, -33.8400),
+            ],
+            nogos: vec![
+                NogoCircle { lon: -70.66, lat: -33.86, radius: 100.0 },
+                NogoCircle { lon: -70.64, lat: -33.85, radius: 220.0 },
+            ],
+            nogo_polygons: vec![
+                NogoPolygon { points: vec![(-70.66, -33.86), (-70.65, -33.86), (-70.65, -33.85)] },
+                NogoPolygon { points: vec![(-70.64, -33.85), (-70.63, -33.85), (-70.63, -33.84), (-70.64, -33.84)] },
+            ],
+            profile: Some("custom_12345_1".to_owned()),
+            profile_overrides: ov,
+            alternative_idx: Some(3),
+        };
+        let hash = format_permalink_hash(&state);
+        let parsed = parse_permalink_hash(&hash);
+        assert_eq!(parsed.waypoints.len(), 3);
+        assert!(!parsed.waypoints[0].direct);
+        assert!(parsed.waypoints[1].direct);
+        assert!(!parsed.waypoints[2].direct);
+        assert_eq!(parsed.nogos.len(), 2);
+        assert_eq!(parsed.nogo_polygons.len(), 2);
+        assert_eq!(parsed.nogo_polygons[1].points.len(), 4);
+        assert_eq!(parsed.profile.as_deref(), Some("custom_12345_1"));
+        assert_eq!(parsed.profile_overrides.len(), 2);
+        assert_eq!(parsed.alternative_idx, Some(3));
+    }
+
+    #[test]
+    fn parse_route_geojson_rejects_malformed_and_handles_missing_elevations() {
+        assert!(parse_route_geojson("not json").is_err());
+        assert!(parse_route_geojson(r#"{"type":"FeatureCollection","features":[]}"#).is_err());
+
+        // Route where no coordinates have elevation values
+        let no_ele = r#"{
+            "type": "FeatureCollection",
+            "features": [{
+                "type": "Feature",
+                "properties": {
+                    "track-length": "500",
+                    "filtered ascend": "0",
+                    "plain-ascend": "0",
+                    "total-time": "100",
+                    "total-energy": "1000",
+                    "cost": "500"
+                },
+                "geometry": {
+                    "type": "LineString",
+                    "coordinates": [[8.68, 50.11], [8.685, 50.11]]
+                }
+            }]
+        }"#;
+        let parsed = parse_route_geojson(no_ele).expect("parse route without elevations");
+        assert_eq!(parsed.points.len(), 2);
+        assert!(parsed.points.iter().all(|p| p.ele.is_none()));
+        assert!(parsed.points[1].cum_dist_m > 300.0);
+    }
+
+    #[test]
+    fn parse_roundtrip_geojson_extracts_point_waypoints() {
+        let rt = r#"{
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "properties": {
+                        "track-length": "4200",
+                        "filtered ascend": "35",
+                        "plain-ascend": "30",
+                        "total-time": "900",
+                        "total-energy": "80000",
+                        "cost": "4500"
+                    },
+                    "geometry": {
+                        "type": "LineString",
+                        "coordinates": [[8.68, 50.11, 100.0], [8.69, 50.12, 120.0], [8.68, 50.11, 100.0]]
+                    }
+                },
+                {
+                    "type": "Feature",
+                    "properties": { "name": "from" },
+                    "geometry": { "type": "Point", "coordinates": [8.68, 50.11] }
+                },
+                {
+                    "type": "Feature",
+                    "properties": { "name": "rt1" },
+                    "geometry": { "type": "Point", "coordinates": [8.69, 50.12] }
+                },
+                {
+                    "type": "Feature",
+                    "properties": { "name": "rt_end" },
+                    "geometry": { "type": "Point", "coordinates": [8.68, 50.11] }
+                }
+            ]
+        }"#;
+        let (route, wpts) = parse_roundtrip_geojson(rt).expect("parse roundtrip");
+        assert_eq!(route.distance_m, 4200);
+        assert_eq!(wpts.len(), 3);
+        assert!((wpts[1].lon - 8.69).abs() < 1e-6);
+    }
+
+    #[test]
+    fn tag_breakdown_buckets_tail_into_other() {
+        let mut rows = Vec::new();
+        for (tag, dist) in [
+            ("asphalt", 400),
+            ("paved", 250),
+            ("gravel", 150),
+            ("compacted", 100),
+            ("dirt", 60),
+            ("cobblestone", 40),
+        ] {
+            rows.push(vec![
+                "0".into(), "0".into(), "0".into(), dist.to_string(),
+                "1000".into(), "0".into(), "0".into(), "0".into(), "0".into(),
+                format!("surface={tag}"),
+            ]);
+        }
+        let shares = aggregate_message_tag_breakdown(&rows, "surface", 1000, 3);
+        assert_eq!(shares.len(), 4); // top 3 + "other"
+        assert_eq!(shares[0].label, "asphalt");
+        assert_eq!(shares[1].label, "paved");
+        assert_eq!(shares[2].label, "gravel");
+        assert_eq!(shares[3].label, "other");
+        assert_eq!(shares[3].distance_m, 200);
+    }
+
+    #[test]
+    fn gpx_parser_supports_rtept_and_filters_invalid_coords() {
+        let gpx = r#"<gpx>
+            <rte>
+                <rtept lat="48.1372" lon="11.5755"/>
+                <rtept lat="999.0" lon="11.5800"/>
+                <rtept lat="48.1400" lon="11.5900"/>
+            </rte>
+        </gpx>"#;
+        let coords = parse_gpx_coords(gpx);
+        assert_eq!(coords.len(), 2);
+        assert!((coords[0].0 - 11.5755).abs() < 1e-6);
+        assert!((coords[1].1 - 48.1400).abs() < 1e-6);
+        assert!(parse_gpx_coords("not xml at all").is_empty());
+    }
+
+    #[test]
+    fn reverse_waypoints_edge_cases() {
+        let mut empty: Vec<WaypointPt> = Vec::new();
+        reverse_waypoints(&mut empty);
+        assert!(empty.is_empty());
+
+        let mut single = vec![WaypointPt { lon: 8.0, lat: 50.0, direct: true }];
+        reverse_waypoints(&mut single);
+        assert!(!single[0].direct);
+
+        let mut five = vec![
+            WaypointPt { lon: 1.0, lat: 1.0, direct: true },
+            WaypointPt { lon: 2.0, lat: 2.0, direct: false },
+            WaypointPt { lon: 3.0, lat: 3.0, direct: true },
+            WaypointPt { lon: 4.0, lat: 4.0, direct: false },
+            WaypointPt { lon: 5.0, lat: 5.0, direct: false },
+        ];
+        reverse_waypoints(&mut five);
+        let lons: Vec<f64> = five.iter().map(|w| w.lon).collect();
+        let flags: Vec<bool> = five.iter().map(|w| w.direct).collect();
+        assert_eq!(lons, vec![5.0, 4.0, 3.0, 2.0, 1.0]);
+        assert_eq!(flags, vec![false, true, false, true, false]);
+    }
 }

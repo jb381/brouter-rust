@@ -1,0 +1,80 @@
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { test, expect } from "@playwright/test";
+import {
+  addWaypointByCoords,
+  openApp,
+  parseDistanceMeters,
+  setupPage,
+  waitForRouteSummary,
+} from "./helpers.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(__dirname, "../../../..");
+
+// Tiny Dreieich .rd5 tiles (7 KB + 11 KB) if present locally, ideal for instant in-browser WASM load
+const smallSegDir = path.join(repoRoot, "segments");
+const tileN50 = path.join(smallSegDir, "E5_N50.rd5");
+const tileN45 = path.join(smallSegDir, "E5_N45.rd5");
+const hasSmallTiles = fs.existsSync(tileN50) && fs.existsSync(tileN45);
+
+test.describe("06 · Offline In-Browser WASM Routing Mode", () => {
+  test.skip(!hasSmallTiles, "Requires local Dreieich segments/E5_N50.rd5 & E5_N45.rd5");
+
+  test("loads local .rd5 tiles into browser WASM and routes with zero /brouter server calls", async ({
+    page,
+  }) => {
+    const tracker = await setupPage(page);
+    await openApp(page);
+
+    // Open Data tab and load both Dreieich .rd5 tiles into WASM memory
+    const nav = page.getByRole("navigation", { name: "Planner" });
+    await nav.getByRole("button", { name: "Data" }).click();
+
+    const rd5Input = page.locator('input[type="file"][accept=".rd5"]');
+    await rd5Input.setInputFiles([tileN50, tileN45]);
+
+    await expect(page.locator(".sidebar")).toContainText(
+      "Loaded 2 .rd5 tile(s) into browser WASM memory."
+    );
+    await expect(page.getByRole("button", { name: "Local (WASM)" })).toHaveClass(
+      /active/
+    );
+
+    // Hard-block all backend /brouter HTTP endpoints to prove 100% offline WASM execution
+    let serverRouteCalls = 0;
+    await page.route("**/brouter*", (route) => {
+      serverRouteCalls += 1;
+      route.abort("blockedbyclient");
+    });
+
+    // Switch back to Planner tab and route across Dreieich tile border (E5_N50 -> E5_N45)
+    await nav.getByRole("button", { name: "Planner" }).click();
+    await addWaypointByCoords(page, 50.002515, 8.720897, "A");
+    await addWaypointByCoords(page, 49.99751, 8.723658, "B");
+
+    const distText = await waitForRouteSummary(page);
+    const distM = parseDistanceMeters(distText);
+    expect(distM).toBeGreaterThan(500);
+    expect(distM).toBeLessThan(3000);
+    expect(serverRouteCalls).toBe(0);
+
+    // Verify offline Blob download buttons exist instead of server anchor links
+    await expect(page.locator(".download-grid button.btn-link")).toHaveCount(4);
+
+    // Verify offline custom .brf validation in Profile editor
+    await nav.getByRole("button", { name: "Profile" }).click();
+    await page.getByRole("button", { name: "Edit .brf" }).click();
+    const dialog = page.getByRole("dialog", { name: "Profile editor" });
+    await expect(dialog).toBeVisible();
+    const src = await dialog.getByLabel("Profile source").inputValue();
+    await dialog.getByLabel("Profile source").fill(`# offline wasm edit\n${src}`);
+    await dialog.getByRole("button", { name: "Compile and apply" }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect(page.locator(".custom-badge-row")).toContainText("custom_local_");
+    expect(serverRouteCalls).toBe(0);
+
+    tracker.assertNoErrors();
+  });
+});

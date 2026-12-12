@@ -1,0 +1,16 @@
+{
+  "name": "brouter-ui-e2e",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Playwright E2E and frontend performance test suite for BRouter Rust Web UI",
+  "scripts": {
+    "test": "playwright test",
+    "test:headed": "playwright test --headed",
+    "test:perf": "playwright test tests/07_frontend_performance.spec.mjs",
+    "report": "playwright show-report"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.52.0"
+  }
+}

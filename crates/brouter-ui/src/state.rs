@@ -220,3 +220,72 @@ impl UiState {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use leptos::reactive::owner::Owner;
+
+    #[test]
+    fn undo_redo_history_round_trip_dedup_branch_and_cap() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let state = UiState::new();
+
+            // Active profile prefers custom_profile_id over selected_profile
+            assert_eq!(state.active_profile_name(), "trekking");
+            state.custom_profile_id.set(Some("custom_42".to_owned()));
+            assert_eq!(state.active_profile_name(), "custom_42");
+            state.custom_profile_id.set(None);
+            state.selected_profile.set("fastbike".to_owned());
+            assert_eq!(state.active_profile_name(), "fastbike");
+
+            // Push duplicate snapshots -> deduplicated
+            state.push_history();
+            state.push_history();
+            assert_eq!(state.undo_stack.get_untracked().len(), 1);
+
+            // Mutate waypoints + nogos + polygons
+            state.waypoints.set(vec![WaypointPt::new(8.68, 50.11)]);
+            state.push_history();
+            state.waypoints.set(vec![
+                WaypointPt::new(8.68, 50.11),
+                WaypointPt::new(8.65, 50.12),
+            ]);
+            state.nogos.set(vec![NogoCircle {
+                lon: 8.66,
+                lat: 50.11,
+                radius: 100.0,
+            }]);
+            assert_eq!(state.undo_stack.get_untracked().len(), 2);
+
+            // Undo restores previous state and populates redo
+            state.undo();
+            assert_eq!(state.waypoints.get_untracked().len(), 1);
+            assert!(state.nogos.get_untracked().is_empty());
+            assert_eq!(state.redo_stack.get_untracked().len(), 1);
+
+            // Redo restores the 2-waypoint + nogo state
+            state.redo();
+            assert_eq!(state.waypoints.get_untracked().len(), 2);
+            assert_eq!(state.nogos.get_untracked().len(), 1);
+            assert!(state.redo_stack.get_untracked().is_empty());
+
+            // Undo then push_history clears redo branch
+            state.undo();
+            assert_eq!(state.redo_stack.get_untracked().len(), 1);
+            state.waypoints.set(vec![WaypointPt::new(9.0, 49.0)]);
+            state.push_history();
+            assert!(state.redo_stack.get_untracked().is_empty());
+
+            // Cap at MAX_HISTORY (50)
+            for i in 0..70 {
+                state
+                    .waypoints
+                    .set(vec![WaypointPt::new(8.0 + f64::from(i) * 0.01, 50.0)]);
+                state.push_history();
+            }
+            assert_eq!(state.undo_stack.get_untracked().len(), MAX_HISTORY);
+        });
+    }
+}
