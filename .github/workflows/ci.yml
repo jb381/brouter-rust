@@ -23,7 +23,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Run workspace tests
+      - name: Run workspace tests (incl. 1,300+ route suite schema & parser checks)
         run: cargo test --workspace
 
       - name: Run UI unit tests
@@ -37,6 +37,9 @@ jobs:
 
       - name: Check brouter-core on wasm32
         run: cargo check --target wasm32-unknown-unknown -p brouter-core
+
+      - name: Check route suite scripts syntax
+        run: python3 -m py_compile scripts/generate_route_suite.py scripts/run_route_suite.py
 
       - name: Validate OpenAPI 3.1 YAML & local $refs
         run: |
@@ -80,3 +83,78 @@ jobs:
       - name: Build release Web UI
         working-directory: crates/brouter-ui
         run: trunk build --release
+
+      - name: Upload Web UI bundle for E2E tests
+        uses: actions/upload-artifact@v4
+        with:
+          name: brouter-ui-dist
+          path: crates/brouter-ui/dist
+          retention-days: 1
+
+  ui-e2e:
+    name: Frontend E2E & Performance (Playwright)
+    needs: ui-bundle
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download built Web UI bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: brouter-ui-dist
+          path: crates/brouter-ui/dist
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release brouter server binary
+        run: cargo build --release -p brouter-server --bin brouter
+
+      - name: Compile Dreieich .rd5 test segments from fixture PBF
+        run: |
+          ./target/release/brouter build-segments \
+            --pbf fixtures/map-creator/dreieich.pbf \
+            --lookups fixtures/profiles2/lookups.dat \
+            --filter-profile fixtures/profiles2/all.brf \
+            --report-profile fixtures/profiles2/trekking.brf \
+            --check-profile fixtures/profiles2/softaccess.brf \
+            --elevation-dir fixtures/map-creator \
+            --output segments
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: crates/brouter-ui/e2e/package-lock.json
+
+      - name: Install Playwright dependencies & Chromium
+        working-directory: crates/brouter-ui/e2e
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+
+      - name: Run Playwright E2E, Offline WASM & Frontend Performance suite
+        working-directory: crates/brouter-ui/e2e
+        env:
+          BROUTER_SEGMENTS: ${{ github.workspace }}/segments
+          FRONTEND_PERF_OUT: ${{ github.workspace }}/frontend-perf.json
+        run: npm test
+
+      - name: Publish frontend performance metrics summary
+        if: always() && hashFiles('frontend-perf.json') != ''
+        run: |
+          echo "### Frontend Performance Metrics" >> "$GITHUB_STEP_SUMMARY"
+          echo '```json' >> "$GITHUB_STEP_SUMMARY"
+          cat frontend-perf.json >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Playwright report on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: crates/brouter-ui/e2e/playwright-report
+          retention-days: 7

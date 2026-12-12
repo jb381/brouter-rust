@@ -1,0 +1,81 @@
+name: Route Suite Benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      category:
+        description: "Optional category filter (empty = all 1,305 routes)"
+        required: false
+        default: ""
+      profile:
+        description: "Optional profile filter (empty = all 13 profiles)"
+        required: false
+        default: ""
+      threads:
+        description: "Worker threads for benchmark execution"
+        required: false
+        default: "4"
+      cold_cache:
+        description: "Disable 64 MiB micro-tile LRU cache (cold decoding benchmark)"
+        required: false
+        type: boolean
+        default: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  benchmark:
+    name: Central Europe 1,305-Route Suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build brouter CLI and native route_suite runner
+        run: cargo build --release -p brouter-server --bin brouter --example route_suite
+
+      - name: Download Central Europe .rd5 tiles
+        run: |
+          ./target/release/brouter download --output segments-full \
+            E5_N45 E5_N50 E10_N45 E10_N50
+
+      - name: Run 1,305-route functional & performance benchmark suite
+        run: |
+          args=(
+            --suite fixtures/route-suite/routes.json
+            --segments segments-full
+            --profiles fixtures/profiles2
+            --threads "${{ inputs.threads }}"
+            --json-out route-suite-report.json
+            --markdown-out route-suite-report.md
+          )
+          if [ -n "${{ inputs.category }}" ]; then
+            args+=(--category "${{ inputs.category }}")
+          fi
+          if [ -n "${{ inputs.profile }}" ]; then
+            args+=(--profile "${{ inputs.profile }}")
+          fi
+          if [ "${{ inputs.cold_cache }}" = "true" ]; then
+            args+=(--cold-cache)
+          fi
+          ./target/release/examples/route_suite "${args[@]}"
+
+      - name: Publish benchmark summary
+        if: always() && hashFiles('route-suite-report.md') != ''
+        run: cat route-suite-report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload benchmark JSON & Markdown artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: route-suite-benchmark-report
+          path: |
+            route-suite-report.json
+            route-suite-report.md
+          retention-days: 14

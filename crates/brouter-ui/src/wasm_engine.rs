@@ -323,6 +323,110 @@ impl WasmRouterStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use brouter_codec::MicroCacheBuilder;
+    use brouter_mapaccess::rd5_diff::write_rd5_container;
+
+    /// Builds a valid, CRC32-verified synthetic 5°x5° `E5_N50.rd5` tile with a 3-corridor
+    /// parallel network so offline WASM routing, nogos, alternatives, roundtrips, and exports
+    /// can be tested with zero external `.rd5` files.
+    fn build_synthetic_e5_n50_rd5() -> (Vec<u8>, WaypointPt, WaypointPt, (f64, f64)) {
+        let lookups = embedded_lookups().expect("embedded lookups");
+        let divisor = 32;
+        let cell = 1_000_000 / divisor;
+        let lon_deg = 188; // 8°E
+        let lat_deg = 140; // 50°N
+        let lon_idx = lon_deg * divisor + 23;
+        let lat_idx = lat_deg * divisor;
+        let base_lon = lon_idx * cell;
+        let base_lat = lat_idx * cell;
+
+        let coords = [
+            RawCoord::new(base_lon + 500, base_lat + 5000),   // 0: start
+            RawCoord::new(base_lon + 2000, base_lat + 5000),  // 1: west hub
+            RawCoord::new(base_lon + 6000, base_lat + 7200),  // 2: north branch
+            RawCoord::new(base_lon + 6000, base_lat + 5000),  // 3: direct middle branch
+            RawCoord::new(base_lon + 6000, base_lat + 2800),  // 4: south branch
+            RawCoord::new(base_lon + 10000, base_lat + 5000), // 5: east hub
+            RawCoord::new(base_lon + 11500, base_lat + 5000), // 6: destination
+        ];
+
+        let mut ld_cw = lookups.way.new_lookup_data();
+        lookups.way.add_tag_to_data("highway", "cycleway", &mut ld_cw);
+        lookups.way.add_tag_to_data("surface", "asphalt", &mut ld_cw);
+        let cw_tags = lookups.way.encode(&ld_cw).unwrap();
+
+        let mut ld_res = lookups.way.new_lookup_data();
+        lookups.way.add_tag_to_data("highway", "residential", &mut ld_res);
+        lookups.way.add_tag_to_data("surface", "asphalt", &mut ld_res);
+        let res_tags = lookups.way.encode(&ld_res).unwrap();
+
+        let mut builder = MicroCacheBuilder::new(lon_idx, lat_idx, divisor);
+        let mut order: Vec<(u32, usize)> = coords
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (builder.shrink_id(c.pack_id()), i))
+            .collect();
+        order.sort_by_key(|&(id, _)| id);
+
+        let elevs = [400i16, 420, 480, 440, 460, 500, 520];
+        let edges: &[(usize, usize, &[u8])] = &[
+            (0, 1, &cw_tags),
+            (1, 2, &res_tags),
+            (2, 5, &res_tags),
+            (1, 3, &cw_tags),
+            (3, 5, &cw_tags),
+            (1, 4, &cw_tags),
+            (4, 5, &cw_tags),
+            (5, 6, &cw_tags),
+        ];
+
+        for &(_, orig) in &order {
+            let c = coords[orig];
+            {
+                let w = builder.writer_mut();
+                w.write_bool(false);
+                w.write_i16(elevs[orig]);
+                w.write_var_bytes(None);
+                for &(u, v, tags) in edges {
+                    if u == orig {
+                        let tc = coords[v];
+                        let ph = w.write_size_placeholder();
+                        w.write_var_i32(tc.ilon - c.ilon);
+                        w.write_var_i32(tc.ilat - c.ilat);
+                        w.write_mode_and_desc(false, Some(tags));
+                        w.inject_size(ph);
+                    } else if v == orig {
+                        let tc = coords[u];
+                        let ph = w.write_size_placeholder();
+                        w.write_var_i32(tc.ilon - c.ilon);
+                        w.write_var_i32(tc.ilat - c.ilat);
+                        w.write_mode_and_desc(true, Some(tags));
+                        w.inject_size(ph);
+                    }
+                }
+            }
+            builder.finish_node(c.pack_id());
+        }
+
+        let encoded = builder.finish().encode().unwrap();
+        let tile_idx = ((lon_deg % 5) * 5 + (lat_deg % 5)) as usize;
+        let sub_idx = 23usize; // lat_sub = 0, lon_sub = 23
+        let mut tiles: [Option<Vec<Option<Vec<u8>>>>; 25] = std::array::from_fn(|_| None);
+        let mut subs = vec![None; 1024];
+        subs[sub_idx] = Some(encoded);
+        tiles[tile_idx] = Some(subs);
+        let rd5 = write_rd5_container(lookups.lookup_version, 1_700_000_000, 3, &tiles);
+
+        let start = coords[0].to_lon_lat();
+        let end = coords[6].to_lon_lat();
+        let mid = coords[3].to_lon_lat();
+        (
+            rd5,
+            WaypointPt::new(start.lon, start.lat),
+            WaypointPt::new(end.lon, end.lat),
+            (mid.lon, mid.lat),
+        )
+    }
 
     #[test]
     fn embedded_lookups_and_profiles_compile() {
@@ -332,5 +436,112 @@ mod tests {
             CompiledProfile::compile(name, src, Arc::clone(&lookups), &empty, false)
                 .unwrap_or_else(|e| panic!("embedded profile `{name}` failed to compile: {e}"));
         }
+    }
+
+    #[test]
+    fn validate_profile_locally_accepts_valid_and_rejects_broken() {
+        let trekking = embedded_profile_source("trekking").expect("trekking source");
+        assert!(validate_profile_locally(trekking).is_ok());
+        assert!(validate_profile_locally("---context:way\nassign costfactor = (").is_err());
+    }
+
+    #[test]
+    fn insert_rd5_validates_filenames_bounds_and_crc32() {
+        let mut store = WasmRouterStore::new();
+        assert!(store.insert_rd5("not_a_tile.rd5", vec![0; 64]).is_err());
+        assert!(store.insert_rd5("E3_N50.rd5", vec![0; 64]).is_err());
+        assert!(store.insert_rd5("E5_N50.rd5", vec![0; 64]).is_err());
+
+        let (mut rd5, _, _, _) = build_synthetic_e5_n50_rd5();
+        let info = store.insert_rd5("E5_N50.rd5", rd5.clone()).expect("valid rd5");
+        assert_eq!(info.name, "E5_N50.rd5");
+        assert_eq!((info.min_lon, info.min_lat, info.max_lon, info.max_lat), (5, 50, 10, 55));
+        assert_eq!(store.list_segments().len(), 1);
+
+        // Corrupt a byte inside the encoded micro-cache payload and verify CRC32 integrity rejects it
+        let payload_pos = 200 + 4096 + 4;
+        rd5[payload_pos] ^= 0xff;
+        assert!(store.insert_rd5("E5_N50.rd5", rd5).is_err());
+
+        store.clear_segments();
+        assert!(store.list_segments().is_empty());
+    }
+
+    #[test]
+    fn route_local_supports_all_embedded_profiles_nogos_direct_and_exports() {
+        let (rd5, start, end, mid) = build_synthetic_e5_n50_rd5();
+        let mut store = WasmRouterStore::new();
+
+        // Empty store must return a helpful error
+        let trekking = embedded_profile_source("trekking").unwrap();
+        assert!(
+            store
+                .route_local(&[start.clone(), end.clone()], &[], &[], trekking, &HashMap::new(), 0, None)
+                .is_err()
+        );
+
+        store.insert_rd5("E5_N50.rd5", rd5).unwrap();
+
+        // Route across all 5 embedded offline profiles and verify lazy exports
+        let mut base_dist = 0;
+        for &(name, src) in EMBEDDED_PROFILES {
+            let bundle = store
+                .route_local(&[start.clone(), end.clone()], &[], &[], src, &HashMap::new(), 0, None)
+                .unwrap_or_else(|e| panic!("offline route failed for `{name}`: {e}"));
+            assert!(bundle.route.distance_m > 500, "`{name}` distance too small");
+            assert!(bundle.route.points.len() >= 2);
+            if name == "trekking" {
+                base_dist = bundle.route.distance_m;
+                assert!(bundle.exports.gpx().contains("<trkpt"));
+                assert!(bundle.exports.geojson().contains("FeatureCollection"));
+                assert!(bundle.exports.kml().contains("<coordinates>"));
+                assert!(bundle.exports.csv().contains("Longitude\tLatitude"));
+            }
+        }
+
+        // Circular no-go over the direct middle corridor forces a longer detour
+        let nogo_circle = vec![NogoCircle {
+            lon: mid.0,
+            lat: mid.1,
+            radius: 120.0,
+        }];
+        let detoured = store
+            .route_local(&[start.clone(), end.clone()], &nogo_circle, &[], trekking, &HashMap::new(), 0, None)
+            .expect("circle nogo detour");
+        assert!(
+            detoured.route.distance_m > base_dist,
+            "expected circle nogo detour {} > base {}",
+            detoured.route.distance_m,
+            base_dist
+        );
+
+        // Polygon no-go over the middle corridor also forces a detour
+        let nogo_poly = vec![NogoPolygon {
+            points: vec![
+                (mid.0 - 0.001, mid.1 - 0.0008),
+                (mid.0 + 0.001, mid.1 - 0.0008),
+                (mid.0 + 0.001, mid.1 + 0.0008),
+                (mid.0 - 0.001, mid.1 + 0.0008),
+            ],
+        }];
+        let poly_detour = store
+            .route_local(&[start.clone(), end.clone()], &[], &nogo_poly, trekking, &HashMap::new(), 0, None)
+            .expect("polygon nogo detour");
+        assert!(poly_detour.route.distance_m > base_dist);
+
+        // Direct beeline leg has zero routing cost and connects straight across
+        let mut direct_start = start.clone();
+        direct_start.direct = true;
+        let direct_bundle = store
+            .route_local(&[direct_start, end.clone()], &[], &[], trekking, &HashMap::new(), 0, None)
+            .expect("direct leg route");
+        assert!(direct_bundle.route.distance_m > 0);
+        assert_eq!(direct_bundle.route.cost, 0);
+        assert!((direct_bundle.route.distance_m - base_dist).abs() <= 5);
+
+        // Custom profile caching + resolution
+        store.cache_profile_source("custom_local_1", trekking.to_owned());
+        assert_eq!(store.resolve_profile_source("custom_local_1").as_deref(), Some(trekking));
+        assert!(store.resolve_profile_source("nonexistent").is_none());
     }
 }

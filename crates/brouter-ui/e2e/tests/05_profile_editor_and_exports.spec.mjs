@@ -1,0 +1,152 @@
+import { test, expect } from "@playwright/test";
+import { TEST_ROUTE, openApp, setupPage, waitForRouteSummary } from "./helpers.mjs";
+
+const ROUTE_HASH = TEST_ROUTE.hash;
+
+test.describe("05 · Profile Editor, Parameter Overrides, Exports & GPX Import", () => {
+  test("edits, validates errors, uploads a custom .brf profile, and resets back to built-in", async ({
+    page,
+  }) => {
+    const tracker = await setupPage(page);
+    await openApp(page, ROUTE_HASH);
+    await waitForRouteSummary(page);
+
+    // Open Profile tab -> Edit .brf
+    await page
+      .getByRole("navigation", { name: "Planner" })
+      .getByRole("button", { name: "Profile" })
+      .click();
+    await page.getByRole("button", { name: "Edit .brf" }).click();
+
+    const dialog = page.getByRole("dialog", { name: "Profile editor" });
+    await expect(dialog).toBeVisible();
+    const textarea = dialog.getByLabel("Profile source");
+    await expect(textarea).not.toHaveValue("");
+    const originalSrc = await textarea.inputValue();
+    expect(originalSrc).toContain("---context:way");
+
+    // 1. Submit deliberately broken .brf -> should display Compile error and stay open
+    await textarea.fill("---context:way\nassign costfactor = (");
+    await dialog.getByRole("button", { name: "Compile and apply" }).click();
+    await expect(dialog).toContainText(/Compile error/i);
+    await expect(dialog).toBeVisible();
+
+    // 2. Restore valid .brf with a comment change -> uploads custom_* profile and routes with it
+    const routeReq = page.waitForResponse(
+      (r) => r.url().includes("/brouter?") && r.url().includes("profile=custom_")
+    );
+    await textarea.fill(`# e2e custom edit\n${originalSrc}`);
+    await dialog.getByRole("button", { name: "Compile and apply" }).click();
+    await expect(dialog).toHaveCount(0);
+    expect((await routeReq).status()).toBe(200);
+    await expect(page.locator(".custom-badge-row")).toContainText("Active: custom_");
+
+    // 3. Reset back to built-in trekking
+    await page.locator(".custom-badge-row button", { hasText: "Reset" }).click();
+    await expect(page.locator(".custom-badge-row")).toHaveCount(0);
+
+    tracker.assertNoErrors();
+  });
+
+  test("toggles profile parameters (profile:* overrides) and resets them", async ({
+    page,
+  }) => {
+    const tracker = await setupPage(page);
+    await openApp(page, ROUTE_HASH);
+    await waitForRouteSummary(page);
+
+    await page
+      .getByRole("navigation", { name: "Planner" })
+      .getByRole("button", { name: "Profile" })
+      .click();
+
+    const avoidUnsafeRow = page.locator(".param-item", { hasText: "avoid_unsafe" });
+    await expect(avoidUnsafeRow).toBeVisible();
+
+    const ovReq = page.waitForResponse(
+      (r) => r.url().includes("/brouter?") && r.url().includes("profile:avoid_unsafe=1")
+    );
+    await avoidUnsafeRow.locator('input[type="checkbox"]').check();
+    expect((await ovReq).status()).toBe(200);
+
+    // Reset button appears and clears overrides
+    const resetBtn = page
+      .locator(".subcard", { hasText: "Parameters" })
+      .getByRole("button", { name: "Reset" });
+    await expect(resetBtn).toBeVisible();
+    await resetBtn.click();
+    await expect(resetBtn).toHaveCount(0);
+
+    tracker.assertNoErrors();
+  });
+
+  test("export download links produce valid GPX, GeoJSON, KML, and CSV outputs", async ({
+    page,
+    request,
+  }) => {
+    const tracker = await setupPage(page);
+    await openApp(page, ROUTE_HASH);
+    await waitForRouteSummary(page);
+
+    const links = page.locator(".download-grid a.btn-link");
+    await expect(links).toHaveCount(4);
+
+    const checks = [
+      { label: "GPX", marker: "<trkpt" },
+      { label: "GeoJSON", marker: "FeatureCollection" },
+      { label: "KML", marker: "<coordinates>" },
+      { label: "CSV", marker: "Longitude\tLatitude" },
+    ];
+
+    for (const { label, marker } of checks) {
+      const href = await page
+        .locator(".download-grid a.btn-link", { hasText: label })
+        .getAttribute("href");
+      expect(href).toBeTruthy();
+      const resp = await request.get(href);
+      expect(resp.status()).toBe(200);
+      const body = await resp.text();
+      expect(body).toContain(marker);
+    }
+
+    tracker.assertNoErrors();
+  });
+
+  test("imports a GPX file as reference overlay and traces waypoints from it", async ({
+    page,
+  }) => {
+    const tracker = await setupPage(page);
+    await openApp(page);
+
+    const gpxPayload = `<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1">
+  <trk><name>E2E Test Track</name><trkseg>
+    <trkpt lat="${TEST_ROUTE.a.lat}" lon="${TEST_ROUTE.a.lon}"><ele>105</ele></trkpt>
+    <trkpt lat="${TEST_ROUTE.mid.lat}" lon="${TEST_ROUTE.mid.lon}"><ele>108</ele></trkpt>
+    <trkpt lat="${TEST_ROUTE.b.lat}" lon="${TEST_ROUTE.b.lon}"><ele>112</ele></trkpt>
+  </trkseg></trk>
+</gpx>`;
+
+    const fileInput = page.locator('input[type="file"][accept*=".gpx"]');
+    await fileInput.setInputFiles({
+      name: "e2e-track.gpx",
+      mimeType: "application/gpx+xml",
+      buffer: Buffer.from(gpxPayload, "utf-8"),
+    });
+
+    const refPill = page.locator(".gpx-ref-pill");
+    await expect(refPill).toBeVisible();
+    await expect(refPill).toContainText("3 pts");
+
+    // Trace waypoints from reference GPX and verify route computes
+    await refPill.locator(".gpx-ref-btn").click();
+    await waitForRouteSummary(page);
+    expect(await page.locator(".wpt-row").count()).toBeGreaterThanOrEqual(2);
+
+    // Dismiss reference overlay
+    await refPill.locator(".gpx-ref-close").click();
+    await expect(refPill).toHaveCount(0);
+
+    tracker.assertNoErrors();
+  });
+});

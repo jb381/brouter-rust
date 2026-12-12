@@ -1,0 +1,154 @@
+import { test, expect } from "@playwright/test";
+import {
+  TEST_ROUTE,
+  addWaypointByCoords,
+  openApp,
+  parseDistanceMeters,
+  setupPage,
+  waitForRouteSummary,
+} from "./helpers.mjs";
+
+const START_A = TEST_ROUTE.a;
+const END_B = TEST_ROUTE.b;
+
+test.describe("02 · Routing, Profiles, Alternatives, Direct Legs & Undo/Redo", () => {
+  test("plans a route via coordinate search, renders Leaflet layers, and displays stats & breakdowns", async ({
+    page,
+  }) => {
+    const tracker = await setupPage(page);
+    await openApp(page);
+
+    await addWaypointByCoords(page, START_A.lat, START_A.lon, "A");
+    await expect(page.locator(".stops .wpt-row")).toHaveCount(1);
+    await expect(page.locator(".brouter-wpt-icon")).toHaveCount(1);
+
+    await addWaypointByCoords(page, END_B.lat, END_B.lon, "B");
+    await expect(page.locator(".stops .wpt-row")).toHaveCount(2);
+    await expect(page.locator(".brouter-wpt-icon")).toHaveCount(2);
+
+    const distText = await waitForRouteSummary(page);
+    const distM = parseDistanceMeters(distText);
+    expect(distM).toBeGreaterThan(TEST_ROUTE.minDistM);
+    expect(distM).toBeLessThan(TEST_ROUTE.maxDistM);
+
+    // Topbar compact stats & route summary breakdowns rendered
+    await expect(page.locator(".nav-stats")).toBeVisible();
+    await expect(page.locator(".breakdown-block")).toHaveCount(2);
+    await expect(page.locator(".leaflet-overlay-pane svg path").first()).toBeVisible();
+
+    tracker.assertNoErrors();
+  });
+
+  test("switching activity profiles recalculates distinct routes", async ({ page }) => {
+    const tracker = await setupPage(page);
+    await openApp(page, TEST_ROUTE.hash);
+
+    const trekDist = parseDistanceMeters(await waitForRouteSummary(page));
+    expect(trekDist).toBeGreaterThan(TEST_ROUTE.minDistM);
+
+    const picker = page.locator(".nav-profile-select");
+    const observed = new Map([["trekking", trekDist]]);
+
+    for (const prof of ["fastbike", "shortest", "car-vario", "hiking-mountain"]) {
+      const respPromise = page.waitForResponse(
+        (r) => r.url().includes("/brouter?") && r.url().includes(`profile=${prof}`)
+      );
+      await picker.selectOption(prof);
+      const resp = await respPromise;
+      expect(resp.status()).toBe(200);
+      const d = parseDistanceMeters(await waitForRouteSummary(page));
+      expect(d).toBeGreaterThan(TEST_ROUTE.minDistM);
+      observed.set(prof, d);
+    }
+
+    // Shortest should be <= car-vario on this urban corridor
+    expect(observed.get("shortest")).toBeLessThanOrEqual(observed.get("car-vario"));
+    expect(new Set(observed.values()).size).toBeGreaterThanOrEqual(
+      TEST_ROUTE.minDistinctProfileDists
+    );
+
+    tracker.assertNoErrors();
+  });
+
+  test("switches alternatives (Alt 1, Alt 2) and toggles direct beeline leg", async ({
+    page,
+  }) => {
+    const tracker = await setupPage(page);
+    await openApp(page, TEST_ROUTE.hash);
+
+    const mainDist = parseDistanceMeters(await waitForRouteSummary(page));
+
+    // Switch to Alt 1
+    const alt1Promise = page.waitForResponse(
+      (r) => r.url().includes("/brouter?") && r.url().includes("alternativeidx=1")
+    );
+    await page.getByRole("button", { name: "Alt 1" }).click();
+    expect((await alt1Promise).status()).toBe(200);
+    const alt1Dist = parseDistanceMeters(await waitForRouteSummary(page));
+    expect(alt1Dist).toBeGreaterThan(TEST_ROUTE.minDistM);
+
+    // Switch back to Main route
+    const mainPromise = page.waitForResponse(
+      (r) => r.url().includes("/brouter?") && r.url().includes("alternativeidx=0")
+    );
+    await page.getByRole("button", { name: "Main route" }).click();
+    expect((await mainPromise).status()).toBe(200);
+
+    // Toggle Direct beeline leg on waypoint A -> distance drops to straight beeline
+    const directPromise = page.waitForResponse(
+      (r) => r.url().includes("/brouter?") && r.url().includes("straight=0")
+    );
+    await page.locator(".wpt-direct-btn").first().click();
+    expect((await directPromise).status()).toBe(200);
+    await expect(page.locator(".wpt-direct-btn").first()).toHaveText("Direct");
+    const directDist = parseDistanceMeters(await waitForRouteSummary(page));
+    expect(directDist).toBeLessThan(mainDist);
+
+    tracker.assertNoErrors();
+  });
+
+  test("reverses route, clears waypoints, and supports Undo/Redo", async ({ page }) => {
+    const tracker = await setupPage(page);
+    await openApp(page, TEST_ROUTE.hash);
+    await waitForRouteSummary(page);
+
+    const firstCoordsBefore = await page
+      .locator(".stops .wpt-row .mono")
+      .first()
+      .textContent();
+
+    // Reverse waypoints
+    await page.getByRole("button", { name: "Reverse" }).click();
+    await waitForRouteSummary(page);
+    const firstCoordsAfter = await page
+      .locator(".stops .wpt-row .mono")
+      .first()
+      .textContent();
+    expect(firstCoordsAfter).not.toBe(firstCoordsBefore);
+
+    // Undo restores original order
+    await page.getByTitle("Undo (Ctrl+Z)").click();
+    await waitForRouteSummary(page);
+    expect(await page.locator(".stops .wpt-row .mono").first().textContent()).toBe(
+      firstCoordsBefore
+    );
+
+    // Redo re-applies reversal
+    await page.getByTitle("Redo (Ctrl+Shift+Z)").click();
+    await waitForRouteSummary(page);
+    expect(await page.locator(".stops .wpt-row .mono").first().textContent()).toBe(
+      firstCoordsAfter
+    );
+
+    // Clear all stops via Clear button, then Undo restores them
+    await page.locator(".clear-stops").click();
+    await expect(page.locator(".stops .wpt-row")).toHaveCount(0);
+    await expect(page.locator(".route-summary")).toHaveCount(0);
+
+    await page.getByTitle("Undo (Ctrl+Z)").click();
+    await expect(page.locator(".stops .wpt-row")).toHaveCount(2);
+    await waitForRouteSummary(page);
+
+    tracker.assertNoErrors();
+  });
+});

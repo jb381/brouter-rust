@@ -713,3 +713,40 @@ pub fn Sidebar(
         </aside>
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_duration_handles_seconds_minutes_hours_and_negatives() {
+        assert_eq!(format_duration(-10), "0s");
+        assert_eq!(format_duration(0), "0s");
+        assert_eq!(format_duration(59), "59s");
+        assert_eq!(format_duration(60), "1m 00s");
+        assert_eq!(format_duration(125), "2m 05s");
+        assert_eq!(format_duration(3600), "1h 00m");
+        assert_eq!(format_duration(3665), "1h 01m");
+        assert_eq!(format_duration(36_000), "10h 00m");
+    }
+
+    #[test]
+    fn format_distance_scales_meters_to_kilometers() {
+        assert_eq!(format_distance(0), "0 m");
+        assert_eq!(format_distance(999), "999 m");
+        assert_eq!(format_distance(1000), "1.00 km");
+        assert_eq!(format_distance(12_345), "12.35 km");
+        assert_eq!(format_distance(100_000), "100.0 km");
+        assert_eq!(format_distance(254_600), "254.6 km");
+    }
+
+    #[test]
+    fn format_thousands_inserts_commas_and_preserves_sign() {
+        assert_eq!(format_thousands(0), "0");
+        assert_eq!(format_thousands(999), "999");
+        assert_eq!(format_thousands(1000), "1,000");
+        assert_eq!(format_thousands(12_345), "12,345");
+        assert_eq!(format_thousands(1_234_567), "1,234,567");
+        assert_eq!(format_thousands(-42_500), "-42,500");
+    }
+}
