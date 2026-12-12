@@ -42,7 +42,7 @@ pub fn init_map<F1, F2, F3, F4, F5, F6, F7>(
     on_nogo_polygon_right_click: F5,
     on_route_click: F6,
     on_view_change: F7,
-    initial_view: Option<(f64, f64, u8)>,
+    initial_view: (f64, f64, u8),
 ) where
     F1: Fn(f64, f64) + 'static,
     F2: Fn(usize, f64, f64) + 'static,
@@ -80,11 +80,10 @@ pub fn init_map<F1, F2, F3, F4, F5, F6, F7>(
     args.push(cb_nogo_poly_rc.as_ref());
     args.push(cb_route_click.as_ref());
     args.push(cb_view.as_ref());
-    if let Some((lat, lon, zoom)) = initial_view {
-        args.push(&JsValue::from_f64(lat));
-        args.push(&JsValue::from_f64(lon));
-        args.push(&JsValue::from_f64(f64::from(zoom)));
-    }
+    let (lat, lon, zoom) = initial_view;
+    args.push(&JsValue::from_f64(lat));
+    args.push(&JsValue::from_f64(lon));
+    args.push(&JsValue::from_f64(f64::from(zoom)));
     call_bridge("init", &args);
 
     // Keep closures alive for the lifetime of the SPA page

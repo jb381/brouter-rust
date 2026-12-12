@@ -1,6 +1,6 @@
-//! Root Leptos `<App />` with BRouter-web inspired dark top navbar, full-bleed Leaflet map,
+//! Root Leptos `<App />` with planner navigation, full-bleed Leaflet map,
 //! URL hash permalinks, AbortController request cancellation, undo/redo, click-to-insert via-points,
-//! drag-and-drop GPX overlay, collapsible right tabbed panel, and bottom elevation drawer.
+//! drag-and-drop GPX overlay, collapsible planner, and bottom elevation drawer.
 
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
@@ -11,20 +11,23 @@ use crate::api::{
     NogoCircle, NogoPolygon, PermalinkState, ProfileSummary, WaypointPt, build_roundtrip_url,
     build_route_url, extract_missing_segment, fetch_profile_source, fetch_profiles, fetch_route,
     fetch_segments, find_via_insert_index, format_permalink_hash, parse_gpx_coords,
-    parse_permalink_hash, parse_roundtrip_geojson, reverse_waypoints, trigger_blob_download,
+    parse_permalink_hash, parse_roundtrip_geojson, trigger_blob_download,
 };
 use crate::components::elevation_chart::ElevationChart;
 use crate::components::icons::{
-    BrandLogo, IconBan, IconBike, IconCar, IconCheck, IconCompass, IconDownload, IconElevation,
-    IconFit, IconFoot, IconLayers, IconLoop, IconMapPin, IconPanelRight, IconPolygon, IconRedo,
-    IconReverse, IconShare, IconTrash, IconUndo, IconUpload,
+    BrandLogo, IconBan, IconCheck, IconDatabase, IconDirections, IconDownload, IconElevation,
+    IconFit, IconLayers, IconLoop, IconMapPin, IconPolygon, IconRedo, IconRoute, IconSettings,
+    IconShare, IconTrash, IconUndo, IconUpload,
 };
 use crate::components::profile_editor::ProfileEditorModal;
 use crate::components::search_box::SearchBox;
 use crate::components::sidebar::{Sidebar, format_distance, format_duration, format_thousands};
 use crate::map_bridge;
-use crate::state::{DrawMode, EngineBackend, ReferenceTrack, RouteColorMode, UiState};
+use crate::state::{DrawMode, EngineBackend, ReferenceTrack, RouteColorMode, SidebarTab, UiState};
 use crate::wasm_engine::WasmRouterStore;
+
+// The initial map and a round trip without a start point share the same center.
+const DEFAULT_VIEW: (u8, f64, f64) = (13, 50.109, 8.682);
 
 fn sample_gpx_waypoints(coords: &[(f64, f64)], max_pts: usize) -> Vec<WaypointPt> {
     if coords.is_empty() {
@@ -102,17 +105,10 @@ pub fn App() -> impl IntoView {
     if let Some(alt) = initial_permalink.alternative_idx {
         state.alternative_idx.set(alt);
     }
-    if let Some(view) = initial_permalink.map_view {
-        state.map_view.set(Some(view));
-    }
+    let (zoom, lat, lon) = initial_permalink.map_view.unwrap_or(DEFAULT_VIEW);
+    state.map_view.set(Some((zoom, lat, lon)));
 
-    // Start with sidebar collapsed on narrow mobile screens so map is immediately full-screen
-    if let Some(win) = web_sys::window()
-        && let Ok(w) = win.inner_width()
-        && w.as_f64().is_some_and(|px| px <= 768.0)
-    {
-        state.sidebar_open.set(false);
-    }
+    state.reveal_map();
 
     // Global keyboard shortcuts: Ctrl/Cmd+Z for Undo, Ctrl/Cmd+Shift+Z or Ctrl+Y for Redo
     Effect::new(move |_| {
@@ -182,9 +178,6 @@ pub fn App() -> impl IntoView {
     });
 
     // Initialize Leaflet map once mounted
-    let init_view = initial_permalink
-        .map_view
-        .map(|(z, lat, lon)| (lat, lon, z));
     Effect::new(move |_| {
         map_bridge::init_map(
             "brouter-map",
@@ -265,7 +258,7 @@ pub fn App() -> impl IntoView {
             move |zoom, lat, lon| {
                 state.map_view.set(Some((zoom, lat, lon)));
             },
-            init_view,
+            (lat, lon, zoom),
         );
     });
 
@@ -529,7 +522,7 @@ pub fn App() -> impl IntoView {
                     .get_untracked()
                     .map(|(_, lat, lon)| WaypointPt::new(lon, lat))
             })
-            .unwrap_or_else(|| WaypointPt::new(8.68, 50.05));
+            .unwrap_or_else(|| WaypointPt::new(DEFAULT_VIEW.2, DEFAULT_VIEW.1));
         start.direct = false;
         let radius_km = state.roundtrip_radius_km.get_untracked().clamp(0.1, 100.0);
         let dir_deg = state.roundtrip_dir_deg.get_untracked();
@@ -655,18 +648,27 @@ pub fn App() -> impl IntoView {
             && let Ok(href) = win.location().href()
         {
             let clipboard = win.navigator().clipboard();
-            let _ = clipboard.write_text(&href);
-            state.link_copied.set(true);
-            let win_clone = win.clone();
-            let cb = Closure::once(move || {
-                state.link_copied.set(false);
+            if clipboard.is_undefined() || clipboard.is_null() {
+                state.error.set(Some("Copy the link from your browser’s address bar.".into()));
+                return;
+            }
+            spawn_local(async move {
+                if JsFuture::from(clipboard.write_text(&href)).await.is_err() {
+                    state.error.set(Some("Copy the link from your browser’s address bar.".into()));
+                    return;
+                }
+                state.link_copied.set(true);
+                let win_clone = win.clone();
+                let cb = Closure::once(move || {
+                    state.link_copied.set(false);
+                });
+                let _ = win_clone
+                    .set_timeout_with_callback_and_timeout_and_arguments_0(
+                        cb.as_ref().unchecked_ref(),
+                        1800,
+                    );
+                cb.forget();
             });
-            let _ = win_clone
-                .set_timeout_with_callback_and_timeout_and_arguments_0(
-                    cb.as_ref().unchecked_ref(),
-                    1800,
-                );
-            cb.forget();
         }
     };
 
@@ -674,88 +676,47 @@ pub fn App() -> impl IntoView {
 
     view! {
         <div class="app-shell">
-            // Classic BRouter-web compact dark top navbar with crisp geometric brand mark
-            <header class="topbar">
+            <header class="topbar" inert=move || state.editor_open.get()>
                 <div class="topbar-left">
-                    <div class="brand-lockup">
-                        <BrandLogo />
-                        <span class="brand-name">"BRouter"</span>
-                        <span class="brand-sub">".rs"</span>
-                    </div>
+                    <BrandLogo />
 
-                    <div class="nav-profile-wrap">
-                        <span class="nav-profile-icon">
-                            {move || {
-                                let sel = state.selected_profile.get();
-                                let meta = state.profiles.get().into_iter().find(|p| p.name == sel);
-                                match meta {
-                                    Some(p) if p.valid_for_bikes => view! { <IconBike /> }.into_any(),
-                                    Some(p) if p.valid_for_cars => view! { <IconCar /> }.into_any(),
-                                    Some(p) if p.valid_for_foot => view! { <IconFoot /> }.into_any(),
-                                    _ => view! { <IconCompass /> }.into_any(),
-                                }
-                            }}
-                        </span>
-                        <select
-                            class="nav-profile-select"
-                            aria-label="Routing Profile"
-                            prop:value=move || state.selected_profile.get()
-                            on:change=move |ev| {
-                                let v = event_target_value(&ev);
-                                state.selected_profile.set(v);
-                                state.custom_profile_id.set(None);
-                                state.param_overrides.update(|m| m.clear());
-                            }
-                        >
-                            <For
-                                each=move || state.profiles.get()
-                                key=|p| p.name.clone()
-                                children=move |p| {
-                                    let mode = if p.valid_for_bikes {
-                                        "Bike"
-                                    } else if p.valid_for_cars {
-                                        "Car"
-                                    } else if p.valid_for_foot {
-                                        "Foot"
-                                    } else {
-                                        "Other"
-                                    };
-                                    let label = format!("{} ({mode})", p.name);
-                                    let val = p.name.clone();
-                                    let val_sel = p.name.clone();
-                                    view! {
-                                        <option
-                                            value=val
-                                            selected=move || state.selected_profile.get() == val_sel
-                                        >{label}</option>
+                    <nav class="tabs" aria-label="Planner">
+                        {[
+                            (SidebarTab::Waypoints, "Planner"),
+                            (SidebarTab::Profile, "Profile"),
+                            (SidebarTab::Turns, "Directions"),
+                            (SidebarTab::Data, "Data"),
+                        ].into_iter().map(|(tab, name)| view! {
+                            <button
+                                class:current=move || state.sidebar_open.get() && state.sidebar_tab.get() == tab
+                                aria-pressed=move || (state.sidebar_open.get() && state.sidebar_tab.get() == tab).to_string()
+                                on:click=move |_| {
+                                    if state.sidebar_tab.get_untracked() != tab {
+                                        state.sidebar_tab.set(tab);
                                     }
+                                    state.sidebar_open.set(true);
                                 }
-                            />
-                        </select>
-                    </div>
-
-                    <div class="nav-alt-group" role="group" aria-label="Alternative Route">
-                        {(0u8..=3).map(|idx| {
-                            let label = if idx == 0 { "Original".to_owned() } else { format!("Alt {idx}") };
-                            view! {
-                                <button
-                                    class="nav-alt-btn"
-                                    class:active=move || state.alternative_idx.get() == idx
-                                    on:click=move |_| state.alternative_idx.set(idx)
-                                >{label}</button>
-                            }
+                            >
+                                {match tab {
+                                    SidebarTab::Waypoints => view! { <IconRoute /> }.into_any(),
+                                    SidebarTab::Profile => view! { <IconSettings /> }.into_any(),
+                                    SidebarTab::Turns => view! { <IconDirections /> }.into_any(),
+                                    SidebarTab::Data => view! { <IconDatabase /> }.into_any(),
+                                }}
+                                {name}
+                            </button>
                         }).collect_view()}
-                    </div>
+                    </nav>
                 </div>
 
                 <div class="topbar-right">
-                    {move || state.loading.get().then(|| view! {
-                        <span class="nav-spinner-pill">
-                            <span class="spinner"></span>
-                            "Routing…"
-                        </span>
-                    })}
-
+                    <button class="nav-import" title="Import GPX track or .rd5 routing tile"
+                        on:click=move |_| {
+                            if let Some(input) = gpx_input_ref.get() {
+                                input.click();
+                            }
+                        }
+                    ><IconUpload /><span>"Import"</span></button>
                     {move || state.route.get().map(|r| {
                         let wpts = state.waypoints.get();
                         let nogos = state.nogos.get();
@@ -800,7 +761,7 @@ pub fn App() -> impl IntoView {
                     })}
 
                     <button
-                        class="nav-share-btn"
+                        class="nav-share-btn" aria-label="Copy route link"
                         class:copied=move || state.link_copied.get()
                         title="Copy shareable route link"
                         on:click=copy_share_link
@@ -811,23 +772,12 @@ pub fn App() -> impl IntoView {
                             view! { <IconShare /> <span>"Share"</span> }.into_any()
                         }}
                     </button>
-
-                    <button
-                        class="nav-panel-btn"
-                        class:active=move || state.sidebar_open.get()
-                        on:click=move |_| {
-                            state.sidebar_open.update(|o| *o = !*o);
-                            map_bridge::invalidate_size();
-                        }
-                    >
-                        <IconPanelRight />
-                        <span>"Panels"</span>
-                    </button>
                 </div>
             </header>
 
-            // Main workspace: full-bleed map + bottom elevation drawer + collapsible right sidebar
-            <div class="workspace">
+            // Main workspace: full-bleed map + bottom elevation drawer + collapsible planner
+            <div class="workspace" inert=move || state.editor_open.get()>
+                <Sidebar state=state wasm_store=wasm_store />
                 <main class="main-pane">
                     <div
                         class="map-wrap"
@@ -874,36 +824,7 @@ pub fn App() -> impl IntoView {
                         // Floating address & coordinate search control (Photon + Nominatim + offline lat,lon)
                         <SearchBox state=state />
 
-                        // Floating left-edge vertical Leaflet-style toolbar with pure Rust SVG icons
-                        <div class="map-toolbar">
-                            <button
-                                class="tool-btn"
-                                class:tool-active=move || state.draw_mode.get() == DrawMode::Waypoint
-                                title="Draw Waypoints (click map to add, click route line to insert via-point)"
-                                on:click=move |_| state.draw_mode.set(DrawMode::Waypoint)
-                            ><IconMapPin /></button>
-                            <button
-                                class="tool-btn"
-                                class:tool-active=move || state.draw_mode.get() == DrawMode::Nogo
-                                title="Draw No-Go Circle (click map to block)"
-                                on:click=move |_| state.draw_mode.set(DrawMode::Nogo)
-                            ><IconBan /></button>
-                            <button
-                                class="tool-btn"
-                                class:tool-active=move || state.draw_mode.get() == DrawMode::NogoPolygon
-                                title="Draw No-Go Polygon (click vertices on map)"
-                                on:click=move |_| {
-                                    state.draft_polygon.set(Vec::new());
-                                    state.draw_mode.set(DrawMode::NogoPolygon);
-                                }
-                            ><IconPolygon /></button>
-                            <button
-                                class="tool-btn"
-                                class:tool-active=move || state.roundtrip_open.get()
-                                title="Generate Roundtrip Loop"
-                                on:click=move |_| state.roundtrip_open.update(|o| *o = !*o)
-                            ><IconLoop /></button>
-                            <div class="tool-divider"></div>
+                        <div class="map-history" role="group" aria-label="History">
                             <button
                                 class="tool-btn"
                                 title="Undo (Ctrl+Z)"
@@ -916,18 +837,51 @@ pub fn App() -> impl IntoView {
                                 disabled=move || state.redo_stack.get().is_empty()
                                 on:click=move |_| state.redo()
                             ><IconRedo /></button>
+                        </div>
+
+                        <div class="map-toolbar" role="group" aria-label="Map tools">
+                            <button
+                                class="tool-btn"
+                                class:tool-active=move || state.draw_mode.get() == DrawMode::Waypoint && !state.roundtrip_open.get()
+                                aria-label="Add waypoint"
+                                on:click=move |_| {
+                                    state.roundtrip_open.set(false);
+                                    state.draw_mode.set(DrawMode::Waypoint);
+                                }
+                            ><IconMapPin /></button>
+                            <button
+                                class="tool-btn"
+                                class:tool-active=move || state.draw_mode.get() == DrawMode::Nogo
+                                aria-label="Avoid a circle"
+                                on:click=move |_| {
+                                    state.roundtrip_open.set(false);
+                                    state.draw_mode.set(DrawMode::Nogo);
+                                }
+                            ><IconBan /></button>
+                            <button
+                                class="tool-btn"
+                                class:tool-active=move || state.draw_mode.get() == DrawMode::NogoPolygon
+                                aria-label="Avoid a polygon"
+                                on:click=move |_| {
+                                    state.draft_polygon.set(Vec::new());
+                                    state.roundtrip_open.set(false);
+                                    state.draw_mode.set(DrawMode::NogoPolygon);
+                                }
+                            ><IconPolygon /></button>
+                            <button
+                                class="tool-btn"
+                                class:tool-active=move || state.roundtrip_open.get()
+                                aria-label="Plan a round trip"
+                                on:click=move |_| {
+                                    state.draw_mode.set(DrawMode::Waypoint);
+                                    state.roundtrip_open.update(|o| *o = !*o);
+                                }
+                            ><IconLoop /></button>
                             <div class="tool-divider"></div>
                             <button
                                 class="tool-btn"
-                                title="Reverse route"
-                                on:click=move |_| {
-                                    state.push_history();
-                                    state.waypoints.update(|v| reverse_waypoints(v));
-                                }
-                            ><IconReverse /></button>
-                            <button
-                                class="tool-btn"
-                                title="Zoom to fit route"
+                                title="Zoom to fit route" aria-label="Zoom to fit route"
+                                disabled=move || state.route.read().is_none()
                                 on:click=move |_| {
                                     if let Some(r) = state.route.get_untracked() {
                                         map_bridge::fit_route(&r.coords_json);
@@ -936,27 +890,20 @@ pub fn App() -> impl IntoView {
                             ><IconFit /></button>
                             <button
                                 class="tool-btn"
-                                class:tool-active=move || state.elevation_open.get()
-                                title="Toggle elevation profile"
+                                class:tool-active=move || state.route.read().is_some() && state.elevation_open.get()
+                                disabled=move || state.route.read().is_none()
+                                aria-label="Toggle elevation"
                                 on:click=move |_| {
                                     state.elevation_open.update(|o| *o = !*o);
                                     map_bridge::invalidate_size();
                                 }
                             ><IconElevation /></button>
-                            <button
-                                class="tool-btn"
-                                class:tool-active=move || state.reference_track.get().is_some()
-                                title="Import GPX overlay or local .rd5 tile (or drag & drop onto map)"
-                                on:click=move |_| {
-                                    if let Some(el) = gpx_input_ref.get() {
-                                        el.click();
-                                    }
-                                }
-                            ><IconUpload /></button>
+
                             <div class="tool-divider"></div>
                             <button
                                 class="tool-btn tool-danger"
-                                title="Clear waypoints & nogos"
+                                aria-label="Clear map"
+                                disabled=move || state.waypoints.read().is_empty() && state.nogos.read().is_empty() && state.nogo_polygons.read().is_empty() && state.draft_polygon.read().is_empty()
                                 on:click=move |_| {
                                     state.push_history();
                                     state.waypoints.set(Vec::new());
@@ -974,7 +921,7 @@ pub fn App() -> impl IntoView {
                         {move || (state.draw_mode.get() == DrawMode::Nogo).then(|| view! {
                             <div class="nogo-floating-pill">
                                 <span class="nogo-pill-icon"><IconBan /></span>
-                                <span>"Click map to place nogo · Radius:"</span>
+                                <span>"Avoid radius"</span>
                                 <input
                                     type="number"
                                     min="10"
@@ -1019,14 +966,14 @@ pub fn App() -> impl IntoView {
                             }
                         })}
 
-                        // Floating Roundtrip Loop Generator popover
+                        // Floating Round trip Generator popover
                         {move || state.roundtrip_open.get().then(|| view! {
-                            <div class="roundtrip-popover" on:click=|ev| ev.stop_propagation()>
+                            <div class="roundtrip-popover">
                                 <div class="roundtrip-head">
-                                    <strong>"Roundtrip Loop"</strong>
-                                    <button class="gpx-ref-close" on:click=move |_| state.roundtrip_open.set(false)>"×"</button>
+                                    <strong>"Round trip"</strong>
+                                    <button class="gpx-ref-close" aria-label="Close round trip" on:click=move |_| state.roundtrip_open.set(false)>"×"</button>
                                 </div>
-                                <p class="hint-sub" style="margin:0 0 8px;">"Starts at waypoint A (or map center)."</p>
+                                <p class="hint-sub" style="margin:0 0 8px;">"Start at point A or the center of the map."</p>
                                 <div class="roundtrip-fields">
                                     <label>
                                         <span>"Radius (km)"</span>
@@ -1063,7 +1010,7 @@ pub fn App() -> impl IntoView {
                                         />
                                     </label>
                                     <label>
-                                        <span>"Shape pts"</span>
+                                        <span>"Points"</span>
                                         <input
                                             type="number"
                                             min="3"
@@ -1079,7 +1026,7 @@ pub fn App() -> impl IntoView {
                                     </label>
                                 </div>
                                 <button class="primary" style="width:100%;margin-top:8px;" on:click=generate_roundtrip>
-                                    "Generate Loop"
+                                    "Generate route"
                                 </button>
                             </div>
                         })}
@@ -1113,13 +1060,13 @@ pub fn App() -> impl IntoView {
                             <div class="gpx-drop-overlay">
                                 <div class="gpx-drop-card">
                                     <IconUpload />
-                                    <span>"Drop .gpx file to overlay reference track"</span>
+                                    <span>"Drop a GPX track or .rd5 tile here"</span>
                                 </div>
                             </div>
                         })}
 
                         {move || state.loading.get().then(|| view! {
-                            <div class="map-loading-pill">
+                            <div class="map-loading-pill" role="status">
                                 <span class="spinner"></span>
                                 "Computing route…"
                             </div>
@@ -1162,8 +1109,6 @@ pub fn App() -> impl IntoView {
                         }
                     />
                 })}
-
-                <Sidebar state=state wasm_store=wasm_store />
             </div>
 
             <ProfileEditorModal state=state wasm_store=wasm_store />

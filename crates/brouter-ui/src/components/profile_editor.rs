@@ -13,7 +13,7 @@ pub fn ProfileEditorModal(
     state: UiState,
     wasm_store: StoredValue<WasmRouterStore, LocalStorage>,
 ) -> impl IntoView {
-    let close_editor = move |_| {
+    let close_editor = move || {
         state.editor_seq.update(|s| *s += 1);
         state.editor_open.set(false);
     };
@@ -68,13 +68,17 @@ pub fn ProfileEditorModal(
 
     view! {
         {move || state.editor_open.get().then(|| view! {
-            <div class="editor-overlay">
-                <div class="editor-modal">
+            <div class="editor-overlay" on:keydown=move |ev| {
+                if ev.key() == "Escape" {
+                    close_editor();
+                }
+            }>
+                <div class="editor-modal" role="dialog" aria-modal="true" aria-label="Profile editor">
                     <div class="card-title">
-                        <span>{format!("Profile Editor — {}.brf", state.active_profile_name())}</span>
-                        <button on:click=close_editor>"Close"</button>
+                        <span>{format!("Profile editor · {}.brf", state.active_profile_name())}</span>
+                        <button on:click=move |_| close_editor()>"Close"</button>
                     </div>
-                    <textarea
+                    <textarea autofocus=true aria-label="Profile source" spellcheck="false"
                         prop:value=move || state.editor_source.get()
                         on:input=move |ev| {
                             state.editor_seq.update(|s| *s += 1);
@@ -85,8 +89,8 @@ pub fn ProfileEditorModal(
                         <div style="font-size:12px; font-weight:600; color:#b45309;">{st}</div>
                     })}
                     <div class="btn-row" style="justify-content:flex-end;">
-                        <button on:click=close_editor>"Cancel"</button>
-                        <button class="primary" on:click=apply_custom>"Compile & Apply"</button>
+                        <button on:click=move |_| close_editor()>"Cancel"</button>
+                        <button class="primary" on:click=apply_custom>"Compile and apply"</button>
                     </div>
                 </div>
             </div>

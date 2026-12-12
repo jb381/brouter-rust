@@ -1,115 +1,128 @@
 //! Self-contained interactive API explorer served at `GET /api/docs` with zero external CDN dependencies.
 
 /// Offline-capable HTML OpenAPI explorer & interactive try-it runner for BRouter Rust.
-pub const API_DOCS_HTML: &str = r##"<!DOCTYPE html>
+pub const API_DOCS_HTML: &str = concat!(
+    r##"<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>BRouter Rust — Interactive API Docs</title>
+<title>BRouter.rs · BRouter Rust API explorer</title>
 <style>
   :root {
-    --bg: #0f1419; --panel: #161d26; --panel-2: #1d2633; --border: #2a3647;
-    --fg: #e6edf3; --muted: #8b9bb0; --accent: #3b82f6; --green: #22c55e;
-    --amber: #f59e0b; --purple: #a855f7; --red: #ef4444; --radius: 8px;
+    --bg: #f5f7fb; --panel: #fff; --border: #dfe5ef;
+    --fg: #16213a; --muted: #596781; --accent: #315bee;
+    --green: #06755c; --red: #c33244;
+    --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
   }
   * { box-sizing: border-box; }
-  body {
-    margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
-    background: var(--bg); color: var(--fg); line-height: 1.5;
-  }
+  body { margin: 0; font: 14px/1.5 system-ui, sans-serif; background: var(--bg); color: var(--fg); }
+  header, nav, .brand, .session, .endpoint-head { display: flex; align-items: center; gap: 12px; }
   header {
-    display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;
-    gap: 12px; padding: 16px 24px; background: var(--panel); border-bottom: 1px solid var(--border);
+    justify-content: space-between; flex-wrap: wrap; padding: 16px 26px;
+    background: var(--panel); border-bottom: 1px solid var(--border);
   }
-  header h1 { margin: 0; font-size: 1.25rem; }
-  .links { display: flex; gap: 10px; flex-wrap: wrap; }
-  .links a {
-    color: var(--fg); text-decoration: none; font-size: 0.875rem;
-    padding: 6px 12px; border: 1px solid var(--border); border-radius: var(--radius);
-    background: var(--panel-2);
+  .brand svg { width: 186px; height: auto; }
+  nav { flex-wrap: wrap; gap: 8px; }
+  nav a, .ep-run {
+    text-decoration: none; font: 600 13px/1.5 system-ui, sans-serif; color: var(--fg);
+    padding: 8px 13px; border: 1px solid var(--border); border-radius: 9px;
   }
-  .links a:hover { border-color: var(--accent); }
-  main { max-width: 1120px; margin: 0 auto; padding: 24px; display: grid; gap: 20px; }
-  .card {
-    background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
-    padding: 18px 20px;
+  nav a:hover, .endpoint-head:hover { background: var(--bg); }
+  main { max-width: 1096px; padding: 36px 24px; margin: auto; }
+  h1, h2 { margin: 0; letter-spacing: -.04em; }
+  h1 { font-size: 30px; }
+  h2 { font-size: 20px; margin: 30px 0 12px; }
+  p { color: var(--muted); margin: 4px 0 22px; }
+  .session {
+    padding: 12px 16px; background: #e8efff; border-radius: 12px; flex-wrap: wrap;
+    justify-content: space-between; font-size: 13px; color: #284377; overflow-wrap: anywhere;
   }
-  .card h2 { margin: 0 0 8px; font-size: 1.05rem; }
-  .muted { color: var(--muted); font-size: 0.9rem; }
+  .session input { width: min(100%, 300px); border-color: #c9d6f6; }
   .endpoint {
-    border: 1px solid var(--border); border-radius: var(--radius); background: var(--panel-2);
-    margin-bottom: 12px; overflow: hidden;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    margin-bottom: 10px; overflow: hidden;
   }
+  .endpoint.open { border-color: #bcccfb; box-shadow: 0 3px 12px #20376608; }
+  button { font: inherit; color: inherit; border: none; cursor: pointer; }
   .endpoint-head {
-    display: flex; align-items: center; gap: 10px; padding: 10px 14px; cursor: pointer;
-    user-select: none;
+    text-align: left; width: 100%; padding: 15px 18px; background: var(--panel);
   }
-  .badge {
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.75rem;
-    font-weight: 700; padding: 3px 8px; border-radius: 4px; text-transform: uppercase;
+  .endpoint-head:focus-visible { outline: 2px solid var(--accent); outline-offset: -3px; }
+  .endpoint-head::after {
+    content: ""; flex: none; width: 7px; height: 7px; border: solid var(--muted);
+    border-width: 0 2px 2px 0; transform: rotate(45deg); margin: 0 4px 3px 10px;
   }
-  .GET { background: #163a28; color: var(--green); }
-  .POST { background: #1c2f4d; color: var(--accent); }
-  .PUT { background: #3f2d14; color: var(--amber); }
-  .MCP { background: #331c4a; color: var(--purple); }
-  .path { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-weight: 600; }
-  .summary { color: var(--muted); font-size: 0.875rem; margin-left: auto; }
-  .endpoint-body { padding: 12px 14px; border-top: 1px solid var(--border); display: none; }
+  .open .endpoint-head::after { transform: rotate(225deg); margin-bottom: -4px; }
+  .badge { font: 700 12px/1.6 var(--mono); min-width: 56px; padding: 3px 8px; border-radius: 6px; text-align: center; }
+  .GET { background: #e1f7ee; color: var(--green); }
+  .POST { background: #edf2ff; color: #244dc9; }
+  .MCP { background: #f2ecff; color: #7238ad; }
+  .path { font: 600 14px var(--mono); overflow-wrap: anywhere; }
+  .summary { color: var(--muted); font-size: 13px; margin-left: auto; }
+  .endpoint-body { padding: 18px; border-top: 1px solid var(--border); display: none; }
   .endpoint.open .endpoint-body { display: block; }
-  label { display: block; font-size: 0.82rem; color: var(--muted); margin: 8px 0 4px; }
-  input, textarea, select {
-    width: 100%; background: var(--bg); color: var(--fg); border: 1px solid var(--border);
-    border-radius: 6px; padding: 8px 10px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 0.85rem;
+  label { display: block; font-size: 13px; font-weight: 600; margin-bottom: 6px; }
+  input, textarea {
+    width: 100%; color: var(--fg); border: 1px solid var(--border); border-radius: 8px;
+    padding: 10px; font: 13px/1.5 var(--mono);
   }
-  button {
-    margin-top: 10px; background: var(--accent); color: #fff; border: 0;
-    border-radius: 6px; padding: 8px 16px; font-weight: 600; cursor: pointer;
-  }
-  button:hover { filter: brightness(1.1); }
+  .ep-url, .ep-body { display: block; background: var(--bg); margin-bottom: 14px; }
+  .ep-run { background: var(--accent); color: white; border: none; }
+  .ep-run:hover { background: #2146cc; }
   pre {
-    margin: 10px 0 0; padding: 12px; background: var(--bg); border: 1px solid var(--border);
-    border-radius: 6px; overflow: auto; max-height: 360px; font-size: 0.8rem;
+    margin: 14px 0 0; padding: 16px; background: #16213a; color: #e7eefb;
+    border-radius: 10px; overflow: auto; max-height: 360px; font: 13px/1.65 var(--mono);
   }
-  .status-ok { color: var(--green); font-weight: 600; }
-  .status-err { color: var(--red); font-weight: 600; }
-  .session-bar {
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.8rem;
-    color: var(--muted); margin-bottom: 10px;
+  .status-ok { color: #66e4ba; }
+  .status-err { color: #ff9a94; }
+  @media (max-width: 760px) {
+    header, main { padding: 16px; }
+    nav a { font-size: 12px; padding: 6px 9px; }
+    .endpoint-head { display: grid; grid-template-columns: auto 1fr auto; gap: 8px; padding: 12px; }
+    .endpoint-head::after { grid-area: 1 / 3; }
+    .summary { grid-column: 1 / -1; margin: 0; }
+    .endpoint-body { padding: 12px; }
   }
 </style>
 </head>
 <body>
 <header>
-  <div>
-    <h1>BRouter Rust — API Explorer</h1>
-    <div class="muted">Offline-capable OpenAPI 3.1 + Streamable HTTP MCP reference</div>
-  </div>
-  <nav class="links">
-    <a href="/">Web UI</a>
+  <div class="brand" role="img" aria-label="BRouter.rs">"##,
+    include_str!("../../brouter-ui/assets/brouter-rs.svg"),
+    r##"</div>
+  <nav>
+    <a href="/">Route planner</a>
     <a href="/api/openapi.yaml" target="_blank">OpenAPI 3.1 YAML</a>
     <a href="/api/profiles" target="_blank">Profiles JSON</a>
     <a href="/api/segments" target="_blank">Segments JSON</a>
   </nav>
 </header>
 <main>
-  <section class="card">
-    <h2>Interactive Endpoints</h2>
-    <p class="muted">Click any endpoint below to test it live against this same-origin server. MCP requests automatically negotiate and track <code>Mcp-Session-Id</code>.</p>
-    <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:10px;">
-      <div class="session-bar" id="mcp-session-bar" style="margin-bottom:0;">Active MCP Session: none (send MCP initialize first)</div>
-      <input type="password" id="mcp-bearer-token" placeholder="Optional /mcp Bearer token (in-memory only)" style="max-width:300px;margin-left:auto;" />
-    </div>
+  <h1>API explorer</h1>
+  <p>Choose an endpoint to send a request to this server. Initialize an MCP session before listing tools.</p>
+  <div class="session">
+    <div id="mcp-session-bar" role="status">No active MCP session</div>
+    <input type="password" id="mcp-bearer-token" aria-label="Optional MCP bearer token" placeholder="MCP bearer token (optional)" />
+  </div>
+  <section>
+    <h2>Endpoints</h2>
     <div id="endpoints"></div>
   </section>
-
-  <section class="card">
-    <h2>Raw OpenAPI 3.1 Specification (<code>/api/openapi.yaml</code>)</h2>
-    <pre id="spec-yaml">Loading /api/openapi.yaml...</pre>
+  <section>
+    <h2>OpenAPI 3.1 specification</h2>
+    <pre id="spec-yaml">Loading /api/openapi.yaml…</pre>
   </section>
 </main>
 <script>
+const icon = `"##,
+    include_str!("../../brouter-ui/assets/favicon.svg"),
+    r##"`;
+const favicon = document.createElement("link");
+favicon.rel = "icon";
+favicon.href = "data:image/svg+xml," + encodeURIComponent(icon);
+document.head.appendChild(favicon);
+
 let mcpSessionId = null;
 
 function updateSessionBar() {
@@ -178,7 +191,9 @@ ENDPOINTS.forEach((ep, idx) => {
   wrap.className = "endpoint" + (idx === 0 ? " open" : "");
   const badge = ep.badge || ep.method;
 
-  const head = document.createElement("div");
+  const head = document.createElement("button");
+  head.type = "button";
+  head.setAttribute("aria-expanded", String(idx === 0));
   head.className = "endpoint-head";
   const badgeEl = document.createElement("span");
   badgeEl.className = "badge " + badge;
@@ -194,9 +209,11 @@ ENDPOINTS.forEach((ep, idx) => {
   const body = document.createElement("div");
   body.className = "endpoint-body";
   const urlLabel = document.createElement("label");
-  urlLabel.textContent = "Same-Origin Request Path";
+  urlLabel.textContent = "Request path";
+  urlLabel.htmlFor = "path-" + idx;
   const urlInput = document.createElement("input");
   urlInput.className = "ep-url";
+  urlInput.id = urlLabel.htmlFor;
   urlInput.value = ep.path + (ep.defaultQuery ? "?" + ep.defaultQuery : "");
   body.append(urlLabel, urlInput);
 
@@ -206,6 +223,7 @@ ENDPOINTS.forEach((ep, idx) => {
     bodyLabel.textContent = "Request Body (" + (ep.contentType || "text/plain") + ")";
     bodyInput = document.createElement("textarea");
     bodyInput.className = "ep-body";
+    bodyLabel.htmlFor = bodyInput.id = "body-" + idx;
     bodyInput.rows = 5;
     bodyInput.value = ep.defaultBody;
     body.append(bodyLabel, bodyInput);
@@ -217,12 +235,16 @@ ENDPOINTS.forEach((ep, idx) => {
   runBtn.textContent = "Send " + ep.method;
   const out = document.createElement("pre");
   out.className = "ep-out";
-  out.textContent = 'Click "Send ' + ep.method + '" to execute.';
+  out.setAttribute("role", "status");
+  out.hidden = true;
   body.append(runBtn, out);
   wrap.append(head, body);
 
-  head.addEventListener("click", () => wrap.classList.toggle("open"));
+  head.addEventListener("click", () => {
+    head.setAttribute("aria-expanded", String(wrap.classList.toggle("open")));
+  });
   runBtn.addEventListener("click", async () => {
+    out.hidden = false;
     const url = urlInput.value.trim();
     if (!url.startsWith("/") || url.startsWith("//")) {
       renderOutput(out, false, "Blocked", "Only same-origin relative paths starting with '/' are allowed.");
@@ -288,4 +310,5 @@ fetch("/api/openapi.yaml")
 </script>
 </body>
 </html>
-"##;
+"##
+);

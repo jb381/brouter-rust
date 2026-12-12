@@ -1,4 +1,4 @@
-# BRouter Rust
+# <img src="crates/brouter-ui/assets/mark.svg" width="56" alt="" /> BRouter Rust
 
 An idiomatic, zero-`unsafe` Rust port of [`abrensch/brouter`](https://github.com/abrensch/brouter) featuring binary `.rd5` / `lookups.dat` / `.brf` parity, an Axum HTTP server with embedded Streamable HTTP MCP & interactive OpenAPI docs, a pure-Rust OSM `.pbf` + DEM segment compiler, and a Leptos CSR WASM + Leaflet web UI with zero-server offline WASM routing.
 

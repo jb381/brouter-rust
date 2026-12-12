@@ -1,11 +1,11 @@
-//! Paginated Turn-by-Turn Instructions and Way Segments / Data tables
+//! Paginated Turn-by-Turn Instructions and Road segments / Data tables
 //! (renders instantaneously even on 500+ km routes with thousands of turns).
 
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 
-use crate::components::icons::{IconCpu, TurnArrow};
+use crate::components::icons::{IconCpu, IconDirections, TurnArrow};
 use crate::map_bridge;
 use crate::state::{EngineBackend, UiState};
 use crate::wasm_engine::WasmRouterStore;
@@ -26,7 +26,10 @@ pub fn TurnsTab(state: UiState) -> impl IntoView {
             let Some(route) = state.route.get() else {
                 return view! {
                     <div class="empty-hint">
-                        "Compute a route to inspect turn-by-turn navigation instructions."
+                        <IconDirections />
+                        <strong>"No directions yet"</strong>
+                        "Add a start and destination to see each turn."
+                        <button on:click=move |_| state.sidebar_tab.set(crate::state::SidebarTab::Waypoints)>"Open planner"</button>
                     </div>
                 }.into_any();
             };
@@ -47,8 +50,8 @@ pub fn TurnsTab(state: UiState) -> impl IntoView {
             view! {
                 <div class="tab-section">
                     <div class="section-meta">
-                        <span>{format!("Showing {limit} of {total} turn instructions")}</span>
-                        <span class="hint-sub">"Click row to pan map"</span>
+                        <span>{format!("{limit} of {total} turns")}</span>
+                        <span class="hint-sub">"Select a turn to locate it"</span>
                     </div>
                     <table class="data-table">
                         <thead>
@@ -76,6 +79,7 @@ pub fn TurnsTab(state: UiState) -> impl IntoView {
                                         on:click=move |_| {
                                             if let Some((lon, lat)) = pt_pos {
                                                 state.hovered_point_idx.set(Some(idx));
+                                                state.reveal_map();
                                                 map_bridge::pan_to(lon, lat);
                                             }
                                         }
@@ -182,7 +186,7 @@ pub fn DataTab(
                 <div class="subcard-header">
                     <span class="subcard-title" style="display:inline-flex;align-items:center;gap:6px;">
                         <IconCpu />
-                        <span>"Routing Engine Mode"</span>
+                        <span>"Routing engine"</span>
                     </span>
                 </div>
                 <div class="wasm-mode-toggle" role="group" aria-label="Routing Engine Backend">
@@ -199,12 +203,12 @@ pub fn DataTab(
                             state.backend_user_gen.update(|g| *g += 1);
                             state.engine_backend.set(EngineBackend::LocalWasm);
                         }
-                    >"Local WASM (Offline)"</button>
+                    >"Local (WASM)"</button>
                 </div>
                 <p class="hint-sub" style="margin:6px 0;">
                     {move || match state.engine_backend.get() {
-                        EngineBackend::Server => "Routing via HTTP /brouter backend server.",
-                        EngineBackend::LocalWasm => "Routing 100% inside browser WebAssembly with zero backend calls. Load local .rd5 tiles below.",
+                        EngineBackend::Server => "Routes are calculated by the BRouter server.",
+                        EngineBackend::LocalWasm => "Routes are calculated in this browser using your local .rd5 tiles.",
                     }}
                 </p>
                 <input
@@ -231,7 +235,7 @@ pub fn DataTab(
                                 el.click();
                             }
                         }
-                    >"Load .rd5 into Browser"</button>
+                    >"Load .rd5 tiles"</button>
                     {move || (!state.local_segments.get().is_empty()).then(|| view! {
                         <button
                             class="danger"
@@ -242,7 +246,7 @@ pub fn DataTab(
                                 state.local_exports.set(None);
                                 wasm_status.set(Some("Cleared local WASM tiles.".to_owned()));
                             }
-                        >"Clear Local"</button>
+                        >"Clear tiles"</button>
                     })}
                 </div>
                 {move || wasm_status.get().map(|msg| view! {
@@ -282,12 +286,12 @@ pub fn DataTab(
 
             <div class="subcard" style="margin-top:10px;">
                 <div class="subcard-title">
-                    {move || format!("Server .rd5 Segments ({})", state.segments.get().len())}
+                    {move || format!("Server tiles ({})", state.segments.get().len())}
                 </div>
                 <p class="hint-sub" style="margin-bottom:6px;">
-                    "Toggle \"Installed .rd5 Segments\" in the top-right map Layers control to show tile boundaries."
+                    "Choose “Installed .rd5 Segments” in map layers to see tile boundaries."
                 </p>
-                <table class="data-table">
+                <table class="data-table" hidden=move || state.segments.read().is_empty()>
                     <thead>
                         <tr>
                             <th>"Segment"</th>
@@ -318,7 +322,7 @@ pub fn DataTab(
                 let Some(route) = state.route.get() else {
                     return view! {
                         <div class="empty-hint" style="margin-top:10px;">
-                            "Compute a route to inspect OSM way tags and per-segment costs."
+                            "Road tags and segment costs appear here after you plan a route."
                         </div>
                     }.into_any();
                 };
@@ -329,7 +333,7 @@ pub fn DataTab(
                 view! {
                     <div class="subcard" style="margin-top:10px;">
                         <div class="subcard-title">
-                            {format!("Way Segments ({limit} / {total})")}
+                            {format!("Road segments ({limit} / {total})")}
                         </div>
                         <table class="data-table">
                             <thead>
