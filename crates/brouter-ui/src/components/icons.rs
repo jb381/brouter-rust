@@ -3,59 +3,10 @@
 
 use leptos::prelude::*;
 
-/// Clean geometric BRouter brand mark: rounded map-tile badge with a symmetric S-curve route
-/// connecting emerald start and warm-orange destination nodes.
 #[component]
 pub fn BrandLogo() -> impl IntoView {
     view! {
-        <svg
-            class="brand-svg"
-            width="28"
-            height="28"
-            viewBox="0 0 32 32"
-            fill="none"
-            xmlns="http://www.w3.org/2000/svg"
-            aria-hidden="true"
-        >
-            <defs>
-                <linearGradient id="brouterBadgeBg" x1="2" y1="2" x2="30" y2="30" gradientUnits="userSpaceOnUse">
-                    <stop offset="0%" stop-color="#1e293b" />
-                    <stop offset="100%" stop-color="#0f172a" />
-                </linearGradient>
-                <linearGradient id="brouterBadgeRing" x1="2" y1="2" x2="30" y2="30" gradientUnits="userSpaceOnUse">
-                    <stop offset="0%" stop-color="#fb923c" />
-                    <stop offset="100%" stop-color="#ea580c" />
-                </linearGradient>
-            </defs>
-            // Rounded map-tile badge with subtle warm-orange border
-            <rect
-                x="1.75"
-                y="1.75"
-                width="28.5"
-                height="28.5"
-                rx="7.5"
-                fill="url(#brouterBadgeBg)"
-                stroke="url(#brouterBadgeRing)"
-                stroke-width="1.5"
-            />
-            // Subtle topographic grid lines
-            <path
-                d="M11 3.5V28.5 M21 3.5V28.5 M3.5 11H28.5 M3.5 21H28.5"
-                stroke="#ffffff"
-                stroke-opacity="0.06"
-                stroke-width="1"
-            />
-            // Point-symmetric smooth S-curve centered cleanly on (16, 16)
-            <path
-                d="M8.5 22.5 C8.5 13.5, 23.5 18.5, 23.5 9.5"
-                stroke="#f8fafc"
-                stroke-width="2.6"
-                stroke-linecap="round"
-                fill="none"
-            />
-            <circle cx="8.5" cy="22.5" r="2.9" fill="#22c55e" stroke="#0f172a" stroke-width="1.2" />
-            <circle cx="23.5" cy="9.5" r="2.9" fill="#f97316" stroke="#0f172a" stroke-width="1.2" />
-        </svg>
+        <img class="brand-logo" src="assets/brouter-rs.svg" width="186" height="48" alt="BRouter.rs" />
     }
 }
 
@@ -129,10 +80,7 @@ pub fn IconBan() -> impl IntoView {
 pub fn IconReverse() -> impl IntoView {
     view! {
         <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="m7 16-4-4 4-4" />
-            <path d="M3 12h14" />
-            <path d="m17 8 4 4-4 4" />
-            <path d="M21 12H7" />
+            <path d="M7 20V4m-4 4 4-4 4 4m6-4v16m-4-4 4 4 4-4" />
         </svg>
     }
 }
@@ -212,11 +160,11 @@ pub fn IconPlus() -> impl IntoView {
 }
 
 #[component]
-pub fn IconPanelRight() -> impl IntoView {
+pub fn IconPanelLeft() -> impl IntoView {
     view! {
         <svg class="ui-icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect x="3" y="3" width="18" height="18" rx="2" />
-            <line x1="15" y1="3" x2="15" y2="21" />
+            <line x1="9" y1="3" x2="9" y2="21" />
         </svg>
     }
 }
@@ -408,6 +356,51 @@ pub fn IconLayers() -> impl IntoView {
             <polygon points="12 2 2 7 12 12 22 7 12 2" />
             <polyline points="2 17 12 22 22 17" />
             <polyline points="2 12 12 17 22 12" />
+        </svg>
+    }
+}
+
+#[component]
+pub fn IconRoute() -> impl IntoView {
+    view! {
+        <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="6" cy="17" r="3" /><circle cx="18" cy="6" r="3" /><path d="M9 17h8a2.75 2.75 0 0 0 0-5.5H7a2.75 2.75 0 0 1 0-5.5h8" />
+        </svg>
+    }
+}
+
+#[component]
+pub fn IconDirections() -> impl IntoView {
+    view! {
+        <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="m10.5 3-8 8a1.5 1.5 0 0 0 0 2l8.4 8.4a1.5 1.5 0 0 0 2.2 0l8.4-8.4a1.5 1.5 0 0 0 0-2L13 2.5a1.6 1.6 0 0 0-2.5.5ZM9 15v-4h7m-2.5-2.5L16 11l-2.5 2.5" />
+        </svg>
+    }
+}
+
+#[component]
+pub fn IconSettings() -> impl IntoView {
+    view! {
+        <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M4 7h3m5 0h8M4 17h8m5 0h3"/><circle cx="9.5" cy="7" r="2.5"/><circle cx="14.5" cy="17" r="2.5"/>
+        </svg>
+    }
+}
+
+#[component]
+pub fn IconDatabase() -> impl IntoView {
+    view! {
+        <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <ellipse cx="12" cy="5.5" rx="8" ry="3.5"/><path d="M4 5.5v13c0 4.7 16 4.7 16 0v-13M4 12c0 4.7 16 4.7 16 0"/>
+        </svg>
+    }
+}
+
+#[component]
+pub fn IconArrow() -> impl IntoView {
+    view! {
+        <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M4 12h16m-7-7 7 7-7 7"/>
         </svg>
     }
 }

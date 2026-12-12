@@ -5,12 +5,18 @@ use wasm_bindgen_futures::spawn_local;
 use web_sys::KeyboardEvent;
 
 use crate::api::{SearchResult, WaypointPt, search_places};
-use crate::components::icons::{IconClose, IconMapPin, IconPlus, IconSearch};
+use crate::components::icons::{IconArrow, IconClose, IconMapPin, IconPlus, IconSearch};
 use crate::map_bridge;
 use crate::state::UiState;
 
 #[component]
-pub fn SearchBox(state: UiState) -> impl IntoView {
+pub fn SearchBox(state: UiState, #[prop(optional)] stop: Option<&'static str>) -> impl IntoView {
+    let placeholder = match stop {
+        Some("A") => "Choose a starting point",
+        Some(_) => "Choose a destination",
+        None => "Search places or coordinates",
+    };
+    let waiting_for_start = move || stop == Some("B") && state.waypoints.read().is_empty();
     let query = RwSignal::new(String::new());
     let results = RwSignal::new(Vec::<SearchResult>::new());
     let searching = RwSignal::new(false);
@@ -32,13 +38,14 @@ pub fn SearchBox(state: UiState) -> impl IntoView {
             return;
         }
 
+        results.set(Vec::new());
         searching.set(true);
         search_err.set(None);
         open.set(true);
 
         spawn_local(async move {
             let res = search_places(&trimmed).await;
-            if seq.get_untracked() != cur {
+            if seq.try_get_untracked() != Some(cur) {
                 return;
             }
             searching.set(false);
@@ -76,22 +83,25 @@ pub fn SearchBox(state: UiState) -> impl IntoView {
     };
 
     view! {
-        <div class="map-search-box" on:click=|ev| ev.stop_propagation()>
+        <div class=if stop.is_some() { "stop-search" } else { "map-search-box" }>
             <div class="search-input-row">
-                <span class="search-leading-icon"><IconSearch /></span>
+                {match stop {
+                    Some(tag) => view! { <span class="wpt-dot" class:start=tag=="A" class:end=tag=="B">{tag}</span> }.into_any(),
+                    None => view! { <span class="search-leading-icon"><IconSearch /></span> }.into_any(),
+                }}
                 <input
                     type="text"
                     class="search-input"
-                    placeholder="Search address, city, or lat, lon…"
-                    aria-label="Search address or coordinates"
+                    placeholder=placeholder
+                    aria-label=placeholder
+                    disabled=waiting_for_start
+                    enterkeyhint="search"
                     prop:value=move || query.get()
                     on:input=move |ev| {
                         let v = event_target_value(&ev);
-                        if v.trim().is_empty() {
-                            results.set(Vec::new());
-                            search_err.set(None);
-                            open.set(false);
-                        }
+                        seq.update(|s| *s += 1);
+                        searching.set(false);
+                        open.set(false);
                         query.set(v);
                     }
                     on:keydown=on_keydown
@@ -108,14 +118,14 @@ pub fn SearchBox(state: UiState) -> impl IntoView {
                 })}
                 <button
                     type="button"
-                    class="search-go-btn"
+                    class="search-go-btn" disabled=move || query.read().trim().is_empty()
                     title="Search address"
                     on:click=move |_| run_search()
                 >
                     {move || if searching.get() {
                         view! { <span class="spinner spinner-dark"></span> }.into_any()
                     } else {
-                        view! { "Go" }.into_any()
+                        view! { <IconArrow /> }.into_any()
                     }}
                 </button>
             </div>
@@ -124,10 +134,10 @@ pub fn SearchBox(state: UiState) -> impl IntoView {
                 let items = results.get();
                 let err = search_err.get();
                 let is_loading = searching.get();
-                let add_label = match state.waypoints.get().len() {
+                let add_label = match state.waypoints.read().len() {
                     0 => "Start",
-                    1 => "Dest",
-                    _ => "Via",
+                    1 => "End",
+                    _ => "Add",
                 };
                 view! {
                     <div class="search-dropdown">
@@ -147,10 +157,17 @@ pub fn SearchBox(state: UiState) -> impl IntoView {
                                     <button
                                         type="button"
                                         class="search-result-main"
-                                        title="Center map here"
+                                        title=if stop.is_some() { "Set waypoint" } else { "Center map here" }
                                         on:click=move |_| {
-                                            map_bridge::pan_to_zoom(lon, lat, 13);
                                             open.set(false);
+                                            map_bridge::pan_to_zoom(lon, lat, 13);
+                                            if stop == Some("B") {
+                                                state.reveal_map();
+                                            }
+                                            if stop.is_some() {
+                                                state.push_history();
+                                                state.waypoints.update(|v| v.push(WaypointPt::new(lon, lat)));
+                                            }
                                         }
                                     >
                                         <span class="search-pin-icon"><IconMapPin /></span>
@@ -163,7 +180,7 @@ pub fn SearchBox(state: UiState) -> impl IntoView {
                                     </button>
                                     <button
                                         type="button"
-                                        class="search-add-btn"
+                                        class="search-add-btn" hidden=stop.is_some()
                                         title="Add as route waypoint"
                                         on:click=move |_| {
                                             state.push_history();

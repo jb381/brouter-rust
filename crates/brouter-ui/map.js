@@ -58,6 +58,10 @@
         hoverMarker = null;
       }
 
+      const osmDe = L.tileLayer("https://tile.openstreetmap.de/{z}/{x}/{y}.png", {
+        maxNativeZoom: 18, maxZoom: 19,
+        attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors, tiles by OpenStreetMap.de',
+      });
       const osm = L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
         maxZoom: 19,
         attribution: "&copy; OpenStreetMap contributors",
@@ -74,15 +78,11 @@
         attribution: "&copy; OpenTopoMap &amp; OpenStreetMap contributors",
       });
 
-      const lat = Number.isFinite(initialLat) ? initialLat : 50.05;
-      const lon = Number.isFinite(initialLon) ? initialLon : 8.68;
-      const zoom = Number.isFinite(initialZoom) ? initialZoom : 12;
-
       map = L.map(el, {
-        center: [lat, lon],
-        zoom,
-        layers: [osm],
-        zoomControl: true,
+        center: [initialLat, initialLon],
+        zoom: initialZoom,
+        layers: [osmDe],
+        zoomControl: false,
       });
 
       // Segments overlay is optional via Layer Control so dashed boxes don't clutter the map
@@ -96,7 +96,7 @@
 
       L.control
         .layers(
-          { OpenStreetMap: osm, CyclOSM: cyclosm, OpenTopoMap: topo },
+          { "OSM Germany": osmDe, OpenStreetMap: osm, CyclOSM: cyclosm, OpenTopoMap: topo },
           {
             "Installed .rd5 Segments": segmentLayer,
             "Imported GPX Reference": referenceLayer,
@@ -105,6 +105,7 @@
         )
         .addTo(map);
 
+      L.control.zoom({ position: "bottomright" }).addTo(map);
       L.control.scale({ imperial: false, position: "bottomleft" }).addTo(map);
 
       map.on("click", (e) => {
@@ -157,8 +158,8 @@
         const icon = L.divIcon({
           className: `brouter-wpt-icon ${cls}`,
           html: `<span>${label}</span>`,
-          iconSize: [28, 28],
-          iconAnchor: [14, 14],
+          iconSize: [32, 32],
+          iconAnchor: [16, 16],
         });
         const marker = L.marker([pt.lat, pt.lon], { draggable: true, icon }).addTo(
           waypointLayer
@@ -169,7 +170,7 @@
             : idx === pts.length - 1
             ? "Destination (drag to move, right-click to remove)"
             : `Via ${idx} (drag to move, right-click to remove)`,
-          { direction: "top", offset: [0, -14] }
+          { direction: "top", offset: [0, -17] }
         );
         marker.on("dragend", (ev) => {
           const ll = ev.target.getLatLng();
@@ -313,7 +314,7 @@
         }
       } else {
         L.polyline(latlngs, {
-          color: "#2563eb",
+          color: "#315bee",
           weight: 4.8,
           opacity: 0.95,
           lineJoin: "round",

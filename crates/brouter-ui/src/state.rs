@@ -118,7 +118,7 @@ impl UiState {
             roundtrip_radius_km: RwSignal::new(5.0),
             roundtrip_dir_deg: RwSignal::new(45.0),
             roundtrip_points: RwSignal::new(5),
-            sidebar_tab: RwSignal::new(SidebarTab::Profile),
+            sidebar_tab: RwSignal::new(SidebarTab::Waypoints),
             sidebar_open: RwSignal::new(true),
             elevation_open: RwSignal::new(true),
             route_color_mode: RwSignal::new(RouteColorMode::Slope),
@@ -136,6 +136,16 @@ impl UiState {
             reference_track: RwSignal::new(None),
             link_copied: RwSignal::new(false),
             gpx_dragging: RwSignal::new(false),
+        }
+    }
+
+    /// On narrow screens the planner covers the map instead of sitting beside it.
+    pub fn reveal_map(&self) {
+        if let Some(win) = web_sys::window()
+            && let Ok(width) = win.inner_width()
+            && width.as_f64().is_some_and(|px| px <= 768.0)
+        {
+            self.sidebar_open.set(false);
         }
     }
 

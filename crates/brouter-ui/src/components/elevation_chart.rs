@@ -17,7 +17,7 @@ pub fn ElevationChart(state: UiState) -> impl IntoView {
     const PAD_B: f64 = 4.0;
 
     view! {
-        <section class="elevation-drawer" class:elevation-collapsed=move || !state.elevation_open.get()>
+        <section hidden=move || state.route.get().is_none() class="elevation-drawer" class:elevation-collapsed=move || !state.elevation_open.get()>
             <div class="elevation-header">
                 <div class="elevation-header-left">
                     <button
@@ -28,7 +28,7 @@ pub fn ElevationChart(state: UiState) -> impl IntoView {
                             map_bridge::invalidate_size();
                         }
                     >
-                        {move || if state.elevation_open.get() { "▾ Elevation Profile" } else { "▸ Elevation Profile" }}
+                        {move || if state.elevation_open.get() { "▾ Elevation" } else { "▸ Elevation" }}
                     </button>
                     {move || state.route.get().and_then(|r| {
                         let mut min_e = f64::INFINITY;
@@ -271,8 +271,8 @@ pub fn ElevationChart(state: UiState) -> impl IntoView {
                                 >
                                     <defs>
                                         <linearGradient id="eleFill" x1="0" y1="0" x2="0" y2="1">
-                                            <stop offset="0%" stop-color="#3b82f6" stop-opacity="0.22" />
-                                            <stop offset="100%" stop-color="#3b82f6" stop-opacity="0.03" />
+                                            <stop offset="0%" stop-color="#315bee" stop-opacity="0.32" />
+                                            <stop offset="100%" stop-color="#315bee" stop-opacity="0.03" />
                                         </linearGradient>
                                     </defs>
                                     <line x1="0" y1=PAD_T x2=W y2=PAD_T stroke="#e2e8f0" stroke-width="1" vector-effect="non-scaling-stroke" />
