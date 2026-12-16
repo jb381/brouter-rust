@@ -148,25 +148,27 @@ jobs:
             --format='value(status.url)' 2>/dev/null | sed -E 's|^https?://||; s|/.*$||' || true)"
 
           build_serve_args() {
+            # Use --flag=value form so every comma-separated token passed to
+            # `gcloud run deploy --args` is unique (gcloud rejects duplicate tokens).
             local args=(
               serve
-              --segments /data/segments
-              --profiles /app/profiles
-              --custom-profiles /data/custom-profiles
-              --bind 0.0.0.0:17777
-              --threads 4
-              --timeout-secs 55
+              --segments=/data/segments
+              --profiles=/app/profiles
+              --custom-profiles=/data/custom-profiles
+              --bind=0.0.0.0:17777
+              --threads=4
+              --timeout-secs=55
               --mcp-stateless
-              --ui-url "https://${PUBLIC_DOMAIN}"
-              --mcp-allowed-origin "https://${PUBLIC_DOMAIN}"
-              --mcp-allowed-origin "https://${GCP_PROJECT_ID}.web.app"
+              "--ui-url=https://${PUBLIC_DOMAIN}"
+              "--mcp-allowed-origin=https://${PUBLIC_DOMAIN}"
+              "--mcp-allowed-origin=https://${GCP_PROJECT_ID}.web.app"
             )
             local seen="|"
             local h
             for h in "$@"; do
               if [[ -n "$h" && "$seen" != *"|${h}|"* ]]; then
                 seen+="${h}|"
-                args+=(--mcp-allowed-host "$h")
+                args+=("--mcp-allowed-host=${h}")
               fi
             done
             local IFS=,
