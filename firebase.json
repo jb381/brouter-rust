@@ -27,6 +27,13 @@
           "serviceId": "brouter-api",
           "region": "europe-west1"
         }
+      },
+      {
+        "source": "/mcp",
+        "run": {
+          "serviceId": "brouter-api",
+          "region": "europe-west1"
+        }
       }
     ],
     "headers": [

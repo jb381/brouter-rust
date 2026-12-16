@@ -51,7 +51,6 @@ CMD [ \
     "--segments", "/data/segments", \
     "--profiles", "/app/profiles", \
     "--custom-profiles", "/data/custom-profiles", \
-    "--export-dir", "/data/exports", \
     "--bind", "0.0.0.0:17777", \
     "--no-mcp" \
 ]

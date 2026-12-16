@@ -70,6 +70,9 @@ pub enum Commands {
         /// Disable the embedded Streamable HTTP `/mcp` endpoint
         #[arg(long, default_value_t = false)]
         no_mcp: bool,
+        /// Run Streamable HTTP `/mcp` in stateless JSON-response mode (for Cloud Run / multi-instance hosting)
+        #[arg(long, default_value_t = false)]
+        mcp_stateless: bool,
         /// Additional allowed `Host` values for `/mcp` DNS-rebinding protection (repeatable; non-loopback hosts require `--mcp-bearer-token`)
         #[arg(long = "mcp-allowed-host")]
         mcp_allowed_hosts: Vec<String>,
@@ -300,6 +303,7 @@ pub async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             timeout_secs,
             rfc_mime_type,
             no_mcp,
+            mcp_stateless,
             mcp_allowed_hosts,
             mcp_allowed_origins,
             mcp_bearer_token,
@@ -407,6 +411,7 @@ pub async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     offline,
                     geocode_base_url: None,
                     allow_nominatim_fallback,
+                    stateless: mcp_stateless,
                     cancellation_token: mcp_ct.clone(),
                 })
             };
@@ -422,7 +427,7 @@ pub async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             };
             let app = build_router(state);
             let listener = tokio::net::TcpListener::bind(bind).await?;
-            info!(%bind, mcp = !no_mcp, auto_download, "BRouter HTTP server listening");
+            info!(%bind, mcp = !no_mcp, mcp_stateless, auto_download, "BRouter HTTP server listening");
             axum::serve(listener, app)
                 .with_graceful_shutdown(async move {
                     shutdown_signal().await;

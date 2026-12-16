@@ -686,3 +686,273 @@ async fn mcp_stdio_subprocess_handshake_and_clean_eof() {
         .expect("wait child");
     assert!(status.success(), "expected clean exit, got {status}");
 }
+
+#[tokio::test]
+async fn mcp_streamable_http_stateless_mode_and_security() {
+    use brouter_server::http::{AppState, McpHttpConfig, build_router};
+    use clap::Parser;
+    use tokio::sync::Semaphore;
+
+    // 1. CLI parses `--mcp-stateless` cleanly alongside public MCP flags
+    let parsed_cli = brouter_server::cli::Cli::try_parse_from([
+        "brouter",
+        "serve",
+        "--segments",
+        "/data/segments",
+        "--profiles",
+        "/app/profiles",
+        "--mcp-stateless",
+        "--mcp-allowed-host",
+        "brouter.courses",
+        "--mcp-allowed-host",
+        "brouter-api-12345.europe-west1.run.app",
+        "--mcp-allowed-origin",
+        "https://brouter.courses",
+        "--mcp-bearer-token",
+        "test-secret-token",
+    ])
+    .expect("serve --mcp-stateless must parse cleanly");
+    assert!(matches!(
+        parsed_cli.command,
+        brouter_server::cli::Commands::Serve {
+            mcp_stateless: true,
+            no_mcp: false,
+            export_dir: None,
+            ..
+        }
+    ));
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let tmp = std::env::temp_dir().join(format!("brouter_mcp_stateless_{nonce}"));
+    let seg_dir = tmp.join("segments");
+    fs::create_dir_all(&seg_dir).unwrap();
+
+    let profiles = Arc::new(
+        ProfileStore::new(
+            &PathBuf::from("../../fixtures/profiles2/lookups.dat"),
+            PathBuf::from("../../fixtures/profiles2"),
+            None,
+            None,
+        )
+        .expect("ProfileStore"),
+    );
+
+    let app = build_router(AppState {
+        segments: Arc::new(FileSegmentSource::new(&seg_dir)),
+        profiles,
+        concurrency: Arc::new(Semaphore::new(2)),
+        max_running_time: Duration::from_secs(30),
+        use_rfc_mime_type: false,
+        ui_dist_dir: None,
+        mcp: Some(McpHttpConfig {
+            allowed_hosts: vec![
+                "127.0.0.1".into(),
+                "brouter.courses".into(),
+                "brouter-api-12345.europe-west1.run.app".into(),
+            ],
+            allowed_origins: vec!["https://brouter.courses".into()],
+            bearer_token: Some("test-secret-token".into()),
+            ui_base_url: Some("https://brouter.courses".into()),
+            export_dir: None,
+            offline: true,
+            stateless: true,
+            ..McpHttpConfig::default()
+        }),
+    });
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let mcp_url = format!("http://{addr}/mcp");
+
+    let list_tools_body = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/list",
+        "params": {}
+    });
+
+    // 2. Missing Bearer token -> 401 Unauthorized
+    let resp = client
+        .post(&mcp_url)
+        .header("Accept", "application/json, text/event-stream")
+        .header("Host", "brouter-api-12345.europe-west1.run.app")
+        .json(&list_tools_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 3. Disallowed Host header even with valid Bearer token -> 403 Forbidden
+    let resp = client
+        .post(&mcp_url)
+        .header("Authorization", "Bearer test-secret-token")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Host", "evil.example.com")
+        .json(&list_tools_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 4. Proxied Cloud Run Host + valid Bearer: initialize returns single-shot JSON with no Mcp-Session-Id
+    let init_resp = client
+        .post(&mcp_url)
+        .header("Authorization", "Bearer test-secret-token")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Host", "brouter-api-12345.europe-west1.run.app")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "stateless-test", "version": "0.1.0"}
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(init_resp.status(), reqwest::StatusCode::OK);
+    assert!(
+        init_resp.headers().get("mcp-session-id").is_none(),
+        "stateless mode must not emit Mcp-Session-Id"
+    );
+    let ct = init_resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        ct.starts_with("application/json"),
+        "expected JSON response in stateless mode, got {ct}"
+    );
+    let init_json: serde_json::Value = init_resp.json().await.unwrap();
+    assert_eq!(init_json["result"]["serverInfo"]["name"], "brouter-rust");
+
+    // 5. Stateless tools/list works WITHOUT any Mcp-Session-Id header
+    let tools_resp = client
+        .post(&mcp_url)
+        .header("Authorization", "Bearer test-secret-token")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Host", "brouter-api-12345.europe-west1.run.app")
+        .json(&list_tools_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tools_resp.status(), reqwest::StatusCode::OK);
+    let tools_json: serde_json::Value = tools_resp.json().await.unwrap();
+    let tools = tools_json["result"]["tools"]
+        .as_array()
+        .expect("tools array");
+    assert!(
+        tools.iter().any(|t| t["name"] == "plan_route"),
+        "plan_route must be advertised"
+    );
+
+    // 6. Stateless tools/call (`list_profiles`) succeeds with no session state
+    let call_resp = client
+        .post(&mcp_url)
+        .header("Authorization", "Bearer test-secret-token")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Host", "brouter.courses")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "list_profiles",
+                "arguments": {}
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(call_resp.status(), reqwest::StatusCode::OK);
+    let call_json: serde_json::Value = call_resp.json().await.unwrap();
+    assert_eq!(call_json["result"]["isError"], false);
+    assert!(
+        call_json["result"]["structuredContent"]["profiles"]
+            .as_array()
+            .is_some_and(|p| !p.is_empty()),
+        "list_profiles must return profiles"
+    );
+
+    // 7. `export_route_gpx` returns clean tool error when `--export-dir` is omitted
+    let export_resp = client
+        .post(&mcp_url)
+        .header("Authorization", "Bearer test-secret-token")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Host", "brouter.courses")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "export_route_gpx",
+                "arguments": {
+                    "profile": "trekking",
+                    "waypoints": [
+                        {"lon": 8.720897, "lat": 50.002515},
+                        {"lon": 8.723658, "lat": 49.997510}
+                    ],
+                    "filename": "test.gpx"
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(export_resp.status(), reqwest::StatusCode::OK);
+    let export_json: serde_json::Value = export_resp.json().await.unwrap();
+    assert_eq!(export_json["result"]["isError"], true);
+    let err_text = export_json["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        err_text.contains("GPX file export is disabled"),
+        "unexpected export_route_gpx error: {err_text}"
+    );
+
+    // 8. GET and DELETE return 405 Method Not Allowed (Allow: POST) in stateless mode
+    let get_resp = client
+        .get(&mcp_url)
+        .header("Authorization", "Bearer test-secret-token")
+        .header("Accept", "text/event-stream")
+        .header("Host", "brouter.courses")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(
+        get_resp
+            .headers()
+            .get(reqwest::header::ALLOW)
+            .and_then(|v| v.to_str().ok()),
+        Some("POST")
+    );
+
+    let del_resp = client
+        .delete(&mcp_url)
+        .header("Authorization", "Bearer test-secret-token")
+        .header("Host", "brouter.courses")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED);
+
+    server_handle.abort();
+    let _ = fs::remove_dir_all(&tmp);
+}
