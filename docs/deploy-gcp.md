@@ -57,13 +57,13 @@ cat > /tmp/ar-cleanup.json <<'EOF'
 [
   {
     "name": "keep-recent-3",
-    "action": {"type": "Keep"},
+    "action": {"type": "KEEP"},
     "mostRecentVersions": {"keepCount": 3}
   },
   {
     "name": "delete-old",
-    "action": {"type": "Delete"},
-    "condition": {"olderThan": "0s"}
+    "action": {"type": "DELETE"},
+    "condition": {"tagState": "ANY", "olderThan": "86400s"}
   }
 ]
 EOF
@@ -137,7 +137,7 @@ gcloud iam workload-identity-pools providers create-oidc github-provider \
   --display-name="GitHub OIDC Provider" \
   --issuer-uri="https://token.actions.githubusercontent.com" \
   --attribute-mapping="google.subject=assertion.sub,attribute.repository=assertion.repository,attribute.ref=assertion.ref" \
-  --attribute-condition="assertion.repository=='${GITHUB_REPO}'"
+  --attribute-condition="assertion.repository=='${GITHUB_REPO}' && assertion.ref=='refs/heads/main'"
 
 gcloud iam service-accounts add-iam-policy-binding "$DEPLOY_SA" \
   --role="roles/iam.workloadIdentityUser" \
