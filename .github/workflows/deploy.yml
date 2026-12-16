@@ -1,0 +1,249 @@
+name: Deploy (GCP Cloud Run + Firebase Hosting)
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "README.md"
+      - "CHANGELOG.md"
+      - "CONTRIBUTING.md"
+      - "exports/**"
+  workflow_dispatch:
+    inputs:
+      deploy_backend:
+        description: "Build & deploy Cloud Run API + segment sync job"
+        type: boolean
+        default: true
+      deploy_frontend:
+        description: "Build & deploy Leptos WASM UI to Firebase Hosting"
+        type: boolean
+        default: true
+      trigger_segment_sync:
+        description: "Kick off the Cloud Run segment sync job after deploy"
+        type: boolean
+        default: false
+      region_preset:
+        description: "Segment preset when triggering sync (dach | central-europe | europe)"
+        type: choice
+        options:
+          - europe
+          - central-europe
+          - dach
+        default: europe
+
+concurrency:
+  group: deploy-gcp-prod
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  GCP_REGION: ${{ vars.GCP_REGION || 'europe-west1' }}
+  ARTIFACT_REPO: ${{ vars.GCP_ARTIFACT_REPO || 'brouter' }}
+  CLOUD_RUN_SERVICE: ${{ vars.CLOUD_RUN_SERVICE || 'brouter-api' }}
+  SYNC_JOB_NAME: ${{ vars.SYNC_JOB_NAME || 'brouter-sync-segments' }}
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-config:
+    name: Check GCP Deployment Config
+    runs-on: ubuntu-latest
+    outputs:
+      configured: ${{ steps.check.outputs.configured }}
+    steps:
+      - id: check
+        shell: bash
+        env:
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          GCP_WIF_PROVIDER: ${{ vars.GCP_WIF_PROVIDER }}
+          GCP_DEPLOY_SA: ${{ vars.GCP_DEPLOY_SA }}
+          GCS_SEGMENTS_BUCKET: ${{ vars.GCS_SEGMENTS_BUCKET }}
+        run: |
+          missing=()
+          [[ -z "$GCP_PROJECT_ID" ]] && missing+=(GCP_PROJECT_ID)
+          [[ -z "$GCP_WIF_PROVIDER" ]] && missing+=(GCP_WIF_PROVIDER)
+          [[ -z "$GCP_DEPLOY_SA" ]] && missing+=(GCP_DEPLOY_SA)
+          [[ -z "$GCS_SEGMENTS_BUCKET" ]] && missing+=(GCS_SEGMENTS_BUCKET)
+
+          if [[ ${#missing[@]} -gt 0 ]]; then
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "### GCP deployment skipped"
+              echo "Missing GitHub repository variables: \`${missing[*]}\`."
+              echo "Follow \`docs/deploy-gcp.md\` to bootstrap GCP Workload Identity Federation and set these variables."
+            } >> "$GITHUB_STEP_SUMMARY"
+            if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+              echo "::error::Missing required GitHub repository variables: ${missing[*]}"
+              exit 1
+            fi
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  deploy-backend:
+    name: Deploy Backend (Cloud Run)
+    needs: check-config
+    if: >-
+      needs.check-config.outputs.configured == 'true' &&
+      (github.event_name != 'workflow_dispatch' || inputs.deploy_backend)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud (WIF)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SA }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ vars.GCP_PROJECT_ID }}
+
+      - name: Configure Docker for Artifact Registry
+        run: gcloud auth configure-docker "${GCP_REGION}-docker.pkg.dev" --quiet
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push server-runtime image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: server-runtime
+          push: true
+          tags: |
+            ${{ env.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ env.ARTIFACT_REPO }}/${{ env.CLOUD_RUN_SERVICE }}:${{ github.sha }}
+            ${{ env.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ env.ARTIFACT_REPO }}/${{ env.CLOUD_RUN_SERVICE }}:latest
+          cache-from: type=gha,scope=brouter-server
+          cache-to: type=gha,mode=max,scope=brouter-server
+
+      - name: Deploy Cloud Run API service
+        env:
+          IMAGE: ${{ env.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ env.ARTIFACT_REPO }}/${{ env.CLOUD_RUN_SERVICE }}:${{ github.sha }}
+          RUNTIME_SA: ${{ vars.GCP_RUNTIME_SA }}
+        run: |
+          sa_flag=()
+          if [[ -n "$RUNTIME_SA" ]]; then
+            sa_flag=(--service-account="$RUNTIME_SA")
+          fi
+          gcloud run deploy "${CLOUD_RUN_SERVICE}" \
+            --image="${IMAGE}" \
+            --region="${GCP_REGION}" \
+            --platform=managed \
+            --execution-environment=gen2 \
+            --allow-unauthenticated \
+            --port=17777 \
+            --cpu=2 \
+            --memory=1Gi \
+            --concurrency=16 \
+            --min-instances=0 \
+            --max-instances=4 \
+            --timeout=60s \
+            --cpu-throttling \
+            --add-volume="name=segments,type=cloud-storage,bucket=${{ vars.GCS_SEGMENTS_BUCKET }},readonly=true" \
+            --add-volume-mount="volume=segments,mount-path=/data/segments" \
+            --set-env-vars="RUST_LOG=info" \
+            --args="serve,--segments,/data/segments,--profiles,/app/profiles,--custom-profiles,/data/custom-profiles,--export-dir,/data/exports,--bind,0.0.0.0:17777,--threads,4,--timeout-secs,55,--no-mcp" \
+            "${sa_flag[@]}"
+
+      - name: Update Cloud Run segment-sync job
+        env:
+          IMAGE: ${{ env.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ env.ARTIFACT_REPO }}/${{ env.CLOUD_RUN_SERVICE }}:${{ github.sha }}
+          RUNTIME_SA: ${{ vars.GCP_RUNTIME_SA }}
+        run: |
+          sa_flag=()
+          if [[ -n "$RUNTIME_SA" ]]; then
+            sa_flag=(--service-account="$RUNTIME_SA")
+          fi
+          gcloud run jobs deploy "${SYNC_JOB_NAME}" \
+            --image="${IMAGE}" \
+            --region="${GCP_REGION}" \
+            --command="/usr/local/bin/sync-europe-segments.sh" \
+            --cpu=2 \
+            --memory=1Gi \
+            --task-timeout=3600s \
+            --max-retries=1 \
+            --add-volume="name=segments,type=cloud-storage,bucket=${{ vars.GCS_SEGMENTS_BUCKET }}" \
+            --add-volume-mount="volume=segments,mount-path=/data/segments" \
+            --set-env-vars="REGION_PRESET=europe,MAX_AGE_DAYS=7" \
+            "${sa_flag[@]}"
+
+  deploy-frontend:
+    name: Deploy Frontend (Firebase Hosting)
+    needs: [check-config, deploy-backend]
+    if: >-
+      always() &&
+      needs.check-config.outputs.configured == 'true' &&
+      (needs.deploy-backend.result == 'success' || needs.deploy-backend.result == 'skipped') &&
+      (github.event_name != 'workflow_dispatch' || inputs.deploy_frontend)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (wasm32)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/brouter-ui
+
+      - name: Install Trunk
+        uses: taiki-e/install-action@trunk
+
+      - name: Build release Leptos WASM UI
+        working-directory: crates/brouter-ui
+        run: trunk build --release --locked
+
+      - name: Authenticate to Google Cloud (WIF)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SA }}
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Deploy static bundle & rewrites to Firebase Hosting
+        run: |
+          npx --yes firebase-tools@13 deploy \
+            --only hosting \
+            --project "${{ vars.GCP_PROJECT_ID }}" \
+            --non-interactive
+
+  sync-segments:
+    name: Trigger Segment Sync Job
+    needs: [check-config, deploy-backend]
+    if: >-
+      always() &&
+      needs.check-config.outputs.configured == 'true' &&
+      (needs.deploy-backend.result == 'success' || needs.deploy-backend.result == 'skipped') &&
+      github.event_name == 'workflow_dispatch' &&
+      inputs.trigger_segment_sync
+    runs-on: ubuntu-latest
+    steps:
+      - name: Authenticate to Google Cloud (WIF)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SA }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ vars.GCP_PROJECT_ID }}
+
+      - name: Start Cloud Run segment sync job (async)
+        run: |
+          gcloud run jobs execute "${SYNC_JOB_NAME}" \
+            --region="${GCP_REGION}" \
+            --update-env-vars="REGION_PRESET=${{ inputs.region_preset }}" \
+            --async

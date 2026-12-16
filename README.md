@@ -35,6 +35,8 @@ An idiomatic, zero-`unsafe` Rust port of [`abrensch/brouter`](https://github.com
 | [`brouter-server`](crates/brouter-server) | Axum HTTP server (`/brouter`, `/brouter/profile`, `/api/*`, `/api/docs`, `/mcp`, static UI), `.rd5` downloader, Criterion benchmarks & unified `brouter` CLI | Native |
 | [`brouter-ui`](crates/brouter-ui) | Leptos 0.7 CSR WASM + Leaflet web UI with embedded offline `brouter-core` WASM engine (built with `trunk`) | WASM |
 
+For a high-speed experimental routing engine, CLI, HTTP server, and benchmark suite built on top of `brouter-rust`, see the standalone [`jb381/brouter-fast`](https://github.com/jb381/brouter-fast) repository.
+
 ## Prerequisites
 
 - **Rust 1.89+** (Edition 2024)
