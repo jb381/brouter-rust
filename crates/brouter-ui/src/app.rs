@@ -10,20 +10,22 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 use crate::api::{
     NogoCircle, NogoPolygon, PermalinkState, ProfileSummary, WaypointPt, build_roundtrip_url,
     build_route_url, extract_missing_segment, fetch_profile_source, fetch_profiles, fetch_route,
-    fetch_segments, find_via_insert_index, format_permalink_hash, parse_gpx_coords,
-    parse_permalink_hash, parse_roundtrip_geojson, trigger_blob_download,
+    fetch_segments, find_via_insert_index, format_permalink_hash, parse_permalink_hash,
+    parse_roundtrip_geojson, trigger_blob_download,
 };
 use crate::components::elevation_chart::ElevationChart;
 use crate::components::icons::{
     BrandLogo, IconBan, IconCheck, IconDatabase, IconDirections, IconDownload, IconElevation,
-    IconFit, IconLayers, IconLoop, IconMapPin, IconPolygon, IconRedo, IconRoute, IconSettings,
-    IconShare, IconTrash, IconUndo, IconUpload,
+    IconFit, IconFlag, IconLayers, IconLoop, IconMapPin, IconPolygon, IconRedo, IconRoute,
+    IconSettings, IconShare, IconTrash, IconUndo, IconUpload,
 };
+use crate::components::parcours_panel::import_gpx_files;
 use crate::components::profile_editor::ProfileEditorModal;
 use crate::components::search_box::SearchBox;
 use crate::components::sidebar::{Sidebar, format_distance, format_duration, format_thousands};
 use crate::map_bridge;
-use crate::state::{DrawMode, EngineBackend, ReferenceTrack, RouteColorMode, SidebarTab, UiState};
+use crate::parcours::{SavedFreeLeg, compute_race_totals};
+use crate::state::{DrawMode, EngineBackend, RouteColorMode, SidebarTab, UiState};
 use crate::wasm_engine::WasmRouterStore;
 
 // The initial map and a round trip without a start point share the same center.
@@ -183,8 +185,7 @@ pub fn App() -> impl IntoView {
             "brouter-map",
             move |lon, lat| match state.draw_mode.get_untracked() {
                 DrawMode::Waypoint => {
-                    state.push_history();
-                    state.waypoints.update(|v| v.push(WaypointPt::new(lon, lat)));
+                    state.add_waypoint_point(lon, lat);
                 }
                 DrawMode::Nogo => {
                     state.push_history();
@@ -198,6 +199,11 @@ pub fn App() -> impl IntoView {
                 }
             },
             move |idx, lon, lat| {
+                let locked = state.active_leg.get_untracked().is_some();
+                let len = state.waypoints.get_untracked().len();
+                if locked && (idx == 0 || idx + 1 >= len) {
+                    return;
+                }
                 state.push_history();
                 state.waypoints.update(|v| {
                     if let Some(wp) = v.get_mut(idx) {
@@ -207,6 +213,11 @@ pub fn App() -> impl IntoView {
                 });
             },
             move |idx| {
+                let locked = state.active_leg.get_untracked().is_some();
+                let len = state.waypoints.get_untracked().len();
+                if locked && (idx == 0 || idx + 1 >= len) {
+                    return;
+                }
                 state.push_history();
                 state.waypoints.update(|v| {
                     if idx < v.len() {
@@ -255,6 +266,15 @@ pub fn App() -> impl IntoView {
                     state.draft_polygon.update(|v| v.push((lon, lat)));
                 }
             },
+            move |from_id, to_id| {
+                if let Some((start, end)) = state.select_free_leg((from_id, to_id)) {
+                    state.sidebar_tab.set(SidebarTab::Parcours);
+                    state.sidebar_open.set(true);
+                    let bounds_json = serde_json::to_string(&[[start.0, start.1], [end.0, end.1]])
+                        .unwrap_or_else(|_| "[]".to_owned());
+                    map_bridge::fit_route(&bounds_json);
+                }
+            },
             move |zoom, lat, lon| {
                 state.map_view.set(Some((zoom, lat, lon)));
             },
@@ -262,10 +282,11 @@ pub fn App() -> impl IntoView {
         );
     });
 
-    // Sync waypoints, nogos, polygons, active segments, and reference track to Leaflet
+    // Sync waypoints, nogos, polygons, active segments, parcours overlays, and saved free legs to Leaflet
     Effect::new(move |_| {
         let wpts = state.waypoints.get();
-        map_bridge::sync_waypoints(&wpts);
+        let lock_endpoints = state.active_leg.get().is_some();
+        map_bridge::sync_waypoints(&wpts, lock_endpoints);
     });
     Effect::new(move |_| {
         let nogos = state.nogos.get();
@@ -294,9 +315,15 @@ pub fn App() -> impl IntoView {
         };
         map_bridge::sync_segments(&segs);
     });
-    Effect::new(move |_| match state.reference_track.get() {
-        Some(track) => map_bridge::sync_reference_track(&track.coords, true),
-        None => map_bridge::sync_reference_track(&[], false),
+    Effect::new(move |_| {
+        let segs = state.parcours_segments.get();
+        map_bridge::sync_parcours_segments(&segs);
+    });
+    Effect::new(move |_| {
+        let segs = state.parcours_segments.get();
+        let legs = state.free_legs.get();
+        let active = state.active_leg.get();
+        map_bridge::sync_saved_free_legs(&segs, &legs, active);
     });
 
     // Sync URL hash permalink cleanly via history.replaceState (serializing active custom profile ID too)
@@ -370,6 +397,27 @@ pub fn App() -> impl IntoView {
         let seq = request_seq.get_untracked() + 1;
         request_seq.set(seq);
         state.hovered_point_idx.set(None);
+        let active_leg_key = state.active_leg.get_untracked();
+        let selected_prof = state.selected_profile.get_untracked();
+        let custom_prof = state.custom_profile_id.get_untracked();
+
+        // Keep active free leg's via-points & profile settings synced as the user edits
+        if let Some(key) = active_leg_key {
+            let wpts_snap = wpts.clone();
+            let sp = selected_prof.clone();
+            let cp = custom_prof.clone();
+            let ov_snap = ov.clone();
+            state.free_legs.update(|legs| {
+                let entry = legs
+                    .entry(key)
+                    .or_insert_with(|| SavedFreeLeg::new(sp.clone(), cp.clone(), ov_snap.clone()));
+                entry.update_from_editor_waypoints(&wpts_snap);
+                entry.profile = sp;
+                entry.custom_profile_id = cp;
+                entry.param_overrides = ov_snap;
+                entry.alternative_idx = alt;
+            });
+        }
 
         if wpts.len() < 2 {
             state.loading.set(false);
@@ -398,10 +446,28 @@ pub fn App() -> impl IntoView {
                     match res {
                         Ok(route) => {
                             state.error.set(None);
+                            if let Some(key) = active_leg_key {
+                                let r_clone = route.clone();
+                                state.free_legs.update(|legs| {
+                                    if let Some(entry) = legs.get_mut(&key) {
+                                        entry.route = Some(r_clone);
+                                        entry.error = None;
+                                    }
+                                });
+                            }
                             state.route.set(Some(route));
                         }
                         Err(err) => {
                             state.route.set(None);
+                            if let Some(key) = active_leg_key {
+                                let e_clone = err.clone();
+                                state.free_legs.update(|legs| {
+                                    if let Some(entry) = legs.get_mut(&key) {
+                                        entry.route = None;
+                                        entry.error = Some(e_clone);
+                                    }
+                                });
+                            }
                             state.error.set(Some(err));
                         }
                     }
@@ -439,11 +505,29 @@ pub fn App() -> impl IntoView {
                         Ok(bundle) => {
                             state.error.set(None);
                             state.local_exports.set(Some(bundle.exports));
+                            if let Some(key) = active_leg_key {
+                                let r_clone = bundle.route.clone();
+                                state.free_legs.update(|legs| {
+                                    if let Some(entry) = legs.get_mut(&key) {
+                                        entry.route = Some(r_clone);
+                                        entry.error = None;
+                                    }
+                                });
+                            }
                             state.route.set(Some(bundle.route));
                         }
                         Err(err) => {
                             state.route.set(None);
                             state.local_exports.set(None);
+                            if let Some(key) = active_leg_key {
+                                let e_clone = err.clone();
+                                state.free_legs.update(|legs| {
+                                    if let Some(entry) = legs.get_mut(&key) {
+                                        entry.route = None;
+                                        entry.error = Some(e_clone);
+                                    }
+                                });
+                            }
                             state.error.set(Some(err));
                         }
                     }
@@ -452,62 +536,59 @@ pub fn App() -> impl IntoView {
         }
     });
 
-    let load_dropped_file = move |file: web_sys::File| {
-        let name = file.name();
-        if name.to_ascii_lowercase().ends_with(".rd5") {
+    let load_dropped_files = move |files: web_sys::FileList| {
+        let mut rd5_files = Vec::new();
+        let mut gpx_files = Vec::new();
+        for i in 0..files.length() {
+            if let Some(file) = files.get(i) {
+                if file.name().to_ascii_lowercase().ends_with(".rd5") {
+                    rd5_files.push(file);
+                } else {
+                    gpx_files.push(file);
+                }
+            }
+        }
+
+        if !rd5_files.is_empty() {
             let upload_gen = state.wasm_upload_gen.get_untracked();
             let backend_gen = state.backend_user_gen.get_untracked();
             spawn_local(async move {
-                let Ok(buf) = JsFuture::from(file.array_buffer()).await else {
-                    state
-                        .error
-                        .set(Some(format!("Could not read .rd5 file {name}")));
-                    return;
-                };
-                if state.wasm_upload_gen.get_untracked() != upload_gen {
-                    return;
-                }
-                let bytes = js_sys::Uint8Array::new(&buf).to_vec();
-                let mut res = Err(String::new());
-                wasm_store.update_value(|s| {
-                    res = s.insert_rd5(&name, bytes);
-                });
-                match res {
-                    Ok(_) => {
-                        let segs = wasm_store.with_value(|s| s.list_segments());
-                        state.local_segments.set(segs);
-                        if state.backend_user_gen.get_untracked() == backend_gen {
-                            state.engine_backend.set(EngineBackend::LocalWasm);
-                        }
-                        state.error.set(None);
+                let mut loaded_any = false;
+                for file in rd5_files {
+                    let name = file.name();
+                    let Ok(buf) = JsFuture::from(file.array_buffer()).await else {
+                        state
+                            .error
+                            .set(Some(format!("Could not read .rd5 file {name}")));
+                        continue;
+                    };
+                    if state.wasm_upload_gen.get_untracked() != upload_gen {
+                        return;
                     }
-                    Err(e) => state.error.set(Some(e)),
+                    let bytes = js_sys::Uint8Array::new(&buf).to_vec();
+                    let mut res = Err(String::new());
+                    wasm_store.update_value(|s| {
+                        res = s.insert_rd5(&name, bytes);
+                    });
+                    match res {
+                        Ok(_) => loaded_any = true,
+                        Err(e) => state.error.set(Some(e)),
+                    }
+                }
+                if loaded_any && state.wasm_upload_gen.get_untracked() == upload_gen {
+                    let segs = wasm_store.with_value(|s| s.list_segments());
+                    state.local_segments.set(segs);
+                    if state.backend_user_gen.get_untracked() == backend_gen {
+                        state.engine_backend.set(EngineBackend::LocalWasm);
+                    }
+                    state.error.set(None);
                 }
             });
-            return;
         }
-        spawn_local(async move {
-            let Ok(val) = JsFuture::from(file.text()).await else {
-                state
-                    .error
-                    .set(Some(format!("Could not read GPX file {name}")));
-                return;
-            };
-            let Some(text) = val.as_string() else {
-                return;
-            };
-            let coords = parse_gpx_coords(&text);
-            if coords.len() < 2 {
-                state.error.set(Some(format!(
-                    "No GPX track/route points found in {name}"
-                )));
-                return;
-            }
-            state.error.set(None);
-            state
-                .reference_track
-                .set(Some(ReferenceTrack { name, coords }));
-        });
+
+        if !gpx_files.is_empty() {
+            import_gpx_files(gpx_files, state, true);
+        }
     };
 
     let generate_roundtrip = move |_| {
@@ -683,6 +764,7 @@ pub fn App() -> impl IntoView {
                     <nav class="tabs" aria-label="Planner">
                         {[
                             (SidebarTab::Waypoints, "Planner"),
+                            (SidebarTab::Parcours, "Parcours"),
                             (SidebarTab::Profile, "Profile"),
                             (SidebarTab::Turns, "Directions"),
                             (SidebarTab::Data, "Data"),
@@ -699,18 +781,25 @@ pub fn App() -> impl IntoView {
                             >
                                 {match tab {
                                     SidebarTab::Waypoints => view! { <IconRoute /> }.into_any(),
+                                    SidebarTab::Parcours => view! { <IconFlag /> }.into_any(),
                                     SidebarTab::Profile => view! { <IconSettings /> }.into_any(),
                                     SidebarTab::Turns => view! { <IconDirections /> }.into_any(),
                                     SidebarTab::Data => view! { <IconDatabase /> }.into_any(),
                                 }}
                                 {name}
+                                {(tab == SidebarTab::Parcours).then_some(move || {
+                                    let count = state.parcours_segments.read().len();
+                                    (count > 0).then(|| view! {
+                                        <span class="tab-count-badge">{count}</span>
+                                    })
+                                })}
                             </button>
                         }).collect_view()}
                     </nav>
                 </div>
 
                 <div class="topbar-right">
-                    <button class="nav-import" title="Import GPX track or .rd5 routing tile"
+                    <button class="nav-import" title="Import one or more GPX parcours files or .rd5 routing tiles"
                         on:click=move |_| {
                             if let Some(input) = gpx_input_ref.get() {
                                 input.click();
@@ -795,27 +884,26 @@ pub fn App() -> impl IntoView {
                             state.gpx_dragging.set(false);
                             if let Some(dt) = ev.data_transfer()
                                 && let Some(files) = dt.files()
-                                && let Some(file) = files.get(0)
                             {
-                                load_dropped_file(file);
+                                load_dropped_files(files);
                             }
                         }
                     >
                         <div id="brouter-map"></div>
 
-                        // Hidden file input for GPX reference import button
+                        // Hidden multi-file input for GPX parcours & .rd5 import button
                         <input
                             type="file"
                             accept=".gpx,.rd5,application/gpx+xml,text/xml"
+                            multiple=true
                             style="display:none"
                             node_ref=gpx_input_ref
                             on:change=move |ev| {
                                 if let Some(target) = ev.target()
                                     && let Some(input) = target.dyn_ref::<web_sys::HtmlInputElement>()
                                     && let Some(files) = input.files()
-                                    && let Some(file) = files.get(0)
                                 {
-                                    load_dropped_file(file);
+                                    load_dropped_files(files);
                                     input.set_value("");
                                 }
                             }
@@ -906,13 +994,26 @@ pub fn App() -> impl IntoView {
                                 disabled=move || state.waypoints.read().is_empty() && state.nogos.read().is_empty() && state.nogo_polygons.read().is_empty() && state.draft_polygon.read().is_empty()
                                 on:click=move |_| {
                                     state.push_history();
-                                    state.waypoints.set(Vec::new());
-                                    state.nogos.set(Vec::new());
-                                    state.nogo_polygons.set(Vec::new());
-                                    state.draft_polygon.set(Vec::new());
-                                    state.route.set(None);
-                                    state.local_exports.set(None);
-                                    state.error.set(None);
+                                    if state.active_leg.get_untracked().is_some() {
+                                        state.waypoints.update(|v| {
+                                            if v.len() > 2 {
+                                                let end = v.pop().unwrap();
+                                                v.truncate(1);
+                                                v.push(end);
+                                            }
+                                        });
+                                        state.nogos.set(Vec::new());
+                                        state.nogo_polygons.set(Vec::new());
+                                        state.draft_polygon.set(Vec::new());
+                                    } else {
+                                        state.waypoints.set(Vec::new());
+                                        state.nogos.set(Vec::new());
+                                        state.nogo_polygons.set(Vec::new());
+                                        state.draft_polygon.set(Vec::new());
+                                        state.route.set(None);
+                                        state.local_exports.set(None);
+                                        state.error.set(None);
+                                    }
                                 }
                             ><IconTrash /></button>
                         </div>
@@ -1031,36 +1132,84 @@ pub fn App() -> impl IntoView {
                             </div>
                         })}
 
-                        // Imported GPX reference track pill
-                        {move || state.reference_track.get().map(|track| {
-                            let pt_count = track.coords.len();
-                            let coords_for_route = track.coords.clone();
-                            view! {
-                                <div class="gpx-ref-pill">
-                                    <span class="gpx-ref-dot"></span>
-                                    <span class="gpx-ref-name">{format!("{} ({pt_count} pts)", track.name)}</span>
-                                    <button
-                                        class="gpx-ref-btn"
-                                        title="Create waypoints sampled from this GPX track"
-                                        on:click=move |_| {
-                                            state.push_history();
-                                            state.waypoints.set(sample_gpx_waypoints(&coords_for_route, 8));
-                                        }
-                                    >"Route"</button>
-                                    <button
-                                        class="gpx-ref-close"
-                                        title="Remove reference overlay"
-                                        on:click=move |_| state.reference_track.set(None)
-                                    >"×"</button>
-                                </div>
+                        // Imported GPX / multi-parcours status pill
+                        {move || {
+                            let segs = state.parcours_segments.get();
+                            if segs.is_empty() {
+                                return None;
                             }
-                        })}
+                            if segs.len() == 1 {
+                                let seg = segs[0].clone();
+                                let pt_count = seg.points.len();
+                                let coords_for_route = seg.coords();
+                                Some(view! {
+                                    <div class="gpx-ref-pill">
+                                        <span class="gpx-ref-dot" style=format!("background:{};", seg.color)></span>
+                                        <span class="gpx-ref-name">{format!("{} ({pt_count} pts)", seg.name)}</span>
+                                        <button
+                                            class="gpx-ref-btn"
+                                            title="Create waypoints sampled from this GPX track"
+                                            on:click=move |_| {
+                                                if state.active_leg.get_untracked().is_some() {
+                                                    state.exit_free_leg(true);
+                                                }
+                                                state.push_history();
+                                                state.waypoints.set(sample_gpx_waypoints(&coords_for_route, 8));
+                                            }
+                                        >"Route"</button>
+                                        <button
+                                            class="gpx-ref-btn"
+                                            title="Open Parcours & Race planner to add more mandatory GPX segments"
+                                            on:click=move |_| {
+                                                state.sidebar_tab.set(SidebarTab::Parcours);
+                                                state.sidebar_open.set(true);
+                                            }
+                                        >"Parcours"</button>
+                                        <button
+                                            class="gpx-ref-close"
+                                            title="Remove imported GPX parcours"
+                                            on:click=move |_| state.clear_parcours()
+                                        >"×"</button>
+                                    </div>
+                                }.into_any())
+                            } else {
+                                let legs = state.free_legs.get();
+                                let totals = compute_race_totals(&segs, &legs);
+                                Some(view! {
+                                    <div class="gpx-ref-pill">
+                                        <span class="gpx-ref-dot"></span>
+                                        <span class="gpx-ref-name">
+                                            {format!(
+                                                "{} parcours · {}/{} legs · {}",
+                                                totals.segment_count,
+                                                totals.routed_legs,
+                                                totals.total_legs,
+                                                format_distance(totals.total_distance_m())
+                                            )}
+                                        </span>
+                                        <button
+                                            class="gpx-ref-btn"
+                                            title="Open Parcours & Race planner"
+                                            on:click=move |_| {
+                                                state.sidebar_tab.set(SidebarTab::Parcours);
+                                                state.sidebar_open.set(true);
+                                            }
+                                        >"Plan legs"</button>
+                                        <button
+                                            class="gpx-ref-close"
+                                            title="Clear all parcours segments"
+                                            on:click=move |_| state.clear_parcours()
+                                        >"×"</button>
+                                    </div>
+                                }.into_any())
+                            }
+                        }}
 
                         {move || state.gpx_dragging.get().then(|| view! {
                             <div class="gpx-drop-overlay">
                                 <div class="gpx-drop-card">
                                     <IconUpload />
-                                    <span>"Drop a GPX track or .rd5 tile here"</span>
+                                    <span>"Drop GPX parcours files or .rd5 tiles here"</span>
                                 </div>
                             </div>
                         })}

@@ -4,7 +4,7 @@ use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::KeyboardEvent;
 
-use crate::api::{SearchResult, WaypointPt, search_places};
+use crate::api::{SearchResult, search_places};
 use crate::components::icons::{IconArrow, IconClose, IconMapPin, IconPlus, IconSearch};
 use crate::map_bridge;
 use crate::state::UiState;
@@ -165,8 +165,7 @@ pub fn SearchBox(state: UiState, #[prop(optional)] stop: Option<&'static str>) -
                                                 state.reveal_map();
                                             }
                                             if stop.is_some() {
-                                                state.push_history();
-                                                state.waypoints.update(|v| v.push(WaypointPt::new(lon, lat)));
+                                                state.add_waypoint_point(lon, lat);
                                             }
                                         }
                                     >
@@ -183,8 +182,7 @@ pub fn SearchBox(state: UiState, #[prop(optional)] stop: Option<&'static str>) -
                                         class="search-add-btn" hidden=stop.is_some()
                                         title="Add as route waypoint"
                                         on:click=move |_| {
-                                            state.push_history();
-                                            state.waypoints.update(|v| v.push(WaypointPt::new(lon, lat)));
+                                            state.add_waypoint_point(lon, lat);
                                             map_bridge::pan_to_zoom(lon, lat, 13);
                                             open.set(false);
                                         }
