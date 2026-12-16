@@ -13,6 +13,13 @@ COPY crates ./crates
 COPY docs ./docs
 COPY fixtures ./fixtures
 
+ARG BROUTER_VERSION=""
+ARG BROUTER_GIT_SHA=""
+ARG BROUTER_RELEASE_TAG=""
+ENV BROUTER_VERSION=${BROUTER_VERSION} \
+    BROUTER_GIT_SHA=${BROUTER_GIT_SHA} \
+    BROUTER_RELEASE_TAG=${BROUTER_RELEASE_TAG}
+
 # Build release native binary (zero-unsafe, rustls-only TLS) with BuildKit caches
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
@@ -25,6 +32,12 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # Web UI is served from Firebase Hosting CDN, skipping WASM/Trunk in CI.
 # ---------------------------------------------------------------------------
 FROM debian:bookworm-slim AS server-runtime
+
+ARG BROUTER_VERSION=""
+ARG BROUTER_GIT_SHA=""
+LABEL org.opencontainers.image.source="https://github.com/jb381/brouter-rust" \
+      org.opencontainers.image.version="${BROUTER_VERSION}" \
+      org.opencontainers.image.revision="${BROUTER_GIT_SHA}"
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
@@ -67,6 +80,13 @@ RUN rustup target add wasm32-unknown-unknown \
 
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+
+ARG BROUTER_VERSION=""
+ARG BROUTER_GIT_SHA=""
+ARG BROUTER_RELEASE_TAG=""
+ENV BROUTER_VERSION=${BROUTER_VERSION} \
+    BROUTER_GIT_SHA=${BROUTER_GIT_SHA} \
+    BROUTER_RELEASE_TAG=${BROUTER_RELEASE_TAG}
 
 RUN cd crates/brouter-ui && trunk build --release --locked
 

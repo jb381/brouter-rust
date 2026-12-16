@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
-use axum::http::header::{ACCEPT, AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_TYPE, WWW_AUTHENTICATE};
+use axum::http::header::{
+    ACCEPT, AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, WWW_AUTHENTICATE,
+};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -165,6 +167,32 @@ pub struct AppState {
     pub mcp: Option<McpHttpConfig>,
 }
 
+/// Build-time version metadata exposed by `GET /api/version`.
+pub const BUILD_VERSION: &str = env!("BROUTER_BUILD_VERSION");
+/// Short git commit SHA injected at build time (empty if unavailable).
+pub const BUILD_GIT_SHA: &str = env!("BROUTER_BUILD_GIT_SHA");
+/// Exact git release tag (e.g. `v0.4.0`) when built from a release tag (empty otherwise).
+pub const BUILD_RELEASE_TAG: &str = env!("BROUTER_BUILD_RELEASE_TAG");
+
+#[derive(Debug, Serialize)]
+struct VersionInfoJson {
+    name: &'static str,
+    version: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    git_sha: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    release_tag: Option<&'static str>,
+}
+
+fn current_version_info() -> VersionInfoJson {
+    VersionInfoJson {
+        name: "brouter-server",
+        version: BUILD_VERSION,
+        git_sha: (!BUILD_GIT_SHA.is_empty()).then_some(BUILD_GIT_SHA),
+        release_tag: (!BUILD_RELEASE_TAG.is_empty()).then_some(BUILD_RELEASE_TAG),
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct SegmentInfoJson {
     name: String,
@@ -216,6 +244,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/profiles", get(handle_list_profiles))
         .route("/api/profiles/{name}", get(handle_get_profile_source))
         .route("/api/segments", get(handle_list_segments))
+        .route("/api/version", get(handle_version))
         .route("/api/openapi.yaml", get(handle_openapi_yaml))
         .route("/api/docs", get(handle_api_docs))
         .route("/robots.txt", get(handle_robots))
@@ -299,6 +328,12 @@ pub fn build_router(state: AppState) -> Router {
     }
 
     app.layer(TraceLayer::new_for_http())
+}
+
+async fn handle_version() -> Response {
+    let mut headers = HeaderMap::new();
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    (StatusCode::OK, headers, axum::Json(current_version_info())).into_response()
 }
 
 async fn handle_openapi_yaml() -> Response {
@@ -580,5 +615,21 @@ async fn handle_list_segments(State(state): State<AppState>) -> Response {
             axum::Json(json_list).into_response()
         }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_info_exposes_non_empty_build_version() {
+        let info = current_version_info();
+        assert_eq!(info.name, "brouter-server");
+        assert!(!info.version.is_empty());
+        assert!(!info.version.starts_with('v'));
+        let json = serde_json::to_value(&info).expect("serialize version info");
+        assert_eq!(json["name"], "brouter-server");
+        assert_eq!(json["version"], BUILD_VERSION);
     }
 }

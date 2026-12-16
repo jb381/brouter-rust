@@ -27,7 +27,11 @@ use crate::params::parse_lonlats;
 use crate::profiles::ProfileStore;
 
 #[derive(Debug, Parser)]
-#[command(name = "brouter", version, about = "BRouter Rust routing engine, HTTP server, and segment compiler")]
+#[command(
+    name = "brouter",
+    version = env!("BROUTER_CLI_VERSION"),
+    about = "BRouter Rust routing engine, HTTP server, and segment compiler"
+)]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Commands,

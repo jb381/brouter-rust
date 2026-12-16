@@ -41,6 +41,16 @@ pub struct SegmentInfo {
     pub size_bytes: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ServerVersionInfo {
+    pub name: String,
+    pub version: String,
+    #[serde(default)]
+    pub git_sha: Option<String>,
+    #[serde(default)]
+    pub release_tag: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WaypointPt {
     pub lon: f64,
@@ -538,6 +548,19 @@ pub async fn fetch_segments() -> Result<Vec<SegmentInfo>, String> {
         return Err(format!("HTTP {}", resp.status()));
     }
     resp.json::<Vec<SegmentInfo>>()
+        .await
+        .map_err(|e| format!("JSON decode error: {e}"))
+}
+
+pub async fn fetch_version() -> Result<ServerVersionInfo, String> {
+    let resp = Request::get("/api/version")
+        .send()
+        .await
+        .map_err(|e| format!("network error: {e}"))?;
+    if !resp.ok() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    resp.json::<ServerVersionInfo>()
         .await
         .map_err(|e| format!("JSON decode error: {e}"))
 }

@@ -37,7 +37,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Build release binary
-        run: cargo build --release --locked --target ${{ matrix.target }} -p brouter-server --bin brouter
+        shell: bash
+        run: |
+          set -euo pipefail
+          export BROUTER_GIT_SHA="${GITHUB_SHA:0:7}"
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            export BROUTER_RELEASE_TAG="${GITHUB_REF_NAME}"
+            export BROUTER_VERSION="${GITHUB_REF_NAME#v}"
+          fi
+          cargo build --release --locked --target ${{ matrix.target }} -p brouter-server --bin brouter
 
       - name: Package release archive
         shell: bash
@@ -81,7 +89,19 @@ jobs:
 
       - name: Build release Web UI
         working-directory: crates/brouter-ui
-        run: trunk build --release --locked
+        shell: bash
+        run: |
+          set -euo pipefail
+          export BROUTER_GIT_SHA="${GITHUB_SHA:0:7}"
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            export BROUTER_RELEASE_TAG="${GITHUB_REF_NAME}"
+            export BROUTER_VERSION="${GITHUB_REF_NAME#v}"
+            ui_version="$(sed -nE 's/^version = "([^"]+)"/\1/p' Cargo.toml | head -n1)"
+            if [[ -n "$ui_version" && "$ui_version" != "$BROUTER_VERSION" ]]; then
+              echo "::warning::Tag ${BROUTER_RELEASE_TAG} does not match crates/brouter-ui/Cargo.toml version (${ui_version})."
+            fi
+          fi
+          trunk build --release --locked
 
       - name: Package Web UI dist
         shell: bash

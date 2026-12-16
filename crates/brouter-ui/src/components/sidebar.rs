@@ -15,6 +15,7 @@ use crate::components::icons::{
 use crate::components::instructions::{DataTab, TurnsTab};
 use crate::components::parcours_panel::ParcoursPanel;
 use crate::components::search_box::SearchBox;
+use crate::components::version_footer::VersionFooter;
 use crate::map_bridge;
 use crate::state::{DrawMode, EngineBackend, SidebarTab, UiState};
 use crate::wasm_engine::WasmRouterStore;
@@ -819,6 +820,7 @@ pub fn Sidebar(
                     SidebarTab::Data => view! { <DataTab state=state wasm_store=wasm_store /> }.into_any(),
                 }}
             </div>
+            <VersionFooter />
         </aside>
     }
 }
