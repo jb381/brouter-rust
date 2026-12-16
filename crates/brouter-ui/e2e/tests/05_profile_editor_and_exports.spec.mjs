@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { TEST_ROUTE, openApp, setupPage, waitForRouteSummary } from "./helpers.mjs";
+import { TEST_ROUTE, openApp, openPlanner, setupPage, waitForRouteSummary } from "./helpers.mjs";
 
 const ROUTE_HASH = TEST_ROUTE.hash;
 
@@ -9,6 +9,7 @@ test.describe("05 · Profile Editor, Parameter Overrides, Exports & GPX Import",
   }) => {
     const tracker = await setupPage(page);
     await openApp(page, ROUTE_HASH);
+    await openPlanner(page);
     await waitForRouteSummary(page);
 
     // Open Profile tab -> Edit .brf
@@ -53,6 +54,7 @@ test.describe("05 · Profile Editor, Parameter Overrides, Exports & GPX Import",
   }) => {
     const tracker = await setupPage(page);
     await openApp(page, ROUTE_HASH);
+    await openPlanner(page);
     await waitForRouteSummary(page);
 
     await page
@@ -86,6 +88,7 @@ test.describe("05 · Profile Editor, Parameter Overrides, Exports & GPX Import",
   }) => {
     const tracker = await setupPage(page);
     await openApp(page, ROUTE_HASH);
+    await openPlanner(page);
     await waitForRouteSummary(page);
 
     const links = page.locator(".download-grid a.btn-link");
@@ -117,6 +120,7 @@ test.describe("05 · Profile Editor, Parameter Overrides, Exports & GPX Import",
   }) => {
     const tracker = await setupPage(page);
     await openApp(page);
+    await openPlanner(page);
 
     const gpxPayload = `<?xml version="1.0" encoding="UTF-8"?>
 <gpx version="1.1">
@@ -127,7 +131,7 @@ test.describe("05 · Profile Editor, Parameter Overrides, Exports & GPX Import",
   </trkseg></trk>
 </gpx>`;
 
-    const fileInput = page.locator('input[type="file"][accept*=".gpx"]');
+    const fileInput = page.locator('input[type="file"][accept*=".rd5"][accept*=".gpx"]');
     await fileInput.setInputFiles({
       name: "e2e-track.gpx",
       mimeType: "application/gpx+xml",
@@ -139,7 +143,7 @@ test.describe("05 · Profile Editor, Parameter Overrides, Exports & GPX Import",
     await expect(refPill).toContainText("3 pts");
 
     // Trace waypoints from reference GPX and verify route computes
-    await refPill.locator(".gpx-ref-btn").click();
+    await refPill.getByRole("button", { name: "Route", exact: true }).click();
     await waitForRouteSummary(page);
     expect(await page.locator(".wpt-row").count()).toBeGreaterThanOrEqual(2);
 

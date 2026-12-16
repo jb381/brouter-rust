@@ -15,9 +15,8 @@ use crate::api::{
 };
 use crate::components::elevation_chart::ElevationChart;
 use crate::components::icons::{
-    BrandLogo, IconBan, IconCheck, IconDatabase, IconDirections, IconDownload, IconElevation,
-    IconFit, IconFlag, IconLayers, IconLoop, IconMapPin, IconPolygon, IconRedo, IconRoute,
-    IconSettings, IconShare, IconTrash, IconUndo, IconUpload,
+    IconBan, IconCheck, IconDownload, IconFit, IconLayers, IconLoop, IconMapPin, IconPolygon,
+    IconRedo, IconRoute, IconSettings, IconShare, IconTrash, IconUndo, IconUpload,
 };
 use crate::components::parcours_panel::import_gpx_files;
 use crate::components::profile_editor::ProfileEditorModal;
@@ -74,6 +73,7 @@ fn offline_fallback_profiles() -> Vec<ProfileSummary> {
 #[component]
 pub fn App() -> impl IntoView {
     let state = UiState::new();
+    let tools_open = RwSignal::new(false);
     let wasm_store = StoredValue::new_local(WasmRouterStore::new());
     let request_seq = RwSignal::new(0u64);
     let active_abort = StoredValue::new_local(Option::<web_sys::AbortController>::None);
@@ -110,14 +110,16 @@ pub fn App() -> impl IntoView {
     let (zoom, lat, lon) = initial_permalink.map_view.unwrap_or(DEFAULT_VIEW);
     state.map_view.set(Some((zoom, lat, lon)));
 
-    state.reveal_map();
-
     // Global keyboard shortcuts: Ctrl/Cmd+Z for Undo, Ctrl/Cmd+Shift+Z or Ctrl+Y for Redo
     Effect::new(move |_| {
         let Some(win) = web_sys::window() else {
             return;
         };
         let cb = Closure::<dyn Fn(web_sys::KeyboardEvent)>::new(move |ev: web_sys::KeyboardEvent| {
+            if ev.key() == "Escape" && tools_open.get_untracked() {
+                tools_open.set(false);
+                return;
+            }
             // Do not hijack native undo/redo while typing in inputs or textareas
             if let Some(target) = ev.target()
                 && let Some(el) = target.dyn_ref::<web_sys::Element>()
@@ -724,149 +726,35 @@ pub fn App() -> impl IntoView {
         }
     };
 
-    let copy_share_link = move |_| {
-        if let Some(win) = web_sys::window()
-            && let Ok(href) = win.location().href()
-        {
-            let clipboard = win.navigator().clipboard();
-            if clipboard.is_undefined() || clipboard.is_null() {
-                state.error.set(Some("Copy the link from your browser’s address bar.".into()));
-                return;
-            }
-            spawn_local(async move {
-                if JsFuture::from(clipboard.write_text(&href)).await.is_err() {
-                    state.error.set(Some("Copy the link from your browser’s address bar.".into()));
-                    return;
-                }
-                state.link_copied.set(true);
-                let win_clone = win.clone();
-                let cb = Closure::once(move || {
-                    state.link_copied.set(false);
-                });
-                let _ = win_clone
-                    .set_timeout_with_callback_and_timeout_and_arguments_0(
-                        cb.as_ref().unchecked_ref(),
-                        1800,
-                    );
-                cb.forget();
-            });
-        }
-    };
-
     let gpx_input_ref = NodeRef::<leptos::html::Input>::new();
+    let planner_launch = NodeRef::<leptos::html::Button>::new();
+    let planner_close = NodeRef::<leptos::html::Button>::new();
+    // The launcher disappears when the panel opens. Keep keyboard focus on its counterpart.
+    Effect::watch(
+        move || state.sidebar_open.get(),
+        move |open, _, _| {
+            let target = if *open { planner_close } else { planner_launch };
+            if let Some(button) = target.get_untracked() {
+                let _ = button.focus();
+            }
+        },
+        false,
+    );
 
     view! {
         <div class="app-shell">
-            <header class="topbar" inert=move || state.editor_open.get()>
-                <div class="topbar-left">
-                    <BrandLogo />
-
-                    <nav class="tabs" aria-label="Planner">
-                        {[
-                            (SidebarTab::Waypoints, "Planner"),
-                            (SidebarTab::Parcours, "Parcours"),
-                            (SidebarTab::Profile, "Profile"),
-                            (SidebarTab::Turns, "Directions"),
-                            (SidebarTab::Data, "Data"),
-                        ].into_iter().map(|(tab, name)| view! {
-                            <button
-                                class:current=move || state.sidebar_open.get() && state.sidebar_tab.get() == tab
-                                aria-pressed=move || (state.sidebar_open.get() && state.sidebar_tab.get() == tab).to_string()
-                                on:click=move |_| {
-                                    if state.sidebar_tab.get_untracked() != tab {
-                                        state.sidebar_tab.set(tab);
-                                    }
-                                    state.sidebar_open.set(true);
-                                }
-                            >
-                                {match tab {
-                                    SidebarTab::Waypoints => view! { <IconRoute /> }.into_any(),
-                                    SidebarTab::Parcours => view! { <IconFlag /> }.into_any(),
-                                    SidebarTab::Profile => view! { <IconSettings /> }.into_any(),
-                                    SidebarTab::Turns => view! { <IconDirections /> }.into_any(),
-                                    SidebarTab::Data => view! { <IconDatabase /> }.into_any(),
-                                }}
-                                {name}
-                                {(tab == SidebarTab::Parcours).then_some(move || {
-                                    let count = state.parcours_segments.read().len();
-                                    (count > 0).then(|| view! {
-                                        <span class="tab-count-badge">{count}</span>
-                                    })
-                                })}
-                            </button>
-                        }).collect_view()}
-                    </nav>
-                </div>
-
-                <div class="topbar-right">
-                    <button class="nav-import" title="Import one or more GPX parcours files or .rd5 routing tiles"
+            // Main workspace: full-bleed map + bottom elevation drawer + collapsible planner
+            <div class="workspace" inert=move || state.editor_open.get()>
+                <Sidebar state=state wasm_store=wasm_store close_ref=planner_close>
+                    <button class="nav-import" aria-label="Import" title="Import one or more GPX parcours files or .rd5 routing tiles"
                         on:click=move |_| {
                             if let Some(input) = gpx_input_ref.get() {
                                 input.click();
                             }
                         }
                     ><IconUpload /><span>"Import"</span></button>
-                    {move || state.route.get().map(|r| {
-                        let wpts = state.waypoints.get();
-                        let nogos = state.nogos.get();
-                        let polys = state.nogo_polygons.get();
-                        let prof = state.active_profile_name();
-                        let ov = state.param_overrides.get();
-                        let alt = state.alternative_idx.get();
-                        let is_local = state.engine_backend.get() == EngineBackend::LocalWasm;
-                        let gpx_url = build_route_url(&wpts, &nogos, &polys, &prof, &ov, alt, "gpx", 3);
-                        view! {
-                            <div class="nav-stats">
-                                <span class="nav-stat-strong">{format_distance(r.distance_m)}</span>
-                                <span class="nav-sep">"·"</span>
-                                <span>{format_duration(r.total_time_s)}</span>
-                                <span class="nav-sep">"·"</span>
-                                <span>{format!("↗ +{} m", format_thousands(r.filtered_ascend_m))}</span>
-                                {if is_local {
-                                    view! {
-                                        <button
-                                            class="nav-export-btn"
-                                            title="Download GPX track (Offline WASM)"
-                                            on:click=move |_| {
-                                                if let Some(exp) = state.local_exports.get_untracked() {
-                                                    trigger_blob_download("route.gpx", "application/gpx+xml", &exp.gpx());
-                                                }
-                                            }
-                                        >
-                                            <IconDownload />
-                                            <span>"GPX"</span>
-                                        </button>
-                                    }.into_any()
-                                } else {
-                                    view! {
-                                        <a class="nav-export-btn" href=gpx_url download="route.gpx" title="Download GPX track">
-                                            <IconDownload />
-                                            <span>"GPX"</span>
-                                        </a>
-                                    }.into_any()
-                                }}
-                            </div>
-                        }
-                    })}
-
-                    <button
-                        class="nav-share-btn" aria-label="Copy route link"
-                        class:copied=move || state.link_copied.get()
-                        title="Copy shareable route link"
-                        on:click=copy_share_link
-                    >
-                        {move || if state.link_copied.get() {
-                            view! { <IconCheck /> <span>"Copied"</span> }.into_any()
-                        } else {
-                            view! { <IconShare /> <span>"Share"</span> }.into_any()
-                        }}
-                    </button>
-                </div>
-            </header>
-
-            // Main workspace: full-bleed map + bottom elevation drawer + collapsible planner
-            <div class="workspace" inert=move || state.editor_open.get()>
-                <Sidebar state=state wasm_store=wasm_store />
+                    {move || state.route.read().is_none().then(|| view! { <ShareButton state=state /> })}
+                </Sidebar>
                 <main class="main-pane">
                     <div
                         class="map-wrap"
@@ -910,24 +798,49 @@ pub fn App() -> impl IntoView {
                         />
 
                         // Floating address & coordinate search control (Photon + Nominatim + offline lat,lon)
-                        <SearchBox state=state />
+                        <div class="map-search">
+                            <button class="planner-launch" node_ref=planner_launch aria-label="Open planner"
+                                aria-controls="planner" aria-expanded=move || state.sidebar_open.get().to_string()
+                                hidden=move || state.sidebar_open.get()
+                                on:click=move |_| state.sidebar_open.set(true)
+                            >
+                                <img src="assets/mark.svg" width="38" height="31" alt="BRouter.rs" />
+                                "Planner"
+                                <IconRoute />
+                            </button>
+                            <SearchBox state=state />
+                        </div>
 
-                        <div class="map-history" role="group" aria-label="History">
+                        <div class="map-history" role="group" aria-label="History"
+                            hidden=move || state.undo_stack.read().is_empty() && state.redo_stack.read().is_empty()
+                        >
                             <button
                                 class="tool-btn"
                                 title="Undo (Ctrl+Z)"
-                                disabled=move || state.undo_stack.get().is_empty()
+                                disabled=move || state.undo_stack.read().is_empty()
                                 on:click=move |_| state.undo()
                             ><IconUndo /></button>
                             <button
                                 class="tool-btn"
                                 title="Redo (Ctrl+Shift+Z)"
-                                disabled=move || state.redo_stack.get().is_empty()
+                                disabled=move || state.redo_stack.read().is_empty()
                                 on:click=move |_| state.redo()
                             ><IconRedo /></button>
                         </div>
 
-                        <div class="map-toolbar" role="group" aria-label="Map tools">
+                        // On phones, keep the same tools in a labelled list. Dismissing it
+                        // by tapping outside must not drop a waypoint on the map.
+                        <div class="tools-backdrop" hidden=move || !tools_open.get()
+                            on:click=move |_| tools_open.set(false)
+                        ></div>
+                        <button class="tools-toggle" aria-controls="map-tools"
+                            aria-expanded=move || tools_open.get().to_string()
+                            on:click=move |_| tools_open.update(|open| *open = !*open)
+                        ><IconSettings />"Tools"</button>
+                        <div class="map-toolbar" id="map-tools" role="group" aria-label="Map tools"
+                            class:tools-open=move || tools_open.get()
+                            on:click=move |_| tools_open.set(false)
+                        >
                             <button
                                 class="tool-btn"
                                 class:tool-active=move || state.draw_mode.get() == DrawMode::Waypoint && !state.roundtrip_open.get()
@@ -969,7 +882,7 @@ pub fn App() -> impl IntoView {
                             <button
                                 class="tool-btn"
                                 title="Zoom to fit route" aria-label="Zoom to fit route"
-                                disabled=move || state.route.read().is_none()
+                                hidden=move || state.route.read().is_none()
                                 on:click=move |_| {
                                     if let Some(r) = state.route.get_untracked() {
                                         map_bridge::fit_route(&r.coords_json);
@@ -977,21 +890,9 @@ pub fn App() -> impl IntoView {
                                 }
                             ><IconFit /></button>
                             <button
-                                class="tool-btn"
-                                class:tool-active=move || state.route.read().is_some() && state.elevation_open.get()
-                                disabled=move || state.route.read().is_none()
-                                aria-label="Toggle elevation"
-                                on:click=move |_| {
-                                    state.elevation_open.update(|o| *o = !*o);
-                                    map_bridge::invalidate_size();
-                                }
-                            ><IconElevation /></button>
-
-                            <div class="tool-divider"></div>
-                            <button
                                 class="tool-btn tool-danger"
                                 aria-label="Clear map"
-                                disabled=move || state.waypoints.read().is_empty() && state.nogos.read().is_empty() && state.nogo_polygons.read().is_empty() && state.draft_polygon.read().is_empty()
+                                hidden=move || state.waypoints.read().is_empty() && state.nogos.read().is_empty() && state.nogo_polygons.read().is_empty() && state.draft_polygon.read().is_empty()
                                 on:click=move |_| {
                                     state.push_history();
                                     if state.active_leg.get_untracked().is_some() {
@@ -1246,7 +1147,9 @@ pub fn App() -> impl IntoView {
                         })}
                     </div>
 
-                    <ElevationChart state=state />
+                    <ElevationChart state=state>
+                        <RouteActions state=state />
+                    </ElevationChart>
                 </main>
 
                 {move || state.sidebar_open.get().then(|| view! {
@@ -1262,5 +1165,99 @@ pub fn App() -> impl IntoView {
 
             <ProfileEditorModal state=state wasm_store=wasm_store />
         </div>
+    }
+}
+
+#[component]
+fn ShareButton(state: UiState) -> impl IntoView {
+    let copy_share_link = move |_| {
+        if let Some(win) = web_sys::window()
+            && let Ok(href) = win.location().href()
+        {
+            let clipboard = win.navigator().clipboard();
+            if clipboard.is_undefined() || clipboard.is_null() {
+                state.error.set(Some("Copy the link from your browser’s address bar.".into()));
+                return;
+            }
+            spawn_local(async move {
+                if JsFuture::from(clipboard.write_text(&href)).await.is_err() {
+                    state.error.set(Some("Copy the link from your browser’s address bar.".into()));
+                    return;
+                }
+                state.link_copied.set(true);
+                let win_clone = win.clone();
+                let cb = Closure::once(move || {
+                    state.link_copied.set(false);
+                });
+                let _ = win_clone
+                    .set_timeout_with_callback_and_timeout_and_arguments_0(
+                        cb.as_ref().unchecked_ref(),
+                        1800,
+                    );
+                cb.forget();
+            });
+        }
+    };
+
+    view! {
+        <button
+            class="nav-share-btn" aria-label="Copy route link"
+            class:copied=move || state.link_copied.get()
+            title="Copy shareable route link"
+            on:click=copy_share_link
+        >
+            {move || if state.link_copied.get() {
+                view! { <IconCheck /> <span>"Copied"</span> }.into_any()
+            } else {
+                view! { <IconShare /> <span>"Share"</span> }.into_any()
+            }}
+        </button>
+    }
+}
+
+#[component]
+fn RouteActions(state: UiState) -> impl IntoView {
+    view! {
+        {move || state.route.with(|route| route.as_ref().map(|r| {
+            let wpts = state.waypoints.get();
+            let nogos = state.nogos.get();
+            let polys = state.nogo_polygons.get();
+            let prof = state.active_profile_name();
+            let ov = state.param_overrides.get();
+            let alt = state.alternative_idx.get();
+            let is_local = state.engine_backend.get() == EngineBackend::LocalWasm;
+            let gpx_url = build_route_url(&wpts, &nogos, &polys, &prof, &ov, alt, "gpx", 3);
+            view! {
+                <div class="nav-stats">
+                    <span class="nav-stat-strong">{format_distance(r.distance_m)}</span>
+                    <span class="nav-duration">{format_duration(r.total_time_s)}</span>
+                    <span class="nav-ascent">{format!("↗ +{} m", format_thousands(r.filtered_ascend_m))}</span>
+                    {if is_local {
+                        view! {
+                            <button
+                                class="nav-export-btn"
+                                title="Download GPX track (Offline WASM)"
+                                on:click=move |_| {
+                                    if let Some(exp) = state.local_exports.get_untracked() {
+                                        trigger_blob_download("route.gpx", "application/gpx+xml", &exp.gpx());
+                                    }
+                                }
+                            >
+                                <IconDownload />
+                                <span>"GPX"</span>
+                            </button>
+                        }.into_any()
+                    } else {
+                        view! {
+                            <a class="nav-export-btn" href=gpx_url download="route.gpx" title="Download GPX track">
+                                <IconDownload />
+                                <span>"GPX"</span>
+                            </a>
+                        }.into_any()
+                    }}
+                </div>
+            }
+        }))}
+        <ShareButton state=state />
     }
 }

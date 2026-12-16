@@ -5,6 +5,7 @@ import { test, expect } from "@playwright/test";
 import {
   addWaypointByCoords,
   openApp,
+  openPlanner,
   parseDistanceMeters,
   setupPage,
   waitForRouteSummary,
@@ -27,6 +28,7 @@ test.describe("06 · Offline In-Browser WASM Routing Mode", () => {
   }) => {
     const tracker = await setupPage(page);
     await openApp(page);
+    await openPlanner(page);
 
     // Open Data tab and load both Dreieich .rd5 tiles into WASM memory
     const nav = page.getByRole("navigation", { name: "Planner" });

@@ -8,8 +8,9 @@ use crate::api::{
     trigger_blob_download,
 };
 use crate::components::icons::{
-    IconArrow, IconBan, IconBike, IconCar, IconClose, IconCompass, IconDownload, IconFoot,
-    IconLock, IconPanelLeft, IconPolygon, IconReverse,
+    BrandLogo, IconArrow, IconBan, IconBike, IconCar, IconClose, IconCompass, IconDatabase,
+    IconDirections, IconDownload, IconFlag, IconFoot, IconLock, IconPanelLeft, IconPolygon,
+    IconReverse, IconRoute, IconSettings,
 };
 use crate::components::instructions::{DataTab, TurnsTab};
 use crate::components::parcours_panel::ParcoursPanel;
@@ -154,6 +155,8 @@ pub fn ProfilePicker(state: UiState) -> impl IntoView {
 pub fn Sidebar(
     state: UiState,
     wasm_store: StoredValue<WasmRouterStore, LocalStorage>,
+    close_ref: NodeRef<leptos::html::Button>,
+    children: Children,
 ) -> impl IntoView {
     let open_editor = move |_| {
         let name = state.active_profile_name();
@@ -192,7 +195,55 @@ pub fn Sidebar(
     };
 
     view! {
-        <aside class="sidebar" inert=move || !state.sidebar_open.get() class:sidebar-open=move || state.sidebar_open.get()>
+        <aside id="planner" class="sidebar" class:sidebar-open=move || state.sidebar_open.get()
+            on:keydown=move |ev| {
+                if ev.key() == "Escape" && !ev.default_prevented() {
+                    state.sidebar_open.set(false);
+                }
+            }
+        >
+            <header class="planner-header">
+                <button class="sidebar-close-btn" node_ref=close_ref title="Close panel"
+                    on:click=move |_| state.sidebar_open.set(false)
+                ><IconPanelLeft /><IconClose /></button>
+                <BrandLogo />
+                {children()}
+            </header>
+            <nav class="tabs" aria-label="Planner">
+                {[
+                    (SidebarTab::Waypoints, "Planner"),
+                    (SidebarTab::Parcours, "Parcours"),
+                    (SidebarTab::Profile, "Profile"),
+                    (SidebarTab::Turns, "Directions"),
+                    (SidebarTab::Data, "Data"),
+                ].into_iter().map(|(tab, name)| view! {
+                    <button
+                        class:current=move || state.sidebar_tab.get() == tab
+                        aria-pressed=move || (state.sidebar_tab.get() == tab).to_string()
+                        on:click=move |_| {
+                            if state.sidebar_tab.get_untracked() != tab {
+                                state.sidebar_tab.set(tab);
+                            }
+                        }
+                    >
+                        {match tab {
+                            SidebarTab::Waypoints => view! { <IconRoute /> }.into_any(),
+                            SidebarTab::Parcours => view! { <IconFlag /> }.into_any(),
+                            SidebarTab::Profile => view! { <IconSettings /> }.into_any(),
+                            SidebarTab::Turns => view! { <IconDirections /> }.into_any(),
+                            SidebarTab::Data => view! { <IconDatabase /> }.into_any(),
+                        }}
+                        {name}
+                        {(tab == SidebarTab::Parcours).then_some(move || {
+                            let count = state.parcours_segments.read().len();
+                            (count > 0).then(|| view! {
+                                <span class="tab-count-badge">{count}</span>
+                            })
+                        })}
+                    </button>
+                }).collect_view()}
+            </nav>
+
             <div class="planner-heading">
                 <h1>{move || match state.sidebar_tab.get() {
                     SidebarTab::Waypoints => "Route planner",
@@ -201,9 +252,6 @@ pub fn Sidebar(
                     SidebarTab::Turns => "Directions",
                     SidebarTab::Data => "Routing data",
                 }}</h1>
-                <button class="sidebar-close-btn" title="Close panel"
-                    on:click=move |_| state.sidebar_open.set(false)
-                ><IconPanelLeft /><IconClose /></button>
             </div>
 
             <div class="sidebar-scroll">
