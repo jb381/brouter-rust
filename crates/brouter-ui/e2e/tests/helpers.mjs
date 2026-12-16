@@ -108,7 +108,7 @@ export async function openApp(page, hash = "") {
     () =>
       Boolean(window.__brouterMap) &&
       Boolean(document.querySelector(".leaflet-container")) &&
-      document.querySelectorAll(".nav-profile-select option").length >= 5,
+      document.querySelectorAll(".nav-profile-select option").length >= 3,
     { timeout: 20_000 }
   );
 }

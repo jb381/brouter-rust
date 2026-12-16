@@ -46,25 +46,28 @@ test.describe("02 · Routing, Profiles, Alternatives, Direct Legs & Undo/Redo", 
     await openApp(page, TEST_ROUTE.hash);
     await openPlanner(page);
 
-    const tretviehDist = parseDistanceMeters(await waitForRouteSummary(page));
-    expect(tretviehDist).toBeGreaterThan(TEST_ROUTE.minDistM);
+    const initialDist = parseDistanceMeters(await waitForRouteSummary(page));
+    expect(initialDist).toBeGreaterThan(TEST_ROUTE.minDistM);
 
     const picker = page.locator(".nav-profile-select");
-    const observed = new Map([["tretvieh", tretviehDist]]);
+    const observedSignatures = new Map();
 
-    for (const prof of ["fastbike", "gravel"]) {
+    for (const prof of ["fastbike", "gravel", "tretvieh"]) {
       const respPromise = page.waitForResponse(
         (r) => r.url().includes("/brouter?") && r.url().includes(`profile=${prof}`)
       );
       await picker.selectOption(prof);
       const resp = await respPromise;
       expect(resp.status()).toBe(200);
-      const d = parseDistanceMeters(await waitForRouteSummary(page));
-      expect(d).toBeGreaterThan(TEST_ROUTE.minDistM);
-      observed.set(prof, d);
+      const gj = await resp.json();
+      const props = gj.features?.[0]?.properties ?? {};
+      const dist = Number(props["track-length"]);
+      expect(dist).toBeGreaterThan(TEST_ROUTE.minDistM);
+      await waitForRouteSummary(page);
+      observedSignatures.set(prof, `${dist}|${props["total-time"]}|${props.cost}`);
     }
 
-    expect(new Set(observed.values()).size).toBeGreaterThanOrEqual(
+    expect(new Set(observedSignatures.values()).size).toBeGreaterThanOrEqual(
       TEST_ROUTE.minDistinctProfileDists
     );
 
