@@ -42,6 +42,10 @@ const EMBEDDED_PROFILES: &[(&str, &str)] = &[
         "shortest",
         include_str!("../../../fixtures/profiles2/shortest.brf"),
     ),
+    (
+        "tretvieh",
+        include_str!("../../../fixtures/profiles2/tretvieh.brf"),
+    ),
 ];
 
 static LOOKUPS_CACHE: OnceLock<Result<Arc<LookupMetadata>, String>> = OnceLock::new();

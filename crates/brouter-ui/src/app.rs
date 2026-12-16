@@ -57,6 +57,7 @@ fn offline_fallback_profiles() -> Vec<ProfileSummary> {
         ("gravel", true, false, false),
         ("mtb", true, false, false),
         ("shortest", true, true, true),
+        ("tretvieh", true, false, false),
     ]
     .into_iter()
     .map(|(name, bike, car, foot)| ProfileSummary {
@@ -490,7 +491,7 @@ pub fn App() -> impl IntoView {
                                 Ok(src)
                             }
                             Err(e) => Err(format!(
-                                "Profile `{prof}` is not embedded for offline WASM mode and could not be fetched ({e}). Switch to trekking/fastbike/gravel/mtb/shortest."
+                                "Profile `{prof}` is not embedded for offline WASM mode and could not be fetched ({e}). Switch to trekking/fastbike/gravel/mtb/shortest/tretvieh."
                             )),
                         }
                     };
