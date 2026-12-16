@@ -104,14 +104,15 @@ select { cursor: pointer; }
 .brand-logo { width: min(154px, 42vw); height: auto; margin-right: auto; }
 .planner-header button { padding: 9px; }
 .planner-header .nav-share-btn span { display: none; }
-.tabs { padding: 0 6px; border-bottom: 1px solid var(--border); }
+.tabs { padding: 0 4px; border-bottom: 1px solid var(--border); }
 .tabs button {
   position: relative;
   flex: 1;
+  min-width: 0;
   flex-direction: column;
   gap: 4px;
-  padding: 10px 2px;
-  font-size: 11.5px;
+  padding: 10px 1px;
+  font-size: 11px;
   border: none;
   border-radius: 0;
   color: #546079;
@@ -1945,4 +1946,660 @@ h1 { font: 800 24px/1.3 var(--display); letter-spacing: -.04em; }
 .wpt-lock-icon .ui-icon-sm {
   width: 14px;
   height: 14px;
+}
+
+/* ============================================================================
+ * Explore & Data Enrichment (OSM POIs, Weather/Daylight, Photos & Map Popups)
+ * ============================================================================ */
+
+.explore-tab {
+  gap: 18px;
+}
+
+.explore-card {
+  gap: 10px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--border);
+}
+
+.explore-card:last-child {
+  border-bottom: none;
+  padding-bottom: 4px;
+}
+
+.explore-section-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.explore-section-head .ui-icon,
+.explore-section-head .ui-icon-sm {
+  color: var(--accent);
+}
+
+.poi-chip-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.poi-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 9px;
+  font-size: 11.5px;
+  font-weight: 550;
+  border-radius: 999px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  color: var(--text);
+}
+
+.poi-chip.active {
+  background: var(--accent-soft);
+  border-color: #93c5fd;
+  color: var(--accent-hover);
+}
+
+.poi-chip-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: none;
+}
+
+.poi-chip-count {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.08);
+  font-variant-numeric: tabular-nums;
+}
+
+.explore-action-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.explore-btn {
+  flex: 1;
+  min-width: 0;
+  padding: 8px 10px;
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.explore-radius-select {
+  width: auto;
+  height: 35px;
+  padding: 0 8px;
+  font-size: 12px;
+  border-radius: 8px;
+}
+
+.explore-notice {
+  font-size: 12px;
+  line-height: 1.45;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: var(--surface-subtle);
+  color: var(--muted);
+}
+
+.explore-notice-err {
+  background: #fef2f2;
+  color: #b91c1c;
+  border: 1px solid #fecaca;
+}
+
+.pinned-pois-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  border-radius: 10px;
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+}
+
+.pinned-pois-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.pinned-pois-head .field-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--accent-hover);
+}
+
+.pinned-pois-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pinned-poi-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  background: #ffffff;
+  border-radius: 7px;
+  padding: 3px 4px 3px 8px;
+}
+
+.pinned-poi-name {
+  font-size: 12px;
+  font-weight: 550;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.poi-results-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 290px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.poi-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 10px;
+  background: var(--surface-subtle);
+  border: 1px solid transparent;
+}
+
+.poi-item:hover {
+  border-color: var(--border);
+}
+
+.poi-item-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  border: none;
+  background: transparent;
+  padding: 0;
+  text-align: left;
+}
+
+.poi-badge {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 700;
+  flex: none;
+  margin-top: 1px;
+}
+
+.poi-item-body {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+  gap: 1px;
+}
+
+.poi-item-title-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.poi-item-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.poi-item-km {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+  flex: none;
+}
+
+.poi-item-sub,
+.poi-item-detour {
+  font-size: 11px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.poi-item-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: none;
+}
+
+.poi-pinned-btn {
+  background: var(--accent-soft);
+  color: var(--accent-hover);
+  border-color: #93c5fd;
+}
+
+/* Weather & Daylight */
+.weather-controls {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.weather-dep-label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1;
+  min-width: 0;
+}
+
+.weather-datetime-input {
+  width: 100%;
+  height: 36px;
+  padding: 0 8px;
+  font-size: 12px;
+  border-radius: 8px;
+  font-variant-numeric: tabular-nums;
+}
+
+.daylight-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #f0fdf4;
+  border: 1px solid #bbf7d0;
+  color: #166534;
+}
+
+.daylight-card.daylight-warn {
+  background: #fffbeb;
+  border-color: #fde68a;
+  color: #92400e;
+}
+
+.daylight-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.daylight-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.daylight-sun {
+  font-size: 11.5px;
+  opacity: 0.9;
+}
+
+.daylight-badge {
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.weather-report-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.weather-summary-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.weather-wind-box {
+  grid-column: 1 / -1;
+}
+
+.weather-checkpoints {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.weather-cp-row {
+  display: grid;
+  grid-template-columns: 46px 40px minmax(0, 1fr) 32px auto;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: var(--surface-subtle);
+  font-size: 11.5px;
+  text-align: left;
+  font-variant-numeric: tabular-nums;
+}
+
+.weather-cp-row:hover {
+  border-color: var(--border);
+}
+
+.weather-cp-km {
+  font-weight: 700;
+  color: var(--text);
+}
+
+.weather-cp-eta,
+.weather-cp-rain {
+  color: var(--muted);
+}
+
+.weather-cp-cond {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.weather-cp-wind {
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.explore-attrib {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.ele-weather-badge {
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+/* Photos & Lightbox */
+.photo-action-row .explore-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+}
+
+.photo-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  max-height: 310px;
+  overflow-y: auto;
+}
+
+.photo-card {
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  overflow: hidden;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: #ffffff;
+  text-align: left;
+}
+
+.photo-card:hover {
+  border-color: var(--accent);
+}
+
+.photo-card-thumb-wrap {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 4 / 3;
+  background: #e2e8f0;
+  overflow: hidden;
+}
+
+.photo-card-thumb-wrap img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.photo-card-badge {
+  position: absolute;
+  top: 5px;
+  left: 5px;
+  font-size: 9.5px;
+  font-weight: 700;
+  color: #ffffff;
+  padding: 1px 6px;
+  border-radius: 999px;
+}
+
+.photo-card-km {
+  position: absolute;
+  bottom: 5px;
+  right: 5px;
+  font-size: 10px;
+  font-weight: 700;
+  color: #ffffff;
+  background: rgba(15, 23, 42, 0.75);
+  padding: 1px 6px;
+  border-radius: 999px;
+}
+
+.photo-card-title {
+  font-size: 11px;
+  font-weight: 550;
+  padding: 6px 7px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.photo-lightbox-card {
+  max-width: min(820px, 94vw);
+  max-height: 90dvh;
+}
+
+.photo-lightbox-head-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.photo-lightbox-head-title .photo-card-badge {
+  position: static;
+  flex: none;
+}
+
+.photo-lightbox-head-title strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.photo-lightbox-body {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  background: #0f172a;
+  border-radius: 10px;
+  overflow: hidden;
+  max-height: 62dvh;
+}
+
+.photo-lightbox-body img {
+  max-width: 100%;
+  max-height: 62dvh;
+  object-fit: contain;
+  display: block;
+}
+
+.photo-lightbox-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+/* Leaflet POI, Photo & Weather Markers / Popups */
+.brouter-poi-icon span,
+.brouter-photo-icon span {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  color: #ffffff;
+  font: 700 11px Inter, sans-serif;
+  border: 2px solid #ffffff;
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.35);
+}
+
+.brouter-poi-icon.poi-pin-pinned span {
+  box-shadow: 0 0 0 2.5px #f59e0b, 0 2px 8px rgba(15, 23, 42, 0.45);
+}
+
+.brouter-weather-icon {
+  background: transparent;
+  border: none;
+}
+
+.weather-pin-inner {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.94);
+  border: 2px solid #475569;
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.2);
+  font: 700 11.5px Inter, sans-serif;
+  color: #0f172a;
+  white-space: nowrap;
+}
+
+.weather-pin-arrow {
+  display: inline-block;
+  font-size: 13px;
+  line-height: 1;
+}
+
+.poi-popup,
+.photo-popup {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-family: Inter, sans-serif;
+}
+
+.poi-popup-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.poi-popup-cat {
+  font-size: 10px;
+  font-weight: 700;
+  color: #ffffff;
+  padding: 1px 7px;
+  border-radius: 999px;
+}
+
+.poi-popup-km {
+  font-size: 11px;
+  font-weight: 700;
+  color: #2563eb;
+}
+
+.poi-popup-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: #0f172a;
+}
+
+.poi-popup-meta {
+  font-size: 11.5px;
+  color: #475569;
+  line-height: 1.35;
+}
+
+.poi-popup-links {
+  display: flex;
+  gap: 10px;
+  font-size: 11.5px;
+}
+
+.poi-popup-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.poi-popup-btn {
+  flex: 1;
+  padding: 5px 8px;
+  border-radius: 7px;
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+  color: #0f172a;
+  font-size: 11.5px;
+  font-weight: 600;
+  text-align: center;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.poi-popup-btn-primary {
+  background: #315bee;
+  border-color: #315bee;
+  color: #ffffff;
+}
+
+.photo-popup-img {
+  width: 100%;
+  max-height: 140px;
+  object-fit: cover;
+  border-radius: 7px;
+  cursor: pointer;
 }

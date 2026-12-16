@@ -5,7 +5,11 @@ use std::collections::HashMap;
 
 use leptos::prelude::*;
 
-use crate::api::{ComputedRoute, NogoCircle, NogoPolygon, ProfileSummary, SegmentInfo, WaypointPt};
+use crate::api::{
+    ComputedRoute, NogoCircle, NogoPolygon, ProfileSummary, SegmentInfo, WaypointPt,
+    find_via_insert_index,
+};
+use crate::enrichment::{OsmPoi, PhotoItem, PinnedPoi, PoiCategory, RouteWeatherReport};
 use crate::parcours::{
     FreeLegKey, ParcoursSegment, ParsedGpxTrack, SavedFreeLeg, parcours_color_for_index,
 };
@@ -16,6 +20,7 @@ pub enum DrawMode {
     Waypoint,
     Nogo,
     NogoPolygon,
+    StreetPhoto,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +33,7 @@ pub enum EngineBackend {
 pub enum SidebarTab {
     Profile,
     Waypoints,
+    Explore,
     Parcours,
     Turns,
     Data,
@@ -95,10 +101,46 @@ pub struct UiState {
     pub batch_route_gen: RwSignal<u64>,
     pub link_copied: RwSignal<bool>,
     pub gpx_dragging: RwSignal<bool>,
+    // Enrichment: OSM POIs, Panoramax/Wikimedia photos, Open-Meteo weather & daylight
+    pub poi_categories: RwSignal<Vec<PoiCategory>>,
+    pub poi_corridor_m: RwSignal<u32>,
+    pub pois: RwSignal<Vec<OsmPoi>>,
+    pub pinned_pois: RwSignal<Vec<PinnedPoi>>,
+    pub poi_loading: RwSignal<bool>,
+    pub poi_error: RwSignal<Option<String>>,
+    pub poi_status: RwSignal<Option<String>>,
+    pub poi_seq: RwSignal<u64>,
+    pub photos: RwSignal<Vec<PhotoItem>>,
+    pub selected_photo_id: RwSignal<Option<String>>,
+    pub photo_loading: RwSignal<bool>,
+    pub photo_error: RwSignal<Option<String>>,
+    pub photo_seq: RwSignal<u64>,
+    pub departure_utc_secs: RwSignal<i64>,
+    pub tz_offset_east_min: RwSignal<i32>,
+    pub weather_report: RwSignal<Option<RouteWeatherReport>>,
+    pub weather_loading: RwSignal<bool>,
+    pub weather_error: RwSignal<Option<String>>,
+    pub weather_seq: RwSignal<u64>,
+}
+
+fn default_clock_utc_and_tz() -> (i64, i32) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let now_secs = (js_sys::Date::now() / 1000.0).floor() as i64;
+        // Round to the nearest 5-minute mark for a clean datetime-local default
+        let rounded = (now_secs / 300) * 300;
+        let tz_east_min = -(js_sys::Date::new_0().get_timezone_offset() as i32);
+        (rounded, tz_east_min)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        (1_781_600_400, 0) // 2026-06-16T09:00:00Z deterministic default for native unit tests
+    }
 }
 
 impl UiState {
     pub fn new() -> Self {
+        let (default_dep, default_tz) = default_clock_utc_and_tz();
         Self {
             profiles: RwSignal::new(Vec::new()),
             segments: RwSignal::new(Vec::new()),
@@ -145,6 +187,30 @@ impl UiState {
             batch_route_gen: RwSignal::new(0),
             link_copied: RwSignal::new(false),
             gpx_dragging: RwSignal::new(false),
+            poi_categories: RwSignal::new(vec![
+                PoiCategory::Bike,
+                PoiCategory::Water,
+                PoiCategory::FoodShop,
+                PoiCategory::Lodging,
+            ]),
+            poi_corridor_m: RwSignal::new(500),
+            pois: RwSignal::new(Vec::new()),
+            pinned_pois: RwSignal::new(Vec::new()),
+            poi_loading: RwSignal::new(false),
+            poi_error: RwSignal::new(None),
+            poi_status: RwSignal::new(None),
+            poi_seq: RwSignal::new(0),
+            photos: RwSignal::new(Vec::new()),
+            selected_photo_id: RwSignal::new(None),
+            photo_loading: RwSignal::new(false),
+            photo_error: RwSignal::new(None),
+            photo_seq: RwSignal::new(0),
+            departure_utc_secs: RwSignal::new(default_dep),
+            tz_offset_east_min: RwSignal::new(default_tz),
+            weather_report: RwSignal::new(None),
+            weather_loading: RwSignal::new(false),
+            weather_error: RwSignal::new(None),
+            weather_seq: RwSignal::new(0),
         }
     }
 
@@ -368,6 +434,57 @@ impl UiState {
                 v.push(WaypointPt::new(lon, lat));
             }
         });
+    }
+
+    /// Inserts a POI coordinate as a via-point along the closest leg of the active route
+    /// (or appends cleanly when fewer than two waypoints exist).
+    pub fn insert_via_point_smart(&self, lon: f64, lat: f64) {
+        let wpts = self.waypoints.get_untracked();
+        if wpts.len() >= 2
+            && let Some(ref route) = self.route.get_untracked()
+        {
+            let insert_at = find_via_insert_index(&wpts, &route.points, lon, lat);
+            self.push_history();
+            self.waypoints.update(|v| {
+                let pos = insert_at.clamp(1, v.len().saturating_sub(1).max(1));
+                let pos = pos.min(v.len());
+                v.insert(pos, WaypointPt::new(lon, lat));
+            });
+            return;
+        }
+        self.add_waypoint_point(lon, lat);
+    }
+
+    /// Toggles an OSM POI category in the active selection.
+    pub fn toggle_poi_category(&self, cat: PoiCategory) {
+        self.poi_categories.update(|list| {
+            if let Some(pos) = list.iter().position(|&c| c == cat) {
+                list.remove(pos);
+            } else {
+                list.push(cat);
+            }
+        });
+    }
+
+    /// Toggles pinning a POI (by OSM id) for GPX/GeoJSON/KML export and persistent map display.
+    pub fn toggle_pin_poi_by_id(&self, id: &str) {
+        let already_pinned = self
+            .pinned_pois
+            .get_untracked()
+            .iter()
+            .any(|p| p.id == id);
+        if already_pinned {
+            self.pinned_pois.update(|list| list.retain(|p| p.id != id));
+            return;
+        }
+        if let Some(found) = self.pois.get_untracked().into_iter().find(|p| p.id == id) {
+            self.pinned_pois.update(|list| list.push(PinnedPoi::from_osm(&found)));
+        }
+    }
+
+    /// Removes a pinned POI by id.
+    pub fn unpin_poi(&self, id: &str) {
+        self.pinned_pois.update(|list| list.retain(|p| p.id != id));
     }
 
     /// Toggles visibility of the parcours segment at `idx`.
@@ -621,6 +738,47 @@ mod tests {
             // Deleting a segment cleans up legs referencing it
             state.remove_parcours_segment(0);
             assert_eq!(state.parcours_segments.get_untracked().len(), 2);
+        });
+    }
+
+    #[test]
+    fn enrichment_state_toggles_categories_pins_pois_and_inserts_via_points() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let state = UiState::new();
+
+            // Category toggle adds and removes cleanly
+            assert!(state.poi_categories.get_untracked().contains(&PoiCategory::Bike));
+            state.toggle_poi_category(PoiCategory::Bike);
+            assert!(!state.poi_categories.get_untracked().contains(&PoiCategory::Bike));
+            state.toggle_poi_category(PoiCategory::Cafe);
+            assert!(state.poi_categories.get_untracked().contains(&PoiCategory::Cafe));
+
+            // Pinning & unpinning a discovered POI
+            state.pois.set(vec![OsmPoi {
+                id: "node/42".into(),
+                category: PoiCategory::Bike,
+                name: "Cycle Lab".into(),
+                lat: 50.11,
+                lon: 8.68,
+                detail: Some("bicycle".into()),
+                opening_hours: None,
+                website: None,
+                phone: None,
+                wikimedia_commons: None,
+                osm_url: "https://www.openstreetmap.org/node/42".into(),
+                route_dist_m: Some(1500.0),
+                off_route_m: Some(40.0),
+            }]);
+            state.toggle_pin_poi_by_id("node/42");
+            assert_eq!(state.pinned_pois.get_untracked().len(), 1);
+            assert_eq!(state.pinned_pois.get_untracked()[0].name, "Cycle Lab");
+            state.toggle_pin_poi_by_id("node/42");
+            assert!(state.pinned_pois.get_untracked().is_empty());
+
+            // Smart via insertion appends when no route exists yet
+            state.insert_via_point_smart(8.68, 50.11);
+            assert_eq!(state.waypoints.get_untracked().len(), 1);
         });
     }
 }

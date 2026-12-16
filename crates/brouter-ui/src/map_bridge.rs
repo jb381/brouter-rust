@@ -9,6 +9,10 @@ use wasm_bindgen::JsValue;
 use wasm_bindgen::closure::Closure;
 
 use crate::api::{NogoCircle, NogoPolygon, SegmentInfo, WaypointPt};
+use crate::enrichment::{
+    MapBounds, OsmPoi, PhotoItem, PinnedPoi, RouteWeatherReport, format_hhmm_local,
+    wmo_weather_label,
+};
 use crate::parcours::{FreeLegKey, ParcoursSegment, SavedFreeLeg};
 
 fn bridge_obj() -> Option<JsValue> {
@@ -330,4 +334,185 @@ pub fn pan_to_zoom(lon: f64, lat: f64, min_zoom: u8) {
         &JsValue::from_f64(f64::from(min_zoom)),
     );
     call_bridge("panToZoom", &args);
+}
+
+/// Registers interactive callbacks from POI and photo map popups back into Leptos state.
+pub fn register_enrichment_callbacks<F1, F2, F3>(
+    on_poi_add_via: F1,
+    on_poi_toggle_pin: F2,
+    on_photo_select: F3,
+) where
+    F1: Fn(f64, f64) + 'static,
+    F2: Fn(String) + 'static,
+    F3: Fn(String) + 'static,
+{
+    let cb_via = Closure::<dyn Fn(f64, f64)>::new(on_poi_add_via);
+    let cb_pin = Closure::<dyn Fn(String)>::new(on_poi_toggle_pin);
+    let cb_photo = Closure::<dyn Fn(String)>::new(on_photo_select);
+    let args = Array::of3(cb_via.as_ref(), cb_pin.as_ref(), cb_photo.as_ref());
+    call_bridge("setEnrichmentCallbacks", &args);
+    cb_via.forget();
+    cb_pin.forget();
+    cb_photo.forget();
+}
+
+/// Queries the current Leaflet map viewport bounds (`south, west, north, east, zoom`).
+pub fn get_map_bounds() -> Option<MapBounds> {
+    let obj = bridge_obj()?;
+    let func_val = Reflect::get(&obj, &JsValue::from_str("getBounds")).ok()?;
+    let func = func_val.dyn_ref::<Function>()?;
+    let res = func.call0(&obj).ok()?;
+    let json = res.as_string()?;
+    if json.is_empty() {
+        return None;
+    }
+    serde_json::from_str::<MapBounds>(&json).ok()
+}
+
+#[derive(Serialize)]
+struct JsPoi<'a> {
+    id: &'a str,
+    name: &'a str,
+    lat: f64,
+    lon: f64,
+    color: &'static str,
+    badge: &'static str,
+    category_label: &'static str,
+    detail: Option<&'a str>,
+    opening_hours: Option<&'a str>,
+    website: Option<&'a str>,
+    phone: Option<&'a str>,
+    osm_url: &'a str,
+    route_dist_m: Option<f64>,
+    pinned: bool,
+}
+
+/// Renders discovered OSM POIs plus any pinned POIs onto the Leaflet map.
+pub fn sync_pois(pois: &[OsmPoi], pinned: &[PinnedPoi]) {
+    let mut payload: Vec<JsPoi<'_>> = Vec::with_capacity(pois.len() + pinned.len());
+    for poi in pois {
+        let is_pinned = pinned.iter().any(|p| p.id == poi.id);
+        payload.push(JsPoi {
+            id: &poi.id,
+            name: &poi.name,
+            lat: poi.lat,
+            lon: poi.lon,
+            color: poi.category.color(),
+            badge: poi.category.badge_char(),
+            category_label: poi.category.label(),
+            detail: poi.detail.as_deref(),
+            opening_hours: poi.opening_hours.as_deref(),
+            website: poi.website.as_deref(),
+            phone: poi.phone.as_deref(),
+            osm_url: &poi.osm_url,
+            route_dist_m: poi.route_dist_m,
+            pinned: is_pinned,
+        });
+    }
+    // Keep pinned POIs visible on the map even if the user clears or switches POI search results
+    for pin in pinned {
+        if pois.iter().any(|p| p.id == pin.id) {
+            continue;
+        }
+        payload.push(JsPoi {
+            id: &pin.id,
+            name: &pin.name,
+            lat: pin.lat,
+            lon: pin.lon,
+            color: pin.category.color(),
+            badge: pin.category.badge_char(),
+            category_label: pin.category.label(),
+            detail: Some("Pinned for GPX export"),
+            opening_hours: None,
+            website: None,
+            phone: None,
+            osm_url: "",
+            route_dist_m: None,
+            pinned: true,
+        });
+    }
+    if let Ok(json) = serde_json::to_string(&payload) {
+        let args = Array::of1(&JsValue::from_str(&json));
+        call_bridge("setPois", &args);
+    }
+}
+
+#[derive(Serialize)]
+struct JsPhoto<'a> {
+    id: &'a str,
+    title: &'a str,
+    lat: f64,
+    lon: f64,
+    color: &'static str,
+    source_label: &'static str,
+    thumb_url: &'a str,
+    page_url: &'a str,
+    captured_at: Option<&'a str>,
+    route_dist_m: Option<f64>,
+}
+
+/// Renders Wikimedia Commons & Panoramax photo pins onto the Leaflet map.
+pub fn sync_photos(photos: &[PhotoItem]) {
+    let payload: Vec<JsPhoto<'_>> = photos
+        .iter()
+        .map(|ph| JsPhoto {
+            id: &ph.id,
+            title: &ph.title,
+            lat: ph.lat,
+            lon: ph.lon,
+            color: ph.source.color(),
+            source_label: ph.source.label(),
+            thumb_url: &ph.thumb_url,
+            page_url: &ph.page_url,
+            captured_at: ph.captured_at.as_deref(),
+            route_dist_m: ph.route_dist_m,
+        })
+        .collect();
+    if let Ok(json) = serde_json::to_string(&payload) {
+        let args = Array::of1(&JsValue::from_str(&json));
+        call_bridge("setPhotos", &args);
+    }
+}
+
+#[derive(Serialize)]
+struct JsWeatherPoint {
+    lat: f64,
+    lon: f64,
+    dist_m: f64,
+    eta_local: String,
+    temp_c: f64,
+    precip_prob_pct: u8,
+    wind_speed_kmh: f64,
+    wind_from_deg: f64,
+    wind_label: &'static str,
+    wind_color: &'static str,
+    condition: &'static str,
+}
+
+/// Renders route weather & wind direction badges onto the Leaflet map.
+pub fn sync_weather(report: Option<&RouteWeatherReport>, tz_offset_east_min: i32) {
+    let payload: Vec<JsWeatherPoint> = match report {
+        Some(rep) => rep
+            .checkpoints
+            .iter()
+            .map(|c| JsWeatherPoint {
+                lat: c.lat,
+                lon: c.lon,
+                dist_m: c.dist_m,
+                eta_local: format_hhmm_local(c.eta_utc_secs, tz_offset_east_min),
+                temp_c: c.temp_c,
+                precip_prob_pct: c.precip_prob_pct,
+                wind_speed_kmh: c.wind_speed_kmh,
+                wind_from_deg: c.wind_from_deg,
+                wind_label: c.wind_effect.kind.label(),
+                wind_color: c.wind_effect.kind.color(),
+                condition: wmo_weather_label(c.weather_code),
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+    if let Ok(json) = serde_json::to_string(&payload) {
+        let args = Array::of1(&JsValue::from_str(&json));
+        call_bridge("setWeatherPoints", &args);
+    }
 }

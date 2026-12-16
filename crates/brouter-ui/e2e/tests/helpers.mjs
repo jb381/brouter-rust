@@ -81,7 +81,7 @@ export async function setupPage(page) {
 
   // Stub external map tiles & geocoder so tests run 100% deterministically without internet access
   await page.route(
-    /https?:\/\/(.*\.)?(openstreetmap\.de|openstreetmap\.org|openstreetmap\.fr|opentopomap\.org)\//,
+    /https?:\/\/(.*\.)?(openstreetmap\.de|openstreetmap\.org|openstreetmap\.fr|opentopomap\.org|waymarkedtrails\.org|arcgisonline\.com)\//,
     (route) =>
       route.fulfill({
         status: 200,

@@ -8,6 +8,9 @@
   let parcoursLayer = null;
   let savedLegsLayer = null;
   let segmentLayer = null;
+  let poiLayer = null;
+  let photoLayer = null;
+  let weatherLayer = null;
   let hoverMarker = null;
   let callbacks = {
     onMapClick: null,
@@ -18,8 +21,17 @@
     onRouteClick: null,
     onSavedLegClick: null,
     onViewChange: null,
+    onPoiAddVia: null,
+    onPoiTogglePin: null,
+    onPhotoSelect: null,
   };
   let resizeObserver = null;
+
+  function safeHttpUrl(url) {
+    if (!url || typeof url !== "string") return "";
+    const trimmed = url.trim();
+    return trimmed.startsWith("https://") || trimmed.startsWith("http://") ? trimmed : "";
+  }
 
   function formatDistJs(meters) {
     if (meters >= 100000) return `${(meters / 1000).toFixed(1)} km`;
@@ -97,6 +109,39 @@
         maxZoom: 17,
         attribution: "&copy; OpenTopoMap &amp; OpenStreetMap contributors",
       });
+      const satellite = L.tileLayer(
+        "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+        {
+          maxZoom: 19,
+          attribution: "Tiles &copy; Esri &mdash; World Imagery",
+        }
+      );
+
+      // Free signed-route overlays from Waymarked Trails (off by default, toggleable in Layer Control)
+      const waymarkedCycling = L.tileLayer(
+        "https://tile.waymarkedtrails.org/cycling/{z}/{x}/{y}.png",
+        {
+          maxZoom: 18,
+          opacity: 0.82,
+          attribution: '&copy; <a href="https://waymarkedtrails.org">Waymarked Trails</a>',
+        }
+      );
+      const waymarkedHiking = L.tileLayer(
+        "https://tile.waymarkedtrails.org/hiking/{z}/{x}/{y}.png",
+        {
+          maxZoom: 18,
+          opacity: 0.82,
+          attribution: '&copy; <a href="https://waymarkedtrails.org">Waymarked Trails</a>',
+        }
+      );
+      const waymarkedMtb = L.tileLayer(
+        "https://tile.waymarkedtrails.org/mtb/{z}/{x}/{y}.png",
+        {
+          maxZoom: 18,
+          opacity: 0.82,
+          attribution: '&copy; <a href="https://waymarkedtrails.org">Waymarked Trails</a>',
+        }
+      );
 
       map = L.map(el, {
         center: [initialLat, initialLon],
@@ -113,6 +158,9 @@
       nogoPolygonLayer = L.layerGroup().addTo(map);
       draftPolygonLayer = L.layerGroup().addTo(map);
       routeLayer = L.layerGroup().addTo(map);
+      poiLayer = L.layerGroup().addTo(map);
+      photoLayer = L.layerGroup().addTo(map);
+      weatherLayer = L.layerGroup().addTo(map);
       waypointLayer = L.layerGroup().addTo(map);
 
       L.control
@@ -122,8 +170,15 @@
             OpenStreetMap: osm,
             CyclOSM: cyclosm,
             OpenTopoMap: topo,
+            Satellite: satellite,
           },
           {
+            "Waymarked Cycling": waymarkedCycling,
+            "Waymarked Hiking": waymarkedHiking,
+            "Waymarked MTB": waymarkedMtb,
+            "OSM Points of Interest": poiLayer,
+            "Route Photos": photoLayer,
+            "Weather & Wind": weatherLayer,
             "Installed .rd5 Segments": segmentLayer,
             "Mandatory Parcours GPX": parcoursLayer,
             "Planned Free Legs": savedLegsLayer,
@@ -591,6 +646,255 @@
       if (!map) return;
       const targetZoom = Math.max(map.getZoom(), minZoom || 13);
       map.setView([lat, lon], targetZoom, { animate: true });
+    },
+
+    setEnrichmentCallbacks(onPoiAddVia, onPoiTogglePin, onPhotoSelect) {
+      callbacks.onPoiAddVia = onPoiAddVia;
+      callbacks.onPoiTogglePin = onPoiTogglePin;
+      callbacks.onPhotoSelect = onPhotoSelect;
+    },
+
+    getBounds() {
+      if (!map) return "";
+      const b = map.getBounds();
+      return JSON.stringify({
+        south: b.getSouth(),
+        west: b.getWest(),
+        north: b.getNorth(),
+        east: b.getEast(),
+        zoom: Math.round(map.getZoom()),
+      });
+    },
+
+    setPois(jsonStr) {
+      if (!map || !poiLayer) return;
+      poiLayer.clearLayers();
+      const pois = JSON.parse(jsonStr);
+      if (!pois || pois.length === 0) return;
+
+      for (const poi of pois) {
+        const bg = poi.color || "#2563eb";
+        const badge = escapeHtml(poi.badge || "P");
+        const pinnedCls = poi.pinned ? " poi-pin-pinned" : "";
+        const icon = L.divIcon({
+          className: `brouter-poi-icon${pinnedCls}`,
+          html: `<span style="background:${escapeHtml(bg)}">${badge}</span>`,
+          iconSize: [26, 26],
+          iconAnchor: [13, 13],
+        });
+        const marker = L.marker([poi.lat, poi.lon], { icon }).addTo(poiLayer);
+        marker.bindTooltip(
+          `${escapeHtml(poi.name)} · ${escapeHtml(poi.category_label)}`,
+          { direction: "top", offset: [0, -14] }
+        );
+
+        const container = document.createElement("div");
+        container.className = "poi-popup";
+
+        const head = document.createElement("div");
+        head.className = "poi-popup-head";
+        const catPill = document.createElement("span");
+        catPill.className = "poi-popup-cat";
+        catPill.style.background = bg;
+        catPill.textContent = poi.category_label || "POI";
+        head.appendChild(catPill);
+        if (typeof poi.route_dist_m === "number") {
+          const km = document.createElement("span");
+          km.className = "poi-popup-km";
+          km.textContent = `km ${(poi.route_dist_m / 1000).toFixed(1)}`;
+          head.appendChild(km);
+        }
+        container.appendChild(head);
+
+        const title = document.createElement("div");
+        title.className = "poi-popup-title";
+        title.textContent = poi.name || "Point of interest";
+        container.appendChild(title);
+
+        if (poi.detail) {
+          const det = document.createElement("div");
+          det.className = "poi-popup-meta";
+          det.textContent = poi.detail;
+          container.appendChild(det);
+        }
+        if (poi.opening_hours) {
+          const hrs = document.createElement("div");
+          hrs.className = "poi-popup-meta";
+          hrs.textContent = `Hours: ${poi.opening_hours}`;
+          container.appendChild(hrs);
+        }
+        if (poi.phone) {
+          const ph = document.createElement("div");
+          ph.className = "poi-popup-meta";
+          ph.textContent = `Tel: ${poi.phone}`;
+          container.appendChild(ph);
+        }
+
+        const links = document.createElement("div");
+        links.className = "poi-popup-links";
+        const webHref = safeHttpUrl(poi.website);
+        if (webHref) {
+          const a = document.createElement("a");
+          a.href = webHref;
+          a.target = "_blank";
+          a.rel = "noopener noreferrer";
+          a.textContent = "Website";
+          links.appendChild(a);
+        }
+        const osmHref = safeHttpUrl(poi.osm_url);
+        if (osmHref) {
+          const a = document.createElement("a");
+          a.href = osmHref;
+          a.target = "_blank";
+          a.rel = "noopener noreferrer";
+          a.textContent = "OSM";
+          links.appendChild(a);
+        }
+        if (links.childElementCount > 0) {
+          container.appendChild(links);
+        }
+
+        const actions = document.createElement("div");
+        actions.className = "poi-popup-actions";
+
+        const viaBtn = document.createElement("button");
+        viaBtn.type = "button";
+        viaBtn.className = "poi-popup-btn poi-popup-btn-primary";
+        viaBtn.textContent = "+ Via-point";
+        viaBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          if (callbacks.onPoiAddVia) {
+            callbacks.onPoiAddVia(poi.lon, poi.lat);
+          }
+          marker.closePopup();
+        });
+        actions.appendChild(viaBtn);
+
+        const pinBtn = document.createElement("button");
+        pinBtn.type = "button";
+        pinBtn.className = "poi-popup-btn";
+        pinBtn.textContent = poi.pinned ? "Unpin GPX" : "Pin to GPX";
+        pinBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          if (callbacks.onPoiTogglePin) {
+            callbacks.onPoiTogglePin(poi.id);
+          }
+          marker.closePopup();
+        });
+        actions.appendChild(pinBtn);
+
+        container.appendChild(actions);
+        marker.bindPopup(container, { maxWidth: 260, className: "brouter-rich-popup" });
+      }
+    },
+
+    setPhotos(jsonStr) {
+      if (!map || !photoLayer) return;
+      photoLayer.clearLayers();
+      const photos = JSON.parse(jsonStr);
+      if (!photos || photos.length === 0) return;
+
+      for (const ph of photos) {
+        const bg = ph.color || "#0284c7";
+        const icon = L.divIcon({
+          className: "brouter-photo-icon",
+          html: `<span style="background:${escapeHtml(bg)}">📷</span>`,
+          iconSize: [26, 26],
+          iconAnchor: [13, 13],
+        });
+        const marker = L.marker([ph.lat, ph.lon], { icon }).addTo(photoLayer);
+        marker.bindTooltip(`${escapeHtml(ph.title)} (${escapeHtml(ph.source_label)})`, {
+          direction: "top",
+          offset: [0, -14],
+        });
+
+        const container = document.createElement("div");
+        container.className = "photo-popup";
+        const thumbSrc = safeHttpUrl(ph.thumb_url);
+        if (thumbSrc) {
+          const img = document.createElement("img");
+          img.src = thumbSrc;
+          img.alt = ph.title || "Route photo";
+          img.loading = "lazy";
+          img.className = "photo-popup-img";
+          img.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            if (callbacks.onPhotoSelect) {
+              callbacks.onPhotoSelect(ph.id);
+            }
+          });
+          container.appendChild(img);
+        }
+        const title = document.createElement("div");
+        title.className = "poi-popup-title";
+        title.textContent = ph.title || "Photo";
+        container.appendChild(title);
+
+        const meta = document.createElement("div");
+        meta.className = "poi-popup-meta";
+        const metaParts = [ph.source_label];
+        if (ph.captured_at) metaParts.push(ph.captured_at);
+        if (typeof ph.route_dist_m === "number") {
+          metaParts.push(`km ${(ph.route_dist_m / 1000).toFixed(1)}`);
+        }
+        meta.textContent = metaParts.join(" · ");
+        container.appendChild(meta);
+
+        const actions = document.createElement("div");
+        actions.className = "poi-popup-actions";
+        const openBtn = document.createElement("button");
+        openBtn.type = "button";
+        openBtn.className = "poi-popup-btn poi-popup-btn-primary";
+        openBtn.textContent = "Preview";
+        openBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          if (callbacks.onPhotoSelect) {
+            callbacks.onPhotoSelect(ph.id);
+          }
+          marker.closePopup();
+        });
+        actions.appendChild(openBtn);
+
+        const extHref = safeHttpUrl(ph.page_url);
+        if (extHref) {
+          const a = document.createElement("a");
+          a.href = extHref;
+          a.target = "_blank";
+          a.rel = "noopener noreferrer";
+          a.className = "poi-popup-btn";
+          a.textContent = "Source";
+          actions.appendChild(a);
+        }
+        container.appendChild(actions);
+        marker.bindPopup(container, { maxWidth: 270, className: "brouter-rich-popup" });
+      }
+    },
+
+    setWeatherPoints(jsonStr) {
+      if (!map || !weatherLayer) return;
+      weatherLayer.clearLayers();
+      const pts = JSON.parse(jsonStr);
+      if (!pts || pts.length === 0) return;
+
+      for (const wp of pts) {
+        // Rotate arrow toward direction wind blows TO (wind_from + 180 deg)
+        const blowTo = ((wp.wind_from_deg || 0) + 180) % 360;
+        const col = wp.wind_color || "#475569";
+        const html = `<div class="weather-pin-inner" style="border-color:${escapeHtml(col)}">
+          <span class="weather-pin-temp">${Math.round(wp.temp_c)}°</span>
+          <span class="weather-pin-arrow" style="color:${escapeHtml(col)};transform:rotate(${Math.round(blowTo)}deg)">↑</span>
+        </div>`;
+        const icon = L.divIcon({
+          className: "brouter-weather-icon",
+          html,
+          iconSize: [52, 24],
+          iconAnchor: [26, 12],
+        });
+        const tip = `<strong>${escapeHtml(wp.eta_local)} · km ${(wp.dist_m / 1000).toFixed(1)}</strong><br/>${escapeHtml(wp.condition)} · ${wp.temp_c.toFixed(1)}°C · ${wp.precip_prob_pct}% rain<br/>${escapeHtml(wp.wind_label)} (${Math.round(wp.wind_speed_kmh)} km/h)`;
+        L.marker([wp.lat, wp.lon], { icon, interactive: true })
+          .bindTooltip(tip, { direction: "top", offset: [0, -14] })
+          .addTo(weatherLayer);
+      }
     },
   };
 })();

@@ -4,9 +4,10 @@ use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::api::{
-    ParamType, TagShare, build_route_url, fetch_profile_source, reverse_waypoints,
-    trigger_blob_download,
+    ParamType, TagShare, append_pois_to_url, build_route_url, fetch_profile_source,
+    reverse_waypoints, trigger_blob_download,
 };
+use crate::components::explore_panel::ExplorePanel;
 use crate::components::icons::{
     BrandLogo, IconArrow, IconBan, IconBike, IconCar, IconClose, IconCompass, IconDatabase,
     IconDirections, IconDownload, IconFlag, IconFoot, IconLock, IconPanelLeft, IconPolygon,
@@ -198,7 +199,11 @@ pub fn Sidebar(
     view! {
         <aside id="planner" class="sidebar" class:sidebar-open=move || state.sidebar_open.get()
             on:keydown=move |ev| {
-                if ev.key() == "Escape" && !ev.default_prevented() {
+                if ev.key() == "Escape"
+                    && !ev.default_prevented()
+                    && state.selected_photo_id.get_untracked().is_none()
+                    && state.draw_mode.get_untracked() != DrawMode::StreetPhoto
+                {
                     state.sidebar_open.set(false);
                 }
             }
@@ -213,6 +218,7 @@ pub fn Sidebar(
             <nav class="tabs" aria-label="Planner">
                 {[
                     (SidebarTab::Waypoints, "Planner"),
+                    (SidebarTab::Explore, "Explore"),
                     (SidebarTab::Parcours, "Parcours"),
                     (SidebarTab::Profile, "Profile"),
                     (SidebarTab::Turns, "Directions"),
@@ -229,6 +235,7 @@ pub fn Sidebar(
                     >
                         {match tab {
                             SidebarTab::Waypoints => view! { <IconRoute /> }.into_any(),
+                            SidebarTab::Explore => view! { <IconCompass /> }.into_any(),
                             SidebarTab::Parcours => view! { <IconFlag /> }.into_any(),
                             SidebarTab::Profile => view! { <IconSettings /> }.into_any(),
                             SidebarTab::Turns => view! { <IconDirections /> }.into_any(),
@@ -241,6 +248,12 @@ pub fn Sidebar(
                                 <span class="tab-count-badge">{count}</span>
                             })
                         })}
+                        {(tab == SidebarTab::Explore).then_some(move || {
+                            let count = state.pinned_pois.read().len();
+                            (count > 0).then(|| view! {
+                                <span class="tab-count-badge">{count}</span>
+                            })
+                        })}
                     </button>
                 }).collect_view()}
             </nav>
@@ -248,6 +261,7 @@ pub fn Sidebar(
             <div class="planner-heading">
                 <h1>{move || match state.sidebar_tab.get() {
                     SidebarTab::Waypoints => "Route planner",
+                    SidebarTab::Explore => "Explore & enrich",
                     SidebarTab::Parcours => "Parcours & race",
                     SidebarTab::Profile => "Routing profile",
                     SidebarTab::Turns => "Directions",
@@ -727,9 +741,19 @@ pub fn Sidebar(
                                 let ov = state.param_overrides.get();
                                 let alt = state.alternative_idx.get();
                                 let is_local = state.engine_backend.get() == EngineBackend::LocalWasm;
-                                let gpx_url = build_route_url(&wpts, &nogos, &polys, &prof, &ov, alt, "gpx", 3);
-                                let json_url = build_route_url(&wpts, &nogos, &polys, &prof, &ov, alt, "geojson", 3);
-                                let kml_url = build_route_url(&wpts, &nogos, &polys, &prof, &ov, alt, "kml", 0);
+                                let pinned = state.pinned_pois.get();
+                                let gpx_url = append_pois_to_url(
+                                    build_route_url(&wpts, &nogos, &polys, &prof, &ov, alt, "gpx", 3),
+                                    &pinned,
+                                );
+                                let json_url = append_pois_to_url(
+                                    build_route_url(&wpts, &nogos, &polys, &prof, &ov, alt, "geojson", 3),
+                                    &pinned,
+                                );
+                                let kml_url = append_pois_to_url(
+                                    build_route_url(&wpts, &nogos, &polys, &prof, &ov, alt, "kml", 0),
+                                    &pinned,
+                                );
                                 let csv_url = build_route_url(&wpts, &nogos, &polys, &prof, &ov, alt, "csv", 0);
                                 let coords_fit = r.coords_json.clone();
                                 let hw_shares = r.highway_breakdown.clone();
@@ -769,17 +793,20 @@ pub fn Sidebar(
                                                 <div class="download-grid">
                                                     <button class="btn-link" on:click=move |_| {
                                                         if let Some(exp) = state.local_exports.get_untracked() {
-                                                            trigger_blob_download("route.gpx", "application/gpx+xml", &exp.gpx());
+                                                            let pois = state.pinned_pois.get_untracked();
+                                                            trigger_blob_download("route.gpx", "application/gpx+xml", &exp.gpx_with_pois(&pois));
                                                         }
                                                     }><IconDownload />"GPX"</button>
                                                     <button class="btn-link" on:click=move |_| {
                                                         if let Some(exp) = state.local_exports.get_untracked() {
-                                                            trigger_blob_download("route.geojson", "application/geo+json", exp.geojson());
+                                                            let pois = state.pinned_pois.get_untracked();
+                                                            trigger_blob_download("route.geojson", "application/geo+json", &exp.geojson_with_pois(&pois));
                                                         }
                                                     }><IconDownload />"GeoJSON"</button>
                                                     <button class="btn-link" on:click=move |_| {
                                                         if let Some(exp) = state.local_exports.get_untracked() {
-                                                            trigger_blob_download("route.kml", "application/vnd.google-earth.kml+xml", &exp.kml());
+                                                            let pois = state.pinned_pois.get_untracked();
+                                                            trigger_blob_download("route.kml", "application/vnd.google-earth.kml+xml", &exp.kml_with_pois(&pois));
                                                         }
                                                     }><IconDownload />"KML"</button>
                                                     <button class="btn-link" on:click=move |_| {
@@ -815,6 +842,7 @@ pub fn Sidebar(
                         </div>
                     }.into_any(),
 
+                    SidebarTab::Explore => view! { <ExplorePanel state=state /> }.into_any(),
                     SidebarTab::Parcours => view! { <ParcoursPanel state=state wasm_store=wasm_store /> }.into_any(),
                     SidebarTab::Turns => view! { <TurnsTab state=state /> }.into_any(),
                     SidebarTab::Data => view! { <DataTab state=state wasm_store=wasm_store /> }.into_any(),

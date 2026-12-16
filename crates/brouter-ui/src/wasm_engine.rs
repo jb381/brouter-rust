@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use brouter_core::{
-    EngineMode, NogoArea, OsmTrack, OutputFormat, RoutingEngine, RoutingRequest,
+    EngineMode, NogoArea, OsmTrack, OutputFormat, Poi, RoutingEngine, RoutingRequest,
     TurnInstructionMode, WaypointInput, format_track,
 };
 use brouter_expressions::{CompiledProfile, LookupMetadata};
@@ -75,16 +75,50 @@ pub struct LocalExports {
 }
 
 impl LocalExports {
+    fn track_with_pois(&self, pois: &[crate::enrichment::PinnedPoi]) -> OsmTrack {
+        let mut track = (*self.track).clone();
+        track.pois = pois
+            .iter()
+            .map(|p| Poi {
+                name: p.sanitized_wire_name(),
+                coord: RawCoord::from_lon_lat(p.lon, p.lat),
+                selev: i16::MIN,
+            })
+            .collect();
+        track
+    }
+
     pub fn gpx(&self) -> String {
         format_track(&self.track, OutputFormat::Gpx)
+    }
+
+    pub fn gpx_with_pois(&self, pois: &[crate::enrichment::PinnedPoi]) -> String {
+        if pois.is_empty() {
+            return self.gpx();
+        }
+        format_track(&self.track_with_pois(pois), OutputFormat::Gpx)
     }
 
     pub fn geojson(&self) -> &str {
         &self.geojson
     }
 
+    pub fn geojson_with_pois(&self, pois: &[crate::enrichment::PinnedPoi]) -> String {
+        if pois.is_empty() {
+            return self.geojson().to_owned();
+        }
+        format_track(&self.track_with_pois(pois), OutputFormat::GeoJson)
+    }
+
     pub fn kml(&self) -> String {
         format_track(&self.track, OutputFormat::Kml)
+    }
+
+    pub fn kml_with_pois(&self, pois: &[crate::enrichment::PinnedPoi]) -> String {
+        if pois.is_empty() {
+            return self.kml();
+        }
+        format_track(&self.track_with_pois(pois), OutputFormat::Kml)
     }
 
     pub fn csv(&self) -> String {
@@ -491,6 +525,17 @@ mod tests {
                 assert!(bundle.exports.geojson().contains("FeatureCollection"));
                 assert!(bundle.exports.kml().contains("<coordinates>"));
                 assert!(bundle.exports.csv().contains("Longitude\tLatitude"));
+
+                let pinned = vec![crate::enrichment::PinnedPoi {
+                    id: "node/99".into(),
+                    name: "Bike Repair".into(),
+                    lon: mid.0,
+                    lat: mid.1,
+                    category: crate::enrichment::PoiCategory::Bike,
+                }];
+                assert!(bundle.exports.gpx_with_pois(&pinned).contains("<name>Bike Repair</name>"));
+                assert!(bundle.exports.geojson_with_pois(&pinned).contains("Bike Repair"));
+                assert!(bundle.exports.kml_with_pois(&pinned).contains("Bike Repair"));
             }
         }
 
