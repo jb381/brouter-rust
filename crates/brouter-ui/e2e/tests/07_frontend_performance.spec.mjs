@@ -4,6 +4,7 @@ import { test, expect } from "@playwright/test";
 import {
   TEST_ROUTE,
   openApp,
+  openPlanner,
   setupPage,
   usingFullSegments,
   waitForRouteSummary,
@@ -25,12 +26,14 @@ test.describe("07 · Frontend Performance Benchmarks", () => {
     await page.goto("about:blank");
     const tShort0 = performance.now();
     await openApp(page, TEST_ROUTE.hash);
+    await openPlanner(page);
     await waitForRouteSummary(page);
     metrics.short_route_load_and_render_ms =
       Math.round((performance.now() - tShort0) * 100) / 100;
 
     // 3. Rapid elevation chart hover responsiveness (25 mousemoves across SVG)
-    const svg = page.locator(".elevation-drawer svg").first();
+    await page.locator(".ele-collapse-btn").click();
+    const svg = page.locator(".elevation-svg");
     const svgBox = await svg.boundingBox();
     expect(svgBox).not.toBeNull();
     const hoverSteps = 25;
@@ -53,13 +56,16 @@ test.describe("07 · Frontend Performance Benchmarks", () => {
         page,
         "#map=9/50.52/7.82&lonlats=8.6821,50.1109;6.9570,50.9375&profile=car-vario"
       );
+      await openPlanner(page);
       await waitForRouteSummary(page);
       metrics.long_180km_route_render_ms =
         Math.round((performance.now() - tLong0) * 100) / 100;
 
       // Verify downsampled elevation SVG & paginated Directions tab stay snappy
+      await page.locator(".ele-collapse-btn").click();
+      await expect(page.locator(".elevation-svg")).toBeVisible();
       const svgPaths = await page
-        .locator(".elevation-drawer svg path")
+        .locator(".elevation-svg path")
         .count();
       metrics.long_route_elevation_svg_paths = svgPaths;
       expect(svgPaths).toBeLessThanOrEqual(500);

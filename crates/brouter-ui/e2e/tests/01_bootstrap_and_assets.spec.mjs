@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { openApp, setupPage } from "./helpers.mjs";
+import { TEST_ROUTE, openApp, openPlanner, setupPage } from "./helpers.mjs";
 
 test.describe("01 · Bootstrap, Assets & Responsive Layout", () => {
   test("loads WASM bundle, Leaflet map, profiles, and segments with zero errors", async ({
@@ -8,9 +8,17 @@ test.describe("01 · Bootstrap, Assets & Responsive Layout", () => {
     const tracker = await setupPage(page);
     await openApp(page);
 
-    // Topbar brand & 4 navigation tabs
+    const map = page.locator("#brouter-map");
+    expect(await map.boundingBox()).toEqual({ x: 0, y: 0, ...page.viewportSize() });
+    await expect(page.locator("aside.sidebar")).toBeHidden();
+    await expect(page.locator(".map-history")).toBeHidden();
+    await expect(page.locator(".map-toolbar .tool-btn:visible")).toHaveCount(4);
+    await expect(page.getByLabel("Search places or coordinates")).toBeVisible();
+
+    await openPlanner(page);
     const nav = page.getByRole("navigation", { name: "Planner" });
     await expect(nav.getByRole("button", { name: "Planner" })).toBeVisible();
+    await expect(nav.getByRole("button", { name: "Parcours" })).toBeVisible();
     await expect(nav.getByRole("button", { name: "Profile" })).toBeVisible();
     await expect(nav.getByRole("button", { name: "Directions" })).toBeVisible();
     await expect(nav.getByRole("button", { name: "Data" })).toBeVisible();
@@ -33,6 +41,8 @@ test.describe("01 · Bootstrap, Assets & Responsive Layout", () => {
     await nav.getByRole("button", { name: "Data" }).click();
     await expect(page.locator(".sidebar .planner-heading h1")).toHaveText("Routing data");
     await expect(page.locator(".sidebar")).toContainText(".rd5");
+    await page.keyboard.press("Escape");
+    await expect(page.getByRole("button", { name: "Open planner" })).toBeFocused();
 
     tracker.assertNoErrors();
   });
@@ -47,7 +57,10 @@ test.describe("01 · Bootstrap, Assets & Responsive Layout", () => {
     const sidebar = page.locator("aside.sidebar");
     const nav = page.getByRole("navigation", { name: "Planner" });
 
-    // On mobile viewports, opening a tab reveals the drawer and close-btn hides it
+    await expect(sidebar).toBeHidden();
+    await expect(page.locator("#brouter-map")).toHaveCSS("height", "844px");
+    await openPlanner(page);
+    expect(await sidebar.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
     await nav.getByRole("button", { name: "Profile" }).click();
     await expect(sidebar).toHaveClass(/sidebar-open/);
     await expect(page.locator(".sidebar .planner-heading h1")).toHaveText(
@@ -57,9 +70,25 @@ test.describe("01 · Bootstrap, Assets & Responsive Layout", () => {
     await page.locator(".sidebar-close-btn").click();
     await expect(sidebar).not.toHaveClass(/sidebar-open/);
 
+    await openPlanner(page);
+    await expect(nav.getByRole("button", { name: "Profile" })).toHaveAttribute("aria-pressed", "true");
     await nav.getByRole("button", { name: "Planner" }).click();
-    await expect(sidebar).toHaveClass(/sidebar-open/);
+    await expect(page.locator(".planner-heading h1")).toHaveText("Route planner");
 
+    tracker.assertNoErrors();
+  });
+
+  test("keeps a shared route usable with both panels closed", async ({ page }) => {
+    const tracker = await setupPage(page);
+    await page.setViewportSize({ width: 360, height: 740 });
+    await openApp(page, TEST_ROUTE.hash);
+    await expect(page.locator(".nav-stat-strong")).toContainText(/km|m/);
+    await expect(page.locator(".nav-export-btn")).toBeVisible();
+    await expect(page.locator("aside.sidebar")).toBeHidden();
+    await expect(page.locator(".elevation-svg")).toHaveCount(0);
+    await page.getByRole("button", { name: "Elevation", exact: true }).click();
+    await expect(page.locator(".elevation-svg")).toBeVisible();
+    await expect(page.locator(".brouter-wpt-icon")).toHaveCount(2);
     tracker.assertNoErrors();
   });
 

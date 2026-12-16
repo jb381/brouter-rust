@@ -3,6 +3,7 @@ import {
   TEST_ROUTE,
   clickMapFraction,
   openApp,
+  openPlanner,
   parseDistanceMeters,
   setupPage,
   waitForRouteSummary,
@@ -16,6 +17,7 @@ test.describe("04 · No-Go Zones, Roundtrip Generator & Permalink Persistence", 
   }) => {
     const tracker = await setupPage(page);
     await openApp(page, ROUTE_HASH);
+    await openPlanner(page);
     await waitForRouteSummary(page);
 
     // Switch to circular no-go mode and place a circle near map center
@@ -63,6 +65,7 @@ test.describe("04 · No-Go Zones, Roundtrip Generator & Permalink Persistence", 
       page,
       `#map=${TEST_ROUTE.zoom}/${TEST_ROUTE.a.lat}/${TEST_ROUTE.a.lon}&lonlats=${TEST_ROUTE.a.lon},${TEST_ROUTE.a.lat}&profile=trekking`
     );
+    await openPlanner(page);
     await expect(page.locator(".stops .wpt-row")).toHaveCount(1);
 
     await page.getByRole("button", { name: "Plan a round trip", exact: true }).click();
@@ -93,6 +96,7 @@ test.describe("04 · No-Go Zones, Roundtrip Generator & Permalink Persistence", 
     const tracker = await setupPage(page);
     const fullHash = `#map=${TEST_ROUTE.zoom}/${TEST_ROUTE.mid.lat}/${TEST_ROUTE.mid.lon}&lonlats=${TEST_ROUTE.a.lon},${TEST_ROUTE.a.lat},d;${TEST_ROUTE.b.lon},${TEST_ROUTE.b.lat}&nogos=${TEST_ROUTE.nogoCircle}&polygons=${TEST_ROUTE.nogoPoly}&profile=fastbike&alternativeidx=1&profile:allow_steps=0`;
     await openApp(page, fullHash);
+    await openPlanner(page);
     await waitForRouteSummary(page);
 
     // Verify restored UI state
@@ -111,6 +115,7 @@ test.describe("04 · No-Go Zones, Roundtrip Generator & Permalink Persistence", 
     expect(savedHash).toContain("polygons=");
 
     await page.reload({ waitUntil: "domcontentloaded" });
+    await openPlanner(page);
     await page.waitForFunction(
       () =>
         Boolean(window.__brouterMap) &&

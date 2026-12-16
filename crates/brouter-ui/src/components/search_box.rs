@@ -68,7 +68,8 @@ pub fn SearchBox(state: UiState, #[prop(optional)] stop: Option<&'static str>) -
         if ev.key() == "Enter" {
             ev.prevent_default();
             run_search();
-        } else if ev.key() == "Escape" {
+        } else if ev.key() == "Escape" && open.get_untracked() {
+            ev.prevent_default();
             open.set(false);
         }
     };
@@ -92,7 +93,7 @@ pub fn SearchBox(state: UiState, #[prop(optional)] stop: Option<&'static str>) -
                 <input
                     type="text"
                     class="search-input"
-                    placeholder=placeholder
+                    placeholder=if stop.is_some() { placeholder } else { "Search the map" }
                     aria-label=placeholder
                     disabled=waiting_for_start
                     enterkeyhint="search"
@@ -160,6 +161,9 @@ pub fn SearchBox(state: UiState, #[prop(optional)] stop: Option<&'static str>) -
                                         title=if stop.is_some() { "Set waypoint" } else { "Center map here" }
                                         on:click=move |_| {
                                             open.set(false);
+                                            if stop.is_none() {
+                                                query.set(String::new());
+                                            }
                                             map_bridge::pan_to_zoom(lon, lat, 13);
                                             if stop == Some("B") {
                                                 state.reveal_map();
@@ -184,6 +188,7 @@ pub fn SearchBox(state: UiState, #[prop(optional)] stop: Option<&'static str>) -
                                         on:click=move |_| {
                                             state.add_waypoint_point(lon, lat);
                                             map_bridge::pan_to_zoom(lon, lat, 13);
+                                            query.set(String::new());
                                             open.set(false);
                                         }
                                     >

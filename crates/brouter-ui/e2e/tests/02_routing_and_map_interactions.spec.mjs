@@ -3,6 +3,7 @@ import {
   TEST_ROUTE,
   addWaypointByCoords,
   openApp,
+  openPlanner,
   parseDistanceMeters,
   setupPage,
   waitForRouteSummary,
@@ -17,6 +18,7 @@ test.describe("02 · Routing, Profiles, Alternatives, Direct Legs & Undo/Redo", 
   }) => {
     const tracker = await setupPage(page);
     await openApp(page);
+    await openPlanner(page);
 
     await addWaypointByCoords(page, START_A.lat, START_A.lon, "A");
     await expect(page.locator(".stops .wpt-row")).toHaveCount(1);
@@ -31,7 +33,7 @@ test.describe("02 · Routing, Profiles, Alternatives, Direct Legs & Undo/Redo", 
     expect(distM).toBeGreaterThan(TEST_ROUTE.minDistM);
     expect(distM).toBeLessThan(TEST_ROUTE.maxDistM);
 
-    // Topbar compact stats & route summary breakdowns rendered
+    // Compact route stats & route summary breakdowns rendered
     await expect(page.locator(".nav-stats")).toBeVisible();
     await expect(page.locator(".breakdown-block")).toHaveCount(2);
     await expect(page.locator(".leaflet-overlay-pane svg path").first()).toBeVisible();
@@ -42,6 +44,7 @@ test.describe("02 · Routing, Profiles, Alternatives, Direct Legs & Undo/Redo", 
   test("switching activity profiles recalculates distinct routes", async ({ page }) => {
     const tracker = await setupPage(page);
     await openApp(page, TEST_ROUTE.hash);
+    await openPlanner(page);
 
     const trekDist = parseDistanceMeters(await waitForRouteSummary(page));
     expect(trekDist).toBeGreaterThan(TEST_ROUTE.minDistM);
@@ -75,6 +78,7 @@ test.describe("02 · Routing, Profiles, Alternatives, Direct Legs & Undo/Redo", 
   }) => {
     const tracker = await setupPage(page);
     await openApp(page, TEST_ROUTE.hash);
+    await openPlanner(page);
 
     const mainDist = parseDistanceMeters(await waitForRouteSummary(page));
 
@@ -110,6 +114,7 @@ test.describe("02 · Routing, Profiles, Alternatives, Direct Legs & Undo/Redo", 
   test("reverses route, clears waypoints, and supports Undo/Redo", async ({ page }) => {
     const tracker = await setupPage(page);
     await openApp(page, TEST_ROUTE.hash);
+    await openPlanner(page);
     await waitForRouteSummary(page);
 
     const firstCoordsBefore = await page

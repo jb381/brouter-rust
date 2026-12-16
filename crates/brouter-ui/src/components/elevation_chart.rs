@@ -6,31 +6,34 @@ use wasm_bindgen::JsCast;
 use web_sys::{Element, MouseEvent};
 
 use crate::api::slope_color;
+use crate::components::icons::IconElevation;
 use crate::map_bridge;
 use crate::state::{RouteColorMode, UiState};
 
 #[component]
-pub fn ElevationChart(state: UiState) -> impl IntoView {
+pub fn ElevationChart(state: UiState, children: Children) -> impl IntoView {
     const W: f64 = 1000.0;
     const H: f64 = 120.0;
     const PAD_T: f64 = 8.0;
     const PAD_B: f64 = 4.0;
 
     view! {
-        <section hidden=move || state.route.get().is_none() class="elevation-drawer" class:elevation-collapsed=move || !state.elevation_open.get()>
+        <section hidden=move || state.route.read().is_none() class="elevation-drawer" class:elevation-collapsed=move || !state.elevation_open.get()>
             <div class="elevation-header">
                 <div class="elevation-header-left">
                     <button
                         class="ele-collapse-btn"
                         title="Toggle elevation profile"
+                        aria-expanded=move || state.elevation_open.get().to_string()
                         on:click=move |_| {
                             state.elevation_open.update(|o| *o = !*o);
                             map_bridge::invalidate_size();
                         }
                     >
-                        {move || if state.elevation_open.get() { "▾ Elevation" } else { "▸ Elevation" }}
+                        <IconElevation />
+                        "Elevation"
                     </button>
-                    {move || state.route.get().and_then(|r| {
+                    {move || state.route.read().as_ref().and_then(|r| {
                         let mut min_e = f64::INFINITY;
                         let mut max_e = f64::NEG_INFINITY;
                         for p in &r.points {
@@ -67,6 +70,7 @@ pub fn ElevationChart(state: UiState) -> impl IntoView {
                         >"Blue"</button>
                     </div>
                 </div>
+                <div class="route-actions">{children()}</div>
             </div>
 
             {move || state.elevation_open.get().then(|| {

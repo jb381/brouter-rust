@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { TEST_ROUTE, openApp, setupPage, waitForRouteSummary } from "./helpers.mjs";
+import { TEST_ROUTE, openApp, openPlanner, setupPage, waitForRouteSummary } from "./helpers.mjs";
 
 const ROUTE_HASH = TEST_ROUTE.hash;
 
@@ -9,13 +9,16 @@ test.describe("03 · Elevation Chart, Slope Toggle, Directions & Data Tabs", () 
   }) => {
     const tracker = await setupPage(page);
     await openApp(page, ROUTE_HASH);
+    await openPlanner(page);
     await waitForRouteSummary(page);
 
     const drawer = page.locator(".elevation-drawer");
     await expect(drawer).toBeVisible();
+    await expect(drawer).toHaveClass(/elevation-collapsed/);
+    await drawer.locator(".ele-collapse-btn").click();
     await expect(drawer.locator(".ele-range-badge")).toContainText("m");
 
-    const svg = drawer.locator("svg").first();
+    const svg = drawer.locator(".elevation-svg");
     await expect(svg).toBeVisible();
 
     // Hover across SVG chart -> shows tooltip & Leaflet hover marker
@@ -47,6 +50,7 @@ test.describe("03 · Elevation Chart, Slope Toggle, Directions & Data Tabs", () 
   }) => {
     const tracker = await setupPage(page);
     await openApp(page, ROUTE_HASH);
+    await openPlanner(page);
     await waitForRouteSummary(page);
 
     const nav = page.getByRole("navigation", { name: "Planner" });
