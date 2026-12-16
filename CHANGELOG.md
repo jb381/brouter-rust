@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - Ultra-Cycling Planner, Tretvieh Profile, Full-Screen Map & Tag-Driven Deploys
+
+### Added
+- **Calibrated `tretvieh` Three Peaks Ultra-Cycling Profile** (`fixtures/profiles2/tretvieh.brf`, `brouter-expressions`, `brouter-ui`): added the calibrated ultra-cycling routing profile with required expression evaluator support and embedded it in the offline WASM engine.
+- **Multi-GPX Mandatory Parcours & Free-Leg Planner** (`brouter-ui`): import multiple mandatory GPX parcours segments and automatically route free-leg connections between them for ultra-cycling race planning.
+- **Tag-Driven Releases & Version Metadata** (`.github/workflows/deploy.yml`, `scripts/release.sh`, `brouter-server`, `brouter-ui`):
+  - Exposed compile-time version metadata at `GET /api/version` and `brouter --version`.
+  - Added the Web UI sidebar version footer (`version_footer.rs`) with UI/API version mismatch detection.
+  - Added `scripts/release.sh` and `AGENTS.md` release documentation; switched production deploys to `v*` release tags.
+- **GCP Cloud Run + Firebase Hosting Deployment** (`.github/workflows/deploy.yml`, `docs/deploy-gcp.md`): added keyless Workload Identity Federation deployment for `brouter-api`, stateless `/mcp` (`--mcp-stateless`), GCS-backed `.rd5` segment sync job, and Firebase Hosting frontend rewrites.
+- **1,305-Route Benchmark Suite & Playwright E2E Tests** (`.github/workflows/ci.yml`, `crates/brouter-ui/e2e`, `scripts/`): integrated route suite validation, Playwright browser E2E/offline WASM/performance tests, and property/stress/benchmark suites into CI.
+
+### Changed
+- **Full-Screen Map & Mobile UX** (`brouter-ui`): redesigned the planner and API explorer (cycling Ferris branding), opened directly onto a full-screen map, tucked mobile tools behind a single toggle button, and streamlined the Web UI profile picker to `tretvieh`, `fastbike`, and `gravel`.
+- **Routing Core Performance & Java Parity** (`brouter-core`): improved Java parity and compacted `GraphArena` layout.
+
 ## [0.3.0] - Offline WASM Routing, Streamable HTTP MCP, Tile Downloader & Performance
 
 ### Added

@@ -27,7 +27,7 @@ If you modified `crates/brouter-ui`, also run `cd crates/brouter-ui && trunk bui
 
 ## Releasing & Deploying a New Version
 
-Production deployments and GitHub Releases are **tag-driven**:
+**Tag to deploy:** Production deployments (`brouter.courses`) and GitHub Releases are strictly **tag-driven** — merging or pushing to `main` runs CI only and **never** deploys to production. To ship changes to the live website, you must cut and push a `v*` release tag (or trigger the deploy workflow manually).
 
 - Pushing or merging to `main` runs **CI only** (`.github/workflows/ci.yml`) — it does **not** deploy to production.
 - Pushing a version tag matching `v*` (e.g. `v0.4.0`) automatically triggers both:
@@ -56,7 +56,7 @@ git push origin main --follow-tags
    - Check the version shown in the Web UI sidebar footer (`vX.Y.Z` + short commit SHA).
    - Check `GET https://brouter.courses/api/version` returns `"version": "X.Y.Z"`.
 
-> **Note for AI agents:** Never create or push release tags (`git tag` / `git push --tags` / `./scripts/release.sh --push`) unless the user explicitly asks to cut a release.
+> **Note for AI agents:** Remember that merging to `main` does **not** deploy — if the user merges user-facing changes or asks to ship/deploy, proactively remind them that a `v*` tag is required to deploy (`./scripts/release.sh X.Y.Z && git push origin main --follow-tags`). Still, never create or push release tags (`git tag` / `git push --tags` / `./scripts/release.sh --push`) unless the user explicitly asks to cut a release or tag/deploy.
 
 ### Version Metadata & Single Source of Truth
 
