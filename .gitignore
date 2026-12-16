@@ -22,6 +22,8 @@
 
 # Temporary files, logs, and OS/editor artifacts
 .pi/
+.firebase/
+.firebaserc
 *.tmp
 *.log
 **/*.rs.bk

@@ -1,12 +1,11 @@
 # syntax=docker/dockerfile:1
 
-FROM rust:1-bookworm AS builder
+# ---------------------------------------------------------------------------
+# Stage 1: Native Rust server & CLI binary (used by both Cloud Run and Docker)
+# ---------------------------------------------------------------------------
+FROM rust:1-bookworm AS server-builder
 
 WORKDIR /src
-
-# Install wasm32 target and Trunk for building the embedded Leptos Web UI
-RUN rustup target add wasm32-unknown-unknown \
-    && cargo install --locked trunk
 
 # Copy workspace manifests, sources, and bundled profile/map fixtures
 COPY Cargo.toml Cargo.lock ./
@@ -14,13 +13,18 @@ COPY crates ./crates
 COPY docs ./docs
 COPY fixtures ./fixtures
 
-# Build release native binary (zero-unsafe, rustls-only TLS)
-RUN cargo build --release --locked -p brouter-server --bin brouter
+# Build release native binary (zero-unsafe, rustls-only TLS) with BuildKit caches
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/src/target \
+    cargo build --release --locked -p brouter-server --bin brouter \
+    && cp /src/target/release/brouter /tmp/brouter
 
-# Build release Leptos WASM Web UI bundle (includes offline WASM routing engine)
-RUN cd crates/brouter-ui && trunk build --release --locked
-
-FROM debian:bookworm-slim AS runtime
+# ---------------------------------------------------------------------------
+# Stage 2: Slim server-only runtime (target for Cloud Run + Cloud Run Jobs)
+# Web UI is served from Firebase Hosting CDN, skipping WASM/Trunk in CI.
+# ---------------------------------------------------------------------------
+FROM debian:bookworm-slim AS server-runtime
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
@@ -29,20 +33,53 @@ RUN apt-get update \
     && mkdir -p /app/profiles /app/ui /data/segments /data/custom-profiles /data/exports \
     && chown -R brouter:brouter /app /data
 
-COPY --from=builder /src/target/release/brouter /usr/local/bin/brouter
-COPY --from=builder /src/fixtures/profiles2 /app/profiles
-COPY --from=builder /src/crates/brouter-ui/dist /app/ui
+COPY --from=server-builder /tmp/brouter /usr/local/bin/brouter
+COPY --from=server-builder /src/fixtures/profiles2 /app/profiles
+COPY --chmod=0755 deploy/sync-europe-segments.sh /usr/local/bin/sync-europe-segments.sh
 
 USER brouter
 WORKDIR /data
 
-VOLUME ["/data/segments", "/data/custom-profiles", "/data/exports"]
 EXPOSE 17777
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
     CMD curl -fsS http://127.0.0.1:17777/api/segments >/dev/null || exit 1
 
 ENTRYPOINT ["/usr/local/bin/brouter"]
+CMD [ \
+    "serve", \
+    "--segments", "/data/segments", \
+    "--profiles", "/app/profiles", \
+    "--custom-profiles", "/data/custom-profiles", \
+    "--export-dir", "/data/exports", \
+    "--bind", "0.0.0.0:17777", \
+    "--no-mcp" \
+]
+
+# ---------------------------------------------------------------------------
+# Stage 3: Leptos WASM Web UI bundle (for all-in-one Docker / Docker Compose)
+# ---------------------------------------------------------------------------
+FROM rust:1-bookworm AS ui-builder
+
+WORKDIR /src
+
+RUN rustup target add wasm32-unknown-unknown \
+    && cargo install --locked trunk
+
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+
+RUN cd crates/brouter-ui && trunk build --release --locked
+
+# ---------------------------------------------------------------------------
+# Stage 4: Default all-in-one runtime (server + embedded Web UI + MCP)
+# ---------------------------------------------------------------------------
+FROM server-runtime AS runtime
+
+COPY --from=ui-builder --chown=brouter:brouter /src/crates/brouter-ui/dist /app/ui
+
+VOLUME ["/data/segments", "/data/custom-profiles", "/data/exports"]
+
 CMD [ \
     "serve", \
     "--segments", "/data/segments", \
