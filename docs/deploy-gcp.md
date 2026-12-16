@@ -1,0 +1,229 @@
+# Deploying BRouter Rust on Google Cloud (`brouter.courses`)
+
+Low-cost, serverless production setup using:
+
+- **Firebase Hosting** — Global CDN + automatic HTTPS for `brouter.courses`, serving the Leptos WASM Web UI (`crates/brouter-ui/dist`) with zero cold start.
+- **Cloud Run** (`brouter-api`, `europe-west1`) — Scales to zero when idle; serves `/brouter`, `/brouter/*`, and `/api/*` (`--no-mcp` by default).
+- **Cloud Storage (GCS)** — Holds the ~12–16 GB of European 5°×5° `.rd5` tiles, mounted read-only into Cloud Run via GCS FUSE (`~$0.30/mo`).
+- **Cloud Run Job** (`brouter-sync-segments`) — Downloads & CRC32-verifies `.rd5` tiles from `brouter.de` straight into the GCS bucket (on demand or weekly via Cloud Scheduler).
+- **GitHub Actions** ([`.github/workflows/deploy.yml`](../.github/workflows/deploy.yml)) — Keyless auto-deployment via Workload Identity Federation on push to `main`.
+
+Expected monthly cost at low-to-moderate traffic: **~$0.50 – $2/mo** (most usage stays inside the Cloud Run + Firebase Hosting free tiers).
+
+---
+
+## 1. One-Time GCP Bootstrap
+
+Run these commands once in a terminal with `gcloud` authenticated (`gcloud auth login`), or directly in **Google Cloud Shell**.
+
+```bash
+# --- Configure these values ---
+export PROJECT_ID="brouter-courses"              # must be globally unique in GCP
+export REGION="europe-west1"                     # Belgium (Tier-1 pricing; matches firebase.json)
+export BUCKET="${PROJECT_ID}-segments"           # globally unique GCS bucket name
+export GITHUB_REPO="jb381/brouter-rust"          # owner/repo allowed to deploy
+
+# 1) Create (or select) your GCP project & link your billing account (with credits)
+gcloud projects create "$PROJECT_ID" --name="BRouter Courses" || true
+gcloud config set project "$PROJECT_ID"
+
+# List your billing accounts and link the one holding your GCP credits:
+gcloud billing accounts list
+# Replace BILLING_ACCOUNT_ID with the ACCOUNT_ID from above:
+# gcloud billing projects link "$PROJECT_ID" --billing-account="BILLING_ACCOUNT_ID"
+
+# 2) Enable required GCP APIs
+gcloud services enable \
+  run.googleapis.com \
+  artifactregistry.googleapis.com \
+  storage.googleapis.com \
+  iam.googleapis.com \
+  iamcredentials.googleapis.com \
+  cloudresourcemanager.googleapis.com \
+  firebase.googleapis.com \
+  firebasehosting.googleapis.com \
+  cloudscheduler.googleapis.com
+
+export PROJECT_NUMBER="$(gcloud projects describe "$PROJECT_ID" --format='value(projectNumber)')"
+
+# 3) Create Artifact Registry repository (with cleanup policy to keep only last 3 images)
+gcloud artifacts repositories create brouter \
+  --repository-format=docker \
+  --location="$REGION" \
+  --description="BRouter Rust Cloud Run images"
+
+cat > /tmp/ar-cleanup.json <<'EOF'
+[
+  {
+    "name": "keep-recent-3",
+    "action": {"type": "Keep"},
+    "mostRecentVersions": {"keepCount": 3}
+  },
+  {
+    "name": "delete-old",
+    "action": {"type": "Delete"},
+    "condition": {"olderThan": "0s"}
+  }
+]
+EOF
+
+gcloud artifacts repositories set-cleanup-policies brouter \
+  --location="$REGION" \
+  --policy=/tmp/ar-cleanup.json
+rm -f /tmp/ar-cleanup.json
+
+# 4) Create GCS bucket for Europe .rd5 segments (same region as Cloud Run = $0 internal transfer)
+gcloud storage buckets create "gs://${BUCKET}" \
+  --location="$REGION" \
+  --uniform-bucket-level-access \
+  --public-access-prevention
+
+# 5) Create dedicated Service Accounts (least privilege)
+gcloud iam service-accounts create brouter-runtime \
+  --display-name="BRouter Cloud Run Runtime & Sync Job"
+
+gcloud iam service-accounts create brouter-deploy \
+  --display-name="BRouter GitHub Actions Deployer"
+
+export RUNTIME_SA="brouter-runtime@${PROJECT_ID}.iam.gserviceaccount.com"
+export DEPLOY_SA="brouter-deploy@${PROJECT_ID}.iam.gserviceaccount.com"
+
+# Grant runtime SA read/write access ONLY to the segments bucket
+gcloud storage buckets add-iam-policy-binding "gs://${BUCKET}" \
+  --member="serviceAccount:${RUNTIME_SA}" \
+  --role="roles/storage.objectUser"
+
+# Grant deploy SA permission to push images, deploy Cloud Run, and deploy Firebase Hosting
+for role in \
+  roles/artifactregistry.writer \
+  roles/run.admin \
+  roles/firebasehosting.admin \
+  roles/serviceusage.serviceUsageConsumer; do
+  gcloud projects add-iam-policy-binding "$PROJECT_ID" \
+    --member="serviceAccount:${DEPLOY_SA}" \
+    --role="$role"
+done
+
+# Allow deploy SA to attach RUNTIME_SA to Cloud Run services & jobs
+gcloud iam service-accounts add-iam-policy-binding "$RUNTIME_SA" \
+  --member="serviceAccount:${DEPLOY_SA}" \
+  --role="roles/iam.serviceAccountUser"
+
+# 6) Configure keyless GitHub Actions Workload Identity Federation (no JSON keys!)
+gcloud iam workload-identity-pools create github-pool \
+  --location="global" \
+  --display-name="GitHub Actions Pool"
+
+gcloud iam workload-identity-pools providers create-oidc github-provider \
+  --location="global" \
+  --workload-identity-pool="github-pool" \
+  --display-name="GitHub OIDC Provider" \
+  --issuer-uri="https://token.actions.githubusercontent.com" \
+  --attribute-mapping="google.subject=assertion.sub,attribute.repository=assertion.repository,attribute.ref=assertion.ref" \
+  --attribute-condition="assertion.repository=='${GITHUB_REPO}'"
+
+gcloud iam service-accounts add-iam-policy-binding "$DEPLOY_SA" \
+  --role="roles/iam.workloadIdentityUser" \
+  --member="principalSet://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/github-pool/attribute.repository/${GITHUB_REPO}"
+
+# 7) Print the exact values to paste into GitHub Repository Variables
+echo ""
+echo "=== Paste into GitHub: Settings -> Secrets and variables -> Actions -> Variables ==="
+echo "GCP_PROJECT_ID       = ${PROJECT_ID}"
+echo "GCP_REGION           = ${REGION}"
+echo "GCP_WIF_PROVIDER     = projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/github-pool/providers/github-provider"
+echo "GCP_DEPLOY_SA        = ${DEPLOY_SA}"
+echo "GCP_RUNTIME_SA       = ${RUNTIME_SA}"
+echo "GCS_SEGMENTS_BUCKET  = ${BUCKET}"
+```
+
+---
+
+## 2. Enable Firebase Hosting on the Project
+
+Either via CLI:
+
+```bash
+npx --yes firebase-tools@13 login
+npx --yes firebase-tools@13 projects:addfirebase "$PROJECT_ID"
+```
+
+Or in the browser: open [Firebase Console](https://console.firebase.google.com/) → **Add project** → select your existing `$PROJECT_ID` GCP project (takes ~20 seconds, stays on the exact same GCP billing account/credits).
+
+---
+
+## 3. Add GitHub Repository Variables
+
+In GitHub, open **Settings → Secrets and variables → Actions → Variables** and add the 6 values printed at the end of Step 1:
+
+| Variable | Example |
+|---|---|
+| `GCP_PROJECT_ID` | `brouter-courses` |
+| `GCP_REGION` | `europe-west1` |
+| `GCP_WIF_PROVIDER` | `projects/123456789/locations/global/workloadIdentityPools/github-pool/providers/github-provider` |
+| `GCP_DEPLOY_SA` | `brouter-deploy@brouter-courses.iam.gserviceaccount.com` |
+| `GCP_RUNTIME_SA` | `brouter-runtime@brouter-courses.iam.gserviceaccount.com` |
+| `GCS_SEGMENTS_BUCKET` | `brouter-courses-segments` |
+
+*(No secrets are needed — Workload Identity Federation authenticates using short-lived OIDC tokens.)*
+
+---
+
+## 4. First Deploy & Populate Europe `.rd5` Tiles
+
+1. Merge to `main` (or manually run **Actions → Deploy (GCP Cloud Run + Firebase Hosting) → Run workflow**).
+2. In the **Run workflow** dialog, you can check **`trigger_segment_sync = true`** and pick:
+   - `dach` (4 tiles, ~730 MB, ~30 s) for a quick smoke test, or
+   - `europe` (~60 land tiles, ~12–16 GB, ~10–15 min inside Cloud Run Job).
+
+Or run the sync job directly from your terminal:
+
+```bash
+gcloud run jobs execute brouter-sync-segments \
+  --region="$REGION" \
+  --update-env-vars="REGION_PRESET=europe"
+```
+
+Verify the live tiles at `https://<PROJECT_ID>.web.app/api/segments`.
+
+### Optional: Weekly Automatic Segment Refresh
+
+Keep your European `.rd5` maps up to date automatically every Sunday at 03:00 UTC:
+
+```bash
+gcloud scheduler jobs create http brouter-weekly-segment-sync \
+  --location="$REGION" \
+  --schedule="0 3 * * 0" \
+  --uri="https://${REGION}-run.googleapis.com/apis/run.googleapis.com/v1/namespaces/${PROJECT_ID}/jobs/brouter-sync-segments:run" \
+  --http-method=POST \
+  --oauth-service-account-email="$DEPLOY_SA"
+```
+
+---
+
+## 5. Connect `brouter.courses` at INWX
+
+1. Open [Firebase Console](https://console.firebase.google.com/) → **Hosting** → **Add custom domain**.
+2. Enter `brouter.courses` (and optionally check **Redirect `www.brouter.courses` to `brouter.courses`**).
+3. In your **INWX Dashboard** → **Nameserver** → `brouter.courses`:
+   - Add the `TXT` verification record Firebase shows you (Name: `@` or blank, Type: `TXT`).
+   - Once verified, add the `A` record(s) (and optional `AAAA` / `www` records) Firebase gives you, and remove any default INWX parking `A`/`AAAA` records for `@`.
+4. Firebase automatically provisions a free Let's Encrypt TLS certificate (typically 15–60 minutes after DNS propagates).
+
+---
+
+## 6. Protect Your Credits (Recommended)
+
+In **GCP Console → Billing → Budgets & alerts**, create a monthly budget (e.g. **€10/month**) with email alerts at **50% / 90% / 100%**. Cloud Run is already capped at `--max-instances=4` in [`.github/workflows/deploy.yml`](../.github/workflows/deploy.yml) to prevent runaway scaling.
+
+---
+
+## Enabling `/mcp` Later
+
+When you're ready to expose the Streamable HTTP `/mcp` endpoint publicly:
+
+1. Store a strong random token in **GCP Secret Manager** (`brouter-mcp-token`) and grant `brouter-runtime` `roles/secretmanager.secretAccessor`.
+2. In [`.github/workflows/deploy.yml`](../.github/workflows/deploy.yml):
+   - Add `--set-secrets="BROUTER_MCP_TOKEN=brouter-mcp-token:latest"` to `gcloud run deploy`.
+   - Remove `--no-mcp` from `--args` and add `--mcp-allowed-host,<your-cloud-run-host>,--mcp-allowed-host,brouter.courses,--mcp-allowed-origin,https://brouter.courses,--ui-url,https://brouter.courses`.
+3. Add a `/mcp` rewrite to [`firebase.json`](../firebase.json) pointing to `serviceId: "brouter-api"`.

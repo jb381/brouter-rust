@@ -145,6 +145,8 @@ jobs:
             --max-instances=4 \
             --timeout=60s \
             --cpu-throttling \
+            --clear-volumes \
+            --clear-volume-mounts \
             --add-volume="name=segments,type=cloud-storage,bucket=${{ vars.GCS_SEGMENTS_BUCKET }},readonly=true" \
             --add-volume-mount="volume=segments,mount-path=/data/segments" \
             --set-env-vars="RUST_LOG=info" \
@@ -168,6 +170,8 @@ jobs:
             --memory=1Gi \
             --task-timeout=3600s \
             --max-retries=1 \
+            --clear-volumes \
+            --clear-volume-mounts \
             --add-volume="name=segments,type=cloud-storage,bucket=${{ vars.GCS_SEGMENTS_BUCKET }}" \
             --add-volume-mount="volume=segments,mount-path=/data/segments" \
             --set-env-vars="REGION_PRESET=europe,MAX_AGE_DAYS=7" \
