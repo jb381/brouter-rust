@@ -9,9 +9,10 @@ use crate::api::{
 };
 use crate::components::icons::{
     IconArrow, IconBan, IconBike, IconCar, IconClose, IconCompass, IconDownload, IconFoot,
-    IconPanelLeft, IconPolygon, IconReverse,
+    IconLock, IconPanelLeft, IconPolygon, IconReverse,
 };
 use crate::components::instructions::{DataTab, TurnsTab};
+use crate::components::parcours_panel::ParcoursPanel;
 use crate::components::search_box::SearchBox;
 use crate::map_bridge;
 use crate::state::{DrawMode, EngineBackend, SidebarTab, UiState};
@@ -90,7 +91,7 @@ fn BreakdownBar(title: &'static str, items: Vec<TagShare>) -> impl IntoView {
 }
 
 #[component]
-fn ProfilePicker(state: UiState) -> impl IntoView {
+pub fn ProfilePicker(state: UiState) -> impl IntoView {
     view! {
         <div class="nav-profile-wrap">
             <span class="nav-profile-icon">
@@ -195,6 +196,7 @@ pub fn Sidebar(
             <div class="planner-heading">
                 <h1>{move || match state.sidebar_tab.get() {
                     SidebarTab::Waypoints => "Route planner",
+                    SidebarTab::Parcours => "Parcours & race",
                     SidebarTab::Profile => "Routing profile",
                     SidebarTab::Turns => "Directions",
                     SidebarTab::Data => "Routing data",
@@ -359,6 +361,24 @@ pub fn Sidebar(
 
                     SidebarTab::Waypoints => view! {
                         <div class="tab-section route-tab">
+                            {move || state.active_leg.get().and_then(|(from_id, to_id)| {
+                                let segs = state.parcours_segments.get();
+                                let leg_idx = segs.windows(2).position(|w| w[0].id == from_id && w[1].id == to_id)?;
+                                let from_name = segs[leg_idx].name.clone();
+                                let to_name = segs[leg_idx + 1].name.clone();
+                                Some(view! {
+                                    <div class="active-leg-banner">
+                                        <div class="active-leg-banner-text">
+                                            <strong>{format!("Editing Free Leg {}", leg_idx + 1)}</strong>
+                                            <span>{format!("{from_name} → {to_name}")}</span>
+                                        </div>
+                                        <div class="btn-row">
+                                            <button class="btn-compact" on:click=move |_| state.sidebar_tab.set(SidebarTab::Parcours)>"Parcours"</button>
+                                            <button class="btn-compact primary" on:click=move |_| state.exit_free_leg(true)>"Done"</button>
+                                        </div>
+                                    </div>
+                                })
+                            })}
                             <div class="subcard">
                                 <span class="field-title">"Routing profile"</span>
                                 <ProfilePicker state=state />
@@ -367,35 +387,59 @@ pub fn Sidebar(
                                 <div class="subcard-header">
                                     <span class="field-title">"Waypoints"</span>
                                     <div class="btn-row">
-                                        <button title="Reverse route" disabled=move || state.waypoints.read().len() < 2
+                                        <button
+                                            title="Reverse route"
+                                            disabled=move || state.waypoints.read().len() < 2 || state.active_leg.get().is_some()
                                             on:click=move |_| {
                                                 state.push_history();
                                                 state.waypoints.update(|v| reverse_waypoints(v));
                                             }
                                         ><IconReverse />"Reverse"</button>
-                                        {move || (!state.waypoints.read().is_empty()).then(|| view! {
-                                            <button class="clear-stops" on:click=move |_| {
-                                                state.push_history();
-                                                state.waypoints.set(Vec::new());
-                                                state.error.set(None);
-                                            }>"Clear"</button>
-                                        })}
+                                        {move || {
+                                            let is_locked = state.active_leg.get().is_some();
+                                            let len = state.waypoints.read().len();
+                                            if is_locked {
+                                                (len > 2).then(|| view! {
+                                                    <button class="clear-stops" on:click=move |_| {
+                                                        state.push_history();
+                                                        state.waypoints.update(|v| {
+                                                            if v.len() > 2 {
+                                                                let end = v.pop().unwrap();
+                                                                v.truncate(1);
+                                                                v.push(end);
+                                                            }
+                                                        });
+                                                    }>"Clear vias"</button>
+                                                }).into_any()
+                                            } else {
+                                                (len > 0).then(|| view! {
+                                                    <button class="clear-stops" on:click=move |_| {
+                                                        state.push_history();
+                                                        state.waypoints.set(Vec::new());
+                                                        state.error.set(None);
+                                                    }>"Clear"</button>
+                                                }).into_any()
+                                            }
+                                        }}
                                     </div>
                                 </div>
                                 {move || {
                                     let wpts = state.waypoints.get();
                                     let len = wpts.len();
+                                    let is_locked = state.active_leg.get().is_some();
                                     view! {
                                         <div class="wpt-list">
                                             {wpts.into_iter().enumerate().map(|(i, wp)| {
-                                                let (tag, badge_cls) = if i == 0 {
+                                                let is_start = i == 0;
+                                                let is_last = i + 1 == len;
+                                                let is_locked_end = is_locked && (is_start || is_last);
+                                                let (tag, badge_cls) = if is_start {
                                                     ("A".to_owned(), "wpt-dot start")
-                                                } else if i + 1 == len {
+                                                } else if is_last {
                                                     ("B".to_owned(), "wpt-dot end")
                                                 } else {
                                                     (format!("{i}"), "wpt-dot via")
                                                 };
-                                                let is_last = i + 1 == len;
                                                 let is_direct = wp.direct;
                                                 view! {
                                                     <div class="wpt-row">
@@ -425,34 +469,50 @@ pub fn Sidebar(
                                                                 }
                                                             >{if is_direct { "Direct" } else { "Route" }}</button>
                                                         })}
-                                                        <button
-                                                            class="icon-del"
-                                                            title="Remove waypoint"
-                                                            on:click=move |_| {
-                                                                state.push_history();
-                                                                state.waypoints.update(|list| {
-                                                                    if i < list.len() {
-                                                                        list.remove(i);
+                                                        {if is_locked_end {
+                                                            view! {
+                                                                <span class="wpt-lock-icon" title="Anchored to mandatory parcours">
+                                                                    <IconLock />
+                                                                </span>
+                                                            }.into_any()
+                                                        } else {
+                                                            view! {
+                                                                <button
+                                                                    class="icon-del"
+                                                                    title="Remove waypoint"
+                                                                    on:click=move |_| {
+                                                                        state.push_history();
+                                                                        state.waypoints.update(|list| {
+                                                                            if i < list.len() {
+                                                                                list.remove(i);
+                                                                            }
+                                                                        });
                                                                     }
-                                                                });
-                                                            }
-                                                        >"×"</button>
+                                                                >"×"</button>
+                                                            }.into_any()
+                                                        }}
                                                     </div>
                                                 }
                                             }).collect_view()}
-                                            {(len == 0).then(|| view! {
+                                            {(!is_locked && len == 0).then(|| view! {
                                                 <SearchBox state=state stop="A" />
                                             })}
-                                            {(len < 2).then(|| view! {
+                                            {(!is_locked && len < 2).then(|| view! {
                                                 <SearchBox state=state stop="B" />
                                             })}
                                         </div>
                                     }
                                 }}
-                                <p class="hint-sub">{move || match state.waypoints.read().len() {
-                                    0 => "Search or click the map to set your start.",
-                                    1 => "Choose your destination to calculate a route.",
-                                    _ => "Click the route to add a stop. Drag a pin to move it.",
+                                <p class="hint-sub">{move || {
+                                    if state.active_leg.get().is_some() {
+                                        "Endpoints are anchored to the mandatory parcours. Click the map or route to insert via-points."
+                                    } else {
+                                        match state.waypoints.read().len() {
+                                            0 => "Search or click the map to set your start.",
+                                            1 => "Choose your destination to calculate a route.",
+                                            _ => "Click the route to add a stop. Drag a pin to move it.",
+                                        }
+                                    }
                                 }}</p>
                             </div>
                             <div class="subcard">
@@ -706,6 +766,7 @@ pub fn Sidebar(
                         </div>
                     }.into_any(),
 
+                    SidebarTab::Parcours => view! { <ParcoursPanel state=state wasm_store=wasm_store /> }.into_any(),
                     SidebarTab::Turns => view! { <TurnsTab state=state /> }.into_any(),
                     SidebarTab::Data => view! { <DataTab state=state wasm_store=wasm_store /> }.into_any(),
                 }}

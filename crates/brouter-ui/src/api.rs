@@ -575,7 +575,7 @@ fn parse_i32_prop(props: &serde_json::Value, key: &str) -> i32 {
         .unwrap_or(0)
 }
 
-fn haversine_m(lon1: f64, lat1: f64, lon2: f64, lat2: f64) -> f64 {
+pub(crate) fn haversine_m(lon1: f64, lat1: f64, lon2: f64, lat2: f64) -> f64 {
     let r = 6_371_000.0;
     let dlat = (lat2 - lat1).to_radians();
     let dlon = (lon2 - lon1).to_radians();
@@ -1225,46 +1225,11 @@ pub fn find_via_insert_index(
 }
 
 /// Parses `<trkpt>`, `<rtept>`, or `<wpt>` coordinates `(lon, lat)` from GPX XML text.
+#[cfg(test)]
 pub fn parse_gpx_coords(xml: &str) -> Vec<(f64, f64)> {
-    let mut out = Vec::new();
-    for tag in ["<trkpt", "<rtept", "<wpt"] {
-        let mut rest = xml;
-        while let Some(pos) = rest.find(tag) {
-            let after = &rest[pos + tag.len()..];
-            let Some(end) = after.find('>') else {
-                break;
-            };
-            let attrs = &after[..end];
-            if let (Some(lat), Some(lon)) = (extract_xml_attr(attrs, "lat"), extract_xml_attr(attrs, "lon"))
-                && let (Ok(lat_f), Ok(lon_f)) = (lat.parse::<f64>(), lon.parse::<f64>())
-                && lat_f.is_finite()
-                && lon_f.is_finite()
-                && (-90.0..=90.0).contains(&lat_f)
-                && (-180.0..=180.0).contains(&lon_f)
-            {
-                out.push((lon_f, lat_f));
-            }
-            rest = &after[end + 1..];
-        }
-        if !out.is_empty() {
-            break;
-        }
-    }
-    out
-}
-
-fn extract_xml_attr<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
-    for quote in ['"', '\''] {
-        let needle = format!("{name}={quote}");
-        if let Some(start) = attrs.find(&needle) {
-            let val_start = start + needle.len();
-            let rest = &attrs[val_start..];
-            if let Some(end) = rest.find(quote) {
-                return Some(rest[..end].trim());
-            }
-        }
-    }
-    None
+    crate::parcours::parse_gpx_track(xml, "track.gpx")
+        .map(|t| t.points.into_iter().map(|p| (p.lon, p.lat)).collect())
+        .unwrap_or_default()
 }
 
 /// Detects a missing `.rd5` datafile name from a `brouter-server` error string.

@@ -1,11 +1,15 @@
 //! Safe zero-`unsafe` JS bridge to `window.__brouterMap` (Leaflet) using `js_sys::Reflect`.
 
+use std::collections::HashMap;
+
 use js_sys::{Array, Function, Reflect};
+use serde::Serialize;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
 use wasm_bindgen::closure::Closure;
 
 use crate::api::{NogoCircle, NogoPolygon, SegmentInfo, WaypointPt};
+use crate::parcours::{FreeLegKey, ParcoursSegment, SavedFreeLeg};
 
 fn bridge_obj() -> Option<JsValue> {
     let win = web_sys::window()?;
@@ -31,9 +35,9 @@ fn call_bridge(method: &str, args: &Array) {
 }
 
 /// Initializes the Leaflet map and registers Rust callbacks for map clicks, waypoint drags,
-/// right-clicks, route line clicks (via-point insertion), and viewport changes.
+/// right-clicks, route line clicks (via-point insertion), saved free-leg clicks, and viewport changes.
 #[allow(clippy::too_many_arguments)]
-pub fn init_map<F1, F2, F3, F4, F5, F6, F7>(
+pub fn init_map<F1, F2, F3, F4, F5, F6, F7, F8>(
     container_id: &str,
     on_click: F1,
     on_drag: F2,
@@ -41,7 +45,8 @@ pub fn init_map<F1, F2, F3, F4, F5, F6, F7>(
     on_nogo_right_click: F4,
     on_nogo_polygon_right_click: F5,
     on_route_click: F6,
-    on_view_change: F7,
+    on_saved_leg_click: F7,
+    on_view_change: F8,
     initial_view: (f64, f64, u8),
 ) where
     F1: Fn(f64, f64) + 'static,
@@ -50,7 +55,8 @@ pub fn init_map<F1, F2, F3, F4, F5, F6, F7>(
     F4: Fn(usize) + 'static,
     F5: Fn(usize) + 'static,
     F6: Fn(f64, f64) + 'static,
-    F7: Fn(u8, f64, f64) + 'static,
+    F7: Fn(u64, u64) + 'static,
+    F8: Fn(u8, f64, f64) + 'static,
 {
     let cb_click = Closure::<dyn Fn(f64, f64)>::new(on_click);
     let cb_drag = Closure::<dyn Fn(u32, f64, f64)>::new(move |idx, lon, lat| {
@@ -66,6 +72,11 @@ pub fn init_map<F1, F2, F3, F4, F5, F6, F7>(
         on_nogo_polygon_right_click(idx as usize);
     });
     let cb_route_click = Closure::<dyn Fn(f64, f64)>::new(on_route_click);
+    let cb_saved_leg_click = Closure::<dyn Fn(f64, f64)>::new(move |from_id, to_id| {
+        if from_id >= 0.0 && to_id >= 0.0 {
+            on_saved_leg_click(from_id as u64, to_id as u64);
+        }
+    });
     let cb_view = Closure::<dyn Fn(f64, f64, f64)>::new(move |zoom: f64, lat: f64, lon: f64| {
         let z = zoom.round().clamp(1.0, 20.0) as u8;
         on_view_change(z, lat, lon);
@@ -79,6 +90,7 @@ pub fn init_map<F1, F2, F3, F4, F5, F6, F7>(
     args.push(cb_nogo_rc.as_ref());
     args.push(cb_nogo_poly_rc.as_ref());
     args.push(cb_route_click.as_ref());
+    args.push(cb_saved_leg_click.as_ref());
     args.push(cb_view.as_ref());
     let (lat, lon, zoom) = initial_view;
     args.push(&JsValue::from_f64(lat));
@@ -93,6 +105,7 @@ pub fn init_map<F1, F2, F3, F4, F5, F6, F7>(
     cb_nogo_rc.forget();
     cb_nogo_poly_rc.forget();
     cb_route_click.forget();
+    cb_saved_leg_click.forget();
     cb_view.forget();
 }
 
@@ -104,9 +117,12 @@ pub fn show_segments_overlay() {
     call_bridge("showSegmentsOverlay", &Array::new());
 }
 
-pub fn sync_waypoints(waypoints: &[WaypointPt]) {
+pub fn sync_waypoints(waypoints: &[WaypointPt], lock_endpoints: bool) {
     if let Ok(json) = serde_json::to_string(waypoints) {
-        let args = Array::of1(&JsValue::from_str(&json));
+        let args = Array::of2(
+            &JsValue::from_str(&json),
+            &JsValue::from_bool(lock_endpoints),
+        );
         call_bridge("setWaypoints", &args);
     }
 }
@@ -145,10 +161,133 @@ pub fn sync_route_styled(
     call_bridge("setRoute", &args);
 }
 
-pub fn sync_reference_track(coords: &[(f64, f64)], fit: bool) {
-    let json = serde_json::to_string(coords).unwrap_or_else(|_| "[]".to_owned());
-    let args = Array::of2(&JsValue::from_str(&json), &JsValue::from_bool(fit));
-    call_bridge("setReferenceTrack", &args);
+#[derive(Serialize)]
+struct JsParcoursSegment<'a> {
+    id: u64,
+    index: usize,
+    name: &'a str,
+    color: &'a str,
+    visible: bool,
+    distance_m: i32,
+    ascent_m: i32,
+    coords: Vec<[f64; 2]>,
+}
+
+pub fn sync_parcours_segments(segments: &[ParcoursSegment]) {
+    let payload: Vec<JsParcoursSegment<'_>> = segments
+        .iter()
+        .enumerate()
+        .map(|(idx, seg)| {
+            // Downsample extremely dense GPX tracks only for map rendering (>3000 pts)
+            // while always preserving exact start and end coordinates.
+            let n = seg.points.len();
+            let step = (n / 2500).max(1);
+            let mut coords: Vec<[f64; 2]> = seg
+                .points
+                .iter()
+                .step_by(step)
+                .map(|p| [p.lon, p.lat])
+                .collect();
+            if let Some(last) = seg.points.last()
+                && coords.last() != Some(&[last.lon, last.lat])
+            {
+                coords.push([last.lon, last.lat]);
+            }
+            JsParcoursSegment {
+                id: seg.id,
+                index: idx,
+                name: &seg.name,
+                color: seg.color,
+                visible: seg.visible,
+                distance_m: seg.distance_m,
+                ascent_m: seg.ascent_m,
+                coords,
+            }
+        })
+        .collect();
+    if let Ok(json) = serde_json::to_string(&payload) {
+        let args = Array::of1(&JsValue::from_str(&json));
+        call_bridge("setParcoursSegments", &args);
+    }
+}
+
+#[derive(Serialize)]
+struct JsSavedFreeLeg<'a> {
+    from_id: u64,
+    to_id: u64,
+    index: usize,
+    from_name: &'a str,
+    to_name: &'a str,
+    routed: bool,
+    distance_m: i32,
+    ascent_m: i32,
+    profile: &'a str,
+    coords: Vec<[f64; 2]>,
+}
+
+/// Syncs all consecutive inter-parcours free legs (except the currently active leg, which is
+/// rendered in `routeLayer` with full slope styling and via-point editing) to Leaflet.
+pub fn sync_saved_free_legs(
+    segments: &[ParcoursSegment],
+    free_legs: &HashMap<FreeLegKey, SavedFreeLeg>,
+    active_leg: Option<FreeLegKey>,
+) {
+    let mut payload = Vec::new();
+    for (idx, pair) in segments.windows(2).enumerate() {
+        let from = &pair[0];
+        let to = &pair[1];
+        let key = (from.id, to.id);
+        if active_leg == Some(key) {
+            continue;
+        }
+        if let Some(leg) = free_legs.get(&key)
+            && let Some(ref route) = leg.route
+            && route.points.len() >= 2
+        {
+            let n = route.points.len();
+            let step = (n / 1800).max(1);
+            let mut coords: Vec<[f64; 2]> = route
+                .points
+                .iter()
+                .step_by(step)
+                .map(|p| [p.lon, p.lat])
+                .collect();
+            if let Some(last) = route.points.last()
+                && coords.last() != Some(&[last.lon, last.lat])
+            {
+                coords.push([last.lon, last.lat]);
+            }
+            payload.push(JsSavedFreeLeg {
+                from_id: from.id,
+                to_id: to.id,
+                index: idx,
+                from_name: &from.name,
+                to_name: &to.name,
+                routed: true,
+                distance_m: route.distance_m,
+                ascent_m: route.filtered_ascend_m,
+                profile: leg.effective_profile(),
+                coords,
+            });
+        } else if let (Some(start), Some(end)) = (from.end_coord(), to.start_coord()) {
+            payload.push(JsSavedFreeLeg {
+                from_id: from.id,
+                to_id: to.id,
+                index: idx,
+                from_name: &from.name,
+                to_name: &to.name,
+                routed: false,
+                distance_m: 0,
+                ascent_m: 0,
+                profile: "",
+                coords: vec![[start.0, start.1], [end.0, end.1]],
+            });
+        }
+    }
+    if let Ok(json) = serde_json::to_string(&payload) {
+        let args = Array::of1(&JsValue::from_str(&json));
+        call_bridge("setSavedFreeLegs", &args);
+    }
 }
 
 pub fn sync_segments(segments: &[SegmentInfo]) {

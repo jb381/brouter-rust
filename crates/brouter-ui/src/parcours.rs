@@ -1,0 +1,811 @@
+//! Multi-segment mandatory parcours GPX parsing, free-leg planning models,
+//! combined race statistics, and individual / stitched full-race GPX 1.1 export.
+
+use std::cmp::Ordering;
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::api::{ComputedRoute, WaypointPt, haversine_m};
+
+/// High-contrast jewel/magenta/teal palette for mandatory parcours overlays,
+/// deliberately distinct from BRouter's green-blue-yellow-orange-red slope ramp.
+pub const PARCOURS_PALETTE: &[&str] = &[
+    "#9333ea", // Purple
+    "#0891b2", // Cyan
+    "#db2777", // Pink / Rose
+    "#0d9488", // Teal
+    "#7c3aed", // Violet
+    "#c026d3", // Fuchsia
+    "#0284c7", // Sky
+    "#be185d", // Crimson Rose
+];
+
+pub fn parcours_color_for_index(idx: usize) -> &'static str {
+    PARCOURS_PALETTE[idx % PARCOURS_PALETTE.len()]
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GpxTrackPoint {
+    pub lon: f64,
+    pub lat: f64,
+    pub ele: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedGpxTrack {
+    pub name: String,
+    pub points: Vec<GpxTrackPoint>,
+    pub distance_m: i32,
+    pub ascent_m: i32,
+    pub descent_m: i32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParcoursSegment {
+    pub id: u64,
+    pub name: String,
+    pub filename: String,
+    pub points: Vec<GpxTrackPoint>,
+    pub distance_m: i32,
+    pub ascent_m: i32,
+    pub descent_m: i32,
+    pub color: &'static str,
+    pub visible: bool,
+}
+
+impl ParcoursSegment {
+    pub fn start_coord(&self) -> Option<(f64, f64)> {
+        self.points.first().map(|p| (p.lon, p.lat))
+    }
+
+    pub fn end_coord(&self) -> Option<(f64, f64)> {
+        self.points.last().map(|p| (p.lon, p.lat))
+    }
+
+    pub fn coords(&self) -> Vec<(f64, f64)> {
+        self.points.iter().map(|p| (p.lon, p.lat)).collect()
+    }
+
+    pub fn reverse_direction(&mut self) {
+        self.points.reverse();
+        std::mem::swap(&mut self.ascent_m, &mut self.descent_m);
+    }
+}
+
+/// Identifies a free routing leg connecting the end of `from_segment_id` to the start of `to_segment_id`.
+pub type FreeLegKey = (u64, u64);
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SavedFreeLeg {
+    /// Intermediate via-points between the anchored start (`from.end`) and end (`to.start`).
+    pub via_waypoints: Vec<WaypointPt>,
+    /// Whether the first segment leaving the start anchor is a direct beeline leg.
+    pub start_direct: bool,
+    pub profile: String,
+    pub custom_profile_id: Option<String>,
+    pub param_overrides: HashMap<String, String>,
+    pub alternative_idx: u8,
+    pub route: Option<ComputedRoute>,
+    pub error: Option<String>,
+}
+
+impl SavedFreeLeg {
+    pub fn new(
+        profile: String,
+        custom_profile_id: Option<String>,
+        param_overrides: HashMap<String, String>,
+    ) -> Self {
+        Self {
+            via_waypoints: Vec::new(),
+            start_direct: false,
+            profile,
+            custom_profile_id,
+            param_overrides,
+            alternative_idx: 0,
+            route: None,
+            error: None,
+        }
+    }
+
+    pub fn effective_profile(&self) -> &str {
+        self.custom_profile_id
+            .as_deref()
+            .unwrap_or(&self.profile)
+    }
+
+    /// Builds the full waypoint sequence `[start_anchor, ...via_waypoints, end_anchor]`.
+    pub fn build_waypoints(&self, start: (f64, f64), end: (f64, f64)) -> Vec<WaypointPt> {
+        let mut out = Vec::with_capacity(self.via_waypoints.len() + 2);
+        out.push(WaypointPt {
+            lon: start.0,
+            lat: start.1,
+            direct: self.start_direct,
+        });
+        out.extend(self.via_waypoints.iter().cloned());
+        out.push(WaypointPt::new(end.0, end.1));
+        out
+    }
+
+    /// Updates `start_direct` and `via_waypoints` from an editor waypoint list `[start, ...vias, end]`.
+    pub fn update_from_editor_waypoints(&mut self, wpts: &[WaypointPt]) {
+        if wpts.len() >= 2 {
+            self.start_direct = wpts[0].direct;
+            self.via_waypoints = wpts[1..wpts.len() - 1].to_vec();
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RaceTotals {
+    pub segment_count: usize,
+    pub total_legs: usize,
+    pub routed_legs: usize,
+    pub mandatory_distance_m: i32,
+    pub mandatory_ascent_m: i32,
+    pub free_distance_m: i32,
+    pub free_ascent_m: i32,
+    pub free_time_s: i32,
+}
+
+impl RaceTotals {
+    pub fn total_distance_m(&self) -> i32 {
+        self.mandatory_distance_m.saturating_add(self.free_distance_m)
+    }
+
+    pub fn total_ascent_m(&self) -> i32 {
+        self.mandatory_ascent_m.saturating_add(self.free_ascent_m)
+    }
+}
+
+pub fn compute_race_totals(
+    segments: &[ParcoursSegment],
+    free_legs: &HashMap<FreeLegKey, SavedFreeLeg>,
+) -> RaceTotals {
+    let mut totals = RaceTotals {
+        segment_count: segments.len(),
+        total_legs: segments.len().saturating_sub(1),
+        ..RaceTotals::default()
+    };
+
+    for seg in segments {
+        totals.mandatory_distance_m = totals.mandatory_distance_m.saturating_add(seg.distance_m);
+        totals.mandatory_ascent_m = totals.mandatory_ascent_m.saturating_add(seg.ascent_m);
+    }
+
+    for pair in segments.windows(2) {
+        let key = (pair[0].id, pair[1].id);
+        if let Some(leg) = free_legs.get(&key)
+            && let Some(ref r) = leg.route
+        {
+            totals.routed_legs += 1;
+            totals.free_distance_m = totals.free_distance_m.saturating_add(r.distance_m);
+            totals.free_ascent_m = totals.free_ascent_m.saturating_add(r.filtered_ascend_m);
+            totals.free_time_s = totals.free_time_s.saturating_add(r.total_time_s);
+        }
+    }
+
+    totals
+}
+
+/// Computes cumulative haversine distance and hysteresis-filtered ascent/descent (3 m threshold)
+/// for a sequence of GPX track points.
+pub fn compute_track_stats(points: &[GpxTrackPoint]) -> (i32, i32, i32) {
+    if points.len() < 2 {
+        return (0, 0, 0);
+    }
+    let mut dist_m = 0.0f64;
+    for pair in points.windows(2) {
+        dist_m += haversine_m(pair[0].lon, pair[0].lat, pair[1].lon, pair[1].lat);
+    }
+
+    // Hysteresis filter (3 m) matches cycling GPS / BRouter filtered ascend behavior
+    // and prevents noisy GPS tracks from inflating ascent totals.
+    const THRESHOLD_M: f64 = 3.0;
+    let mut ascent = 0.0f64;
+    let mut descent = 0.0f64;
+    let mut ref_ele: Option<f64> = None;
+
+    for pt in points {
+        let Some(e) = pt.ele else {
+            continue;
+        };
+        match ref_ele {
+            None => ref_ele = Some(e),
+            Some(r) => {
+                let diff = e - r;
+                if diff >= THRESHOLD_M {
+                    ascent += diff;
+                    ref_ele = Some(e);
+                } else if diff <= -THRESHOLD_M {
+                    descent += -diff;
+                    ref_ele = Some(e);
+                }
+            }
+        }
+    }
+
+    (
+        dist_m.round() as i32,
+        ascent.round() as i32,
+        descent.round() as i32,
+    )
+}
+
+fn strip_gpx_extension(filename: &str) -> String {
+    let base = filename.rsplit(['/', '\\']).next().unwrap_or(filename);
+    let trimmed = if base.len() > 4 && base[base.len() - 4..].eq_ignore_ascii_case(".gpx") {
+        &base[..base.len() - 4]
+    } else {
+        base
+    };
+    let clean = trimmed.trim();
+    if clean.is_empty() {
+        "Parcours".to_owned()
+    } else {
+        clean.to_owned()
+    }
+}
+
+fn unescape_xml(s: &str) -> String {
+    let s = s.trim();
+    let s = s
+        .strip_prefix("<![CDATA[")
+        .and_then(|inner| inner.strip_suffix("]]>"))
+        .unwrap_or(s);
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
+fn extract_tag_text(xml: &str, open_tag: &str, close_tag: &str) -> Option<String> {
+    let start = xml.find(open_tag)? + open_tag.len();
+    let rest = &xml[start..];
+    let end = rest.find(close_tag)?;
+    let text = unescape_xml(&rest[..end]);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn extract_gpx_track_name(xml: &str) -> Option<String> {
+    if let Some(trk_pos) = xml.find("<trk") {
+        let after_trk = &xml[trk_pos..];
+        let limit = after_trk
+            .find("<trkseg")
+            .or_else(|| after_trk.find("</trk>"))
+            .unwrap_or(after_trk.len());
+        if let Some(name) = extract_tag_text(&after_trk[..limit], "<name>", "</name>") {
+            return Some(name);
+        }
+    }
+    if let Some(rte_pos) = xml.find("<rte") {
+        let after_rte = &xml[rte_pos..];
+        let limit = after_rte
+            .find("<rtept")
+            .or_else(|| after_rte.find("</rte>"))
+            .unwrap_or(after_rte.len());
+        if let Some(name) = extract_tag_text(&after_rte[..limit], "<name>", "</name>") {
+            return Some(name);
+        }
+    }
+    if let Some(meta_pos) = xml.find("<metadata") {
+        let after_meta = &xml[meta_pos..];
+        let limit = after_meta.find("</metadata>").unwrap_or(after_meta.len());
+        if let Some(name) = extract_tag_text(&after_meta[..limit], "<name>", "</name>") {
+            return Some(name);
+        }
+    }
+    None
+}
+
+fn extract_xml_attr<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
+    for quote in ['"', '\''] {
+        let needle = format!("{name}={quote}");
+        if let Some(start) = attrs.find(&needle) {
+            let val_start = start + needle.len();
+            let rest = &attrs[val_start..];
+            if let Some(end) = rest.find(quote) {
+                return Some(rest[..end].trim());
+            }
+        }
+    }
+    None
+}
+
+/// Parses a GPX XML document into a `ParsedGpxTrack`, extracting `<trkpt>`, `<rtept>`, or `<wpt>`
+/// coordinates plus optional `<ele>` values and track name.
+pub fn parse_gpx_track(xml: &str, filename: &str) -> Result<ParsedGpxTrack, String> {
+    let mut points = Vec::new();
+    for (open_prefix, close_tag) in [
+        ("<trkpt", "</trkpt>"),
+        ("<rtept", "</rtept>"),
+        ("<wpt", "</wpt>"),
+    ] {
+        let mut rest = xml;
+        while let Some(pos) = rest.find(open_prefix) {
+            let after = &rest[pos + open_prefix.len()..];
+            // Ensure tag boundary (whitespace or `>`) so `<wpt` doesn't match `<wptx>`
+            if !after
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
+            {
+                rest = after;
+                continue;
+            }
+            let Some(end) = after.find('>') else {
+                break;
+            };
+            let raw_attrs = &after[..end];
+            let self_closing = raw_attrs.trim_end().ends_with('/');
+            let attrs = raw_attrs.trim_end().trim_end_matches('/');
+
+            let after_open = &after[end + 1..];
+            let (ele, next_rest) = if self_closing {
+                (None, after_open)
+            } else if let Some(close_pos) = after_open.find(close_tag) {
+                let inner = &after_open[..close_pos];
+                let ele = extract_tag_text(inner, "<ele>", "</ele>")
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .filter(|v| v.is_finite());
+                (ele, &after_open[close_pos + close_tag.len()..])
+            } else {
+                (None, after_open)
+            };
+
+            if let (Some(lat), Some(lon)) =
+                (extract_xml_attr(attrs, "lat"), extract_xml_attr(attrs, "lon"))
+                && let (Ok(lat_f), Ok(lon_f)) = (lat.parse::<f64>(), lon.parse::<f64>())
+                && lat_f.is_finite()
+                && lon_f.is_finite()
+                && (-90.0..=90.0).contains(&lat_f)
+                && (-180.0..=180.0).contains(&lon_f)
+            {
+                points.push(GpxTrackPoint {
+                    lon: lon_f,
+                    lat: lat_f,
+                    ele,
+                });
+            }
+            rest = next_rest;
+        }
+        if !points.is_empty() {
+            break;
+        }
+    }
+
+    if points.len() < 2 {
+        return Err(format!("No GPX track/route points found in {filename}"));
+    }
+
+    let (distance_m, ascent_m, descent_m) = compute_track_stats(&points);
+    let name = extract_gpx_track_name(xml).unwrap_or_else(|| strip_gpx_extension(filename));
+
+    Ok(ParsedGpxTrack {
+        name,
+        points,
+        distance_m,
+        ascent_m,
+        descent_m,
+    })
+}
+
+/// Natural filename comparator so `2_Peak.gpx` sorts before `10_Finish.gpx`.
+pub fn natural_filename_cmp(a: &str, b: &str) -> Ordering {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let mut i = 0;
+    let mut j = 0;
+    while i < ab.len() && j < bb.len() {
+        if ab[i].is_ascii_digit() && bb[j].is_ascii_digit() {
+            let i0 = i;
+            while i < ab.len() && ab[i].is_ascii_digit() {
+                i += 1;
+            }
+            let j0 = j;
+            while j < bb.len() && bb[j].is_ascii_digit() {
+                j += 1;
+            }
+            let a_num = std::str::from_utf8(&ab[i0..i])
+                .ok()
+                .and_then(|s| s.parse::<u128>().ok());
+            let b_num = std::str::from_utf8(&bb[j0..j])
+                .ok()
+                .and_then(|s| s.parse::<u128>().ok());
+            if let (Some(an), Some(bn)) = (a_num, b_num) {
+                match an.cmp(&bn) {
+                    Ordering::Equal => {
+                        // Prefer shorter zero-padding deterministically if values match
+                        if (i - i0) != (j - j0) {
+                            return (i - i0).cmp(&(j - j0));
+                        }
+                    }
+                    ord => return ord,
+                }
+            }
+        } else {
+            let ca = ab[i].to_ascii_lowercase();
+            let cb = bb[j].to_ascii_lowercase();
+            match ca.cmp(&cb) {
+                Ordering::Equal => {
+                    i += 1;
+                    j += 1;
+                }
+                ord => return ord,
+            }
+        }
+    }
+    ab.len().cmp(&bb.len()).then_with(|| a.cmp(b))
+}
+
+fn escape_xml(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+pub fn sanitize_filename(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut prev_dash = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() {
+        "route".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn write_trkpt(out: &mut String, lat: f64, lon: f64, ele: Option<f64>) {
+    match ele {
+        Some(e) if e.is_finite() => {
+            out.push_str(&format!(
+                "      <trkpt lat=\"{lat:.6}\" lon=\"{lon:.6}\"><ele>{e:.1}</ele></trkpt>\n"
+            ));
+        }
+        _ => {
+            out.push_str(&format!(
+                "      <trkpt lat=\"{lat:.6}\" lon=\"{lon:.6}\" />\n"
+            ));
+        }
+    }
+}
+
+/// Generates a standards-compliant GPX 1.1 document for a single routed free leg.
+pub fn export_free_leg_gpx(
+    leg_index_1based: usize,
+    from_name: &str,
+    to_name: &str,
+    route: &ComputedRoute,
+) -> String {
+    let title = format!("Leg {leg_index_1based}: {from_name} -> {to_name}");
+    let title_xml = escape_xml(&title);
+    let mut out = String::with_capacity(route.points.len() * 72 + 512);
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    out.push_str("<gpx xmlns=\"http://www.topografix.com/GPX/1/1\" version=\"1.1\" creator=\"BRouter.rs Ultra-Cycling Planner\">\n");
+    out.push_str(&format!("  <metadata><name>{title_xml}</name></metadata>\n"));
+    if let Some(first) = route.points.first() {
+        out.push_str(&format!(
+            "  <wpt lat=\"{:.6}\" lon=\"{:.6}\"><name>{}</name></wpt>\n",
+            first.lat,
+            first.lon,
+            escape_xml(&format!("Leg {leg_index_1based} Start ({from_name} End)"))
+        ));
+    }
+    if let Some(last) = route.points.last() {
+        out.push_str(&format!(
+            "  <wpt lat=\"{:.6}\" lon=\"{:.6}\"><name>{}</name></wpt>\n",
+            last.lat,
+            last.lon,
+            escape_xml(&format!("Leg {leg_index_1based} End ({to_name} Start)"))
+        ));
+    }
+    out.push_str("  <trk>\n");
+    out.push_str(&format!("    <name>{title_xml}</name>\n"));
+    out.push_str("    <trkseg>\n");
+    for pt in &route.points {
+        write_trkpt(&mut out, pt.lat, pt.lon, pt.ele);
+    }
+    out.push_str("    </trkseg>\n");
+    out.push_str("  </trk>\n");
+    out.push_str("</gpx>\n");
+    out
+}
+
+/// Generates a stitched full-race GPX 1.1 document combining all mandatory parcours segments
+/// and routed free legs in race order into a single continuous `<trk><trkseg>` (ideal for
+/// Garmin/Wahoo/Karoo bike computers), annotated with `<wpt>` boundary markers for each parcours.
+pub fn export_stitched_race_gpx(
+    race_name: &str,
+    segments: &[ParcoursSegment],
+    free_legs: &HashMap<FreeLegKey, SavedFreeLeg>,
+) -> String {
+    let title_xml = escape_xml(race_name);
+    let est_pts: usize = segments.iter().map(|s| s.points.len()).sum::<usize>()
+        + segments
+            .windows(2)
+            .filter_map(|p| free_legs.get(&(p[0].id, p[1].id)))
+            .filter_map(|l| l.route.as_ref())
+            .map(|r| r.points.len())
+            .sum::<usize>();
+
+    let mut out = String::with_capacity(est_pts * 72 + 1024);
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    out.push_str("<gpx xmlns=\"http://www.topografix.com/GPX/1/1\" version=\"1.1\" creator=\"BRouter.rs Ultra-Cycling Planner\">\n");
+    out.push_str(&format!("  <metadata><name>{title_xml}</name></metadata>\n"));
+
+    // Add parcours start/end waypoints so bike computers alert on mandatory section boundaries
+    for (idx, seg) in segments.iter().enumerate() {
+        let num = idx + 1;
+        if let Some(first) = seg.points.first() {
+            out.push_str(&format!(
+                "  <wpt lat=\"{:.6}\" lon=\"{:.6}\"><name>{}</name><sym>Flag, Blue</sym></wpt>\n",
+                first.lat,
+                first.lon,
+                escape_xml(&format!("P{num} Start: {}", seg.name))
+            ));
+        }
+        if let Some(last) = seg.points.last() {
+            out.push_str(&format!(
+                "  <wpt lat=\"{:.6}\" lon=\"{:.6}\"><name>{}</name><sym>Flag, Green</sym></wpt>\n",
+                last.lat,
+                last.lon,
+                escape_xml(&format!("P{num} End: {}", seg.name))
+            ));
+        }
+    }
+
+    out.push_str("  <trk>\n");
+    out.push_str(&format!("    <name>{title_xml}</name>\n"));
+    out.push_str("    <trkseg>\n");
+
+    let mut last_written: Option<(f64, f64)> = None;
+    let mut push_point = |lat: f64, lon: f64, ele: Option<f64>| {
+        if let Some((prev_lon, prev_lat)) = last_written
+            && haversine_m(prev_lon, prev_lat, lon, lat) < 1.5
+        {
+            return;
+        }
+        write_trkpt(&mut out, lat, lon, ele);
+        last_written = Some((lon, lat));
+    };
+
+    for (idx, seg) in segments.iter().enumerate() {
+        for pt in &seg.points {
+            push_point(pt.lat, pt.lon, pt.ele);
+        }
+        if let Some(next_seg) = segments.get(idx + 1)
+            && let Some(leg) = free_legs.get(&(seg.id, next_seg.id))
+            && let Some(ref route) = leg.route
+        {
+            for pt in &route.points {
+                push_point(pt.lat, pt.lon, pt.ele);
+            }
+        }
+    }
+
+    out.push_str("    </trkseg>\n");
+    out.push_str("  </trk>\n");
+    out.push_str("</gpx>\n");
+    out
+}
+
+/// Builds a JSON coordinate array `[[lon, lat], ...]` covering all visible parcours segments
+/// and routed free legs for `map_bridge::fit_route`.
+pub fn collect_race_fit_coords_json(
+    segments: &[ParcoursSegment],
+    free_legs: &HashMap<FreeLegKey, SavedFreeLeg>,
+) -> Option<String> {
+    let mut coords: Vec<[f64; 2]> = Vec::new();
+    for seg in segments {
+        if !seg.visible {
+            continue;
+        }
+        let step = (seg.points.len() / 200).max(1);
+        for pt in seg.points.iter().step_by(step) {
+            coords.push([pt.lon, pt.lat]);
+        }
+        if let Some(last) = seg.points.last() {
+            coords.push([last.lon, last.lat]);
+        }
+    }
+    for pair in segments.windows(2) {
+        if let Some(leg) = free_legs.get(&(pair[0].id, pair[1].id))
+            && let Some(ref r) = leg.route
+        {
+            let step = (r.points.len() / 200).max(1);
+            for pt in r.points.iter().step_by(step) {
+                coords.push([pt.lon, pt.lat]);
+            }
+            if let Some(last) = r.points.last() {
+                coords.push([last.lon, last.lat]);
+            }
+        }
+    }
+    if coords.len() < 2 {
+        return None;
+    }
+    serde_json::to_string(&coords).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::RoutePoint;
+
+    fn sample_route(pts: &[(f64, f64, f64)], dist_m: i32, asc_m: i32, time_s: i32) -> ComputedRoute {
+        ComputedRoute {
+            distance_m: dist_m,
+            filtered_ascend_m: asc_m,
+            plain_ascend_m: asc_m,
+            total_time_s: time_s,
+            total_energy_j: 0,
+            cost: dist_m,
+            coords_json: "[]".into(),
+            slope_segments_json: "[]".into(),
+            points: pts
+                .iter()
+                .enumerate()
+                .map(|(i, &(lon, lat, ele))| RoutePoint {
+                    lon,
+                    lat,
+                    ele: Some(ele),
+                    cum_dist_m: i as f64 * 100.0,
+                    grade_pct: 0.0,
+                })
+                .collect(),
+            voice_hints: Vec::new(),
+            message_headers: Vec::new(),
+            message_rows: Vec::new(),
+            highway_breakdown: Vec::new(),
+            surface_breakdown: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn parse_gpx_track_extracts_name_elevation_and_stats() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <gpx version="1.1">
+          <trk>
+            <name>Startparcour &amp; Vienna</name>
+            <trkseg>
+              <trkpt lat="48.2082" lon="16.3738"><ele>170.0</ele></trkpt>
+              <trkpt lat="48.2100" lon="16.3800"><ele>185.0</ele></trkpt>
+              <trkpt lat="48.2120" lon="16.3900"><ele>178.0</ele></trkpt>
+            </trkseg>
+          </trk>
+        </gpx>"#;
+        let parsed = parse_gpx_track(xml, "01_start.gpx").expect("parse gpx");
+        assert_eq!(parsed.name, "Startparcour & Vienna");
+        assert_eq!(parsed.points.len(), 3);
+        assert_eq!(parsed.points[0].ele, Some(170.0));
+        assert_eq!(parsed.ascent_m, 15);
+        assert_eq!(parsed.descent_m, 7);
+        assert!(parsed.distance_m > 1000 && parsed.distance_m < 2000);
+    }
+
+    #[test]
+    fn parse_gpx_track_falls_back_to_filename_and_handles_self_closing() {
+        let xml = r#"<gpx><rte><rtept lat='46.5' lon='10.4'/><rtept lat="46.6" lon="10.5"/></rte></gpx>"#;
+        let parsed = parse_gpx_track(xml, "02_Peak_1_Stelvio.gpx").expect("parse rte");
+        assert_eq!(parsed.name, "02_Peak_1_Stelvio");
+        assert_eq!(parsed.points.len(), 2);
+        assert_eq!(parsed.points[0].ele, None);
+        assert_eq!(parsed.ascent_m, 0);
+        assert!(parsed.distance_m > 10_000);
+    }
+
+    #[test]
+    fn natural_filename_sort_orders_numeric_prefixes() {
+        let mut names = vec![
+            "10_Finish.gpx",
+            "2_Peak1.gpx",
+            "1_Start.gpx",
+            "3_Peak2.gpx",
+        ];
+        names.sort_by(|a, b| natural_filename_cmp(a, b));
+        assert_eq!(
+            names,
+            vec!["1_Start.gpx", "2_Peak1.gpx", "3_Peak2.gpx", "10_Finish.gpx"]
+        );
+    }
+
+    #[test]
+    fn race_totals_and_stitched_gpx_combine_mandatory_and_routed_legs() {
+        let seg1 = ParcoursSegment {
+            id: 1,
+            name: "Start <Vienna>".into(),
+            filename: "01.gpx".into(),
+            points: vec![
+                GpxTrackPoint { lon: 16.37, lat: 48.20, ele: Some(170.0) },
+                GpxTrackPoint { lon: 16.30, lat: 48.18, ele: Some(210.0) },
+            ],
+            distance_m: 10_000,
+            ascent_m: 120,
+            descent_m: 80,
+            color: PARCOURS_PALETTE[0],
+            visible: true,
+        };
+        let seg2 = ParcoursSegment {
+            id: 2,
+            name: "Peak 1".into(),
+            filename: "02.gpx".into(),
+            points: vec![
+                GpxTrackPoint { lon: 10.45, lat: 46.52, ele: Some(1200.0) },
+                GpxTrackPoint { lon: 10.46, lat: 46.53, ele: Some(2758.0) },
+            ],
+            distance_m: 25_000,
+            ascent_m: 1558,
+            descent_m: 0,
+            color: PARCOURS_PALETTE[1],
+            visible: true,
+        };
+        let mut leg = SavedFreeLeg::new("fastbike".into(), None, HashMap::new());
+        // Include duplicate junction points to verify deduplication
+        leg.route = Some(sample_route(
+            &[
+                (16.30, 48.18, 210.0),
+                (13.00, 47.20, 600.0),
+                (10.45, 46.52, 1200.0),
+            ],
+            500_000,
+            4200,
+            72_000,
+        ));
+        let mut legs = HashMap::new();
+        legs.insert((1, 2), leg);
+
+        let totals = compute_race_totals(&[seg1.clone(), seg2.clone()], &legs);
+        assert_eq!(totals.segment_count, 2);
+        assert_eq!(totals.total_legs, 1);
+        assert_eq!(totals.routed_legs, 1);
+        assert_eq!(totals.mandatory_distance_m, 35_000);
+        assert_eq!(totals.free_distance_m, 500_000);
+        assert_eq!(totals.total_distance_m(), 535_000);
+        assert_eq!(totals.total_ascent_m(), 5878);
+
+        let stitched = export_stitched_race_gpx("Three Peaks Race", &[seg1, seg2], &legs);
+        assert!(stitched.contains("<name>Three Peaks Race</name>"));
+        assert!(stitched.contains("P1 Start: Start &lt;Vienna&gt;"));
+        assert!(stitched.contains("P2 End: Peak 1"));
+        // 2 pts (seg1) + 1 unique middle pt (leg) + 2 pts (seg2) = 5 trkpts (junction duplicates skipped)
+        assert_eq!(stitched.matches("<trkpt ").count(), 5);
+    }
+
+    #[test]
+    fn export_free_leg_gpx_escapes_xml_and_writes_points() {
+        let route = sample_route(
+            &[(8.68, 50.11, 110.0), (8.69, 50.12, 125.0)],
+            1500,
+            15,
+            300,
+        );
+        let gpx = export_free_leg_gpx(1, "Start & Go", "Peak #1", &route);
+        assert!(gpx.contains("Leg 1: Start &amp; Go -&gt; Peak #1"));
+        assert_eq!(gpx.matches("<trkpt ").count(), 2);
+        assert_eq!(gpx.matches("<wpt ").count(), 2);
+    }
+}

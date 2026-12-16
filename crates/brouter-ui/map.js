@@ -5,7 +5,8 @@
   let nogoPolygonLayer = null;
   let draftPolygonLayer = null;
   let routeLayer = null;
-  let referenceLayer = null;
+  let parcoursLayer = null;
+  let savedLegsLayer = null;
   let segmentLayer = null;
   let hoverMarker = null;
   let callbacks = {
@@ -15,9 +16,24 @@
     onNogoRightClick: null,
     onNogoPolygonRightClick: null,
     onRouteClick: null,
+    onSavedLegClick: null,
     onViewChange: null,
   };
   let resizeObserver = null;
+
+  function formatDistJs(meters) {
+    if (meters >= 100000) return `${(meters / 1000).toFixed(1)} km`;
+    if (meters >= 1000) return `${(meters / 1000).toFixed(2)} km`;
+    return `${Math.round(meters)} m`;
+  }
+
+  function escapeHtml(str) {
+    return String(str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
 
   window.__brouterMap = {
     init(
@@ -28,6 +44,7 @@
       onNogoRightClick,
       onNogoPolygonRightClick,
       onRouteClick,
+      onSavedLegClick,
       onViewChange,
       initialLat,
       initialLon,
@@ -39,6 +56,7 @@
       callbacks.onNogoRightClick = onNogoRightClick;
       callbacks.onNogoPolygonRightClick = onNogoPolygonRightClick;
       callbacks.onRouteClick = onRouteClick;
+      callbacks.onSavedLegClick = onSavedLegClick;
       callbacks.onViewChange = onViewChange;
 
       const el = document.getElementById(containerId);
@@ -59,8 +77,10 @@
       }
 
       const osmDe = L.tileLayer("https://tile.openstreetmap.de/{z}/{x}/{y}.png", {
-        maxNativeZoom: 18, maxZoom: 19,
-        attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors, tiles by OpenStreetMap.de',
+        maxNativeZoom: 18,
+        maxZoom: 19,
+        attribution:
+          '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors, tiles by OpenStreetMap.de',
       });
       const osm = L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
         maxZoom: 19,
@@ -87,7 +107,8 @@
 
       // Segments overlay is optional via Layer Control so dashed boxes don't clutter the map
       segmentLayer = L.layerGroup();
-      referenceLayer = L.layerGroup().addTo(map);
+      savedLegsLayer = L.layerGroup().addTo(map);
+      parcoursLayer = L.layerGroup().addTo(map);
       nogoLayer = L.layerGroup().addTo(map);
       nogoPolygonLayer = L.layerGroup().addTo(map);
       draftPolygonLayer = L.layerGroup().addTo(map);
@@ -96,10 +117,16 @@
 
       L.control
         .layers(
-          { "OSM Germany": osmDe, OpenStreetMap: osm, CyclOSM: cyclosm, OpenTopoMap: topo },
+          {
+            "OSM Germany": osmDe,
+            OpenStreetMap: osm,
+            CyclOSM: cyclosm,
+            OpenTopoMap: topo,
+          },
           {
             "Installed .rd5 Segments": segmentLayer,
-            "Imported GPX Reference": referenceLayer,
+            "Mandatory Parcours GPX": parcoursLayer,
+            "Planned Free Legs": savedLegsLayer,
           },
           { position: "topright" }
         )
@@ -147,44 +174,53 @@
       }
     },
 
-    setWaypoints(jsonStr) {
+    setWaypoints(jsonStr, lockEndpoints) {
       if (!map || !waypointLayer) return;
       waypointLayer.clearLayers();
       const pts = JSON.parse(jsonStr);
+      const locked = Boolean(lockEndpoints);
       pts.forEach((pt, idx) => {
-        const label = idx === 0 ? "A" : idx === pts.length - 1 ? "B" : String(idx);
-        const cls =
-          idx === 0 ? "wpt-start" : idx === pts.length - 1 ? "wpt-end" : "wpt-via";
+        const isStart = idx === 0;
+        const isEnd = idx === pts.length - 1;
+        const isLockedEnd = locked && (isStart || isEnd);
+        const label = isStart ? "A" : isEnd ? "B" : String(idx);
+        const baseCls = isStart ? "wpt-start" : isEnd ? "wpt-end" : "wpt-via";
+        const cls = isLockedEnd ? `${baseCls} wpt-locked` : baseCls;
         const icon = L.divIcon({
           className: `brouter-wpt-icon ${cls}`,
           html: `<span>${label}</span>`,
           iconSize: [32, 32],
           iconAnchor: [16, 16],
         });
-        const marker = L.marker([pt.lat, pt.lon], { draggable: true, icon }).addTo(
-          waypointLayer
-        );
-        marker.bindTooltip(
-          idx === 0
-            ? "Start (drag to move, right-click to remove)"
-            : idx === pts.length - 1
-            ? "Destination (drag to move, right-click to remove)"
-            : `Via ${idx} (drag to move, right-click to remove)`,
-          { direction: "top", offset: [0, -17] }
-        );
-        marker.on("dragend", (ev) => {
-          const ll = ev.target.getLatLng();
-          if (callbacks.onWaypointDrag) {
-            callbacks.onWaypointDrag(idx, ll.lng, ll.lat);
-          }
-        });
-        marker.on("contextmenu", (ev) => {
-          L.DomEvent.preventDefault(ev);
-          L.DomEvent.stopPropagation(ev);
-          if (callbacks.onWaypointRightClick) {
-            callbacks.onWaypointRightClick(idx);
-          }
-        });
+        const marker = L.marker([pt.lat, pt.lon], {
+          draggable: !isLockedEnd,
+          icon,
+        }).addTo(waypointLayer);
+        const tip = isLockedEnd
+          ? isStart
+            ? "Leg Start (anchored to parcours end)"
+            : "Leg End (anchored to next parcours start)"
+          : isStart
+          ? "Start (drag to move, right-click to remove)"
+          : isEnd
+          ? "Destination (drag to move, right-click to remove)"
+          : `Via ${idx} (drag to move, right-click to remove)`;
+        marker.bindTooltip(tip, { direction: "top", offset: [0, -17] });
+        if (!isLockedEnd) {
+          marker.on("dragend", (ev) => {
+            const ll = ev.target.getLatLng();
+            if (callbacks.onWaypointDrag) {
+              callbacks.onWaypointDrag(idx, ll.lng, ll.lat);
+            }
+          });
+          marker.on("contextmenu", (ev) => {
+            L.DomEvent.preventDefault(ev);
+            L.DomEvent.stopPropagation(ev);
+            if (callbacks.onWaypointRightClick) {
+              callbacks.onWaypointRightClick(idx);
+            }
+          });
+        }
       });
     },
 
@@ -342,24 +378,155 @@
       });
     },
 
-    setReferenceTrack(coordsJson, fit) {
-      if (!map || !referenceLayer) return;
-      referenceLayer.clearLayers();
-      const coords = JSON.parse(coordsJson);
-      if (!coords || coords.length < 2) return;
-      const latlngs = coords.map((c) => [c[1], c[0]]);
-      L.polyline(latlngs, {
-        color: "#9333ea",
-        weight: 3.5,
-        opacity: 0.85,
-        dashArray: "8 6",
-        lineJoin: "round",
-        lineCap: "round",
-        interactive: false,
-      }).addTo(referenceLayer);
-      if (fit) {
-        const bounds = L.latLngBounds(latlngs);
-        map.fitBounds(bounds, { padding: [36, 36] });
+    setParcoursSegments(jsonStr) {
+      if (!map || !parcoursLayer) return;
+      parcoursLayer.clearLayers();
+      const segs = JSON.parse(jsonStr);
+      if (!segs || segs.length === 0) return;
+
+      for (const seg of segs) {
+        if (!seg.visible || !seg.coords || seg.coords.length < 2) continue;
+        const latlngs = seg.coords.map((c) => [c[1], c[0]]);
+        const col = seg.color || "#9333ea";
+        const num = seg.index + 1;
+        const ascPart = seg.ascent_m > 0 ? ` · +${seg.ascent_m} m` : "";
+        const statsTip = `<strong>P${num} · ${escapeHtml(seg.name)}</strong><br/>Mandatory Parcours · ${formatDistJs(seg.distance_m)}${ascPart}`;
+
+        // White halo casing + rich mandatory parcours stroke
+        L.polyline(latlngs, {
+          color: "#ffffff",
+          weight: 8.5,
+          opacity: 0.92,
+          lineJoin: "round",
+          lineCap: "round",
+          interactive: false,
+        }).addTo(parcoursLayer);
+
+        const mainLine = L.polyline(latlngs, {
+          color: col,
+          weight: 4.8,
+          opacity: 0.96,
+          lineJoin: "round",
+          lineCap: "round",
+          interactive: true,
+        }).addTo(parcoursLayer);
+        mainLine.bindTooltip(statsTip, { sticky: true, opacity: 0.95 });
+
+        // Crisp subtle dashed highlight along mandatory parcours to visually differentiate from free legs
+        L.polyline(latlngs, {
+          color: "#ffffff",
+          weight: 1.5,
+          opacity: 0.55,
+          dashArray: "6 8",
+          interactive: false,
+        }).addTo(parcoursLayer);
+
+        // Start & End markers for each mandatory parcours segment
+        const startLL = latlngs[0];
+        const endLL = latlngs[latlngs.length - 1];
+
+        const startIcon = L.divIcon({
+          className: "parcours-pin parcours-pin-start",
+          html: `<span style="background:${col}">P${num}▸</span>`,
+          iconSize: [38, 22],
+          iconAnchor: [19, 11],
+        });
+        L.marker(startLL, { icon: startIcon, interactive: true })
+          .bindTooltip(`P${num} Start · ${escapeHtml(seg.name)}`, {
+            direction: "top",
+            offset: [0, -12],
+          })
+          .addTo(parcoursLayer);
+
+        const endIcon = L.divIcon({
+          className: "parcours-pin parcours-pin-end",
+          html: `<span style="border-color:${col};color:${col}">P${num}■</span>`,
+          iconSize: [38, 22],
+          iconAnchor: [19, 11],
+        });
+        L.marker(endLL, { icon: endIcon, interactive: true })
+          .bindTooltip(`P${num} End · ${escapeHtml(seg.name)}`, {
+            direction: "top",
+            offset: [0, -12],
+          })
+          .addTo(parcoursLayer);
+      }
+    },
+
+    setSavedFreeLegs(jsonStr) {
+      if (!map || !savedLegsLayer) return;
+      savedLegsLayer.clearLayers();
+      const legs = JSON.parse(jsonStr);
+      if (!legs || legs.length === 0) return;
+
+      for (const leg of legs) {
+        if (!leg.coords || leg.coords.length < 2) continue;
+        const latlngs = leg.coords.map((c) => [c[1], c[0]]);
+        const legNum = leg.index + 1;
+
+        if (leg.routed) {
+          // White casing + distinct indigo-slate line for saved (inactive) free legs
+          L.polyline(latlngs, {
+            color: "#ffffff",
+            weight: 7,
+            opacity: 0.85,
+            lineJoin: "round",
+            lineCap: "round",
+            interactive: false,
+          }).addTo(savedLegsLayer);
+
+          L.polyline(latlngs, {
+            color: "#3b82f6",
+            weight: 4,
+            opacity: 0.72,
+            lineJoin: "round",
+            lineCap: "round",
+            interactive: false,
+          }).addTo(savedLegsLayer);
+
+          const hit = L.polyline(latlngs, {
+            color: "#000000",
+            weight: 14,
+            opacity: 0.001,
+            interactive: true,
+          }).addTo(savedLegsLayer);
+          hit.bindTooltip(
+            `<strong>Leg ${legNum}: ${escapeHtml(leg.from_name)} → ${escapeHtml(leg.to_name)}</strong><br/>${formatDistJs(leg.distance_m)} · +${leg.ascent_m} m · ${escapeHtml(leg.profile)} (click to edit)`,
+            { sticky: true, opacity: 0.95 }
+          );
+          hit.on("click", (ev) => {
+            L.DomEvent.stopPropagation(ev);
+            if (callbacks.onSavedLegClick) {
+              callbacks.onSavedLegClick(leg.from_id, leg.to_id);
+            }
+          });
+        } else {
+          // Subtle dotted connector showing unplanned gap between consecutive mandatory segments
+          L.polyline(latlngs, {
+            color: "#64748b",
+            weight: 2.5,
+            opacity: 0.65,
+            dashArray: "5 8",
+            interactive: false,
+          }).addTo(savedLegsLayer);
+
+          const hit = L.polyline(latlngs, {
+            color: "#000000",
+            weight: 14,
+            opacity: 0.001,
+            interactive: true,
+          }).addTo(savedLegsLayer);
+          hit.bindTooltip(
+            `<strong>Unplanned Leg ${legNum}: ${escapeHtml(leg.from_name)} → ${escapeHtml(leg.to_name)}</strong><br/>Click to plan this free leg`,
+            { sticky: true, opacity: 0.95 }
+          );
+          hit.on("click", (ev) => {
+            L.DomEvent.stopPropagation(ev);
+            if (callbacks.onSavedLegClick) {
+              callbacks.onSavedLegClick(leg.from_id, leg.to_id);
+            }
+          });
+        }
       }
     },
 
