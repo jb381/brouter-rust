@@ -93,6 +93,24 @@ mod tests {
         let segs: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(segs.as_array().unwrap().len(), 2);
 
+        // 2b. GET /api/version
+        let resp = app
+            .clone()
+            .oneshot(Request::get("/api/version").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-cache")
+        );
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let ver: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(ver["name"], "brouter-server");
+        assert!(ver["version"].as_str().is_some_and(|v| !v.is_empty()));
+
         // 3. GET /brouter (GeoJSON route across Dreieich segment border)
         let resp = app
             .clone()

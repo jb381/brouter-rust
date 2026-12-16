@@ -329,6 +329,20 @@ paths:
         '500':
           $ref: '#/components/responses/PlainTextError'
 
+  /api/version:
+    get:
+      tags: [Meta]
+      operationId: getVersion
+      summary: Server build version and commit metadata
+      description: Returns the compiled server version, optional short git commit SHA, and optional exact release tag.
+      responses:
+        '200':
+          description: Server version metadata
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VersionInfo'
+
   /api/openapi.yaml:
     get:
       tags: [Meta]
@@ -1025,6 +1039,23 @@ components:
         size_bytes:
           type: integer
           format: int64
+
+    VersionInfo:
+      type: object
+      required: [name, version]
+      properties:
+        name:
+          type: string
+          example: brouter-server
+        version:
+          type: string
+          example: 0.3.0
+        git_sha:
+          type: string
+          example: d6fc4f7
+        release_tag:
+          type: string
+          example: v0.3.0
 
     ProfileUploadSuccess:
       type: object

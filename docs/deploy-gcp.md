@@ -6,7 +6,7 @@ Low-cost, serverless production setup using:
 - **Cloud Run** (`brouter-api`, `europe-west1`) — Scales to zero when idle; serves the routing HTTP API and stateless Streamable HTTP MCP (`--mcp-stateless`) protected by a Bearer token from **GCP Secret Manager**. (`--export-dir` is omitted on Cloud Run so `export_route_gpx` refuses writes to ephemeral container disk.)
 - **Cloud Storage (GCS)** — Holds the ~12–16 GB of European 5°×5° `.rd5` tiles, mounted read-only into Cloud Run via GCS FUSE (`~$0.30/mo`).
 - **Cloud Run Job** (`brouter-sync-segments`) — Downloads & CRC32-verifies `.rd5` tiles from `brouter.de` straight into the GCS bucket (on demand or weekly via Cloud Scheduler).
-- **GitHub Actions** ([`.github/workflows/deploy.yml`](../.github/workflows/deploy.yml)) — Keyless auto-deployment via Workload Identity Federation on push to `main`.
+- **GitHub Actions** ([`.github/workflows/deploy.yml`](../.github/workflows/deploy.yml)) — Keyless auto-deployment via Workload Identity Federation on `v*` release tags (plus manual `workflow_dispatch`).
 
 Expected monthly cost at low-to-moderate traffic: **~$0.50 – $2/mo** (most usage stays inside the Cloud Run + Firebase Hosting free tiers; Secret Manager is ~$0.06/mo for 1 active secret version).
 
@@ -137,7 +137,7 @@ gcloud iam workload-identity-pools providers create-oidc github-provider \
   --display-name="GitHub OIDC Provider" \
   --issuer-uri="https://token.actions.githubusercontent.com" \
   --attribute-mapping="google.subject=assertion.sub,attribute.repository=assertion.repository,attribute.ref=assertion.ref" \
-  --attribute-condition="assertion.repository=='${GITHUB_REPO}' && assertion.ref=='refs/heads/main'"
+  --attribute-condition="assertion.repository=='${GITHUB_REPO}' && (assertion.ref=='refs/heads/main' || assertion.ref.startsWith('refs/tags/v'))"
 
 gcloud iam service-accounts add-iam-policy-binding "$DEPLOY_SA" \
   --role="roles/iam.workloadIdentityUser" \
@@ -156,6 +156,16 @@ echo ""
 echo "=== Save your MCP Bearer token (for https://brouter.courses/mcp) ==="
 echo "BROUTER_MCP_TOKEN    = ${MCP_TOKEN}"
 ```
+
+> **Upgrading from an older `main`-only WIF condition:** If you bootstrapped GCP before tag-based deployments were enabled, run this once so GitHub Actions can authenticate when deploying `v*` release tags:
+>
+> ```bash
+> gcloud iam workload-identity-pools providers update-oidc github-provider \
+>   --project="$PROJECT_ID" \
+>   --location="global" \
+>   --workload-identity-pool="github-pool" \
+>   --attribute-condition="assertion.repository=='jb381/brouter-rust' && (assertion.ref=='refs/heads/main' || assertion.ref.startsWith('refs/tags/v'))"
+> ```
 
 ---
 
@@ -189,10 +199,12 @@ In GitHub, open **Settings → Secrets and variables → Actions → Variables**
 
 ---
 
-## 4. First Deploy & Populate Europe `.rd5` Tiles
+## 4. First Deploy, Releasing New Versions & Populate Europe `.rd5` Tiles
 
-1. Merge to `main` (or manually run **Actions → Deploy (GCP Cloud Run + Firebase Hosting) → Run workflow**).
-   - `deploy-backend` deploys `brouter-api` first (with `BROUTER_MCP_TOKEN` wired from Secret Manager and `--mcp-stateless` enabled), then `deploy-frontend` publishes the WASM UI & `/brouter`, `/api/**`, `/mcp` rewrites to Firebase Hosting.
+1. Cut and push a version tag (e.g. `./scripts/release.sh 0.4.0 && git push origin main --follow-tags`), or manually run **Actions → Deploy (GCP Cloud Run + Firebase Hosting) → Run workflow** for the initial bootstrap.
+   - Pushing a `v*` tag triggers both [`.github/workflows/release.yml`](../.github/workflows/release.yml) (GitHub Release + binaries) and [`.github/workflows/deploy.yml`](../.github/workflows/deploy.yml) (production deploy).
+   - `deploy-backend` deploys `brouter-api` first (with `BROUTER_MCP_TOKEN` wired from Secret Manager, `--mcp-stateless` enabled, and release version metadata baked in), then `deploy-frontend` publishes the WASM UI & `/brouter`, `/api/**`, `/mcp` rewrites to Firebase Hosting.
+   - Verify the deployed version at `https://brouter.courses/api/version` and in the Web UI sidebar footer.
 2. In the **Run workflow** dialog, check **`trigger_segment_sync = true`** and pick:
    - `dach` (4 tiles, ~730 MB, ~30 s) for a quick smoke test, or
    - `europe` (~60 land tiles, ~12–16 GB, ~10–15 min inside Cloud Run Job).

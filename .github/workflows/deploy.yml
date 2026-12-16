@@ -2,13 +2,8 @@ name: Deploy (GCP Cloud Run + Firebase Hosting)
 
 on:
   push:
-    branches: [main]
-    paths-ignore:
-      - "docs/**"
-      - "README.md"
-      - "CHANGELOG.md"
-      - "CONTRIBUTING.md"
-      - "exports/**"
+    tags:
+      - "v*"
   workflow_dispatch:
     inputs:
       deploy_backend:
@@ -51,11 +46,54 @@ env:
 
 jobs:
   check-config:
-    name: Check GCP Deployment Config
+    name: Check GCP Config & Release Metadata
     runs-on: ubuntu-latest
     outputs:
       configured: ${{ steps.check.outputs.configured }}
+      version: ${{ steps.meta.outputs.version }}
+      git_sha: ${{ steps.meta.outputs.git_sha }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
     steps:
+      - uses: actions/checkout@v4
+
+      - id: meta
+        name: Resolve release version metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          git_sha="${GITHUB_SHA:0:7}"
+          ws_version="$(sed -nE 's/^version = "([^"]+)"/\1/p' Cargo.toml | head -n1)"
+          ui_version="$(sed -nE 's/^version = "([^"]+)"/\1/p' crates/brouter-ui/Cargo.toml | head -n1)"
+
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            release_tag="${GITHUB_REF_NAME}"
+            version="${release_tag#v}"
+            if [[ -n "$ws_version" && "$ws_version" != "$version" ]]; then
+              echo "::warning::Tag ${release_tag} does not match Cargo.toml version (${ws_version}). Run ./scripts/release.sh ${version} before tagging to keep manifests in sync."
+            fi
+            if [[ -n "$ui_version" && "$ui_version" != "$version" ]]; then
+              echo "::warning::Tag ${release_tag} does not match crates/brouter-ui/Cargo.toml version (${ui_version})."
+            fi
+          else
+            release_tag=""
+            version="${ws_version:-0.0.0}"
+          fi
+
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "git_sha=${git_sha}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${release_tag}" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### Release Metadata"
+            echo "- **Version:** \`v${version}\`"
+            echo "- **Commit:** \`${git_sha}\`"
+            if [[ -n "$release_tag" ]]; then
+              echo "- **Tag:** \`${release_tag}\`"
+            else
+              echo "- **Ref:** \`${GITHUB_REF_NAME}\` (manual dispatch)"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - id: check
         shell: bash
         env:
@@ -112,15 +150,35 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
+      - name: Compute Docker image tags
+        id: docker_tags
+        shell: bash
+        env:
+          IMAGE_REPO: ${{ env.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ env.ARTIFACT_REPO }}/${{ env.CLOUD_RUN_SERVICE }}
+          RELEASE_TAG: ${{ needs.check-config.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          {
+            echo "tags<<EOF"
+            echo "${IMAGE_REPO}:${GITHUB_SHA}"
+            echo "${IMAGE_REPO}:latest"
+            if [[ -n "$RELEASE_TAG" ]]; then
+              echo "${IMAGE_REPO}:${RELEASE_TAG}"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Build and push server-runtime image
         uses: docker/build-push-action@v6
         with:
           context: .
           target: server-runtime
           push: true
-          tags: |
-            ${{ env.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ env.ARTIFACT_REPO }}/${{ env.CLOUD_RUN_SERVICE }}:${{ github.sha }}
-            ${{ env.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ env.ARTIFACT_REPO }}/${{ env.CLOUD_RUN_SERVICE }}:latest
+          tags: ${{ steps.docker_tags.outputs.tags }}
+          build-args: |
+            BROUTER_VERSION=${{ needs.check-config.outputs.version }}
+            BROUTER_GIT_SHA=${{ needs.check-config.outputs.git_sha }}
+            BROUTER_RELEASE_TAG=${{ needs.check-config.outputs.release_tag }}
           cache-from: type=gha,scope=brouter-server
           cache-to: type=gha,mode=max,scope=brouter-server
 
@@ -262,6 +320,10 @@ jobs:
 
       - name: Build release Leptos WASM UI
         working-directory: crates/brouter-ui
+        env:
+          BROUTER_VERSION: ${{ needs.check-config.outputs.version }}
+          BROUTER_GIT_SHA: ${{ needs.check-config.outputs.git_sha }}
+          BROUTER_RELEASE_TAG: ${{ needs.check-config.outputs.release_tag }}
         run: trunk build --release --locked
 
       - name: Authenticate to Google Cloud (WIF)
@@ -281,6 +343,11 @@ jobs:
             --only hosting \
             --project "${{ vars.GCP_PROJECT_ID }}" \
             --non-interactive
+          {
+            echo "### Deployed Frontend"
+            echo "- **URL:** https://${PUBLIC_DOMAIN}"
+            echo "- **Version:** \`v${{ needs.check-config.outputs.version }}\` (\`${{ needs.check-config.outputs.git_sha }}\`)"
+          } >> "$GITHUB_STEP_SUMMARY"
 
   sync-segments:
     name: Trigger Segment Sync Job

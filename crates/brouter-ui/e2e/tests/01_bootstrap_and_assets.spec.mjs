@@ -37,6 +37,11 @@ test.describe("01 · Bootstrap, Assets & Responsive Layout", () => {
     expect(profileOptions.some((o) => o.toLowerCase().includes("trekking"))).toBe(true);
     expect(profileOptions.some((o) => o.toLowerCase().includes("fastbike"))).toBe(true);
 
+    // Sidebar footer exposes compiled version & API docs link
+    const footer = page.locator("footer.sidebar-footer");
+    await expect(footer).toBeVisible();
+    await expect(footer.locator(".version-link")).toContainText(/^v\d+\.\d+\.\d+/);
+
     // Data tab lists installed .rd5 segments from /api/segments
     await nav.getByRole("button", { name: "Data" }).click();
     await expect(page.locator(".sidebar .planner-heading h1")).toHaveText("Routing data");
@@ -103,5 +108,12 @@ test.describe("01 · Bootstrap, Assets & Responsive Layout", () => {
     const yaml = await yamlResp.text();
     expect(yaml).toContain("openapi: 3.1.0");
     expect(yaml).toContain("/brouter:");
+    expect(yaml).toContain("/api/version:");
+
+    const verResp = await request.get("/api/version");
+    expect(verResp.status()).toBe(200);
+    const ver = await verResp.json();
+    expect(ver.name).toBe("brouter-server");
+    expect(ver.version).toMatch(/^\d+\.\d+\.\d+/);
   });
 });
