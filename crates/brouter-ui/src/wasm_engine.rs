@@ -26,8 +26,8 @@ const WASM_ROUTE_TIMEOUT_MS: u64 = 15_000;
 /// Built-in profiles embedded for zero-server offline WASM routing.
 const EMBEDDED_PROFILES: &[(&str, &str)] = &[
     (
-        "trekking",
-        include_str!("../../../fixtures/profiles2/trekking.brf"),
+        "tretvieh",
+        include_str!("../../../fixtures/profiles2/tretvieh.brf"),
     ),
     (
         "fastbike",
@@ -36,15 +36,6 @@ const EMBEDDED_PROFILES: &[(&str, &str)] = &[
     (
         "gravel",
         include_str!("../../../fixtures/profiles2/gravel.brf"),
-    ),
-    ("mtb", include_str!("../../../fixtures/profiles2/mtb.brf")),
-    (
-        "shortest",
-        include_str!("../../../fixtures/profiles2/shortest.brf"),
-    ),
-    (
-        "tretvieh",
-        include_str!("../../../fixtures/profiles2/tretvieh.brf"),
     ),
 ];
 
@@ -444,8 +435,8 @@ mod tests {
 
     #[test]
     fn validate_profile_locally_accepts_valid_and_rejects_broken() {
-        let trekking = embedded_profile_source("trekking").expect("trekking source");
-        assert!(validate_profile_locally(trekking).is_ok());
+        let tretvieh = embedded_profile_source("tretvieh").expect("tretvieh source");
+        assert!(validate_profile_locally(tretvieh).is_ok());
         assert!(validate_profile_locally("---context:way\nassign costfactor = (").is_err());
     }
 
@@ -477,16 +468,16 @@ mod tests {
         let mut store = WasmRouterStore::new();
 
         // Empty store must return a helpful error
-        let trekking = embedded_profile_source("trekking").unwrap();
+        let tretvieh = embedded_profile_source("tretvieh").unwrap();
         assert!(
             store
-                .route_local(&[start.clone(), end.clone()], &[], &[], trekking, &HashMap::new(), 0, None)
+                .route_local(&[start.clone(), end.clone()], &[], &[], tretvieh, &HashMap::new(), 0, None)
                 .is_err()
         );
 
         store.insert_rd5("E5_N50.rd5", rd5).unwrap();
 
-        // Route across all 5 embedded offline profiles and verify lazy exports
+        // Route across all embedded offline profiles and verify lazy exports
         let mut base_dist = 0;
         for &(name, src) in EMBEDDED_PROFILES {
             let bundle = store
@@ -494,7 +485,7 @@ mod tests {
                 .unwrap_or_else(|e| panic!("offline route failed for `{name}`: {e}"));
             assert!(bundle.route.distance_m > 500, "`{name}` distance too small");
             assert!(bundle.route.points.len() >= 2);
-            if name == "trekking" {
+            if name == "tretvieh" {
                 base_dist = bundle.route.distance_m;
                 assert!(bundle.exports.gpx().contains("<trkpt"));
                 assert!(bundle.exports.geojson().contains("FeatureCollection"));
@@ -510,7 +501,7 @@ mod tests {
             radius: 120.0,
         }];
         let detoured = store
-            .route_local(&[start.clone(), end.clone()], &nogo_circle, &[], trekking, &HashMap::new(), 0, None)
+            .route_local(&[start.clone(), end.clone()], &nogo_circle, &[], tretvieh, &HashMap::new(), 0, None)
             .expect("circle nogo detour");
         assert!(
             detoured.route.distance_m > base_dist,
@@ -529,7 +520,7 @@ mod tests {
             ],
         }];
         let poly_detour = store
-            .route_local(&[start.clone(), end.clone()], &[], &nogo_poly, trekking, &HashMap::new(), 0, None)
+            .route_local(&[start.clone(), end.clone()], &[], &nogo_poly, tretvieh, &HashMap::new(), 0, None)
             .expect("polygon nogo detour");
         assert!(poly_detour.route.distance_m > base_dist);
 
@@ -537,15 +528,15 @@ mod tests {
         let mut direct_start = start.clone();
         direct_start.direct = true;
         let direct_bundle = store
-            .route_local(&[direct_start, end.clone()], &[], &[], trekking, &HashMap::new(), 0, None)
+            .route_local(&[direct_start, end.clone()], &[], &[], tretvieh, &HashMap::new(), 0, None)
             .expect("direct leg route");
         assert!(direct_bundle.route.distance_m > 0);
         assert_eq!(direct_bundle.route.cost, 0);
         assert!((direct_bundle.route.distance_m - base_dist).abs() <= 5);
 
         // Custom profile caching + resolution
-        store.cache_profile_source("custom_local_1", trekking.to_owned());
-        assert_eq!(store.resolve_profile_source("custom_local_1").as_deref(), Some(trekking));
+        store.cache_profile_source("custom_local_1", tretvieh.to_owned());
+        assert_eq!(store.resolve_profile_source("custom_local_1").as_deref(), Some(tretvieh));
         assert!(store.resolve_profile_source("nonexistent").is_none());
     }
 }

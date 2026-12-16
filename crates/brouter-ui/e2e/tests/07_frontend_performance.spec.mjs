@@ -54,7 +54,7 @@ test.describe("07 · Frontend Performance Benchmarks", () => {
       const tLong0 = performance.now();
       await openApp(
         page,
-        "#map=9/50.52/7.82&lonlats=8.6821,50.1109;6.9570,50.9375&profile=car-vario"
+        "#map=9/50.52/7.82&lonlats=8.6821,50.1109;6.9570,50.9375&profile=tretvieh"
       );
       await openPlanner(page);
       await waitForRouteSummary(page);

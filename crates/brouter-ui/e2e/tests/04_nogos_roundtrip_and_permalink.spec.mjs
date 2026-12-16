@@ -63,7 +63,7 @@ test.describe("04 · No-Go Zones, Roundtrip Generator & Permalink Persistence", 
     const tracker = await setupPage(page);
     await openApp(
       page,
-      `#map=${TEST_ROUTE.zoom}/${TEST_ROUTE.a.lat}/${TEST_ROUTE.a.lon}&lonlats=${TEST_ROUTE.a.lon},${TEST_ROUTE.a.lat}&profile=trekking`
+      `#map=${TEST_ROUTE.zoom}/${TEST_ROUTE.a.lat}/${TEST_ROUTE.a.lon}&lonlats=${TEST_ROUTE.a.lon},${TEST_ROUTE.a.lat}&profile=tretvieh`
     );
     await openPlanner(page);
     await expect(page.locator(".stops .wpt-row")).toHaveCount(1);

@@ -29,13 +29,14 @@ test.describe("01 · Bootstrap, Assets & Responsive Layout", () => {
     expect(mapBox.width).toBeGreaterThan(400);
     expect(mapBox.height).toBeGreaterThan(400);
 
-    // Built-in profiles loaded from /api/profiles
+    // Curated web profiles loaded from /api/profiles (only tretvieh, fastbike, gravel)
     const profileOptions = await page
       .locator(".nav-profile-select option")
       .allTextContents();
-    expect(profileOptions.length).toBeGreaterThanOrEqual(10);
-    expect(profileOptions.some((o) => o.toLowerCase().includes("trekking"))).toBe(true);
-    expect(profileOptions.some((o) => o.toLowerCase().includes("fastbike"))).toBe(true);
+    expect(profileOptions).toHaveLength(3);
+    expect(profileOptions[0].toLowerCase()).toContain("tretvieh");
+    expect(profileOptions[1].toLowerCase()).toContain("fastbike");
+    expect(profileOptions[2].toLowerCase()).toContain("gravel");
 
     // Data tab lists installed .rd5 segments from /api/segments
     await nav.getByRole("button", { name: "Data" }).click();

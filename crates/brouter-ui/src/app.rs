@@ -50,25 +50,28 @@ fn sample_gpx_waypoints(coords: &[(f64, f64)], max_pts: usize) -> Vec<WaypointPt
     out
 }
 
+/// Curated profiles exposed in the web application (ordered by default preference).
+pub const WEB_PROFILES: &[&str] = &["tretvieh", "fastbike", "gravel"];
+
+fn filter_web_profiles(list: Vec<ProfileSummary>) -> Vec<ProfileSummary> {
+    WEB_PROFILES
+        .iter()
+        .filter_map(|&wanted| list.iter().find(|p| p.name == wanted).cloned())
+        .collect()
+}
+
 fn offline_fallback_profiles() -> Vec<ProfileSummary> {
-    [
-        ("trekking", true, false, false),
-        ("fastbike", true, false, false),
-        ("gravel", true, false, false),
-        ("mtb", true, false, false),
-        ("shortest", true, true, true),
-        ("tretvieh", true, false, false),
-    ]
-    .into_iter()
-    .map(|(name, bike, car, foot)| ProfileSummary {
-        name: name.to_owned(),
-        model: String::new(),
-        valid_for_bikes: bike,
-        valid_for_cars: car,
-        valid_for_foot: foot,
-        params: Vec::new(),
-    })
-    .collect()
+    WEB_PROFILES
+        .iter()
+        .map(|&name| ProfileSummary {
+            name: name.to_owned(),
+            model: String::new(),
+            valid_for_bikes: true,
+            valid_for_cars: false,
+            valid_for_foot: false,
+            params: Vec::new(),
+        })
+        .collect()
 }
 
 #[component]
@@ -160,17 +163,23 @@ pub fn App() -> impl IntoView {
         spawn_local(async move {
             match fetch_profiles().await {
                 Ok(list) if !list.is_empty() => {
+                    let filtered = filter_web_profiles(list);
+                    let catalog = if filtered.is_empty() {
+                        offline_fallback_profiles()
+                    } else {
+                        filtered
+                    };
                     if let Some(ref linked) = preferred {
-                        if !list.iter().any(|p| p.name == *linked) {
+                        if !catalog.iter().any(|p| p.name == *linked) {
                             // Keep linked custom/non-catalog profile active instead of silently rewriting it
                             state.custom_profile_id.set(Some(linked.clone()));
                         }
-                    } else if !list.iter().any(|p| p.name == "trekking")
-                        && let Some(first) = list.first()
+                    } else if !catalog.iter().any(|p| p.name == "tretvieh")
+                        && let Some(first) = catalog.first()
                     {
                         state.selected_profile.set(first.name.clone());
                     }
-                    state.profiles.set(list);
+                    state.profiles.set(catalog);
                 }
                 _ => {
                     state.profiles.set(offline_fallback_profiles());
@@ -491,7 +500,7 @@ pub fn App() -> impl IntoView {
                                 Ok(src)
                             }
                             Err(e) => Err(format!(
-                                "Profile `{prof}` is not embedded for offline WASM mode and could not be fetched ({e}). Switch to trekking/fastbike/gravel/mtb/shortest/tretvieh."
+                                "Profile `{prof}` is not embedded for offline WASM mode and could not be fetched ({e}). Switch to tretvieh/fastbike/gravel."
                             )),
                         }
                     };
@@ -1260,5 +1269,48 @@ fn RouteActions(state: UiState) -> impl IntoView {
             }
         }))}
         <ShareButton state=state />
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filter_web_profiles_keeps_only_curated_bike_profiles_in_order() {
+        let raw = [
+            "car-vario",
+            "car-vario-nocost",
+            "fastbike",
+            "fastbike-verylowtraffic",
+            "gravel",
+            "hiking-mountain",
+            "moped",
+            "mtb",
+            "rail",
+            "river",
+            "shortest",
+            "skating",
+            "trekking",
+            "tretvieh",
+            "vm-forum-liegerad-schnell",
+            "vm-forum-velomobil-schnell",
+        ]
+        .into_iter()
+        .map(|name| ProfileSummary {
+            name: name.to_owned(),
+            model: "StdModel".into(),
+            valid_for_bikes: true,
+            valid_for_cars: false,
+            valid_for_foot: false,
+            params: Vec::new(),
+        })
+        .collect();
+
+        let filtered: Vec<String> = filter_web_profiles(raw)
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        assert_eq!(filtered, vec!["tretvieh", "fastbike", "gravel"]);
     }
 }

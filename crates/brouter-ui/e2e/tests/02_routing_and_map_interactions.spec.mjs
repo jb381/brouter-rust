@@ -46,13 +46,13 @@ test.describe("02 · Routing, Profiles, Alternatives, Direct Legs & Undo/Redo", 
     await openApp(page, TEST_ROUTE.hash);
     await openPlanner(page);
 
-    const trekDist = parseDistanceMeters(await waitForRouteSummary(page));
-    expect(trekDist).toBeGreaterThan(TEST_ROUTE.minDistM);
+    const tretviehDist = parseDistanceMeters(await waitForRouteSummary(page));
+    expect(tretviehDist).toBeGreaterThan(TEST_ROUTE.minDistM);
 
     const picker = page.locator(".nav-profile-select");
-    const observed = new Map([["trekking", trekDist]]);
+    const observed = new Map([["tretvieh", tretviehDist]]);
 
-    for (const prof of ["fastbike", "shortest", "car-vario", "hiking-mountain"]) {
+    for (const prof of ["fastbike", "gravel"]) {
       const respPromise = page.waitForResponse(
         (r) => r.url().includes("/brouter?") && r.url().includes(`profile=${prof}`)
       );
@@ -64,8 +64,6 @@ test.describe("02 · Routing, Profiles, Alternatives, Direct Legs & Undo/Redo", 
       observed.set(prof, d);
     }
 
-    // Shortest should be <= car-vario on this urban corridor
-    expect(observed.get("shortest")).toBeLessThanOrEqual(observed.get("car-vario"));
     expect(new Set(observed.values()).size).toBeGreaterThanOrEqual(
       TEST_ROUTE.minDistinctProfileDists
     );

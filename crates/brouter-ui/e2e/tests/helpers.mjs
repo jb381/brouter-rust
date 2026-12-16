@@ -24,12 +24,12 @@ export const TEST_ROUTE = usingFullSegments
       zoom: 13,
       minDistM: 2000,
       maxDistM: 4000,
-      minDistinctProfileDists: 3,
+      minDistinctProfileDists: 2,
       roundtripRadiusKm: 5,
       roundtripMinDistM: 5000,
       nogoCircle: "8.6680,50.1135,150",
       nogoPoly: "8.660,50.110,8.664,50.110,8.662,50.114",
-      hash: "#map=13/50.1130/8.6670&lonlats=8.6821,50.1109;8.6512,50.1155&profile=trekking",
+      hash: "#map=13/50.1130/8.6670&lonlats=8.6821,50.1109;8.6512,50.1155&profile=tretvieh",
     }
   : {
       name: "dreieich",
@@ -44,7 +44,7 @@ export const TEST_ROUTE = usingFullSegments
       roundtripMinDistM: 300,
       nogoCircle: "8.7222,50.0000,40",
       nogoPoly: "8.7215,49.9995,8.7230,49.9995,8.7222,50.0008",
-      hash: "#map=15/50.0000/8.7222&lonlats=8.720897,50.002515;8.723658,49.997510&profile=trekking",
+      hash: "#map=15/50.0000/8.7222&lonlats=8.720897,50.002515;8.723658,49.997510&profile=tretvieh",
     };
 
 // 1x1 transparent PNG so external OSM tile servers are never hit during E2E runs
