@@ -108,7 +108,7 @@ impl UiState {
             wasm_upload_gen: RwSignal::new(0),
             backend_user_gen: RwSignal::new(0),
             skip_next_route_calc: RwSignal::new(false),
-            selected_profile: RwSignal::new("trekking".to_owned()),
+            selected_profile: RwSignal::new("tretvieh".to_owned()),
             custom_profile_id: RwSignal::new(None),
             param_overrides: RwSignal::new(HashMap::new()),
             alternative_idx: RwSignal::new(0),
@@ -512,7 +512,7 @@ mod tests {
             let state = UiState::new();
 
             // Active profile prefers custom_profile_id over selected_profile
-            assert_eq!(state.active_profile_name(), "trekking");
+            assert_eq!(state.active_profile_name(), "tretvieh");
             state.custom_profile_id.set(Some("custom_42".to_owned()));
             assert_eq!(state.active_profile_name(), "custom_42");
             state.custom_profile_id.set(None);

@@ -42,7 +42,7 @@ test.describe("05 · Profile Editor, Parameter Overrides, Exports & GPX Import",
     expect((await routeReq).status()).toBe(200);
     await expect(page.locator(".custom-badge-row")).toContainText("Active: custom_");
 
-    // 3. Reset back to built-in trekking
+    // 3. Reset back to built-in tretvieh
     await page.locator(".custom-badge-row button", { hasText: "Reset" }).click();
     await expect(page.locator(".custom-badge-row")).toHaveCount(0);
 
@@ -62,13 +62,13 @@ test.describe("05 · Profile Editor, Parameter Overrides, Exports & GPX Import",
       .getByRole("button", { name: "Profile" })
       .click();
 
-    const avoidUnsafeRow = page.locator(".param-item", { hasText: "avoid_unsafe" });
-    await expect(avoidUnsafeRow).toBeVisible();
+    const gravelBikeRow = page.locator(".param-item", { hasText: "gravel_bike" });
+    await expect(gravelBikeRow).toBeVisible();
 
     const ovReq = page.waitForResponse(
-      (r) => r.url().includes("/brouter?") && r.url().includes("profile:avoid_unsafe=1")
+      (r) => r.url().includes("/brouter?") && r.url().includes("profile:gravel_bike=1")
     );
-    await avoidUnsafeRow.locator('input[type="checkbox"]').check();
+    await gravelBikeRow.locator('input[type="checkbox"]').check();
     expect((await ovReq).status()).toBe(200);
 
     // Reset button appears and clears overrides

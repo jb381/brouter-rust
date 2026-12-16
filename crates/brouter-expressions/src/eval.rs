@@ -475,4 +475,145 @@ mod tests {
             assert_eq!(a.initial_cost, b.initial_cost, "mismatch for {hw}");
         }
     }
+
+    #[test]
+    fn tretvieh_profile_three_peaks_calibration() {
+        let lookups =
+            Arc::new(LookupMetadata::from_file("../../fixtures/profiles2/lookups.dat").unwrap());
+        let profile = Arc::new(
+            CompiledProfile::from_file(
+                "../../fixtures/profiles2/tretvieh.brf",
+                Arc::clone(&lookups),
+                &HashMap::new(),
+            )
+            .unwrap(),
+        );
+
+        // Global Three Peaks defaults from empirical intervals.icu + BRouter back-test
+        assert!(profile.global_bool("validForBikes", false));
+        assert!((profile.global_var("uphillcost", 0.0) - 64.0).abs() < 1e-4);
+        assert!((profile.global_var("uphillcutoff", 0.0) - 0.8).abs() < 1e-4);
+        assert!((profile.global_var("downhillcost", -1.0) - 0.0).abs() < 1e-4);
+        assert!((profile.global_var("totalMass", 0.0) - 124.0).abs() < 1e-4);
+        assert!((profile.global_var("S_C_x", 0.0) - 0.20).abs() < 1e-4);
+        assert!((profile.global_var("C_r", 0.0) - 0.0055).abs() < 1e-5);
+        assert!((profile.global_var("bikerPower", 0.0) - 185.0).abs() < 1e-4);
+        assert!((profile.global_var("maxSpeed", 0.0) - 50.0).abs() < 1e-4);
+
+        let eval_way = |way_eval: &mut WayEvaluator, tags: &[(&str, &str)]| {
+            let mut ld = lookups.way.new_lookup_data();
+            for &(k, v) in tags {
+                lookups.way.add_tag_to_data(k, v, &mut ld);
+            }
+            let ab = lookups.way.encode(&ld).unwrap();
+            way_eval.evaluate(false, &ab)
+        };
+
+        let mut road_eval = WayEvaluator::new(Arc::clone(&profile));
+        let tertiary = eval_way(&mut road_eval, &[("highway", "tertiary")]);
+        let secondary = eval_way(&mut road_eval, &[("highway", "secondary")]);
+        let fast_busy_primary = eval_way(
+            &mut road_eval,
+            &[
+                ("highway", "primary"),
+                ("maxspeed", "100"),
+                ("estimated_traffic_class", "6"),
+            ],
+        );
+        let busy_secondary = eval_way(
+            &mut road_eval,
+            &[("highway", "secondary"), ("estimated_traffic_class", "6")],
+        );
+        let residential = eval_way(&mut road_eval, &[("highway", "residential")]);
+        let cycleway = eval_way(
+            &mut road_eval,
+            &[("highway", "cycleway"), ("surface", "asphalt")],
+        );
+        let compacted = eval_way(
+            &mut road_eval,
+            &[("highway", "track"), ("surface", "compacted")],
+        );
+        let dirt = eval_way(
+            &mut road_eval,
+            &[("highway", "track"), ("surface", "dirt")],
+        );
+        let service_grade3 = eval_way(
+            &mut road_eval,
+            &[("highway", "service"), ("tracktype", "grade3")],
+        );
+        let alpine_trail = eval_way(
+            &mut road_eval,
+            &[("highway", "path"), ("sac_scale", "mountain_hiking")],
+        );
+
+        // Quiet country road is 1.00 baseline; steep >10% knee protection is ON by default
+        assert!((tertiary.cost_factor - 1.0).abs() < 1e-4);
+        assert!((secondary.cost_factor - 1.04).abs() < 1e-4);
+        assert!((tertiary.uphill_cost - 64.0).abs() < 1e-4);
+        assert!((tertiary.uphill_cutoff - 0.8).abs() < 1e-4);
+        assert!((tertiary.uphill_max_slope - 9.2).abs() < 1e-4);
+        assert!(tertiary.uphill_max_slope_cost > 88.0);
+        assert!((tertiary.downhill_cost - 0.0).abs() < 1e-4);
+        // Fast/busy primary is penalised much harder than secondary
+        assert!(fast_busy_primary.cost_factor > 2.4);
+        assert!(busy_secondary.cost_factor < fast_busy_primary.cost_factor - 0.8);
+        assert!(residential.cost_factor > tertiary.cost_factor + 0.04);
+        assert!(cycleway.cost_factor > tertiary.cost_factor + 0.04);
+        // Strict 32 mm road slicks: strongly avoid compacted gravel & dirt unless detour is huge
+        assert!(compacted.cost_factor > 2.4);
+        assert!((compacted.max_speed - 36.0).abs() < 1e-4);
+        assert!(dirt.cost_factor > 8.0);
+        assert!((dirt.max_speed - 22.0).abs() < 1e-4);
+        assert!(service_grade3.cost_factor > 6.0);
+        assert!(alpine_trail.cost_factor >= 9999.0);
+
+        // Node evaluation: benign node = 0 cost, traffic signal = 50, cycle_barrier = 100
+        let mut node_eval = NodeEvaluator::new(Arc::clone(&profile));
+        let eval_node = |ne: &mut NodeEvaluator, tags: &[(&str, &str)]| {
+            let mut ld = lookups.node.new_lookup_data();
+            for &(k, v) in tags {
+                lookups.node.add_tag_to_data(k, v, &mut ld);
+            }
+            let ab = lookups.node.encode(&ld).unwrap();
+            ne.evaluate(false, &ab, None)
+        };
+        assert!((eval_node(&mut node_eval, &[("highway", "bus_stop")]).initial_cost - 0.0).abs() < 1e-4);
+        assert!(
+            (eval_node(&mut node_eval, &[("highway", "traffic_signals")]).initial_cost - 50.0)
+                .abs()
+                < 1e-4
+        );
+        assert!(
+            (eval_node(&mut node_eval, &[("barrier", "cycle_barrier")]).initial_cost - 100.0).abs()
+                < 1e-4
+        );
+
+        // Gravel bike toggle relaxes surface multipliers toward empirical floors & caps speed at 40/36
+        let mut gravel_ov = HashMap::new();
+        gravel_ov.insert("gravel_bike".into(), "1".into());
+        gravel_ov.insert("avoid_steep_climbs".into(), "0".into());
+        let gravel_prof = Arc::new(
+            CompiledProfile::from_file(
+                "../../fixtures/profiles2/tretvieh.brf",
+                Arc::clone(&lookups),
+                &gravel_ov,
+            )
+            .unwrap(),
+        );
+        let mut gravel_eval = WayEvaluator::new(gravel_prof);
+        let g_tertiary = eval_way(&mut gravel_eval, &[("highway", "tertiary")]);
+        let g_compacted = eval_way(
+            &mut gravel_eval,
+            &[("highway", "track"), ("surface", "compacted")],
+        );
+        let g_dirt = eval_way(
+            &mut gravel_eval,
+            &[("highway", "track"), ("surface", "dirt")],
+        );
+        assert!((g_tertiary.max_speed - 40.0).abs() < 1e-4);
+        assert!((g_compacted.max_speed - 36.0).abs() < 1e-4);
+        assert!((g_tertiary.uphill_max_slope - 0.0).abs() < 1e-4);
+        assert!(g_compacted.cost_factor < 1.20);
+        assert!(g_dirt.cost_factor > 1.25 && g_dirt.cost_factor < 1.50);
+    }
 }
