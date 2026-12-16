@@ -45,6 +45,8 @@ env:
   ARTIFACT_REPO: ${{ vars.GCP_ARTIFACT_REPO || 'brouter' }}
   CLOUD_RUN_SERVICE: ${{ vars.CLOUD_RUN_SERVICE || 'brouter-api' }}
   SYNC_JOB_NAME: ${{ vars.SYNC_JOB_NAME || 'brouter-sync-segments' }}
+  PUBLIC_DOMAIN: ${{ vars.PUBLIC_DOMAIN || 'brouter.courses' }}
+  MCP_TOKEN_SECRET: ${{ vars.GCP_MCP_TOKEN_SECRET || 'brouter-mcp-token' }}
   CARGO_TERM_COLOR: always
 
 jobs:
@@ -126,11 +128,53 @@ jobs:
         env:
           IMAGE: ${{ env.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ env.ARTIFACT_REPO }}/${{ env.CLOUD_RUN_SERVICE }}:${{ github.sha }}
           RUNTIME_SA: ${{ vars.GCP_RUNTIME_SA }}
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          GCP_WIF_PROVIDER: ${{ vars.GCP_WIF_PROVIDER }}
         run: |
           sa_flag=()
           if [[ -n "$RUNTIME_SA" ]]; then
             sa_flag=(--service-account="$RUNTIME_SA")
           fi
+
+          # Allowlist both the public domain and Cloud Run's own *.run.app hostname(s),
+          # since Firebase Hosting rewrites the inbound Host header to the Cloud Run target.
+          PROJECT_NUMBER="$(echo "${GCP_WIF_PROVIDER}" | sed -nE 's|^projects/([0-9]+)/.*|\1|p')"
+          DETERMINISTIC_HOST=""
+          if [[ -n "$PROJECT_NUMBER" ]]; then
+            DETERMINISTIC_HOST="${CLOUD_RUN_SERVICE}-${PROJECT_NUMBER}.${GCP_REGION}.run.app"
+          fi
+          EXISTING_HOST="$(gcloud run services describe "${CLOUD_RUN_SERVICE}" \
+            --region="${GCP_REGION}" \
+            --format='value(status.url)' 2>/dev/null | sed -E 's|^https?://||; s|/.*$||' || true)"
+
+          build_serve_args() {
+            local args=(
+              serve
+              --segments /data/segments
+              --profiles /app/profiles
+              --custom-profiles /data/custom-profiles
+              --bind 0.0.0.0:17777
+              --threads 4
+              --timeout-secs 55
+              --mcp-stateless
+              --ui-url "https://${PUBLIC_DOMAIN}"
+              --mcp-allowed-origin "https://${PUBLIC_DOMAIN}"
+              --mcp-allowed-origin "https://${GCP_PROJECT_ID}.web.app"
+            )
+            local seen="|"
+            local h
+            for h in "$@"; do
+              if [[ -n "$h" && "$seen" != *"|${h}|"* ]]; then
+                seen+="${h}|"
+                args+=(--mcp-allowed-host "$h")
+              fi
+            done
+            local IFS=,
+            echo "${args[*]}"
+          }
+
+          SERVE_ARGS="$(build_serve_args "${PUBLIC_DOMAIN}" "www.${PUBLIC_DOMAIN}" "${DETERMINISTIC_HOST}" "${EXISTING_HOST}")"
+
           gcloud run deploy "${CLOUD_RUN_SERVICE}" \
             --image="${IMAGE}" \
             --region="${GCP_REGION}" \
@@ -150,8 +194,21 @@ jobs:
             --add-volume="name=segments,type=cloud-storage,bucket=${{ vars.GCS_SEGMENTS_BUCKET }},readonly=true" \
             --add-volume-mount="volume=segments,mount-path=/data/segments" \
             --set-env-vars="RUST_LOG=info" \
-            --args="serve,--segments,/data/segments,--profiles,/app/profiles,--custom-profiles,/data/custom-profiles,--export-dir,/data/exports,--bind,0.0.0.0:17777,--threads,4,--timeout-secs,55,--no-mcp" \
+            --set-secrets="BROUTER_MCP_TOKEN=${MCP_TOKEN_SECRET}:latest" \
+            --args="${SERVE_ARGS}" \
             "${sa_flag[@]}"
+
+          # On first deploy, if Cloud Run also assigned a legacy hash URL distinct from the
+          # deterministic project-number URL, append it so Firebase Hosting proxies cleanly.
+          DEPLOYED_HOST="$(gcloud run services describe "${CLOUD_RUN_SERVICE}" \
+            --region="${GCP_REGION}" \
+            --format='value(status.url)' | sed -E 's|^https?://||; s|/.*$||')"
+          if [[ -n "$DEPLOYED_HOST" && "$DEPLOYED_HOST" != "$DETERMINISTIC_HOST" && "$DEPLOYED_HOST" != "$EXISTING_HOST" ]]; then
+            UPDATED_ARGS="$(build_serve_args "${PUBLIC_DOMAIN}" "www.${PUBLIC_DOMAIN}" "${DETERMINISTIC_HOST}" "${EXISTING_HOST}" "${DEPLOYED_HOST}")"
+            gcloud run services update "${CLOUD_RUN_SERVICE}" \
+              --region="${GCP_REGION}" \
+              --args="${UPDATED_ARGS}"
+          fi
 
       - name: Update Cloud Run segment-sync job
         env:

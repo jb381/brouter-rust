@@ -2,13 +2,13 @@
 
 Low-cost, serverless production setup using:
 
-- **Firebase Hosting** — Global CDN + automatic HTTPS for `brouter.courses`, serving the Leptos WASM Web UI (`crates/brouter-ui/dist`) with zero cold start.
-- **Cloud Run** (`brouter-api`, `europe-west1`) — Scales to zero when idle; serves `/brouter`, `/brouter/*`, and `/api/*` (`--no-mcp` by default).
+- **Firebase Hosting** — Global CDN + automatic HTTPS for `brouter.courses`, serving the Leptos WASM Web UI (`crates/brouter-ui/dist`) with zero cold start and proxying `/brouter`, `/brouter/**`, `/api/**`, and `/mcp` to Cloud Run.
+- **Cloud Run** (`brouter-api`, `europe-west1`) — Scales to zero when idle; serves the routing HTTP API and stateless Streamable HTTP MCP (`--mcp-stateless`) protected by a Bearer token from **GCP Secret Manager**. (`--export-dir` is omitted on Cloud Run so `export_route_gpx` refuses writes to ephemeral container disk.)
 - **Cloud Storage (GCS)** — Holds the ~12–16 GB of European 5°×5° `.rd5` tiles, mounted read-only into Cloud Run via GCS FUSE (`~$0.30/mo`).
 - **Cloud Run Job** (`brouter-sync-segments`) — Downloads & CRC32-verifies `.rd5` tiles from `brouter.de` straight into the GCS bucket (on demand or weekly via Cloud Scheduler).
 - **GitHub Actions** ([`.github/workflows/deploy.yml`](../.github/workflows/deploy.yml)) — Keyless auto-deployment via Workload Identity Federation on push to `main`.
 
-Expected monthly cost at low-to-moderate traffic: **~$0.50 – $2/mo** (most usage stays inside the Cloud Run + Firebase Hosting free tiers).
+Expected monthly cost at low-to-moderate traffic: **~$0.50 – $2/mo** (most usage stays inside the Cloud Run + Firebase Hosting free tiers; Secret Manager is ~$0.06/mo for 1 active secret version).
 
 ---
 
@@ -37,6 +37,7 @@ gcloud services enable \
   run.googleapis.com \
   artifactregistry.googleapis.com \
   storage.googleapis.com \
+  secretmanager.googleapis.com \
   iam.googleapis.com \
   iamcredentials.googleapis.com \
   cloudresourcemanager.googleapis.com \
@@ -93,6 +94,22 @@ gcloud storage buckets add-iam-policy-binding "gs://${BUCKET}" \
   --member="serviceAccount:${RUNTIME_SA}" \
   --role="roles/storage.objectUser"
 
+# Create the Bearer token secret for https://brouter.courses/mcp
+export MCP_TOKEN="$(openssl rand -hex 32)"
+printf '%s' "$MCP_TOKEN" | gcloud secrets create brouter-mcp-token \
+  --replication-policy="user-managed" \
+  --locations="$REGION" \
+  --data-file=-
+
+# Runtime SA reads the token value; deploy SA only gets metadata view for deploy checks
+gcloud secrets add-iam-policy-binding brouter-mcp-token \
+  --member="serviceAccount:${RUNTIME_SA}" \
+  --role="roles/secretmanager.secretAccessor"
+
+gcloud secrets add-iam-policy-binding brouter-mcp-token \
+  --member="serviceAccount:${DEPLOY_SA}" \
+  --role="roles/secretmanager.viewer"
+
 # Grant deploy SA permission to push images, deploy Cloud Run, and deploy Firebase Hosting
 for role in \
   roles/artifactregistry.writer \
@@ -126,7 +143,7 @@ gcloud iam service-accounts add-iam-policy-binding "$DEPLOY_SA" \
   --role="roles/iam.workloadIdentityUser" \
   --member="principalSet://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/github-pool/attribute.repository/${GITHUB_REPO}"
 
-# 7) Print the exact values to paste into GitHub Repository Variables
+# 7) Print the exact values to paste into GitHub Repository Variables + your MCP Bearer token
 echo ""
 echo "=== Paste into GitHub: Settings -> Secrets and variables -> Actions -> Variables ==="
 echo "GCP_PROJECT_ID       = ${PROJECT_ID}"
@@ -135,6 +152,9 @@ echo "GCP_WIF_PROVIDER     = projects/${PROJECT_NUMBER}/locations/global/workloa
 echo "GCP_DEPLOY_SA        = ${DEPLOY_SA}"
 echo "GCP_RUNTIME_SA       = ${RUNTIME_SA}"
 echo "GCS_SEGMENTS_BUCKET  = ${BUCKET}"
+echo ""
+echo "=== Save your MCP Bearer token (for https://brouter.courses/mcp) ==="
+echo "BROUTER_MCP_TOKEN    = ${MCP_TOKEN}"
 ```
 
 ---
@@ -165,14 +185,15 @@ In GitHub, open **Settings → Secrets and variables → Actions → Variables**
 | `GCP_RUNTIME_SA` | `brouter-runtime@brouter-courses.iam.gserviceaccount.com` |
 | `GCS_SEGMENTS_BUCKET` | `brouter-courses-segments` |
 
-*(No secrets are needed — Workload Identity Federation authenticates using short-lived OIDC tokens.)*
+*(No GitHub secrets are needed — Workload Identity Federation uses short-lived OIDC tokens, and the MCP Bearer token lives directly in GCP Secret Manager.)*
 
 ---
 
 ## 4. First Deploy & Populate Europe `.rd5` Tiles
 
 1. Merge to `main` (or manually run **Actions → Deploy (GCP Cloud Run + Firebase Hosting) → Run workflow**).
-2. In the **Run workflow** dialog, you can check **`trigger_segment_sync = true`** and pick:
+   - `deploy-backend` deploys `brouter-api` first (with `BROUTER_MCP_TOKEN` wired from Secret Manager and `--mcp-stateless` enabled), then `deploy-frontend` publishes the WASM UI & `/brouter`, `/api/**`, `/mcp` rewrites to Firebase Hosting.
+2. In the **Run workflow** dialog, check **`trigger_segment_sync = true`** and pick:
    - `dach` (4 tiles, ~730 MB, ~30 s) for a quick smoke test, or
    - `europe` (~60 land tiles, ~12–16 GB, ~10–15 min inside Cloud Run Job).
 
@@ -212,18 +233,45 @@ gcloud scheduler jobs create http brouter-weekly-segment-sync \
 
 ---
 
-## 6. Protect Your Credits (Recommended)
+## 6. Connect an MCP Client to `https://brouter.courses/mcp`
 
-In **GCP Console → Billing → Budgets & alerts**, create a monthly budget (e.g. **€10/month**) with email alerts at **50% / 90% / 100%**. Cloud Run is already capped at `--max-instances=4` in [`.github/workflows/deploy.yml`](../.github/workflows/deploy.yml) to prevent runaway scaling.
+Your Cloud Run deployment runs `/mcp` in **stateless Streamable HTTP JSON mode** (`--mcp-stateless`), so tool calls work reliably across scale-to-zero and multiple Cloud Run instances without sticky sessions or long-lived SSE streams.
+
+### MCP Client Configuration (Claude Desktop / Cursor / VS Code / Codex)
+
+```json
+{
+  "mcpServers": {
+    "brouter": {
+      "url": "https://brouter.courses/mcp",
+      "headers": {
+        "Authorization": "Bearer YOUR_BROUTER_MCP_TOKEN"
+      }
+    }
+  }
+}
+```
+
+### Quick `curl` Smoke Test
+
+```bash
+MCP_TOKEN="$(gcloud secrets versions access latest --secret=brouter-mcp-token)"
+
+curl -sS -X POST https://brouter.courses/mcp \
+  -H "Authorization: Bearer ${MCP_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' | jq '.result.tools[].name'
+```
+
+To rotate the token later, add a new version to Secret Manager and restart or redeploy Cloud Run:
+
+```bash
+openssl rand -hex 32 | tr -d '\n' | gcloud secrets versions add brouter-mcp-token --data-file=-
+```
 
 ---
 
-## Enabling `/mcp` Later
+## 7. Protect Your Credits (Recommended)
 
-When you're ready to expose the Streamable HTTP `/mcp` endpoint publicly:
-
-1. Store a strong random token in **GCP Secret Manager** (`brouter-mcp-token`) and grant `brouter-runtime` `roles/secretmanager.secretAccessor`.
-2. In [`.github/workflows/deploy.yml`](../.github/workflows/deploy.yml):
-   - Add `--set-secrets="BROUTER_MCP_TOKEN=brouter-mcp-token:latest"` to `gcloud run deploy`.
-   - Remove `--no-mcp` from `--args` and add `--mcp-allowed-host,<your-cloud-run-host>,--mcp-allowed-host,brouter.courses,--mcp-allowed-origin,https://brouter.courses,--ui-url,https://brouter.courses`.
-3. Add a `/mcp` rewrite to [`firebase.json`](../firebase.json) pointing to `serviceId: "brouter-api"`.
+In **GCP Console → Billing → Budgets & alerts**, create a monthly budget (e.g. **€10/month**) with email alerts at **50% / 90% / 100%**. Cloud Run is already capped at `--max-instances=4` in [`.github/workflows/deploy.yml`](../.github/workflows/deploy.yml) to prevent runaway scaling.

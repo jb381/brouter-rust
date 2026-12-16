@@ -55,6 +55,9 @@ pub struct McpHttpConfig {
     pub geocode_base_url: Option<String>,
     /// Opt-in flag enabling rate-limited public Nominatim fallback when Photon fails.
     pub allow_nominatim_fallback: bool,
+    /// When `true`, disables in-memory legacy sessions and prefers single-shot JSON responses
+    /// (`legacy_session_mode = false`, `json_response = true`), suitable for serverless / multi-instance deployments.
+    pub stateless: bool,
     /// Shutdown cancellation token terminating active and pre-session MCP HTTP requests.
     pub cancellation_token: CancellationToken,
 }
@@ -74,6 +77,7 @@ impl Default for McpHttpConfig {
             offline: false,
             geocode_base_url: None,
             allow_nominatim_fallback: false,
+            stateless: false,
             cancellation_token: CancellationToken::new(),
         }
     }
@@ -245,6 +249,11 @@ pub fn build_router(state: AppState) -> Router {
         );
         let mut http_cfg = StreamableHttpServerConfig::default();
         http_cfg.cancellation_token = cfg.cancellation_token.clone();
+        if cfg.stateless {
+            http_cfg.legacy_session_mode = false;
+            http_cfg.json_response = true;
+            http_cfg.sse_keep_alive = None;
+        }
         if !cfg.allowed_hosts.is_empty() {
             http_cfg.allowed_hosts = cfg.allowed_hosts;
         }
