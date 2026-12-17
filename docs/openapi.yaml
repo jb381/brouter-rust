@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: BRouter Rust HTTP API
-  version: 0.6.1
+  version: 0.6.2
   summary: Upstream-compatible BRouter routing API, embedded Streamable HTTP MCP, and UI/metadata endpoints.
   description: |
     HTTP API served by `brouter serve` (`brouter-server`). Implements the upstream
