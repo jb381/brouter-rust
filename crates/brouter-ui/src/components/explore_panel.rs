@@ -17,7 +17,7 @@ use crate::enrichment::{
     in_europe_mirror_region, parse_datetime_local_input, sample_route_coords, wmo_weather_label,
 };
 use crate::map_bridge;
-use crate::state::{DrawMode, UiState};
+use crate::state::{DrawMode, ExploreSection, UiState};
 
 const MAX_VIEWPORT_BBOX_DEG_SQ: f64 = 0.45;
 
@@ -292,14 +292,26 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
 
     view! {
         <div class="tab-section explore-tab">
+            <div class="explore-switch" role="group" aria-label="Explore">
+                {[
+                    (ExploreSection::Places, "Places"),
+                    (ExploreSection::Weather, "Weather"),
+                    (ExploreSection::Photos, "Photos"),
+                ].into_iter().map(|(section, label)| view! {
+                    <button aria-pressed=move || (state.explore_section.get() == section).to_string()
+                        on:click=move |_| state.explore_section.set(section)
+                    >{label}</button>
+                }).collect_view()}
+            </div>
             // ----------------------------------------------------------------
             // 1. OpenStreetMap POIs (Overpass API)
             // ----------------------------------------------------------------
-            <div class="subcard explore-card">
+            <div class="subcard explore-card" class:section-active=move || state.explore_section.get() == ExploreSection::Places>
                 <div class="subcard-header">
                     <span class="subcard-title explore-section-head">
                         <IconMapPin />
-                        <span>"OSM Points of Interest"</span>
+                        <span>"Find a stop"</span>
+                        <span class="hint-sub">"OpenStreetMap"</span>
                     </span>
                     {move || (!state.pois.read().is_empty()).then(|| view! {
                         <button
@@ -308,9 +320,6 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
                         >"Clear"</button>
                     })}
                 </div>
-                <p class="hint-sub">
-                    "Find bike shops, water, supermarkets, hotels & stations from OpenStreetMap. Add stops directly to your route or pin them to GPX exports."
-                </p>
 
                 <div class="poi-chip-grid" role="group" aria-label="POI categories">
                     {PoiCategory::ALL.into_iter().map(|cat| {
@@ -335,7 +344,7 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
                     }).collect_view()}
                 </div>
 
-                <fieldset class="explore-radius">
+                <fieldset class="explore-radius" hidden=move || state.route.read().is_none()>
                     <legend>"Distance from route"</legend>
                     <div class="explore-radius-options">
                         {[(100, "100 m"), (250, "250 m"), (500, "500 m"), (1000, "1 km"), (2000, "2 km")]
@@ -491,7 +500,7 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
             // ----------------------------------------------------------------
             // 2. Weather, Headwind/Tailwind & Offline Daylight (Open-Meteo)
             // ----------------------------------------------------------------
-            <div class="subcard explore-card">
+            <div class="subcard explore-card" class:section-active=move || state.explore_section.get() == ExploreSection::Weather>
                 <div class="subcard-header">
                     <span class="subcard-title explore-section-head">
                         <IconWind />
@@ -677,7 +686,7 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
             // ----------------------------------------------------------------
             // 3. Geotagged Photos & Street Previews (Wikimedia + Panoramax)
             // ----------------------------------------------------------------
-            <div class="subcard explore-card">
+            <div class="subcard explore-card" class:section-active=move || state.explore_section.get() == ExploreSection::Photos>
                 <div class="subcard-header">
                     <span class="subcard-title explore-section-head">
                         <IconCamera />
@@ -709,6 +718,7 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
                     >"Wikimedia"</button>
                     <button
                         class="explore-btn"
+                        disabled=move || state.draw_mode.get() == DrawMode::Locked
                         class:primary=move || state.draw_mode.get() == DrawMode::StreetPhoto
                         title="Click any spot on the map to inspect the nearest Panoramax street-level photo"
                         on:click=move |_| {

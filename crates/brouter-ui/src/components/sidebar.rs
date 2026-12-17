@@ -196,8 +196,32 @@ pub fn Sidebar(
         state.profiles.get().into_iter().find(|p| p.name == sel)
     };
 
+    // A ride shortcut temporarily replaces the panel without changing the planner tab.
+    let active_tab = move || {
+        state
+            .ride_tab
+            .get()
+            .unwrap_or_else(|| state.sidebar_tab.get())
+    };
+    let scroll = NodeRef::<leptos::html::Div>::new();
+    Effect::new(move |_| {
+        let tab = active_tab();
+        state.explore_section.track();
+        if state.sidebar_open.get() && let Some(panel) = scroll.get() {
+            if tab == SidebarTab::Turns
+                && let Ok(Some(row)) = panel.query_selector(".selected-turn")
+            {
+                row.scroll_into_view();
+            } else {
+                panel.set_scroll_top(0);
+            }
+        }
+    });
+
     view! {
-        <aside id="planner" class="sidebar" class:sidebar-open=move || state.sidebar_open.get()
+        <aside id="planner" class="sidebar"
+            class:ride-panel=move || state.ride_tab.get().is_some()
+            class:sidebar-open=move || state.sidebar_open.get()
             on:keydown=move |ev| {
                 if ev.key() == "Escape"
                     && !ev.default_prevented()
@@ -259,8 +283,9 @@ pub fn Sidebar(
             </nav>
 
             <div class="planner-heading">
-                <h1>{move || match state.sidebar_tab.get() {
+                <h1>{move || match active_tab() {
                     SidebarTab::Waypoints => "Route planner",
+                    SidebarTab::Explore if state.ride_tab.get().is_some() => "Along the route",
                     SidebarTab::Explore => "Explore & enrich",
                     SidebarTab::Parcours => "Parcours & race",
                     SidebarTab::Profile => "Routing profile",
@@ -269,12 +294,12 @@ pub fn Sidebar(
                 }}</h1>
             </div>
 
-            <div class="sidebar-scroll">
+            <div class="sidebar-scroll" node_ref=scroll>
                 {move || state.error.get().map(|err| view! {
                     <div class="error-banner">{err}</div>
                 })}
 
-                {move || match state.sidebar_tab.get() {
+                {move || match active_tab() {
                     SidebarTab::Profile => view! {
                         <div class="tab-section">
                             <ProfilePicker state=state />
@@ -567,7 +592,9 @@ pub fn Sidebar(
                                     }
                                 }}
                                 <p class="hint-sub">{move || {
-                                    if state.active_leg.get().is_some() {
+                                    if state.draw_mode.get() == DrawMode::Locked {
+                                        "Pins are locked. Select Unlock on the map to move them."
+                                    } else if state.active_leg.get().is_some() {
                                         "Endpoints are anchored to the mandatory parcours. Click the map or route to insert via-points."
                                     } else {
                                         match state.waypoints.read().len() {
@@ -848,6 +875,9 @@ pub fn Sidebar(
                     SidebarTab::Data => view! { <DataTab state=state wasm_store=wasm_store /> }.into_any(),
                 }}
             </div>
+            <button class="back-to-map" on:click=move |_| state.sidebar_open.set(false)>
+                <IconRoute />"Back to map"
+            </button>
             <VersionFooter />
         </aside>
     }

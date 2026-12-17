@@ -14,12 +14,14 @@ const PAGE_SIZE: usize = 150;
 
 #[component]
 pub fn TurnsTab(state: UiState) -> impl IntoView {
-    let visible_count = RwSignal::new(PAGE_SIZE);
-
-    Effect::new(move |_| {
-        let _ = state.route.get();
-        visible_count.set(PAGE_SIZE);
-    });
+    // Restore the page containing the last turn inspected, even on a long route.
+    let page_end = state.selected_turn.get_untracked().unwrap_or(0) / PAGE_SIZE + 1;
+    let visible_count = RwSignal::new(page_end * PAGE_SIZE);
+    Effect::watch(
+        move || state.route.track(),
+        move |_, _, _| visible_count.set(PAGE_SIZE),
+        false,
+    );
 
     view! {
         {move || {
@@ -53,7 +55,7 @@ pub fn TurnsTab(state: UiState) -> impl IntoView {
                         <span>{format!("{limit} of {total} turns")}</span>
                         <span class="hint-sub">"Select a turn to locate it"</span>
                     </div>
-                    <table class="data-table">
+                    <table class="data-table turns-table">
                         <thead>
                             <tr>
                                 <th style="width:28px;">""</th>
@@ -63,7 +65,7 @@ pub fn TurnsTab(state: UiState) -> impl IntoView {
                             </tr>
                         </thead>
                         <tbody>
-                            {hints.into_iter().map(|h| {
+                            {hints.into_iter().enumerate().map(|(turn, h)| {
                                 let idx = h.index_in_track;
                                 let pt_pos = pts.get(idx).map(|p| (p.lon, p.lat));
                                 let dist_str = if h.dist_m >= 1000.0 {
@@ -74,18 +76,21 @@ pub fn TurnsTab(state: UiState) -> impl IntoView {
                                 view! {
                                     <tr
                                         class="clickable-row"
+                                        class:selected-turn=move || state.selected_turn.get() == Some(turn)
                                         on:mouseenter=move |_| state.hovered_point_idx.set(Some(idx))
                                         on:mouseleave=move |_| state.hovered_point_idx.set(None)
-                                        on:click=move |_| {
-                                            if let Some((lon, lat)) = pt_pos {
-                                                state.hovered_point_idx.set(Some(idx));
-                                                state.reveal_map();
-                                                map_bridge::pan_to(lon, lat);
-                                            }
-                                        }
                                     >
                                         <td class="turn-icon"><TurnArrow cmd_idx=h.cmd_idx /></td>
-                                        <td>{h.label()}</td>
+                                        <td>
+                                            <button class="turn-jump" on:click=move |_| {
+                                                if let Some((lon, lat)) = pt_pos {
+                                                    state.selected_turn.set(Some(turn));
+                                                    state.hovered_point_idx.set(Some(idx));
+                                                    state.reveal_map();
+                                                    map_bridge::pan_to_zoom(lon, lat, 16);
+                                                }
+                                            }>{h.label()}</button>
+                                        </td>
                                         <td style="text-align:right; white-space:nowrap;">{dist_str}</td>
                                         <td style="text-align:right; color:var(--muted);">{format!("{}°", h.angle)}</td>
                                     </tr>

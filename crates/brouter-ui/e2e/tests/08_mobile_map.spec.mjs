@@ -65,3 +65,105 @@ test("plan by search, expand elevation and use tools after rotating", async ({ p
   await expect(page.locator(".sidebar")).toBeHidden();
   tracker.assertNoErrors();
 });
+
+test("route totals and ride shortcuts stay accessible on a small phone", async ({ page }) => {
+  const tracker = await setupPage(page);
+  await page.setViewportSize({ width: 320, height: 568 });
+  await openApp(page, TEST_ROUTE.hash);
+  const dock = page.getByRole("group", { name: "Route tools" });
+  const panel = page.locator("#planner");
+  for (const selector of [".nav-stat-strong", ".nav-duration", ".nav-ascent"]) {
+    await expect(page.locator(selector)).toBeInViewport({ ratio: 1 });
+  }
+  for (const button of await dock.getByRole("button").all()) {
+    await expect(button).toBeInViewport({ ratio: 1 });
+    const box = await button.boundingBox();
+    expect(Math.min(box.width, box.height)).toBeGreaterThanOrEqual(44);
+  }
+  await dock.getByText("Places").tap();
+  await expect(panel.getByText("Drinking water")).toBeVisible();
+  const distances = panel.getByRole("group", { name: "Distance from route" });
+  await expect(distances.getByRole("radio")).toHaveCount(5);
+  for (const radio of await distances.getByRole("radio").all()) {
+    await expect(radio).toBeInViewport({ ratio: 1 });
+    const box = await radio.boundingBox();
+    expect(Math.min(box.width, box.height)).toBeGreaterThanOrEqual(44);
+  }
+  await distances.getByRole("radio", { name: "100 m" }).tap();
+  await expect(panel.getByText("Along route", { exact: true })).toBeInViewport({ ratio: 1 });
+  await expect(panel.getByText("This area", { exact: true })).toBeInViewport({ ratio: 1 });
+  await expect(panel.getByText("Check forecast")).toBeHidden();
+  await panel.getByText("Back to map").tap();
+  await dock.getByText("Weather").tap();
+  await expect(panel.getByLabel("Departure time")).toBeInViewport();
+  await expect(panel.locator(".daylight-card")).toBeVisible();
+  await panel.getByRole("button", { name: "Photos", exact: true }).tap();
+  await expect(panel.getByText("Pick on map")).toBeVisible();
+  await panel.getByRole("button", { name: "Places", exact: true }).tap();
+  await expect(distances.getByRole("radio", { name: "100 m" })).toBeChecked();
+  await panel.getByText("Back to map").tap();
+  await dock.getByText("Turns").tap();
+  await panel.locator(".turns-table .clickable-row").last().tap();
+  await expect(panel).toBeHidden();
+  await dock.getByText("Turns").tap();
+  await expect(panel.locator(".turns-table .selected-turn")).toBeInViewport({ ratio: 1 });
+  await panel.getByText("Back to map").tap();
+  await page.getByRole("button", { name: "Open planner" }).tap();
+  await expect(panel.getByRole("heading", { name: "Route planner" })).toBeVisible();
+  tracker.assertNoErrors();
+});
+
+test("lock pins prevents accidental map edits until unlocked", async ({ page }) => {
+  const tracker = await setupPage(page);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await openApp(page, TEST_ROUTE.hash);
+  const pins = page.locator(".brouter-wpt-icon");
+  await page.getByRole("button", { name: "Lock pins" }).tap();
+  await expect(page.locator(".map-history")).toBeHidden();
+  await page.getByRole("button", { name: "Open planner" }).tap();
+  await expect(page.getByText("Pins are locked.", { exact: false })).toBeVisible();
+  await page.getByText("Back to map").tap();
+  await expect(page.locator(".brouter-wpt-icon.leaflet-marker-draggable")).toHaveCount(0);
+  await page.touchscreen.tap(88, 210);
+  await expect(pins).toHaveCount(2);
+  await page.getByRole("button", { name: "Unlock" }).tap();
+  await page.touchscreen.tap(88, 210);
+  await expect(pins).toHaveCount(3);
+  tracker.assertNoErrors();
+});
+
+test("locate centers a single fix without adding pins or sharing it", async ({ page, context }) => {
+  const tracker = await setupPage(page);
+  await context.grantPermissions(["geolocation"]);
+  await context.setGeolocation({ latitude: 51.1234, longitude: 7.4321, accuracy: 10 });
+  await page.setViewportSize({ width: 375, height: 667 });
+  await openApp(page, TEST_ROUTE.hash);
+  await expect(page.locator(".nav-ascent")).toBeVisible();
+  const url = page.url();
+  await expect(page.locator(".location-fix")).toHaveCount(0);
+  await page.getByRole("button", { name: "Show my location" }).tap();
+  await expect(page.locator(".location-fix")).toBeVisible();
+  const bounds = await page.evaluate(() => JSON.parse(window.__brouterMap.getBounds()));
+  expect((bounds.north + bounds.south) / 2).toBeCloseTo(51.1234, 3);
+  expect((bounds.east + bounds.west) / 2).toBeCloseTo(7.4321, 3);
+  await expect(page).toHaveURL(url);
+  await expect(page.locator(".brouter-wpt-icon")).toHaveCount(2);
+  tracker.assertNoErrors();
+});
+
+test("denied location access leaves the route usable", async ({ page, context }) => {
+  const tracker = await setupPage(page);
+  await context.grantPermissions([]);
+  await page.setViewportSize({ width: 375, height: 667 });
+  await openApp(page, TEST_ROUTE.hash);
+  await expect(page.locator(".nav-ascent")).toBeVisible();
+  const locate = page.getByRole("button", { name: "Show my location" });
+  await locate.tap();
+  await expect(page.locator(".locate-status")).toContainText("Allow location access");
+  await expect(locate).toBeEnabled();
+  await expect(page.locator(".location-fix")).toHaveCount(0);
+  await expect(page.locator(".brouter-wpt-icon")).toHaveCount(2);
+  await page.getByRole("button", { name: "Tools", exact: true }).tap();
+  await expect(page.getByRole("button", { name: "Zoom to fit route" })).toBeVisible();
+  tracker.assertNoErrors();
+});

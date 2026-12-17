@@ -25,7 +25,7 @@ Playwright end-to-end functional and frontend performance tests for the Leptos C
 ```bash
 cd crates/brouter-ui/e2e
 
-# Run all 21 E2E + offline WASM + frontend performance specs (auto-starts `brouter serve`)
+# Run all E2E + offline WASM + frontend performance specs (auto-starts `brouter serve`)
 npm test
 
 # Run only the frontend performance benchmark and save metrics JSON
@@ -44,4 +44,4 @@ BROUTER_E2E_URL=http://127.0.0.1:17777 npm test
 - `05_profile_editor_and_exports.spec.mjs`: `.brf` live editor compile-error handling & valid custom upload/reset, `profile:*` parameter overrides/reset, GPX/GeoJSON/KML/CSV export downloads, GPX file reference overlay import & waypoint tracing.
 - `06_offline_wasm_routing.spec.mjs`: Loading `.rd5` tiles into browser WASM memory, hard-blocking `/brouter*` server requests to prove zero-server offline routing, offline Blob downloads, offline custom `.brf` validation.
 - `07_frontend_performance.spec.mjs`: Cold WASM boot latency, short route render time, rapid SVG elevation hover responsiveness, and 180 km multi-thousand-point route rendering + downsampled SVG & paginated Directions tab timing.
-- `08_mobile_map.spec.mjs` covers touch waypoint placement, undo and redo, the Tools menu, search, elevation and phone rotation.
+- `08_mobile_map.spec.mjs` covers touch waypoint placement, undo and redo, the Tools menu, search, elevation, phone rotation, ride shortcuts, pin locking, and one-shot location privacy.

@@ -17,6 +17,7 @@ use crate::wasm_engine::LocalExports;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrawMode {
+    Locked,
     Waypoint,
     Nogo,
     NogoPolygon,
@@ -27,6 +28,13 @@ pub enum DrawMode {
 pub enum EngineBackend {
     Server,
     LocalWasm,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExploreSection {
+    Places,
+    Weather,
+    Photos,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +86,8 @@ pub struct UiState {
     pub roundtrip_radius_km: RwSignal<f64>,
     pub roundtrip_dir_deg: RwSignal<f64>,
     pub roundtrip_points: RwSignal<usize>,
+    pub explore_section: RwSignal<ExploreSection>,
+    pub ride_tab: RwSignal<Option<SidebarTab>>,
     pub sidebar_tab: RwSignal<SidebarTab>,
     pub sidebar_open: RwSignal<bool>,
     pub elevation_open: RwSignal<bool>,
@@ -85,6 +95,7 @@ pub struct UiState {
     pub route: RwSignal<Option<ComputedRoute>>,
     pub loading: RwSignal<bool>,
     pub error: RwSignal<Option<String>>,
+    pub selected_turn: RwSignal<Option<usize>>,
     pub hovered_point_idx: RwSignal<Option<usize>>,
     pub editor_open: RwSignal<bool>,
     pub editor_source: RwSignal<String>,
@@ -164,6 +175,8 @@ impl UiState {
             roundtrip_radius_km: RwSignal::new(5.0),
             roundtrip_dir_deg: RwSignal::new(45.0),
             roundtrip_points: RwSignal::new(5),
+            explore_section: RwSignal::new(ExploreSection::Places),
+            ride_tab: RwSignal::new(None),
             sidebar_tab: RwSignal::new(SidebarTab::Waypoints),
             sidebar_open: RwSignal::new(false),
             elevation_open: RwSignal::new(false),
@@ -171,6 +184,7 @@ impl UiState {
             route: RwSignal::new(None),
             loading: RwSignal::new(false),
             error: RwSignal::new(None),
+            selected_turn: RwSignal::new(None),
             hovered_point_idx: RwSignal::new(None),
             editor_open: RwSignal::new(false),
             editor_source: RwSignal::new(String::new()),
@@ -214,11 +228,17 @@ impl UiState {
         }
     }
 
+    pub fn open_ride_panel(&self, tab: SidebarTab) {
+        self.ride_tab.set(Some(tab));
+        self.sidebar_open.set(true);
+    }
+
     /// On narrow screens the planner covers the map instead of sitting beside it.
     pub fn reveal_map(&self) {
-        if let Some(win) = web_sys::window()
-            && let Ok(width) = win.inner_width()
-            && width.as_f64().is_some_and(|px| px <= 768.0)
+        if self.ride_tab.get_untracked().is_some()
+            || web_sys::window()
+                .and_then(|win| win.inner_width().ok()?.as_f64())
+                .is_some_and(|px| px <= 768.0)
         {
             self.sidebar_open.set(false);
         }

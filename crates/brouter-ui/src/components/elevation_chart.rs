@@ -6,26 +6,48 @@ use wasm_bindgen::JsCast;
 use web_sys::{Element, MouseEvent};
 
 use crate::api::slope_color;
-use crate::components::icons::IconElevation;
+use crate::components::icons::{IconDirections, IconElevation, IconLock, IconMapPin, IconSun};
 use crate::map_bridge;
-use crate::state::{RouteColorMode, UiState};
+use crate::state::{DrawMode, ExploreSection, RouteColorMode, SidebarTab, UiState};
 
 #[component]
-pub fn ElevationChart(state: UiState, children: Children) -> impl IntoView {
+pub fn ElevationChart(
+    state: UiState,
+    tools_open: RwSignal<bool>,
+    children: Children,
+) -> impl IntoView {
     const W: f64 = 1000.0;
     const H: f64 = 120.0;
     const PAD_T: f64 = 8.0;
     const PAD_B: f64 = 4.0;
 
+    let locked = move || state.draw_mode.get() == DrawMode::Locked;
+    let open_explore = move |section| {
+        tools_open.set(false);
+        state.explore_section.set(section);
+        state.open_ride_panel(SidebarTab::Explore);
+    };
+
     view! {
         <section hidden=move || state.route.read().is_none() class="elevation-drawer" class:elevation-collapsed=move || !state.elevation_open.get()>
             <div class="elevation-header">
-                <div class="elevation-header-left">
+                <div class="elevation-header-left" role="group" aria-label="Route tools">
+                    <button class="ride-shortcut" aria-controls="planner" on:click=move |_| {
+                        tools_open.set(false);
+                        state.open_ride_panel(SidebarTab::Turns);
+                    }><IconDirections />"Turns"</button>
+                    <button class="ride-shortcut" aria-controls="planner"
+                        on:click=move |_| open_explore(ExploreSection::Places)
+                    ><IconMapPin />"Places"</button>
+                    <button class="ride-shortcut" aria-controls="planner"
+                        on:click=move |_| open_explore(ExploreSection::Weather)
+                    ><IconSun />"Weather"</button>
                     <button
                         class="ele-collapse-btn"
                         title="Toggle elevation profile"
                         aria-expanded=move || state.elevation_open.get().to_string()
                         on:click=move |_| {
+                            tools_open.set(false);
                             state.elevation_open.update(|o| *o = !*o);
                             map_bridge::invalidate_size();
                         }
@@ -33,6 +55,15 @@ pub fn ElevationChart(state: UiState, children: Children) -> impl IntoView {
                         <IconElevation />
                         "Elevation"
                     </button>
+                    <button class="pin-lock"
+                        aria-pressed=move || locked().to_string()
+                        title="Prevent taps and drags from changing waypoints"
+                        on:click=move |_| {
+                            tools_open.set(false);
+                            state.roundtrip_open.set(false);
+                            state.draw_mode.set(if locked() { DrawMode::Waypoint } else { DrawMode::Locked });
+                        }
+                    ><IconLock />{move || if locked() { "Unlock" } else { "Lock pins" }}</button>
                     {move || state.route.read().as_ref().and_then(|r| {
                         let mut min_e = f64::INFINITY;
                         let mut max_e = f64::NEG_INFINITY;

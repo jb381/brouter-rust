@@ -1311,15 +1311,18 @@ h1 { font: 800 24px/1.3 var(--display); letter-spacing: -.04em; }
   .map-search-box .search-input-row { gap: 3px; padding: 0 6px 0 10px; }
   .nav-stats { font-size: 12px; }
   .nav-duration::before, .nav-ascent::before { margin-right: 5px; }
-  .elevation-header { flex-wrap: wrap; gap: 4px; }
-  .elevation-header-right { order: 1; width: 100%; justify-content: center; }
+  @media (min-width: 769px) and (min-height: 561px) {
+    .elevation-header { display: grid; grid-template-columns: 1fr auto; gap: 4px; }
+    .elevation-header-right { grid-area: 1 / 2; }
+    .route-actions { grid-column: 1 / -1; }
+    .nav-stats { flex: 1; }
+    .nav-export-btn { margin-left: auto; }
+  }
 }
 @container (max-width: 420px) {
-  .nav-ascent { display: none; }
   .map-search:has(.search-input:not(:placeholder-shown)):focus-within .planner-launch { display: none; }
 }
 @container (max-width: 355px) {
-  .nav-duration { display: none; }
   .planner-launch { gap: 4px; }
   .map-search .search-leading-icon { display: none; }
 }
@@ -1413,7 +1416,6 @@ h1 { font: 800 24px/1.3 var(--display); letter-spacing: -.04em; }
   .loop-card strong { font-size: 16px; }
 }
 @media (max-height: 560px) {
-  .elevation-drawer { height: 136px; }
   @container (min-width: 520px) {
     .map-toolbar.tools-open {
       display: grid;
@@ -2050,32 +2052,45 @@ h1 { font: 800 24px/1.3 var(--display); letter-spacing: -.04em; }
   font-weight: 600;
 }
 
+/* Keep all five choices in one row, with the whole segment as the radio target. */
 .explore-radius-options {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  padding: 3px;
+  background: var(--surface-subtle);
+  border-radius: 11px;
 }
 
 .explore-radius-options label {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  min-height: 34px;
-  padding: 4px 8px;
-  border: 1px solid var(--border);
+  position: relative;
+  display: grid;
+  place-items: center;
+  min-height: 36px;
   border-radius: 8px;
   font-size: 12px;
-  cursor: pointer;
+  font-weight: 600;
   white-space: nowrap;
+  cursor: pointer;
 }
 
 .explore-radius-options label:has(input:checked) {
-  background: var(--accent-soft);
-  border-color: var(--accent);
+  background: var(--accent);
+  color: white;
+  font-weight: 750;
+  outline: 1px solid transparent;
+}
+
+.explore-radius-options label:has(input:focus-visible) {
+  outline: 2px solid var(--text);
+  outline-offset: 1px;
 }
 
 .explore-radius-options input {
-  margin: 0;
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
   cursor: inherit;
 }
 
@@ -2644,4 +2659,255 @@ h1 { font: 800 24px/1.3 var(--display); letter-spacing: -.04em; }
   object-fit: cover;
   border-radius: 7px;
   cursor: pointer;
+}
+
+/* Location is a Leaflet control so it stacks with the zoom and attribution controls. */
+#brouter-map .locate-control {
+  margin: 0 var(--inset) 12px 0;
+  position: relative;
+}
+.locate-button {
+  width: 44px;
+  height: 44px;
+  border: none;
+  border-radius: 13px;
+  box-shadow: var(--float);
+  color: var(--accent);
+}
+.locate-button::before {
+  content: "";
+  flex: none;
+  width: 22px;
+  height: 22px;
+  background: currentColor;
+  mask: url("assets/locate.svg") center / contain no-repeat;
+}
+.locate-status:not(:empty) {
+  position: absolute;
+  right: 54px;
+  bottom: 0;
+  width: max-content;
+  max-width: min(230px, 60vw);
+  background: var(--text);
+  color: white;
+  padding: 10px 12px;
+  border-radius: 10px;
+  font: 600 13px/1.45 Inter, sans-serif;
+  box-shadow: var(--float);
+}
+.location-fix { filter: drop-shadow(0 1px 3px #0e327988); }
+
+.ride-shortcut, .explore-switch, .back-to-map, .nav-stats small { display: none; }
+.pin-lock { padding: 7px; white-space: nowrap; font-size: 12px; }
+.pin-lock[aria-pressed="true"], .pin-lock[aria-pressed="true"]:enabled:hover {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: white;
+}
+@container (max-width: 1350px) {
+  .elevation-header:has(.ele-weather-badge) .slope-legend { display: none; }
+}
+@container (max-width: 1020px) {
+  .elevation-header:has(.ele-weather-badge) .ele-range-badge { display: none; }
+}
+@container (max-width: 940px) {
+  .ele-weather-badge { display: none; }
+}
+
+/* Route totals stay in view. Put the most frequent ride actions within thumb reach. */
+@media (max-width: 768px), (max-height: 560px) {
+  .elevation-drawer {
+    height: auto;
+    padding-bottom: env(safe-area-inset-bottom);
+    box-shadow: 0 -3px 14px #16213a12;
+  }
+  .elevation-header {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+    padding: 0;
+    border: 0;
+  }
+  .route-actions {
+    grid-row: 1;
+    padding: 6px 10px;
+    gap: 6px;
+    border-bottom: 1px solid var(--border);
+  }
+  .nav-stats { flex: 1; gap: 4px; }
+  .nav-stats > span {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    font: 800 clamp(13px, 3.9vw, 17px)/1.35 var(--display);
+    color: var(--text);
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -.025em;
+  }
+  .nav-stats small {
+    display: block;
+    font: 550 11px/1.45 Inter, sans-serif;
+    letter-spacing: 0;
+    color: var(--muted);
+  }
+  .nav-duration::before, .nav-ascent::before { content: none; }
+  .route-actions button span, .nav-export-btn span { display: none; }
+  .nav-export-btn, .route-actions button { padding: 0; border-radius: 12px; }
+  .elevation-header-left {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 3px;
+    padding: 5px;
+  }
+  .elevation-header-left button {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 6px 0;
+    border: none;
+    min-height: 55px;
+    font: 650 clamp(11px, 3vw, 13px)/1.35 Inter, sans-serif;
+    color: #34425d;
+  }
+  .elevation-header-left svg { width: 22px; height: 22px; color: var(--accent); }
+  .elevation-header-left .pin-lock[aria-pressed="true"] { color: white; }
+  .pin-lock[aria-pressed="true"] svg { color: inherit; }
+  .ele-collapse-btn[aria-expanded="true"] { background: var(--accent-soft); color: var(--accent-hover); }
+  .ele-collapse-btn::after, .ele-weather-badge, .ele-range-badge, .slope-legend { display: none; }
+  .elevation-header-right { justify-content: center; }
+  .seg-toggle button { min-width: 64px; min-height: 44px; font-size: 13px; }
+  .elevation-chart-wrap { flex: none; height: clamp(88px, 16dvh, 156px); }
+  .explore-switch {
+    display: flex;
+    gap: 4px;
+    padding: 4px;
+    background: var(--surface-subtle);
+    border-radius: 13px;
+  }
+  .explore-switch button {
+    flex: 1;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    min-height: 44px;
+  }
+  .explore-switch button[aria-pressed="true"] {
+    background: white;
+    color: var(--accent-hover);
+    box-shadow: 0 1px 5px #14295621;
+  }
+  .explore-card:not(.section-active) { display: none; }
+  .explore-tab .explore-card { border: none; padding: 0; }
+  .explore-tab .poi-chip-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .explore-tab .poi-chip {
+    justify-content: flex-start;
+    font-size: 12px;
+    padding: 5px 8px;
+    border-radius: 10px;
+  }
+  .explore-tab .poi-chip-count { margin-left: auto; }
+  .explore-tab :is(.poi-chip, .explore-btn, .explore-radius-options label, .weather-datetime-input, .btn-compact, .icon-del, .weather-cp-row),
+  .sidebar :is(.nav-alt-btn, .wpt-jump, .icon-del, .clear-stops, .wasm-mode-toggle button) {
+    min-height: 44px;
+  }
+  .sidebar .icon-del { min-width: 44px; }
+  .explore-tab .poi-results-list, .explore-tab .photo-grid { max-height: none; }
+  .poi-popup-actions .poi-popup-btn, .explore-tab .poi-item-main { min-height: 44px; }
+  .explore-tab .explore-btn { padding: 6px; }
+  .explore-tab .weather-datetime-input, .sidebar .nav-profile-select { font-size: 16px; }
+  .explore-tab .weather-controls .explore-btn { min-height: 44px; }
+  .turns-table td { height: 54px; vertical-align: middle; font-size: 14px; font-weight: 550; }
+  .turns-table .turn-svg { width: 24px; height: 24px; }
+  .turns-table :is(td, th):last-child { display: none; }
+  .explore-tab .weather-cp-row { grid-template-columns: auto 1fr auto; font-size: 13px; }
+  .weather-cp-row .weather-cp-cond { grid-area: 2 / 1 / 3 / 3; }
+  .weather-cp-row .weather-cp-wind, .weather-cp-row .weather-cp-rain { text-align: right; }
+  .explore-tab .photo-action-row .explore-btn { flex-basis: 110px; }
+  .sidebar-scroll { scroll-padding-block: 12px; }
+  .back-to-map {
+    display: flex;
+    margin: 8px 14px;
+    min-height: 46px;
+    color: var(--accent-hover);
+    background: var(--accent-soft);
+    border-color: transparent;
+    font-size: 14px;
+  }
+  .sidebar-footer { padding-bottom: max(8px, env(safe-area-inset-bottom)); }
+  #brouter-map .leaflet-control-zoom { margin-bottom: 8px; }
+  #brouter-map .locate-control { margin-bottom: 14px; }
+  .locate-status:not(:empty) { bottom: 66px; pointer-events: none; }
+}
+@media (max-width: 359px) {
+  .route-actions { padding: 5px 6px; gap: 4px; }
+  .nav-stats > span { font-size: 12px; }
+  .nav-stats small { font-size: 10px; }
+  .planner-launch img { display: none; }
+  .explore-tab .poi-chip { font-size: 11.5px; gap: 4px; padding-inline: 5px; }
+  .explore-tab .poi-chip-count { padding: 0 2px; }
+}
+@media (max-height: 560px) {
+  .planner-header { padding-block: 4px; }
+  .tabs button { padding-block: 4px; }
+  .planner-heading { padding-block: 6px; }
+  .planner-heading h1 { font-size: 18px; }
+  .back-to-map { display: none; }
+  .sidebar-footer { padding-block: 4px; }
+  #brouter-map .leaflet-control-zoom { display: none; }
+  .elevation-header-left { padding-block: 2px; }
+  .elevation-header-left button { min-height: 48px; font-size: 11px; gap: 2px; }
+
+  .elevation-header-right { position: absolute; bottom: env(safe-area-inset-bottom); right: 6px; width: auto; }
+  .elevation-drawer { position: relative; }
+  .elevation-chart-wrap { height: 90px; padding-right: 82px; }
+  .seg-toggle { flex-direction: column; }
+  @container (min-width: 665px) {
+    .elevation-header { grid-template-columns: minmax(300px, 1fr) minmax(335px, 1.1fr); }
+    .route-actions { border-bottom: none; border-right: 1px solid var(--border); padding: 4px 8px; }
+    .nav-stats > span { font-size: 13px; }
+  }
+}
+
+.fit-locked {
+  position: absolute;
+  z-index: 800;
+  bottom: 44px;
+  left: var(--inset);
+  min-height: 44px;
+  border: none;
+  box-shadow: var(--float);
+}
+.turns-table tr { position: relative; }
+.turns-table .selected-turn { background: var(--accent-soft); color: var(--accent-hover); }
+.turn-jump {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  text-align: left;
+  font: inherit;
+}
+.turn-jump::after { content: ""; position: absolute; inset: 0; }
+
+/* Shortcuts open just the requested information, leaving the full planner separate. */
+.ride-panel { position: absolute; inset: 0 auto 0 0; width: min(390px, 100%); }
+.ride-panel .planner-header {
+  position: absolute;
+  top: 4px;
+  right: 8px;
+  padding: 0;
+}
+.ride-panel .planner-header > :not(.sidebar-close-btn),
+.ride-panel .tabs, .ride-panel .sidebar-footer, .ride-panel .sidebar-close-btn svg:first-child { display: none; }
+.ride-panel .sidebar-close-btn svg:last-child { display: block; }
+.ride-panel .planner-heading { padding: 12px 58px 12px 16px; }
+.ride-panel h1 { font-size: 21px; }
+.ride-panel .sidebar-scroll { padding: 0 16px 12px; }
+.ride-panel .explore-tab { gap: 12px; }
+.ride-panel .back-to-map { margin-bottom: max(10px, env(safe-area-inset-bottom)); }
+.workspace:has(.ride-panel) .mobile-backdrop {
+  display: block;
+  position: absolute;
+  inset: 0;
+  background: #101b3847;
+  z-index: 1020;
 }

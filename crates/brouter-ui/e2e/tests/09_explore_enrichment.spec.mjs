@@ -309,6 +309,7 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather, Photos & Overlays)",
     await openPlanner(page);
     await waitForRouteSummary(page);
     await page.getByRole("button", { name: "Explore", exact: true }).click();
+    await page.getByRole("group", { name: "Explore" }).getByRole("button", { name: "Weather" }).click();
     const departure = page.getByLabel("Departure time");
     const button = page.getByRole("button", { name: "Check forecast" });
     const setTime = async (value) => {

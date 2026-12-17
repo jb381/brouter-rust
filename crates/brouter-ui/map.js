@@ -12,6 +12,7 @@
   let photoLayer = null;
   let weatherLayer = null;
   let hoverMarker = null;
+  let pinsLocked = false;
   let callbacks = {
     onMapClick: null,
     onWaypointDrag: null,
@@ -45,6 +46,55 @@
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;");
+  }
+
+  // One fix per tap. Retire the dot so it cannot be mistaken for live tracking.
+  function addLocateControl(map) {
+    const control = L.control({ position: "bottomright" });
+    let fix = null;
+    let marker;
+    let expiry;
+    let messageTimeout;
+    control.onAdd = () => {
+      const box = L.DomUtil.create("div", "locate-control");
+      L.DomEvent.disableClickPropagation(box);
+      const button = L.DomUtil.create("button", "locate-button", box);
+      button.title = "Show my location";
+      button.setAttribute("aria-label", button.title);
+      const status = L.DomUtil.create("span", "locate-status", box);
+      status.setAttribute("role", "status");
+      const announce = (message) => {
+        clearTimeout(messageTimeout);
+        status.textContent = message;
+        messageTimeout = setTimeout(() => { status.textContent = ""; }, 5000);
+      };
+      button.onclick = () => {
+        button.disabled = true;
+        announce("Finding your location…");
+        map.locate({ enableHighAccuracy: true, timeout: 10000, maximumAge: 0 });
+      };
+      map.on("locationerror", (e) => {
+        button.disabled = false;
+        announce(e.code === 1 ? "Allow location access to center the map." : "Location unavailable. Try again.");
+      });
+      map.on("locationfound", ({ latlng, accuracy }) => {
+        button.disabled = false;
+        fix = latlng;
+        map.setView(fix, Math.max(map.getZoom(), 15), { animate: false });
+        marker?.remove();
+        marker = L.circleMarker(fix, {
+          className: "location-fix", pane: "markerPane", interactive: false,
+          radius: 9, color: "white", weight: 3, fillColor: "#2159ed", fillOpacity: 1,
+        }).addTo(map);
+        clearTimeout(expiry);
+        expiry = setTimeout(() => marker.remove(), 60000);
+        announce(`Location snapshot · ±${Math.round(accuracy)} m`);
+      });
+      return box;
+    };
+    control.addTo(map);
+    // Keep GPS centering, small pans, zooms and layout resizes out of share links.
+    return (center) => fix !== null && center.distanceTo(fix) < 1000;
   }
 
   window.__brouterMap = {
@@ -187,6 +237,7 @@
         )
         .addTo(map);
 
+      const isPrivateView = addLocateControl(map);
       L.control.zoom({ position: "bottomright" }).addTo(map);
       L.control.scale({ imperial: false, position: "bottomleft" }).addTo(map);
 
@@ -199,7 +250,7 @@
       map.on("moveend", () => {
         if (callbacks.onViewChange && map) {
           const c = map.getCenter();
-          callbacks.onViewChange(map.getZoom(), c.lat, c.lng);
+          callbacks.onViewChange(map.getZoom(), c.lat, c.lng, isPrivateView(c));
         }
       });
 
@@ -229,7 +280,8 @@
       }
     },
 
-    setWaypoints(jsonStr, lockEndpoints) {
+    setWaypoints(jsonStr, lockEndpoints, lockPins) {
+      pinsLocked = lockPins;
       if (!map || !waypointLayer) return;
       waypointLayer.clearLayers();
       const pts = JSON.parse(jsonStr);
@@ -248,10 +300,13 @@
           iconAnchor: [16, 16],
         });
         const marker = L.marker([pt.lat, pt.lon], {
-          draggable: !isLockedEnd,
+          draggable: !isLockedEnd && !pinsLocked,
+          interactive: !pinsLocked,
+          keyboard: !pinsLocked,
           zIndexOffset: 1000,
           icon,
         }).addTo(waypointLayer);
+        if (pinsLocked) return;
         const tip = isLockedEnd
           ? isStart
             ? "Leg Start (anchored to parcours end)"
@@ -299,7 +354,7 @@
         circle.on("contextmenu", (ev) => {
           L.DomEvent.preventDefault(ev);
           L.DomEvent.stopPropagation(ev);
-          if (callbacks.onNogoRightClick) {
+          if (!pinsLocked && callbacks.onNogoRightClick) {
             callbacks.onNogoRightClick(idx);
           }
         });
@@ -327,7 +382,7 @@
         poly.on("contextmenu", (ev) => {
           L.DomEvent.preventDefault(ev);
           L.DomEvent.stopPropagation(ev);
-          if (callbacks.onNogoPolygonRightClick) {
+          if (!pinsLocked && callbacks.onNogoPolygonRightClick) {
             callbacks.onNogoPolygonRightClick(idx);
           }
         });
@@ -422,7 +477,7 @@
         opacity: 0.001,
         interactive: true,
       }).addTo(routeLayer);
-      hitLine.bindTooltip("Click route to insert a via-point", {
+      hitLine.bindTooltip(() => pinsLocked ? "Pins locked" : "Click route to insert a via-point", {
         sticky: true,
         opacity: 0.9,
       });
@@ -552,7 +607,7 @@
           );
           hit.on("click", (ev) => {
             L.DomEvent.stopPropagation(ev);
-            if (callbacks.onSavedLegClick) {
+            if (!pinsLocked && callbacks.onSavedLegClick) {
               callbacks.onSavedLegClick(leg.from_id, leg.to_id);
             }
           });
@@ -578,7 +633,7 @@
           );
           hit.on("click", (ev) => {
             L.DomEvent.stopPropagation(ev);
-            if (callbacks.onSavedLegClick) {
+            if (!pinsLocked && callbacks.onSavedLegClick) {
               callbacks.onSavedLegClick(leg.from_id, leg.to_id);
             }
           });
