@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.1] - Codebase Deduplication & Micro-Performance Cleanup
+
+### Changed
+- **Codebase Cleanup & Deduplication** (`brouter-util`, `brouter-codec`, `brouter-expressions`, `brouter-mapaccess`, `brouter-core`, `brouter-map-creator`, `brouter-mcp`, `brouter-server`, `brouter-ui`, `docs/openapi.yaml`, `scripts/`): removed 3,743 net lines of dead code and structural duplication across 68 files with zero loss of functionality or test coverage — including unified monomorphized `MicroCacheVisitor` decoding, shared `SegmentGeo::project_point` and `FastBuildHasher`, grouped `Expr::Binary` AST ops, shared server/MCP types and CLI flags, deduplicated Leptos UI/SVG/Leaflet/CSS helpers, and path-level `/brouter` OpenAPI parameters (#14).
+- **Micro-Performance & Memory Improvements**:
+  - Upgraded `.rd5` download verification in `brouter-server` to lock-free `FileSegmentReader` (`pread` on Unix).
+  - Eliminated throwaway `MicroCache` allocations on waypoint rematching via `MatchOnlyVisitor`.
+  - Removed discarded `RawRestriction::check_geometry()` computation during PBF segment builds.
+  - Eliminated double GeoJSON parsing in Web UI roundtrip responses.
+
 ## [0.6.0] - Ride Guidance & Mobile Route Planning
 
 ### Added
