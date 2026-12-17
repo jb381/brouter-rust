@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.2] - Route planner cleanup
+
+### Changed
+- The planner groups start and destination fields at the top. Reverse and route alternatives appear when applicable, and the round-trip action fits on small screens without scrolling.
+- Explore marks selected place categories with checkmarks and offers an area search before a route is set.
+- Undo and redo sit beside the map tools. Road and surface summaries use readable labels and show small shares as less than 1% (#15).
+
 ## [0.6.1] - Codebase Deduplication & Micro-Performance Cleanup
 
 ### Changed
