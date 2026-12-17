@@ -308,6 +308,28 @@ h1 { font: 650 20px/1.3 var(--font); letter-spacing: -.035em; }
   gap: 10px;
 }
 .wpt-jump:hover:enabled { color: var(--accent); }
+.wpt-jump.reorderable {
+  position: relative;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+.wpt-row .reorderable::before {
+  content: "";
+  position: absolute;
+  left: -10px;
+  width: 8px;
+  height: 12px;
+  background: radial-gradient(circle, #98a5bc 1px, transparent 1.2px) 0 0 / 4px 4px;
+}
+.sidebar .wpt-dragging, .wpt-dragging .wpt-jump:enabled {
+  cursor: grabbing;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+[data-drop="before"] { box-shadow: inset 0 3px var(--accent); }
+[data-drop="after"] { box-shadow: inset 0 -3px var(--accent); }
 .wpt-jump .mono {
   font: 500 13px Inter, sans-serif;
   font-variant-numeric: tabular-nums;

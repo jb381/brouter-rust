@@ -476,21 +476,25 @@ impl UiState {
         anchors..len.saturating_sub(anchors)
     }
 
-    /// Move one stop up or down. Route/Direct describes the leg at each position.
-    pub fn move_waypoint(&self, index: usize, delta: isize) -> Option<usize> {
-        let target = index.checked_add_signed(delta)?;
+    /// Insert a stop at its final index, keeping Route/Direct at each leg position.
+    pub fn move_waypoint(&self, from: usize, to: usize) {
         let movable = untrack(|| self.movable_waypoints());
-        if index.abs_diff(target) != 1 || !movable.contains(&index) || !movable.contains(&target) {
-            return None;
+        if from == to || !movable.contains(&from) || !movable.contains(&to) {
+            return;
         }
         self.push_history();
         self.waypoints.update(|points| {
-            let (a, b) = (points[index].direct, points[target].direct);
-            points.swap(index, target);
-            points[index].direct = a;
-            points[target].direct = b;
+            let span = &mut points[from.min(to)..=from.max(to)];
+            let modes: Vec<_> = span.iter().map(|point| point.direct).collect();
+            if from < to {
+                span.rotate_left(1);
+            } else {
+                span.rotate_right(1);
+            }
+            for (point, direct) in span.iter_mut().zip(modes) {
+                point.direct = direct;
+            }
         });
-        Some(target)
     }
 
     /// Inserts a waypoint cleanly: appends in normal planner mode, or inserts as a via-point
@@ -794,22 +798,24 @@ mod tests {
             let original = vec![start, via, end];
             state.waypoints.set(original.clone());
 
-            assert_eq!(state.move_waypoint(0, -1), None);
-            assert_eq!(state.move_waypoint(2, 1), None);
-            assert_eq!(state.move_waypoint(3, -1), None);
+            state.move_waypoint(0, 0);
+            state.move_waypoint(2, 3);
+            state.move_waypoint(3, 0);
             assert!(state.undo_stack.read_untracked().is_empty());
 
-            assert_eq!(state.move_waypoint(1, -1), Some(0));
+            state.move_waypoint(0, 2);
             let moved = state.waypoints.get_untracked();
             assert_eq!((moved[0].lon, moved[0].lat), (8.2, 50.2));
             assert!(moved[0].direct);
-            assert_eq!((moved[1].lon, moved[1].lat), (8.1, 50.1));
-            assert!(!moved[1].direct);
-            assert_eq!(moved[2], original[2]);
+            assert_eq!(moved[1], original[2]);
+            assert_eq!((moved[2].lon, moved[2].lat), (8.1, 50.1));
+            assert!(!moved[2].direct);
             state.undo();
             assert_eq!(state.waypoints.get_untracked(), original);
             state.redo();
             assert_eq!(state.waypoints.get_untracked(), moved);
+            state.move_waypoint(2, 0);
+            assert_eq!(state.waypoints.get_untracked(), original);
         });
     }
 
@@ -848,11 +854,13 @@ mod tests {
 
             // Only via-points can trade places, never the anchors.
             state.add_waypoint_point(12.0, 47.0);
-            assert_eq!(state.move_waypoint(1, -1), None);
-            assert_eq!(state.move_waypoint(2, 1), None);
-            assert_eq!(state.move_waypoint(0, 1), None);
-            assert_eq!(state.move_waypoint(3, -1), None);
-            assert_eq!(state.move_waypoint(1, 1), Some(2));
+            let anchored = state.waypoints.get_untracked();
+            state.move_waypoint(1, 0);
+            state.move_waypoint(2, 3);
+            state.move_waypoint(0, 2);
+            state.move_waypoint(3, 1);
+            assert_eq!(state.waypoints.get_untracked(), anchored);
+            state.move_waypoint(1, 2);
 
             // Switch to Leg 2 -> Leg 1 via-points are persisted in the new order.
             assert!(state.select_free_leg((id2, id3)).is_some());

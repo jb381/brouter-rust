@@ -7,12 +7,12 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 use crate::api::{build_route_url, fetch_route, trigger_blob_download};
 use crate::components::icons::{
     IconChevronDown, IconChevronUp, IconDownload, IconEye, IconEyeOff, IconFit, IconFlag,
-    IconLock, IconPlus, IconReverse, IconUpload,
+    IconPlus, IconReverse, IconUpload,
 };
 use crate::components::sidebar::{
-    AlternativesSelector, ProfilePicker, WaypointMoveButtons, format_distance, format_duration,
-    format_thousands,
+    AlternativesSelector, ProfilePicker, format_distance, format_duration, format_thousands,
 };
+use crate::components::waypoint_list::WaypointList;
 use crate::map_bridge;
 use crate::parcours::{
     FreeLegKey, SavedFreeLeg, collect_race_fit_coords_json, compute_race_totals,
@@ -579,85 +579,13 @@ pub fn ParcoursPanel(
                                             })}
 
                                             {is_active.then(|| {
-                                                let wpts_now = state.waypoints.get();
-                                                let wlen = wpts_now.len();
                                                 let fit_opt = fit_leg_coords.clone();
                                                 view! {
                                                     <div class="active-leg-editor">
                                                         <ProfilePicker state=state />
                                                         <AlternativesSelector state=state aria_label="Leg Route Alternatives" main_label="Main" />
 
-                                                        <div class="leg-wpt-list">
-                                                            {wpts_now.into_iter().enumerate().map(|(wi, wp)| {
-                                                                let is_start = wi == 0;
-                                                                let is_end = wi + 1 == wlen;
-                                                                let is_direct = wp.direct;
-                                                                let anchor_text = if is_start {
-                                                                    Some(from_anchor_label.clone())
-                                                                } else if is_end {
-                                                                    Some(to_anchor_label.clone())
-                                                                } else {
-                                                                    None
-                                                                };
-                                                                view! {
-                                                                    <div class="leg-wpt-row" class:locked=is_start || is_end>
-                                                                        <button
-                                                                            class="wpt-jump"
-                                                                            title="Center map on point"
-                                                                            on:click=move |_| {
-                                                                                state.reveal_map();
-                                                                                map_bridge::pan_to(wp.lon, wp.lat);
-                                                                            }
-                                                                        >
-                                                                            {if let Some(lbl) = anchor_text {
-                                                                                let cls = if is_start { "leg-anchor-pill start" } else { "leg-anchor-pill end" };
-                                                                                view! {
-                                                                                    <span class=cls>
-                                                                                        <IconLock />
-                                                                                        <span>{lbl}</span>
-                                                                                    </span>
-                                                                                }.into_any()
-                                                                            } else {
-                                                                                view! {
-                                                                                    <span class="wpt-dot via">{wi}</span>
-                                                                                }.into_any()
-                                                                            }}
-                                                                            <span class="mono">{format!("{:.4}, {:.4}", wp.lat, wp.lon)}</span>
-                                                                        </button>
-                                                                        {(!is_end).then(|| view! {
-                                                                            <button
-                                                                                class="wpt-direct-btn"
-                                                                                class:active=is_direct
-                                                                                title="Toggle direct beeline to next point"
-                                                                                on:click=move |_| {
-                                                                                    state.push_history();
-                                                                                    state.waypoints.update(|list| {
-                                                                                        if let Some(item) = list.get_mut(wi) {
-                                                                                            item.direct = !item.direct;
-                                                                                        }
-                                                                                    });
-                                                                                }
-                                                                            >{if is_direct { "Direct" } else { "Route" }}</button>
-                                                                        })}
-                                                                        <WaypointMoveButtons state=state index=wi />
-                                                                        {(!is_start && !is_end).then(|| view! {
-                                                                            <button
-                                                                                class="icon-del"
-                                                                                title="Remove via-point"
-                                                                                on:click=move |_| {
-                                                                                    state.push_history();
-                                                                                    state.waypoints.update(|list| {
-                                                                                        if wi > 0 && wi + 1 < list.len() {
-                                                                                            list.remove(wi);
-                                                                                        }
-                                                                                    });
-                                                                                }
-                                                                            >"×"</button>
-                                                                        })}
-                                                                    </div>
-                                                                }
-                                                            }).collect_view()}
-                                                        </div>
+                                                        <WaypointList state=state anchors=(from_anchor_label.clone(), to_anchor_label.clone()) />
 
                                                         <div class="active-leg-foot">
                                                             <span class="hint-sub">"Click map or route line to add via-points."</span>
