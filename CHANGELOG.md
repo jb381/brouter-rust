@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - Elevation profile selection
+
+### Added
+- Drag across the elevation graph with a mouse or finger to highlight the corresponding stretch on the map and see its length. The map brings the selection into view when you release. Choose **Clear** or press **Esc** to remove the highlight (#16).
+
 ## [0.6.2] - Route planner cleanup
 
 ### Changed
