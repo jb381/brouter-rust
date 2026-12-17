@@ -1,6 +1,6 @@
 [package]
 name = "brouter-ui"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/jb381/brouter-rust"
