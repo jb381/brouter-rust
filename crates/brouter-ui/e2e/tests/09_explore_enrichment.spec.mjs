@@ -189,7 +189,7 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather, Photos & Overlays)",
     // 3) Search OSM POIs along route
     await page.getByRole("button", { name: "Along route" }).click();
     await expect(page.locator(".poi-item")).toHaveCount(3);
-    await expect(page.getByLabel("Corridor radius")).toHaveValue("500");
+    await expect(page.getByRole("radio", { name: "500 m", exact: true })).toBeChecked();
     expect(decodeURIComponent(overpassBody)).toContain("around:500,");
     await expect(page.locator(".brouter-poi-icon")).toHaveCount(3);
 
@@ -284,15 +284,16 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather, Photos & Overlays)",
     await waitForRouteSummary(page);
     const nav = page.getByRole("navigation", { name: "Planner" });
     await nav.getByRole("button", { name: "Explore" }).click();
-    const radius = page.getByLabel("Corridor radius");
-    await expect(radius).toHaveValue("500");
-    await radius.selectOption("2000");
+    const radius = page.getByRole("group", { name: "Distance from route" });
+    const narrowRadius = radius.getByRole("radio", { name: "100 m", exact: true });
+    await expect(radius.getByRole("radio", { name: "500 m", exact: true })).toBeChecked();
+    await narrowRadius.check();
     await nav.getByRole("button", { name: "Planner" }).click();
     await nav.getByRole("button", { name: "Explore" }).click();
-    await expect(radius).toHaveValue("2000");
+    await expect(narrowRadius).toBeChecked();
     await page.getByRole("button", { name: "Along route" }).click();
     await expect(page.locator(".poi-item")).toHaveCount(1);
-    expect(queries[0]).toContain("around:2000,");
+    expect(queries[0]).toContain("around:100,");
     unavailable = true;
     await page.getByRole("button", { name: "This area" }).click();
     await expect(page.locator(".explore-notice-err")).toContainText("retry later");

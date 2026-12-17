@@ -335,6 +335,25 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
                     }).collect_view()}
                 </div>
 
+                <fieldset class="explore-radius">
+                    <legend>"Distance from route"</legend>
+                    <div class="explore-radius-options">
+                        {[(100, "100 m"), (250, "250 m"), (500, "500 m"), (1000, "1 km"), (2000, "2 km")]
+                            .into_iter().map(|(radius, label)| view! {
+                                <label>
+                                    <input
+                                        type="radio"
+                                        name="poi-corridor-radius"
+                                        value=radius.to_string()
+                                        prop:checked=move || state.poi_corridor_m.get() == radius
+                                        on:change=move |_| state.poi_corridor_m.set(radius)
+                                    />
+                                    {label}
+                                </label>
+                            }).collect_view()}
+                    </div>
+                </fieldset>
+
                 <div class="explore-action-row">
                     <button
                         class="primary explore-btn"
@@ -344,22 +363,6 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
                     >
                         {move || if state.poi_loading.get() { "Searching…" } else { "Along route" }}
                     </button>
-                    <select
-                        class="explore-radius-select"
-                        aria-label="Corridor radius"
-                        on:change=move |ev| {
-                            if let Ok(r) = event_target_value(&ev).parse::<u32>() {
-                                state.poi_corridor_m.set(r);
-                            }
-                        }
-                    >
-                        {[(250, "250 m"), (500, "500 m"), (1000, "1 km"), (2000, "2 km")]
-                            .into_iter().map(|(radius, label)| view! {
-                                <option value=radius.to_string()
-                                    selected=move || state.poi_corridor_m.get() == radius
-                                >{label}</option>
-                            }).collect_view()}
-                    </select>
                     <button
                         class="explore-btn"
                         disabled=move || state.poi_loading.get()
