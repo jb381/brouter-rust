@@ -214,7 +214,7 @@ jobs:
               --profiles=/app/profiles
               --custom-profiles=/data/custom-profiles
               --bind=0.0.0.0:17777
-              --threads=4
+              --threads=2
               --timeout-secs=55
               --mcp-stateless
               "--ui-url=https://${PUBLIC_DOMAIN}"
@@ -243,15 +243,16 @@ jobs:
             --allow-unauthenticated \
             --port=17777 \
             --cpu=2 \
-            --memory=1Gi \
-            --concurrency=16 \
+            --memory=4Gi \
+            --concurrency=4 \
             --min-instances=0 \
             --max-instances=4 \
             --timeout=60s \
             --cpu-throttling \
             --clear-volumes \
             --clear-volume-mounts \
-            --add-volume="name=segments,type=cloud-storage,bucket=${{ vars.GCS_SEGMENTS_BUCKET }},readonly=true" \
+            --add-volume="name=gcs-cache,type=in-memory,size-limit=1536Mi" \
+            --add-volume="name=segments,type=cloud-storage,bucket=${{ vars.GCS_SEGMENTS_BUCKET }},readonly=true,mount-options=cache-dir=cr-volume:gcs-cache;file-cache-max-size-mb=1536;file-cache-cache-file-for-range-read=true;file-cache-enable-parallel-downloads=true;metadata-cache-ttl-secs=300" \
             --add-volume-mount="volume=segments,mount-path=/data/segments" \
             --set-env-vars="RUST_LOG=info" \
             --set-secrets="BROUTER_MCP_TOKEN=${MCP_TOKEN_SECRET}:latest" \
