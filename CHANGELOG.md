@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - Ride Guidance & Mobile Route Planning
+
+### Added
+- **Ride mode** provides turn guidance and the elevation profile for the active route, with controls to follow your location on the map.
+
+### Changed
+- **Route planning** has its own mode, with easier access to route tools on phones.
+- **POI search** offers a 100 m route corridor and puts the distance choices in one row on mobile.
+- **CI** runs builds in parallel, improves Web UI caching, and hardens the GitHub Actions workflows.
+
 ## [0.5.0] - Explore Data Enrichment, 50% Lower Routing Peak RAM & Cloud Run GCSFuse Cache
 
 ### Added
