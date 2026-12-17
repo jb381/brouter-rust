@@ -1,12 +1,14 @@
 //! Interactive BRouter-web style elevation profile chart with slope coloring,
-//! crisp HTML axis/tooltip overlays (zero SVG text distortion), and map hover/click sync.
+//! crisp HTML axis/tooltip overlays (zero SVG text distortion), and map hover, click and range selection.
 
+use leptos::ev;
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
-use web_sys::{Element, MouseEvent};
+use web_sys::{Element, PointerEvent};
 
 use crate::api::{RoutePoint, slope_color, strided_indices};
 use crate::components::icons::{IconBike, IconDirections, IconElevation, IconMapPin, IconSun};
+use crate::components::sidebar::format_distance;
 use crate::map_bridge;
 use crate::state::{ExploreSection, RouteColorMode, SidebarTab, UiState};
 
@@ -22,6 +24,35 @@ fn elevation_bounds(points: &[RoutePoint]) -> Option<(f64, f64)> {
     min_e.is_finite().then_some((min_e, max_e))
 }
 
+/// Keep the fractional part for precise selection even on sparse, straight legs.
+/// The plot and the map use different samples, so search the original track.
+fn track_index(points: &[RoutePoint], distance: f64) -> f64 {
+    let i = points.partition_point(|p| p.cum_dist_m < distance);
+    if i == 0 || i == points.len() {
+        return i.saturating_sub(1) as f64;
+    }
+    let prev = points[i - 1].cum_dist_m;
+    (i - 1) as f64 + (distance - prev) / (points[i].cum_dist_m - prev)
+}
+
+#[derive(Clone, Copy)]
+struct Drag {
+    pointer_id: i32,
+    start_x: i32,
+    start_m: f64,
+    moved: bool,
+}
+
+fn plot_distance(ev: &PointerEvent, max_dist: f64) -> Option<(Element, f64)> {
+    let el = ev.current_target()?.dyn_into::<Element>().ok()?;
+    let rect = el.get_bounding_client_rect();
+    if rect.width() <= 0.0 {
+        return None;
+    }
+    let frac = ((f64::from(ev.client_x()) - rect.left()) / rect.width()).clamp(0.0, 1.0);
+    Some((el, frac * max_dist))
+}
+
 #[component]
 pub fn ElevationChart(
     state: UiState,
@@ -32,6 +63,26 @@ pub fn ElevationChart(
     const H: f64 = 120.0;
     const PAD_T: f64 = 8.0;
     const PAD_B: f64 = 4.0;
+
+    let drag = StoredValue::new(None::<Drag>);
+    let selection = RwSignal::new(None::<(f64, f64)>);
+    let clear_selection = move || {
+        drag.set_value(None);
+        selection.set(None);
+        map_bridge::set_route_selection(0.0, 0.0, false);
+    };
+    Effect::new(move |_| {
+        state.route.track();
+        state.elevation_open.track();
+        clear_selection();
+        state.hovered_point_idx.set(None);
+    });
+    let escape = window_event_listener(ev::keydown, move |ev| {
+        if ev.key() == "Escape" && !ev.default_prevented() {
+            clear_selection();
+        }
+    });
+    on_cleanup(move || escape.remove());
 
     let open_explore = move |section| {
         tools_open.set(false);
@@ -180,56 +231,67 @@ pub fn ElevationChart(
                 }
                 area_pts.push_str(&format!(" {W:.1},{bottom_y:.1} 0.0,{bottom_y:.1}"));
 
-                let find_nearest = {
-                    let pts_ref = pts.clone();
-                    move |ev: &MouseEvent| -> Option<usize> {
-                        let target = ev.current_target()?;
-                        let el = target.dyn_into::<Element>().ok()?;
-                        let rect = el.get_bounding_client_rect();
-                        if rect.width() <= 0.0 {
-                            return None;
-                        }
-                        let frac = ((f64::from(ev.client_x()) - rect.left()) / rect.width()).clamp(0.0, 1.0);
-                        let target_dist = frac * max_dist;
-                        let idx = match pts_ref.binary_search_by(|p| {
-                            p.cum_dist_m
-                                .partial_cmp(&target_dist)
-                                .unwrap_or(std::cmp::Ordering::Equal)
-                        }) {
-                            Ok(i) => i,
-                            Err(0) => 0,
-                            Err(i) if i >= pts_ref.len() => pts_ref.len() - 1,
-                            Err(i) => {
-                                let d_prev = (target_dist - pts_ref[i - 1].cum_dist_m).abs();
-                                let d_next = (pts_ref[i].cum_dist_m - target_dist).abs();
-                                if d_prev <= d_next { i - 1 } else { i }
-                            }
-                        };
-                        Some(idx)
+                let start_drag = move |ev: PointerEvent| {
+                    if !ev.is_primary() || ev.button() != 0 || drag.get_value().is_some() {
+                        return;
                     }
-                };
-
-                let find_move = find_nearest.clone();
-                let on_mouse_move = move |ev: MouseEvent| {
-                    if let Some(idx) = find_move(&ev) {
-                        state.hovered_point_idx.set(Some(idx));
-                    }
-                };
-
-                let pts_click = pts.clone();
-                let on_click = move |ev: MouseEvent| {
-                    if let Some(idx) = find_nearest(&ev)
-                        && let Some(pt) = pts_click.get(idx)
+                    if let Some((el, start_m)) = plot_distance(&ev, max_dist)
+                        && el.set_pointer_capture(ev.pointer_id()).is_ok()
                     {
+                        drag.set_value(Some(Drag {
+                            pointer_id: ev.pointer_id(),
+                            start_x: ev.client_x(),
+                            start_m,
+                            moved: false,
+                        }));
+                    }
+                };
+
+                let update_pointer = move |ev: PointerEvent, finished: bool| {
+                    if !ev.is_primary() {
+                        return;
+                    }
+                    let Some((_, distance)) = plot_distance(&ev, max_dist) else { return };
+                    let route = state.route.read_untracked();
+                    let Some(route) = route.as_ref() else { return };
+                    let points = &route.points;
+                    let nearest = || track_index(points, distance).round() as usize;
+                    let Some(mut active) = drag.get_value() else {
+                        if !finished && ev.pointer_type() != "touch" {
+                            state.hovered_point_idx.set(Some(nearest()));
+                        }
+                        return;
+                    };
+                    if active.pointer_id != ev.pointer_id() {
+                        return;
+                    }
+
+                    // Ignore a little hand movement on taps. Once a drag starts,
+                    // returning to the anchor must never trigger click-to-pan.
+                    active.moved |= ev.client_x().abs_diff(active.start_x) >= 5;
+                    drag.set_value((!finished).then_some(active));
+                    if active.moved {
+                        state.hovered_point_idx.set(None);
+                        let start = active.start_m.min(distance);
+                        let end = active.start_m.max(distance);
+                        selection.set((start < end).then_some((start, end)));
+                        map_bridge::set_route_selection(
+                            track_index(points, start), track_index(points, end), finished,
+                        );
+                    } else if finished && let Some(pt) = points.get(nearest()) {
+                        clear_selection();
                         map_bridge::pan_to(pt.lon, pt.lat);
                     }
                 };
 
-                let on_mouse_leave = move |_| {
-                    state.hovered_point_idx.set(None);
+                let cancel_drag = move |ev: PointerEvent| {
+                    if drag.get_value().is_some_and(|d| d.pointer_id == ev.pointer_id()) {
+                        clear_selection();
+                        state.hovered_point_idx.set(None);
+                    }
                 };
 
-                let pts_hover = pts.clone();
+                let pts_hover = pts;
                 let hover_overlay = move || {
                     let idx = state.hovered_point_idx.get()?;
                     let pt = pts_hover.get(idx)?;
@@ -272,6 +334,7 @@ pub fn ElevationChart(
                             <span>{ele_str}</span>
                             <span>" · "</span>
                             <span style=format!("color:{grade_col}; font-weight:700;")>{grade_str}</span>
+                            <small class="ele-drag-hint">"Drag to highlight on map"</small>
                         </div>
                     })
                 };
@@ -300,9 +363,14 @@ pub fn ElevationChart(
                         <div class="ele-plot-col">
                             <div
                                 class="ele-plot-area"
-                                on:mousemove=on_mouse_move
-                                on:mouseleave=on_mouse_leave
-                                on:click=on_click
+                                role="img"
+                                aria-label="Elevation profile. Drag to highlight a section on the map or click to pan."
+                                on:pointerdown=start_drag
+                                on:pointermove=move |ev| update_pointer(ev, false)
+                                on:pointerup=move |ev| update_pointer(ev, true)
+                                on:pointercancel=cancel_drag
+                                on:lostpointercapture=cancel_drag
+                                on:pointerleave=move |_| state.hovered_point_idx.set(None)
                             >
                                 <svg
                                     class="elevation-svg"
@@ -331,15 +399,59 @@ pub fn ElevationChart(
                                         />
                                     }).collect_view()}
                                 </svg>
+                                {move || selection.get().map(|(start, end)| view! {
+                                    <div class="ele-selection" style=format!(
+                                        "left:{:.3}%; width:{:.3}%;",
+                                        start / max_dist * 100.0,
+                                        (end - start) / max_dist * 100.0,
+                                    )></div>
+                                })}
                                 {hover_overlay}
                             </div>
-                            <div class="ele-xaxis">
+                            <div class="ele-xaxis" class:has-selection=move || selection.get().is_some()>
                                 {ticks.into_iter().map(|t| view! { <span>{t}</span> }).collect_view()}
+                                <button
+                                    class="ele-clear"
+                                    hidden=move || selection.get().is_none()
+                                    title="Clear selection (Esc)"
+                                    // Browsers can suppress the click immediately after a swipe.
+                                    on:pointerup=move |ev: PointerEvent| {
+                                        if ev.is_primary() && ev.pointer_type() == "touch" {
+                                            clear_selection();
+                                        }
+                                    }
+                                    on:click=move |_| clear_selection()
+                                >
+                                    {move || selection.get().map(|(start, end)| {
+                                        format_distance((end - start).round() as i32)
+                                    })}
+                                    " · Clear ×"
+                                </button>
                             </div>
                         </div>
                     </div>
                 }.into_any()
             })}
         </section>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selection_uses_distance_between_vertices_and_skips_duplicate_points() {
+        let points = [0.0, 10.0, 10.0, 110.0].map(|cum_dist_m| RoutePoint {
+            lon: 0.0,
+            lat: 0.0,
+            ele: None,
+            cum_dist_m,
+            grade_pct: 0.0,
+        });
+        assert_eq!(track_index(&points, 0.0), 0.0);
+        assert_eq!(track_index(&points, 10.0), 1.0);
+        assert_eq!(track_index(&points, 35.0), 2.25);
+        assert_eq!(track_index(&points, 110.0), 3.0);
     }
 }

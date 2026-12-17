@@ -85,6 +85,28 @@ test("plan by search, expand elevation and use tools after rotating", async ({ p
   tracker.assertNoErrors();
 });
 
+test("drag a section of the elevation profile by touch and clear it", async ({ page }) => {
+  const tracker = await setupPage(page);
+  await page.setViewportSize({ width: 375, height: 667 });
+  await openApp(page, TEST_ROUTE.hash);
+  await page.getByRole("button", { name: "Elevation", exact: true }).tap();
+  const box = await page.locator(".ele-plot-area").boundingBox();
+  const client = await page.context().newCDPSession(page);
+  const touch = (type, fraction) => client.send("Input.dispatchTouchEvent", {
+    type,
+    touchPoints: fraction == null ? [] : [{ x: box.x + box.width * fraction, y: box.y + box.height / 2 }],
+  });
+  await touch("touchStart", 0.15);
+  await touch("touchMove", 0.65);
+  await touch("touchEnd");
+  await expect(page.locator(".route-selection")).toBeVisible();
+  await expect(page.locator(".ele-selection")).toBeVisible();
+  await page.getByTitle("Clear selection (Esc)").tap();
+  await expect(page.locator(".route-selection")).toHaveCount(0);
+  await expect(page.locator(".ele-selection")).toHaveCount(0);
+  tracker.assertNoErrors();
+});
+
 test("route totals and ride shortcuts stay accessible on a small phone", async ({ page }) => {
   const tracker = await setupPage(page);
   await page.setViewportSize({ width: 320, height: 568 });

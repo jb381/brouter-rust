@@ -240,6 +240,16 @@ pub fn sync_segments(segments: &[SegmentInfo]) {
     send_json("setSegments", segments);
 }
 
+/// Fractional indices place the two ends between vertices of the full route.
+pub fn set_route_selection(start: f64, end: f64, reveal: bool) {
+    let args = Array::of3(
+        &JsValue::from_f64(start),
+        &JsValue::from_f64(end),
+        &JsValue::from_bool(reveal),
+    );
+    call_bridge("setRouteSelection", &args);
+}
+
 pub fn set_hover_marker(pos: Option<(f64, f64)>) {
     let args = match pos {
         Some((lon, lat)) => Array::of3(
