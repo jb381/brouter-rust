@@ -11,13 +11,13 @@ use crate::api::{
 use crate::components::explore_panel::ExplorePanel;
 use crate::components::icons::{
     BrandLogo, IconArrow, IconBan, IconBike, IconCamera, IconCar, IconClose, IconCompass,
-    IconDatabase, IconDownload, IconFlag, IconFoot, IconLock, IconLoop, IconPanelLeft, IconPolygon,
+    IconDatabase, IconDownload, IconFlag, IconFoot, IconLoop, IconPanelLeft, IconPolygon,
     IconReverse, IconRoute, IconSettings,
 };
 use crate::components::instructions::{DataTab, TurnsTab};
 use crate::components::parcours_panel::ParcoursPanel;
-use crate::components::search_box::SearchBox;
 use crate::components::version_footer::VersionFooter;
+use crate::components::waypoint_list::WaypointList;
 use crate::map_bridge;
 use crate::state::{DrawMode, EngineBackend, SidebarTab, UiState};
 use crate::wasm_engine::WasmRouterStore;
@@ -548,87 +548,7 @@ pub fn Sidebar(
                                 })
                             })}
                             <div class="subcard stops" role="group" aria-label="Waypoints">
-                                {move || {
-                                    let wpts = state.waypoints.get();
-                                    let len = wpts.len();
-                                    let is_locked = state.active_leg.get().is_some();
-                                    view! {
-                                        <div class="wpt-list">
-                                            {wpts.into_iter().enumerate().map(|(i, wp)| {
-                                                let is_start = i == 0;
-                                                let is_last = i + 1 == len;
-                                                let is_locked_end = is_locked && (is_start || is_last);
-                                                let (tag, badge_cls) = if is_start {
-                                                    ("A".to_owned(), "wpt-dot start")
-                                                } else if is_last {
-                                                    ("B".to_owned(), "wpt-dot end")
-                                                } else {
-                                                    (format!("{i}"), "wpt-dot via")
-                                                };
-                                                let is_direct = wp.direct;
-                                                view! {
-                                                    <div class="wpt-row">
-                                                        <button
-                                                            class="wpt-jump"
-                                                            title="Center map on waypoint (latitude, longitude)"
-                                                            on:click=move |_| {
-                                                                state.reveal_map();
-                                                                map_bridge::pan_to(wp.lon, wp.lat);
-                                                            }
-                                                        >
-                                                            <span class=badge_cls>{tag}</span>
-                                                            <span class="mono">{format!("{:.5}, {:.5}", wp.lat, wp.lon)}</span>
-                                                        </button>
-                                                        {(!is_last).then(|| view! {
-                                                            <button
-                                                                class="wpt-direct-btn"
-                                                                class:active=is_direct
-                                                                aria-pressed=is_direct.to_string()
-                                                                title="Use a straight line to the next waypoint"
-                                                                on:click=move |_| {
-                                                                    state.push_history();
-                                                                    state.waypoints.update(|list| {
-                                                                        if let Some(item) = list.get_mut(i) {
-                                                                            item.direct = !item.direct;
-                                                                        }
-                                                                    });
-                                                                }
-                                                            >{if is_direct { "Direct" } else { "Route" }}</button>
-                                                        })}
-                                                        {if is_locked_end {
-                                                            view! {
-                                                                <span class="wpt-lock-icon" title="Anchored to mandatory parcours">
-                                                                    <IconLock />
-                                                                </span>
-                                                            }.into_any()
-                                                        } else {
-                                                            view! {
-                                                                <button
-                                                                    class="icon-del"
-                                                                    title="Remove waypoint"
-                                                                    on:click=move |_| {
-                                                                        state.push_history();
-                                                                        state.waypoints.update(|list| {
-                                                                            if i < list.len() {
-                                                                                list.remove(i);
-                                                                            }
-                                                                        });
-                                                                    }
-                                                                >"×"</button>
-                                                            }.into_any()
-                                                        }}
-                                                    </div>
-                                                }
-                                            }).collect_view()}
-                                            {(!is_locked && len == 0).then(|| view! {
-                                                <SearchBox state=state stop="A" />
-                                            })}
-                                            {(!is_locked && len < 2).then(|| view! {
-                                                <SearchBox state=state stop="B" />
-                                            })}
-                                        </div>
-                                    }
-                                }}
+                                <WaypointList state=state />
                                 <p class="hint-sub">{move || {
                                     if state.active_leg.get().is_some() {
                                         "Endpoints are fixed to the parcours."
@@ -636,7 +556,7 @@ pub fn Sidebar(
                                         match state.waypoints.read().len() {
                                             0 => "Search or tap the map to start.",
                                             1 => "Search or tap the map for your destination.",
-                                            _ => "Tap the route to add a stop.",
+                                            _ => "Drag stops to reorder. Tap the route to add one.",
                                         }
                                     }
                                 }}</p>

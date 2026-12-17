@@ -116,6 +116,66 @@ test.describe("02 · Routing, Profiles, Alternatives, Direct Legs & Undo/Redo", 
     tracker.assertNoErrors();
   });
 
+  test("reorders stops, recalculates the route and updates the permalink", async ({ page }) => {
+    const tracker = await setupPage(page);
+    const [a, via, b] = [START_A, TEST_ROUTE.mid, END_B].map(
+      ({ lon, lat }) => `${lon.toFixed(6)},${lat.toFixed(6)}`
+    );
+    await openApp(page, TEST_ROUTE.hash.replace(/lonlats=[^&]+/, `lonlats=${a};${via};${b}`));
+    await openPlanner(page);
+    await waitForRouteSummary(page);
+
+    const rows = page.locator(".stops .wpt-row");
+    const coords = rows.locator(".mono");
+    const original = await coords.allTextContents();
+    await expect(rows.first().getByTitle("Move waypoint up")).toBeDisabled();
+    await expect(rows.last().getByTitle("Move waypoint down")).toBeDisabled();
+
+    const rerouted = page.waitForResponse((response) =>
+      new URL(response.url()).searchParams.get("lonlats") === [via, a, b].join("|")
+    );
+    await rows.first().getByTitle("Move waypoint down").press("Enter");
+    await expect(rows.nth(1).getByTitle("Move waypoint down")).toBeFocused();
+    expect((await rerouted).status()).toBe(200);
+    await expect(coords).toHaveText([original[1], original[0], original[2]]);
+    expect(page.url()).toContain(`lonlats=${via};${a};${b}`);
+
+    await page.getByTitle("Undo (Ctrl+Z)").click();
+    await expect(coords).toHaveText(original);
+    await page.getByTitle("Redo (Ctrl+Shift+Z)").click();
+    await expect(coords).toHaveText([original[1], original[0], original[2]]);
+    tracker.assertNoErrors();
+  });
+
+  test("dragging across several stops commits only on drop and undoes in one step", async ({ page }) => {
+    const tracker = await setupPage(page);
+    const { lon, lat } = TEST_ROUTE.mid;
+    await openApp(page, TEST_ROUTE.hash.replace(";", `;${lon},${lat};`));
+    await openPlanner(page);
+    await waitForRouteSummary(page);
+    const rows = page.locator(".stops .wpt-row");
+    const coords = rows.locator(".mono");
+    const [a, via, b] = await coords.allTextContents();
+    const start = rows.first().locator(".wpt-dot");
+    const last = rows.last().locator(".mono");
+    await start.hover();
+    await page.mouse.down();
+    await last.hover();
+    await expect(rows.last()).toHaveAttribute("data-drop", "after");
+    await expect(coords).toHaveText([a, via, b]);
+    await page.mouse.up();
+    await expect(coords).toHaveText([via, b, a]);
+    await page.getByTitle("Undo (Ctrl+Z)").click();
+    await expect(coords).toHaveText([a, via, b]);
+
+    await last.dragTo(page.locator(".nav-profile-select"));
+    await expect(coords).toHaveText([a, via, b]);
+    await expect(page.locator(".wpt-dragging, [data-drop]")).toHaveCount(0);
+    await last.dragTo(start);
+    await expect(coords).toHaveText([b, a, via]);
+    tracker.assertNoErrors();
+  });
+
   test("reverses route, clears waypoints, and supports Undo/Redo", async ({ page }) => {
     const tracker = await setupPage(page);
     await openApp(page, TEST_ROUTE.hash);

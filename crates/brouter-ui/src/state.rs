@@ -470,6 +470,33 @@ impl UiState {
         });
     }
 
+    pub fn movable_waypoints(&self) -> std::ops::Range<usize> {
+        let len = self.waypoints.read().len();
+        let anchors = usize::from(self.active_leg.get().is_some());
+        anchors..len.saturating_sub(anchors)
+    }
+
+    /// Insert a stop at its final index, keeping Route/Direct at each leg position.
+    pub fn move_waypoint(&self, from: usize, to: usize) {
+        let movable = untrack(|| self.movable_waypoints());
+        if from == to || !movable.contains(&from) || !movable.contains(&to) {
+            return;
+        }
+        self.push_history();
+        self.waypoints.update(|points| {
+            let span = &mut points[from.min(to)..=from.max(to)];
+            let modes: Vec<_> = span.iter().map(|point| point.direct).collect();
+            if from < to {
+                span.rotate_left(1);
+            } else {
+                span.rotate_right(1);
+            }
+            for (point, direct) in span.iter_mut().zip(modes) {
+                point.direct = direct;
+            }
+        });
+    }
+
     /// Inserts a waypoint cleanly: appends in normal planner mode, or inserts as a via-point
     /// right before the locked end anchor when editing a free leg.
     pub fn add_waypoint_point(&self, lon: f64, lat: f64) {
@@ -761,6 +788,38 @@ mod tests {
     }
 
     #[test]
+    fn moving_waypoints_keeps_leg_modes_and_records_only_valid_moves() {
+        Owner::new().with(|| {
+            let state = UiState::new();
+            let mut start = WaypointPt::new(8.1, 50.1);
+            start.direct = true;
+            let via = WaypointPt::new(8.2, 50.2);
+            let end = WaypointPt::new(8.3, 50.3);
+            let original = vec![start, via, end];
+            state.waypoints.set(original.clone());
+
+            state.move_waypoint(0, 0);
+            state.move_waypoint(2, 3);
+            state.move_waypoint(3, 0);
+            assert!(state.undo_stack.read_untracked().is_empty());
+
+            state.move_waypoint(0, 2);
+            let moved = state.waypoints.get_untracked();
+            assert_eq!((moved[0].lon, moved[0].lat), (8.2, 50.2));
+            assert!(moved[0].direct);
+            assert_eq!(moved[1], original[2]);
+            assert_eq!((moved[2].lon, moved[2].lat), (8.1, 50.1));
+            assert!(!moved[2].direct);
+            state.undo();
+            assert_eq!(state.waypoints.get_untracked(), original);
+            state.redo();
+            assert_eq!(state.waypoints.get_untracked(), moved);
+            state.move_waypoint(2, 0);
+            assert_eq!(state.waypoints.get_untracked(), original);
+        });
+    }
+
+    #[test]
     fn parcours_free_leg_lifecycle_anchors_via_insert_and_reorder() {
         let owner = Owner::new();
         owner.with(|| {
@@ -793,12 +852,23 @@ mod tests {
             assert_eq!((wpts[1].lon, wpts[1].lat), (13.0, 47.2));
             assert_eq!((wpts[2].lon, wpts[2].lat), (10.45, 46.52));
 
-            // Switch to Leg 2 -> Leg 1 via-point is persisted
+            // Only via-points can trade places, never the anchors.
+            state.add_waypoint_point(12.0, 47.0);
+            let anchored = state.waypoints.get_untracked();
+            state.move_waypoint(1, 0);
+            state.move_waypoint(2, 3);
+            state.move_waypoint(0, 2);
+            state.move_waypoint(3, 1);
+            assert_eq!(state.waypoints.get_untracked(), anchored);
+            state.move_waypoint(1, 2);
+
+            // Switch to Leg 2 -> Leg 1 via-points are persisted in the new order.
             assert!(state.select_free_leg((id2, id3)).is_some());
             assert_eq!(state.active_leg.get_untracked(), Some((id2, id3)));
             let saved_leg1 = state.free_legs.get_untracked().get(&(id1, id2)).cloned().unwrap();
-            assert_eq!(saved_leg1.via_waypoints.len(), 1);
-            assert_eq!(saved_leg1.via_waypoints[0].lon, 13.0);
+            assert_eq!(saved_leg1.via_waypoints.len(), 2);
+            assert_eq!(saved_leg1.via_waypoints[0].lon, 12.0);
+            assert_eq!(saved_leg1.via_waypoints[1].lon, 13.0);
 
             // Reversing segment 2 updates active Leg 2 start anchor from (10.50, 46.55) to (10.45, 46.52)
             state.reverse_parcours_segment(1);

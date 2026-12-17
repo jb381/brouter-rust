@@ -22,6 +22,63 @@ test("the small-screen planner keeps round trips in reach without scrolling", as
   tracker.assertNoErrors();
 });
 
+test("reorder stops by touch on a small phone", async ({ page }) => {
+  const tracker = await setupPage(page);
+  await page.setViewportSize({ width: 320, height: 568 });
+  await openApp(page, TEST_ROUTE.hash);
+  await page.getByRole("button", { name: "Open planner" }).tap();
+  const rows = page.locator(".stops .wpt-row");
+  const coords = rows.locator(".mono");
+  const original = await coords.allTextContents();
+  // Allow a line break between latitude and longitude, never inside a number.
+  const lines = await coords.first().evaluate((element) => {
+    const range = document.createRange();
+    range.selectNodeContents(element);
+    return range.getClientRects().length;
+  });
+  expect(lines).toBeLessThanOrEqual(2);
+  const moveUp = rows.last().getByTitle("Move waypoint up");
+  await expect(moveUp).toBeInViewport({ ratio: 1 });
+  const box = await moveUp.boundingBox();
+  expect(Math.min(box.width, box.height)).toBeGreaterThanOrEqual(44);
+  await moveUp.tap();
+  await expect(coords).toHaveText(original.reverse());
+  await expect(rows.first().getByTitle("Remove waypoint")).toBeInViewport({ ratio: 1 });
+  await coords.first().tap();
+  await expect(page.locator("#planner")).toBeHidden();
+  await page.getByRole("button", { name: "Open planner" }).tap();
+  await expect(coords).toHaveText(original);
+  tracker.assertNoErrors();
+});
+
+test("touch drag reorders stops while a tap still reveals the map", async ({ page }) => {
+  const tracker = await setupPage(page);
+  await page.setViewportSize({ width: 375, height: 667 });
+  await openApp(page, TEST_ROUTE.hash);
+  await page.getByRole("button", { name: "Open planner" }).tap();
+  const coords = page.locator(".stops .wpt-jump .mono");
+  const original = await coords.allTextContents();
+  const first = await coords.first().boundingBox();
+  const last = await coords.last().boundingBox();
+  const client = await page.context().newCDPSession(page);
+  const touch = (type, box) => client.send("Input.dispatchTouchEvent", {
+    type,
+    touchPoints: box ? [{ x: box.x + box.width / 2, y: box.y + box.height / 2 }] : [],
+  });
+  await touch("touchStart", first);
+  await touch("touchMove", last);
+  await touch("touchCancel");
+  await expect(coords).toHaveText(original);
+  await touch("touchStart", last);
+  await touch("touchMove", first);
+  await touch("touchEnd");
+  await expect(coords).toHaveText(original.reverse());
+  await coords.first().tap();
+  await expect(page.locator("#planner")).toBeHidden();
+  await expect(page.locator(".brouter-wpt-icon")).toHaveCount(2);
+  tracker.assertNoErrors();
+});
+
 test("tap the map, undo and reopen tools without dropping extra pins", async ({ page }) => {
   const tracker = await setupPage(page);
   await page.setViewportSize({ width: 320, height: 568 });
