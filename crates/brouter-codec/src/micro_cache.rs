@@ -8,17 +8,267 @@ use brouter_util::{ByteReader, ByteWriter, RawCoord};
 use crate::error::{CodecError, Result};
 use crate::noisy_diff::{NoisyDiffDecoder, NoisyDiffEncoder};
 use crate::stat_coder::{StatBitReader, StatBitWriter};
-use crate::tag_value::{AccessType, TagValueDecoder, TagValueEncoder, TagValueValidator};
+use crate::tag_value::{
+    AccessType, TagValueDecoder, TagValueEncoder, TagValueValidator, TagValueWrapper,
+};
 use crate::WaypointMatcher;
 
-const DELETED_BIT: u32 = 0x8000_0000;
-const POS_MASK: u32 = 0x7fff_ffff;
+/// Expands a 30-bit Morton-interleaved micro-cache ID into a `RawCoord`.
+#[inline]
+pub fn expand_morton(lon_base: i32, lat_base: i32, mut id32: u32) -> RawCoord {
+    let (mut dlon, mut dlat, mut bm) = (0i32, 0i32, 1i32);
+    while bm < 0x8000 {
+        if (id32 & 1) != 0 {
+            dlon |= bm;
+        }
+        if (id32 & 2) != 0 {
+            dlat |= bm;
+        }
+        id32 >>= 2;
+        bm <<= 1;
+    }
+    RawCoord::new(lon_base + dlon, lat_base + dlat)
+}
+
+/// Shrinks a 64-bit packed `RawCoord` ID into a 30-bit Morton-interleaved ID.
+#[inline]
+pub fn shrink_morton(lon_base: i32, lat_base: i32, id64: u64) -> u32 {
+    let c = RawCoord::from_packed_id(id64);
+    let dlon = (c.ilon - lon_base) as u32;
+    let dlat = (c.ilat - lat_base) as u32;
+    let (mut id32, mut bm) = (0u32, 0x4000u32);
+    while bm > 0 {
+        id32 <<= 2;
+        if (dlon & bm) != 0 {
+            id32 |= 1;
+        }
+        if (dlat & bm) != 0 {
+            id32 |= 2;
+        }
+        bm >>= 1;
+    }
+    id32
+}
+
+/// Zero-overhead visitor callbacks for [`decode_micro_cache`].
+pub trait MicroCacheVisitor {
+    fn on_header(&mut self, faid: &[u32], coords: &[RawCoord], net_data_size: usize);
+    fn on_empty_node(&mut self, _n: usize) {}
+    #[allow(clippy::too_many_arguments)]
+    fn on_restriction(
+        &mut self,
+        n: usize,
+        exceptions: i16,
+        is_positive: bool,
+        from_lon: i32,
+        from_lat: i32,
+        to_lon: i32,
+        to_lat: i32,
+    );
+    fn on_node_meta(&mut self, n: usize, selev: i16, node_tags: Option<&TagValueWrapper>);
+    fn on_link_start(
+        &mut self,
+        n: usize,
+        target_idx: usize,
+        is_reverse: bool,
+        dlon: i32,
+        dlat: i32,
+        way_tags: Option<&TagValueWrapper>,
+    );
+    fn on_transfer_node(
+        &mut self,
+        dlon: i32,
+        dlat: i32,
+        ele_diff: i32,
+        way_tags: Option<&TagValueWrapper>,
+    );
+    fn on_reverse_match(&mut self, _n: usize, _link_coord: RawCoord, _m: &mut dyn WaypointMatcher) {}
+    fn on_link_end(
+        &mut self,
+        n: usize,
+        target_idx: usize,
+        is_reverse: bool,
+        link_coord: RawCoord,
+        way_tags: Option<&TagValueWrapper>,
+    );
+    fn on_node_end(&mut self, _n: usize) {}
+}
+
+/// Decodes a statistically compressed `.rd5` MicroCache2 block, streaming events into `visitor`.
+pub fn decode_micro_cache<V: MicroCacheVisitor>(
+    encoded: &[u8],
+    lon_idx: i32,
+    lat_idx: i32,
+    divisor: i32,
+    mut way_validator: Option<&mut dyn TagValueValidator>,
+    mut waypoint_matcher: Option<&mut dyn WaypointMatcher>,
+    visitor: &mut V,
+) -> Result<usize> {
+    if encoded.is_empty() {
+        return Err(CodecError::CorruptData("empty encoded micro-cache block".into()));
+    }
+    let max_bits = encoded.len().saturating_mul(8);
+    let cell_size = 1_000_000 / divisor;
+    let lon_base = lon_idx * cell_size;
+    let lat_base = lat_idx * cell_size;
+
+    let mut bc = StatBitReader::new(encoded);
+    let way_tag_coder = TagValueDecoder::from_reader(
+        bc.inner_mut(),
+        way_validator.as_deref_mut().map(|v| v as &mut dyn TagValueValidator),
+    );
+    let node_tag_coder = TagValueDecoder::from_reader(bc.inner_mut(), None);
+    let node_idx_diff = NoisyDiffDecoder::from_reader(&mut bc)?;
+    let node_ele_diff = NoisyDiffDecoder::from_reader(&mut bc)?;
+    let ext_lon_diff = NoisyDiffDecoder::from_reader(&mut bc)?;
+    let ext_lat_diff = NoisyDiffDecoder::from_reader(&mut bc)?;
+    let trans_ele_diff = NoisyDiffDecoder::from_reader(&mut bc)?;
+
+    let size = bc.decode_noisy_number(5) as usize;
+    if bc.bit_position() > max_bits || size > max_bits {
+        return Err(CodecError::CorruptData(format!(
+            "truncated micro-cache header (size={size}, max_bits={max_bits})"
+        )));
+    }
+    let mut faid = vec![0u32; size];
+    bc.decode_sorted_array(&mut faid, 29);
+
+    let coords: Vec<RawCoord> = faid
+        .iter()
+        .map(|&id32| expand_morton(lon_base, lat_base, id32))
+        .collect();
+    let net_data_size = bc.decode_noisy_number(10) as usize;
+    visitor.on_header(&faid, &coords, net_data_size);
+
+    let mut selev: i32 = 0;
+    for (n, &coord) in coords.iter().enumerate() {
+        let (ilon, ilat) = (coord.ilon, coord.ilat);
+        let mut tr_exceptions: i16 = 0;
+        let mut feature_id = bc.decode_var_bits();
+        if feature_id == 13 {
+            visitor.on_empty_node(n);
+            continue;
+        }
+        while feature_id != 0 {
+            let bit_size = bc.decode_noisy_number(5);
+            if feature_id == 2 {
+                tr_exceptions = bc.decode_bounded(1023) as i16;
+            } else if feature_id == 1 {
+                visitor.on_restriction(
+                    n,
+                    tr_exceptions,
+                    bc.decode_bit(),
+                    ilon + bc.decode_noisy_diff(10),
+                    ilat + bc.decode_noisy_diff(10),
+                    ilon + bc.decode_noisy_diff(10),
+                    ilat + bc.decode_noisy_diff(10),
+                );
+                tr_exceptions = 0;
+            } else {
+                for _ in 0..bit_size {
+                    bc.decode_bit();
+                }
+            }
+            feature_id = bc.decode_var_bits();
+        }
+
+        selev = selev.wrapping_add(node_ele_diff.decode_signed(&mut bc));
+        let node_tags = node_tag_coder.decode_tag_value_set(bc.inner_mut());
+        visitor.on_node_meta(n, selev as i16, node_tags);
+
+        let links = bc.decode_noisy_number(1);
+        for _ in 0..links {
+            let diff = node_idx_diff.decode_signed(&mut bc);
+            let target_signed = n as i64 + i64::from(diff);
+            if target_signed < 0 || target_signed >= size as i64 {
+                return Err(CodecError::CorruptData(format!(
+                    "internal node index out of range: {target_signed} (size {size})"
+                )));
+            }
+            let target_idx = target_signed as usize;
+
+            let (is_reverse, mut dlon_rem, mut dlat_rem) = if target_idx != n {
+                (false, coords[target_idx].ilon - ilon, coords[target_idx].ilat - ilat)
+            } else {
+                (
+                    bc.decode_bit(),
+                    ext_lon_diff.decode_signed(&mut bc),
+                    ext_lat_diff.decode_signed(&mut bc),
+                )
+            };
+
+            let way_tags = way_tag_coder.decode_tag_value_set(bc.inner_mut());
+            let link_coord = RawCoord::new(ilon + dlon_rem, ilat + dlat_rem);
+            visitor.on_link_start(n, target_idx, is_reverse, dlon_rem, dlat_rem, way_tags);
+
+            let matchable = way_tags.is_some_and(|w| w.access_type >= AccessType::Normal);
+            if !is_reverse {
+                let mut active_matcher = false;
+                if matchable
+                    && let (Some(wt), Some(m)) = (way_tags, waypoint_matcher.as_deref_mut())
+                {
+                    let use_as_start = way_validator
+                        .as_deref_mut()
+                        .is_none_or(|v| v.check_start_way(&wt.data));
+                    active_matcher =
+                        m.start(ilon, ilat, link_coord.ilon, link_coord.ilat, use_as_start);
+                }
+
+                let trans_count = bc.decode_var_bits() as usize;
+                let mut count = (trans_count + 1) as i32;
+                for _ in 0..trans_count {
+                    let dlon = bc.decode_predicted_value(dlon_rem / count);
+                    let dlat = bc.decode_predicted_value(dlat_rem / count);
+                    dlon_rem -= dlon;
+                    dlat_rem -= dlat;
+                    count -= 1;
+                    let ele_diff = trans_ele_diff.decode_signed(&mut bc);
+                    visitor.on_transfer_node(dlon, dlat, ele_diff, way_tags);
+                    if active_matcher
+                        && let Some(m) = waypoint_matcher.as_deref_mut()
+                    {
+                        m.transfer_node(link_coord.ilon - dlon_rem, link_coord.ilat - dlat_rem);
+                    }
+                }
+                if active_matcher
+                    && let Some(m) = waypoint_matcher.as_deref_mut()
+                {
+                    m.end();
+                }
+            } else if matchable
+                && let (Some(wt), Some(m)) = (way_tags, waypoint_matcher.as_deref_mut())
+            {
+                let use_as_start = way_validator
+                    .as_deref_mut()
+                    .is_none_or(|v| v.check_start_way(&wt.data));
+                if m.start(ilon, ilat, link_coord.ilon, link_coord.ilat, use_as_start) {
+                    visitor.on_reverse_match(n, link_coord, m);
+                    m.end();
+                }
+            }
+
+            visitor.on_link_end(n, target_idx, is_reverse, link_coord, way_tags);
+        }
+        visitor.on_node_end(n);
+        if bc.bit_position() > max_bits {
+            return Err(CodecError::CorruptData(
+                "truncated micro-cache bit stream".into(),
+            ));
+        }
+    }
+    if bc.bit_position() > max_bits {
+        return Err(CodecError::CorruptData(
+            "truncated micro-cache bit stream".into(),
+        ));
+    }
+    Ok(size)
+}
 
 /// In-memory compact tile cache for a 1/32° (or legacy 1/80°) cell of OSM nodes.
 ///
 /// Mirrors the exact internal wire format of `btools.codec.MicroCache2` so nodes
-/// can be decoded from `.rd5`, queried via binary search (`get_and_clear`),
-/// delta-diffed (`calc_delta` / `add_delta`), and re-encoded back to `.rd5`.
+/// can be decoded from `.rd5`, delta-diffed (`calc_delta` / `add_delta`), and
+/// re-encoded back to `.rd5`.
 #[derive(Debug, Clone)]
 pub struct MicroCache {
     lon_base: i32,
@@ -27,10 +277,116 @@ pub struct MicroCache {
     faid: Vec<u32>,
     fapos: Vec<u32>,
     data: Vec<u8>,
-    del_count: usize,
-    del_bytes: usize,
-    pub virgin: bool,
-    pub ghost: bool,
+}
+
+struct CacheDecodeVisitor {
+    has_validator: bool,
+    faid: Vec<u32>,
+    coords: Vec<RawCoord>,
+    fapos: Vec<u32>,
+    writer: ByteWriter,
+    valid_bits: Vec<bool>,
+    reverse_links: Vec<Vec<usize>>,
+    size_offset: usize,
+    link_valid: bool,
+}
+
+impl MicroCacheVisitor for CacheDecodeVisitor {
+    fn on_header(&mut self, faid: &[u32], coords: &[RawCoord], net_data_size: usize) {
+        self.faid = faid.to_vec();
+        self.coords = coords.to_vec();
+        let n = faid.len();
+        self.fapos = vec![0; n];
+        self.writer = ByteWriter::with_capacity(net_data_size);
+        self.valid_bits = vec![false; n];
+        self.reverse_links = vec![Vec::new(); n];
+    }
+
+    fn on_empty_node(&mut self, n: usize) {
+        self.fapos[n] = self.writer.len() as u32;
+        self.valid_bits[n] = true;
+    }
+
+    fn on_restriction(
+        &mut self,
+        _n: usize,
+        exceptions: i16,
+        is_positive: bool,
+        from_lon: i32,
+        from_lat: i32,
+        to_lon: i32,
+        to_lat: i32,
+    ) {
+        self.writer.write_bool(true);
+        self.writer.write_i16(exceptions);
+        self.writer.write_bool(is_positive);
+        self.writer.write_i32(from_lon);
+        self.writer.write_i32(from_lat);
+        self.writer.write_i32(to_lon);
+        self.writer.write_i32(to_lat);
+    }
+
+    fn on_node_meta(&mut self, _n: usize, selev: i16, node_tags: Option<&TagValueWrapper>) {
+        self.writer.write_bool(false);
+        self.writer.write_i16(selev);
+        self.writer
+            .write_var_bytes(node_tags.map(|w| w.data.as_ref()));
+    }
+
+    fn on_link_start(
+        &mut self,
+        n: usize,
+        target_idx: usize,
+        is_reverse: bool,
+        dlon: i32,
+        dlat: i32,
+        way_tags: Option<&TagValueWrapper>,
+    ) {
+        self.link_valid = way_tags.is_some() || !self.has_validator;
+        if self.link_valid {
+            self.size_offset = self.writer.write_size_placeholder();
+            self.writer.write_var_i32(dlon);
+            self.writer.write_var_i32(dlat);
+            self.valid_bits[n] = true;
+            if target_idx != n {
+                self.reverse_links[target_idx].push(n);
+                self.valid_bits[target_idx] = true;
+            }
+            self.writer
+                .write_mode_and_desc(is_reverse, way_tags.map(|w| w.data.as_ref()));
+        }
+    }
+
+    fn on_transfer_node(
+        &mut self,
+        dlon: i32,
+        dlat: i32,
+        ele_diff: i32,
+        way_tags: Option<&TagValueWrapper>,
+    ) {
+        if way_tags.is_some() {
+            self.writer.write_var_i32(dlon);
+            self.writer.write_var_i32(dlat);
+            self.writer.write_var_i32(ele_diff);
+        }
+    }
+
+    fn on_link_end(
+        &mut self,
+        _n: usize,
+        _target_idx: usize,
+        _is_reverse: bool,
+        _link_coord: RawCoord,
+        _way_tags: Option<&TagValueWrapper>,
+    ) {
+        if self.link_valid {
+            self.writer.inject_size(self.size_offset);
+        }
+    }
+
+    fn on_node_end(&mut self, n: usize) {
+        self.fapos[n] = self.writer.len() as u32;
+    }
 }
 
 impl MicroCache {
@@ -44,10 +400,6 @@ impl MicroCache {
             faid: Vec::new(),
             fapos: Vec::new(),
             data: Vec::new(),
-            del_count: 0,
-            del_bytes: 0,
-            virgin: true,
-            ghost: false,
         }
     }
 
@@ -59,10 +411,6 @@ impl MicroCache {
             faid: Vec::new(),
             fapos: Vec::new(),
             data: Vec::new(),
-            del_count: 0,
-            del_bytes: 0,
-            virgin: false,
-            ghost: false,
         }
     }
 
@@ -77,71 +425,13 @@ impl MicroCache {
     }
 
     #[inline]
-    pub fn data_size(&self) -> usize {
-        self.data.len()
+    pub fn expand_id(&self, id32: u32) -> u64 {
+        expand_morton(self.lon_base, self.lat_base, id32).pack_id()
     }
 
-    #[inline]
-    pub fn lon_base(&self) -> i32 {
-        self.lon_base
-    }
-
-    #[inline]
-    pub fn lat_base(&self) -> i32 {
-        self.lat_base
-    }
-
-    #[inline]
-    pub fn cell_size(&self) -> i32 {
-        self.cell_size
-    }
-
-    /// Expands a 30-bit Morton-interleaved micro-cache ID into a 64-bit packed `RawCoord` ID.
-    #[inline]
-    pub fn expand_id(&self, mut id32: u32) -> u64 {
-        let mut dlon = 0i32;
-        let mut dlat = 0i32;
-        let mut bm = 1i32;
-        while bm < 0x8000 {
-            if (id32 & 1) != 0 {
-                dlon |= bm;
-            }
-            if (id32 & 2) != 0 {
-                dlat |= bm;
-            }
-            id32 >>= 2;
-            bm <<= 1;
-        }
-        RawCoord::new(self.lon_base + dlon, self.lat_base + dlat).pack_id()
-    }
-
-    /// Shrinks a 64-bit packed `RawCoord` ID into a 30-bit Morton-interleaved ID.
     #[inline]
     pub fn shrink_id(&self, id64: u64) -> u32 {
-        let c = RawCoord::from_packed_id(id64);
-        let dlon = (c.ilon - self.lon_base) as u32;
-        let dlat = (c.ilat - self.lat_base) as u32;
-        let mut id32 = 0u32;
-        let mut bm = 0x4000u32;
-        while bm > 0 {
-            id32 <<= 2;
-            if (dlon & bm) != 0 {
-                id32 |= 1;
-            }
-            if (dlat & bm) != 0 {
-                id32 |= 2;
-            }
-            bm >>= 1;
-        }
-        id32
-    }
-
-    #[inline]
-    pub fn is_internal(&self, ilon: i32, ilat: i32) -> bool {
-        ilon >= self.lon_base
-            && ilon < self.lon_base + self.cell_size
-            && ilat >= self.lat_base
-            && ilat < self.lat_base + self.cell_size
+        shrink_morton(self.lon_base, self.lat_base, id64)
     }
 
     #[inline]
@@ -151,86 +441,28 @@ impl MicroCache {
 
     #[inline]
     fn start_pos(&self, n: usize) -> usize {
-        if n > 0 {
-            (self.fapos[n - 1] & POS_MASK) as usize
-        } else {
-            0
-        }
+        if n > 0 { self.fapos[n - 1] as usize } else { 0 }
     }
 
-    /// Returns the raw byte slice for node index `n` (ignoring deleted flag).
+    /// Returns the raw byte slice for node index `n`.
     #[inline]
     pub fn node_slice(&self, n: usize) -> &[u8] {
-        let start = self.start_pos(n);
-        let end = (self.fapos[n] & POS_MASK) as usize;
-        &self.data[start..end]
+        &self.data[self.start_pos(n)..self.fapos[n] as usize]
     }
 
-    /// Looks up `id64` by binary search, marks it consumed, and returns its serialized node body.
-    pub fn get_and_clear(&mut self, id64: u64) -> Option<&[u8]> {
-        if self.faid.is_empty() {
-            return None;
-        }
+    /// Looks up `id64` by binary search and returns its serialized node body.
+    pub fn get_node(&self, id64: u64) -> Option<&[u8]> {
         let c = RawCoord::from_packed_id(id64);
-        if !self.is_internal(c.ilon, c.ilat) {
+        if self.faid.is_empty()
+            || c.ilon < self.lon_base
+            || c.ilon >= self.lon_base + self.cell_size
+            || c.ilat < self.lat_base
+            || c.ilat >= self.lat_base + self.cell_size
+        {
             return None;
         }
-        let target = self.shrink_id(id64);
-        let idx = self.faid.binary_search(&target).ok()?;
-        let pos = self.fapos[idx];
-        if (pos & DELETED_BIT) != 0 {
-            return None;
-        }
-        let start = self.start_pos(idx);
-        let end = pos as usize;
-        self.fapos[idx] = pos | DELETED_BIT;
-        self.del_bytes += end - start;
-        self.del_count += 1;
-        Some(&self.data[start..end])
-    }
-
-    /// Compacts consumed nodes once `del_count > threshold`. Returns freed bytes.
-    pub fn collect(&mut self, threshold: usize) -> usize {
-        if self.del_count <= threshold {
-            return 0;
-        }
-        self.virgin = false;
-        let new_len = self.faid.len() - self.del_count;
-        if new_len == 0 {
-            self.faid.clear();
-            self.fapos.clear();
-            self.data.clear();
-        } else {
-            let mut nfaid = Vec::with_capacity(new_len);
-            let mut nfapos = Vec::with_capacity(new_len);
-            let mut ndata = Vec::with_capacity(self.data.len().saturating_sub(self.del_bytes));
-            for i in 0..self.faid.len() {
-                if (self.fapos[i] & DELETED_BIT) == 0 {
-                    let start = self.start_pos(i);
-                    let end = self.fapos[i] as usize;
-                    ndata.extend_from_slice(&self.data[start..end]);
-                    nfaid.push(self.faid[i]);
-                    nfapos.push(ndata.len() as u32);
-                }
-            }
-            self.faid = nfaid;
-            self.fapos = nfapos;
-            self.data = ndata;
-        }
-        let deleted = self.del_bytes;
-        self.del_count = 0;
-        self.del_bytes = 0;
-        deleted
-    }
-
-    /// Restores a virgin ghosted cache so all nodes can be consumed again.
-    pub fn un_ghost(&mut self) {
-        self.ghost = false;
-        self.del_count = 0;
-        self.del_bytes = 0;
-        for pos in &mut self.fapos {
-            *pos &= POS_MASK;
-        }
+        let idx = self.faid.binary_search(&self.shrink_id(id64)).ok()?;
+        Some(self.node_slice(idx))
     }
 
     /// Decodes a statistically compressed `.rd5` MicroCache2 block.
@@ -239,240 +471,53 @@ impl MicroCache {
         lon_idx: i32,
         lat_idx: i32,
         divisor: i32,
-        mut way_validator: Option<&mut dyn TagValueValidator>,
-        mut waypoint_matcher: Option<&mut dyn WaypointMatcher>,
+        way_validator: Option<&mut dyn TagValueValidator>,
+        waypoint_matcher: Option<&mut dyn WaypointMatcher>,
     ) -> Result<Self> {
-        if encoded.is_empty() {
-            return Err(CodecError::CorruptData("empty encoded micro-cache block".into()));
-        }
-        let max_bits = encoded.len().saturating_mul(8);
         let cell_size = 1_000_000 / divisor;
         let lon_base = lon_idx * cell_size;
         let lat_base = lat_idx * cell_size;
-
-        let mut bc = StatBitReader::new(encoded);
-
-        let way_tag_coder = TagValueDecoder::from_reader(
-            bc.inner_mut(),
-            way_validator.as_deref_mut().map(|v| v as &mut dyn TagValueValidator),
-        );
-        let node_tag_coder = TagValueDecoder::from_reader(bc.inner_mut(), None);
-        let node_idx_diff = NoisyDiffDecoder::from_reader(&mut bc)?;
-        let node_ele_diff = NoisyDiffDecoder::from_reader(&mut bc)?;
-        let ext_lon_diff = NoisyDiffDecoder::from_reader(&mut bc)?;
-        let ext_lat_diff = NoisyDiffDecoder::from_reader(&mut bc)?;
-        let trans_ele_diff = NoisyDiffDecoder::from_reader(&mut bc)?;
-
-        let size = bc.decode_noisy_number(5) as usize;
-        if bc.inner().bit_position() > max_bits || size > max_bits {
-            return Err(CodecError::CorruptData(format!(
-                "truncated micro-cache header (size={size}, max_bits={max_bits})"
-            )));
-        }
-        let mut faid = vec![0u32; size];
-        let mut fapos = vec![0u32; size];
-        bc.decode_sorted_array(&mut faid, 29);
-
-        let mut alon = vec![0i32; size];
-        let mut alat = vec![0i32; size];
-        let helper = Self {
-            lon_base,
-            lat_base,
-            cell_size,
+        let mut visitor = CacheDecodeVisitor {
+            has_validator: way_validator.is_some(),
             faid: Vec::new(),
+            coords: Vec::new(),
             fapos: Vec::new(),
-            data: Vec::new(),
-            del_count: 0,
-            del_bytes: 0,
-            virgin: true,
-            ghost: false,
+            writer: ByteWriter::new(),
+            valid_bits: Vec::new(),
+            reverse_links: Vec::new(),
+            size_offset: 0,
+            link_valid: false,
         };
-        for n in 0..size {
-            let c = RawCoord::from_packed_id(helper.expand_id(faid[n]));
-            alon[n] = c.ilon;
-            alat[n] = c.ilat;
-        }
-
-        let net_data_size = bc.decode_noisy_number(10) as usize;
-        let mut writer = ByteWriter::with_capacity(net_data_size);
-        let mut valid_bits = vec![false; size];
-        let mut reverse_links: Vec<Vec<usize>> = vec![Vec::new(); size];
-
-        let mut selev: i32 = 0;
-        for n in 0..size {
-            let ilon = alon[n];
-            let ilat = alat[n];
-
-            let mut tr_exceptions: i16 = 0;
-            let mut feature_id = bc.decode_var_bits();
-            if feature_id == 13 {
-                // Empty node escape (delta files only)
-                fapos[n] = writer.len() as u32;
-                valid_bits[n] = true;
-                continue;
-            }
-            while feature_id != 0 {
-                let bit_size = bc.decode_noisy_number(5);
-                if feature_id == 2 {
-                    tr_exceptions = bc.decode_bounded(1023) as i16;
-                } else if feature_id == 1 {
-                    writer.write_bool(true);
-                    writer.write_i16(tr_exceptions);
-                    tr_exceptions = 0;
-                    writer.write_bool(bc.decode_bit()); // isPositive
-                    writer.write_i32(ilon + bc.decode_noisy_diff(10)); // fromLon
-                    writer.write_i32(ilat + bc.decode_noisy_diff(10)); // fromLat
-                    writer.write_i32(ilon + bc.decode_noisy_diff(10)); // toLon
-                    writer.write_i32(ilat + bc.decode_noisy_diff(10)); // toLat
-                } else {
-                    for _ in 0..bit_size {
-                        bc.decode_bit();
-                    }
-                }
-                feature_id = bc.decode_var_bits();
-            }
-            writer.write_bool(false);
-
-            selev = selev.wrapping_add(node_ele_diff.decode_signed(&mut bc));
-            writer.write_i16(selev as i16);
-            let node_tags = node_tag_coder.decode_tag_value_set(bc.inner_mut());
-            writer.write_var_bytes(node_tags.map(|w| w.data.as_ref()));
-
-            let links = bc.decode_noisy_number(1);
-            for _ in 0..links {
-                let diff = node_idx_diff.decode_signed(&mut bc);
-                let node_idx_signed = n as i64 + i64::from(diff);
-                if node_idx_signed < 0 || node_idx_signed >= size as i64 {
-                    return Err(CodecError::CorruptData(format!(
-                        "internal node index out of range: {node_idx_signed} (size {size})"
-                    )));
-                }
-                let node_idx = node_idx_signed as usize;
-
-                let (is_reverse, mut dlon_remaining, mut dlat_remaining) = if node_idx != n {
-                    (false, alon[node_idx] - ilon, alat[node_idx] - ilat)
-                } else {
-                    let rev = bc.decode_bit();
-                    let dlon = ext_lon_diff.decode_signed(&mut bc);
-                    let dlat = ext_lat_diff.decode_signed(&mut bc);
-                    (rev, dlon, dlat)
-                };
-
-                let way_tags = way_tag_coder.decode_tag_value_set(bc.inner_mut());
-                let link_valid = way_tags.is_some() || way_validator.is_none();
-
-                let mut size_offset = 0usize;
-                if link_valid {
-                    size_offset = writer.write_size_placeholder();
-                    writer.write_var_i32(dlon_remaining);
-                    writer.write_var_i32(dlat_remaining);
-
-                    valid_bits[n] = true;
-                    if node_idx != n {
-                        // Internal forward link -> synthesize reverse link at target node
-                        reverse_links[node_idx].push(n);
-                        valid_bits[node_idx] = true;
-                    }
-                    writer.write_mode_and_desc(is_reverse, way_tags.map(|w| w.data.as_ref()));
-                }
-
-                if !is_reverse {
-                    let ilon_target = ilon + dlon_remaining;
-                    let ilat_target = ilat + dlat_remaining;
-
-                    let mut active_matcher = false;
-                    if let (Some(wt), Some(m)) = (way_tags, waypoint_matcher.as_deref_mut())
-                        && wt.access_type >= AccessType::Normal {
-                            let use_as_start = match way_validator.as_deref_mut() {
-                                Some(v) => v.check_start_way(&wt.data),
-                                None => true,
-                            };
-                            if m.start(ilon, ilat, ilon_target, ilat_target, use_as_start) {
-                                active_matcher = true;
-                            }
-                        }
-
-                    let trans_count = bc.decode_var_bits() as usize;
-                    let mut count = (trans_count + 1) as i32;
-                    for _ in 0..trans_count {
-                        let dlon = bc.decode_predicted_value(dlon_remaining / count);
-                        let dlat = bc.decode_predicted_value(dlat_remaining / count);
-                        dlon_remaining -= dlon;
-                        dlat_remaining -= dlat;
-                        count -= 1;
-                        let ele_diff = trans_ele_diff.decode_signed(&mut bc);
-
-                        if way_tags.is_some() {
-                            writer.write_var_i32(dlon);
-                            writer.write_var_i32(dlat);
-                            writer.write_var_i32(ele_diff);
-                        }
-                        if active_matcher
-                            && let Some(m) = waypoint_matcher.as_deref_mut() {
-                                m.transfer_node(
-                                    ilon_target - dlon_remaining,
-                                    ilat_target - dlat_remaining,
-                                );
-                            }
-                    }
-                    if active_matcher
-                        && let Some(m) = waypoint_matcher.as_deref_mut() {
-                            m.end();
-                        }
-                } else if let (Some(wt), Some(m)) = (way_tags, waypoint_matcher.as_deref_mut())
-                    && wt.access_type >= AccessType::Normal
-                {
-                    let ilon_target = ilon + dlon_remaining;
-                    let ilat_target = ilat + dlat_remaining;
-                    let use_as_start = match way_validator.as_deref_mut() {
-                        Some(v) => v.check_start_way(&wt.data),
-                        None => true,
-                    };
-                    if m.start(ilon, ilat, ilon_target, ilat_target, use_as_start) {
-                        m.end();
-                    }
-                }
-
-                if link_valid {
-                    writer.inject_size(size_offset);
-                }
-            }
-            fapos[n] = writer.len() as u32;
-            if bc.inner().bit_position() > max_bits {
-                return Err(CodecError::CorruptData(
-                    "truncated micro-cache bit stream".into(),
-                ));
-            }
-        }
-        if bc.inner().bit_position() > max_bits {
-            return Err(CodecError::CorruptData(
-                "truncated micro-cache bit stream".into(),
-            ));
-        }
+        let size = decode_micro_cache(
+            encoded,
+            lon_idx,
+            lat_idx,
+            divisor,
+            way_validator,
+            waypoint_matcher,
+            &mut visitor,
+        )?;
 
         // Rebuild final contiguous buffer with synthesized internal reverse links appended
-        // matching MicroCache2's LIFO LinkedListContainer order!
-        let old_data = writer.into_vec();
+        // matching MicroCache2's LIFO LinkedListContainer order.
+        let old_data = visitor.writer.into_vec();
         let mut final_data = ByteWriter::with_capacity(old_data.len() + size * 8);
         let mut final_faid = Vec::with_capacity(size);
         let mut final_fapos = Vec::with_capacity(size);
 
         let mut start_pos = 0usize;
         for n in 0..size {
-            let end_pos = fapos[n] as usize;
-            if valid_bits[n] {
+            let end_pos = visitor.fapos[n] as usize;
+            if visitor.valid_bits[n] {
                 final_data.write_bytes(&old_data[start_pos..end_pos]);
-
-                // LinkedListContainer prepends elements, so iteration order is LIFO (reversed).
-                for &src_idx in reverse_links[n].iter().rev() {
+                for &src_idx in visitor.reverse_links[n].iter().rev() {
                     let size_offset = final_data.write_size_placeholder();
-                    final_data.write_var_i32(alon[src_idx] - alon[n]);
-                    final_data.write_var_i32(alat[src_idx] - alat[n]);
+                    final_data.write_var_i32(visitor.coords[src_idx].ilon - visitor.coords[n].ilon);
+                    final_data.write_var_i32(visitor.coords[src_idx].ilat - visitor.coords[n].ilat);
                     final_data.write_mode_and_desc(true, None);
                     final_data.inject_size(size_offset);
                 }
-
-                final_faid.push(faid[n]);
+                final_faid.push(visitor.faid[n]);
                 final_fapos.push(final_data.len() as u32);
             }
             start_pos = end_pos;
@@ -485,10 +530,6 @@ impl MicroCache {
             faid: final_faid,
             fapos: final_fapos,
             data: final_data.into_vec(),
-            del_count: 0,
-            del_bytes: 0,
-            virgin: true,
-            ghost: false,
         })
     }
 
@@ -516,11 +557,7 @@ impl MicroCache {
 
         for pass in 1..=3 {
             if pass < 3 {
-                net_data_size = if size > 0 {
-                    (self.fapos[size - 1] & POS_MASK) as usize
-                } else {
-                    0
-                };
+                net_data_size = self.fapos.last().map_or(0, |&p| p as usize);
             }
 
             let mut bc = StatBitWriter::with_capacity(self.data.len() + 64);
@@ -541,10 +578,9 @@ impl MicroCache {
 
             for n in 0..size {
                 let start = self.start_pos(n);
-                let end = (self.fapos[n] & POS_MASK) as usize;
-                let c = RawCoord::from_packed_id(self.expand_id(self.faid[n]));
-                let ilon = c.ilon;
-                let ilat = c.ilat;
+                let end = self.fapos[n] as usize;
+                let c = expand_morton(self.lon_base, self.lat_base, self.faid[n]);
+                let (ilon, ilat) = (c.ilon, c.ilat);
 
                 if start == end {
                     bc.encode_var_bits(13); // empty node escape (delta files)
@@ -607,17 +643,13 @@ impl MicroCache {
                     let sizecode = lr.read_var_u32()?;
                     let is_reverse = (sizecode & 1) != 0;
                     let desc_size = (sizecode >> 1) as usize;
-                    let description = if desc_size > 0 {
-                        Some(lr.read_bytes(desc_size)?)
-                    } else {
-                        None
-                    };
+                    let description = (desc_size > 0)
+                        .then(|| lr.read_bytes(desc_size))
+                        .transpose()?;
 
                     let link64 = RawCoord::new(ilon_link, ilat_link).pack_id();
                     let internal_idx = id_map.get(&link64).copied();
-                    let is_internal = internal_idx.is_some();
-
-                    if is_reverse && is_internal {
+                    if is_reverse && internal_idx.is_some() {
                         net_data_size = net_data_size.saturating_sub(end_ptr - start_ptr);
                         continue;
                     }
@@ -638,11 +670,10 @@ impl MicroCache {
                     way_tag_coder.encode_tag_value_set(description, bc.inner_mut());
 
                     if !is_reverse {
-                        let geometry = if lr.has_more_data() {
-                            Some(lr.read_bytes(lr.remaining())?)
-                        } else {
-                            None
-                        };
+                        let geometry = lr
+                            .has_more_data()
+                            .then(|| lr.read_bytes(lr.remaining()))
+                            .transpose()?;
                         let expected_trans = if pass == 1 {
                             0
                         } else {
@@ -713,19 +744,10 @@ impl MicroCache {
             return Ok(Self::empty_non_virgin());
         }
         let mut builder = MicroCacheBuilder::from_frame(lon_base, lat_base, cell_size);
-        let mut idx1 = 0usize;
-        let mut idx2 = 0usize;
+        let (mut idx1, mut idx2) = (0usize, 0usize);
         while idx1 < base.len() || idx2 < updated.len() {
-            let id1 = if idx1 < base.len() {
-                base.faid[idx1]
-            } else {
-                u32::MAX
-            };
-            let id2 = if idx2 < updated.len() {
-                updated.faid[idx2]
-            } else {
-                u32::MAX
-            };
+            let id1 = base.faid.get(idx1).copied().unwrap_or(u32::MAX);
+            let id2 = updated.faid.get(idx2).copied().unwrap_or(u32::MAX);
             if id1 >= id2 {
                 let slice2 = updated.node_slice(idx2);
                 idx2 += 1;
@@ -739,7 +761,7 @@ impl MicroCache {
                 builder.push_raw_node(id2, slice2);
             } else {
                 idx1 += 1;
-                builder.push_raw_node(id1, &[]); // empty node marks deletion
+                builder.push_raw_node(id1, &[]);
             }
         }
         Ok(builder.finish())
@@ -752,19 +774,10 @@ impl MicroCache {
             return Ok(Self::empty_non_virgin());
         }
         let mut builder = MicroCacheBuilder::from_frame(lon_base, lat_base, cell_size);
-        let mut idx1 = 0usize;
-        let mut idx2 = 0usize;
+        let (mut idx1, mut idx2) = (0usize, 0usize);
         while idx1 < base.len() || idx2 < delta.len() {
-            let id1 = if idx1 < base.len() {
-                base.faid[idx1]
-            } else {
-                u32::MAX
-            };
-            let id2 = if idx2 < delta.len() {
-                delta.faid[idx2]
-            } else {
-                u32::MAX
-            };
+            let id1 = base.faid.get(idx1).copied().unwrap_or(u32::MAX);
+            let id2 = delta.faid.get(idx2).copied().unwrap_or(u32::MAX);
             if id1 >= id2 {
                 let slice2 = delta.node_slice(idx2);
                 idx2 += 1;
@@ -775,9 +788,8 @@ impl MicroCache {
                     idx1 += 1;
                 }
             } else {
-                let slice1 = base.node_slice(idx1);
+                builder.push_raw_node(id1, base.node_slice(idx1));
                 idx1 += 1;
-                builder.push_raw_node(id1, slice1);
             }
         }
         Ok(builder.finish())
@@ -813,22 +825,7 @@ impl MicroCacheBuilder {
     }
 
     pub fn shrink_id(&self, id64: u64) -> u32 {
-        let c = RawCoord::from_packed_id(id64);
-        let dlon = (c.ilon - self.lon_base) as u32;
-        let dlat = (c.ilat - self.lat_base) as u32;
-        let mut id32 = 0u32;
-        let mut bm = 0x4000u32;
-        while bm > 0 {
-            id32 <<= 2;
-            if (dlon & bm) != 0 {
-                id32 |= 1;
-            }
-            if (dlat & bm) != 0 {
-                id32 |= 2;
-            }
-            bm >>= 1;
-        }
-        id32
+        shrink_morton(self.lon_base, self.lat_base, id64)
     }
 
     pub fn writer_mut(&mut self) -> &mut ByteWriter {
@@ -854,10 +851,6 @@ impl MicroCacheBuilder {
             faid: self.faid,
             fapos: self.fapos,
             data: self.writer.into_vec(),
-            del_count: 0,
-            del_bytes: 0,
-            virgin: true,
-            ghost: false,
         }
     }
 }
@@ -895,50 +888,44 @@ mod tests {
         let way_desc = encode_tags(&[(1, 2), (4, 1)]);
         let node_desc = encode_tags(&[(3, 1)]);
 
-        // Ensure sorted by shrunk Morton ID
         assert!(builder.shrink_id(n0.pack_id()) < builder.shrink_id(n1.pack_id()));
 
-        // Node 0: 1 turn restriction + 1 internal forward link to n1 with 1 transfer node
         {
             let w = builder.writer_mut();
-            w.write_bool(true); // has turn restriction
-            w.write_i16(4); // exceptions
-            w.write_bool(false); // negative restriction
+            w.write_bool(true);
+            w.write_i16(4);
+            w.write_bool(false);
             w.write_i32(n0.ilon - 50);
             w.write_i32(n0.ilat - 50);
             w.write_i32(n1.ilon);
             w.write_i32(n1.ilat);
-            w.write_bool(false); // end of turn restrictions
-            w.write_i16(400); // elevation 100.0m
+            w.write_bool(false);
+            w.write_i16(400);
             w.write_var_bytes(Some(&node_desc));
 
-            // Forward internal link n0 -> n1 with 1 intermediate point
             let ph = w.write_size_placeholder();
             w.write_var_i32(n1.ilon - n0.ilon);
             w.write_var_i32(n1.ilat - n0.ilat);
             w.write_mode_and_desc(false, Some(&way_desc));
-            w.write_var_i32(200); // dlon
-            w.write_var_i32(150); // dlat
-            w.write_var_i32(4); // delev
+            w.write_var_i32(200);
+            w.write_var_i32(150);
+            w.write_var_i32(4);
             w.inject_size(ph);
         }
         builder.finish_node(n0.pack_id());
 
-        // Node 1: 1 external forward link to ext + reverse link back to n0
         {
             let w = builder.writer_mut();
-            w.write_bool(false); // no turn restrictions
-            w.write_i16(420); // elevation 105.0m
+            w.write_bool(false);
+            w.write_i16(420);
             w.write_var_bytes(None);
 
-            // External forward link n1 -> ext
             let ph = w.write_size_placeholder();
             w.write_var_i32(ext.ilon - n1.ilon);
             w.write_var_i32(ext.ilat - n1.ilat);
             w.write_mode_and_desc(false, Some(&way_desc));
             w.inject_size(ph);
 
-            // Internal reverse link n1 -> n0 (will be stripped on encode and re-synthesized on decode)
             let ph = w.write_size_placeholder();
             w.write_var_i32(n0.ilon - n1.ilon);
             w.write_var_i32(n0.ilat - n1.ilat);
@@ -949,19 +936,12 @@ mod tests {
 
         let mc = builder.finish();
         let encoded = mc.encode().unwrap();
-        let mut decoded = MicroCache::decode(&encoded, lon_idx, lat_idx, divisor, None, None).unwrap();
+        let decoded = MicroCache::decode(&encoded, lon_idx, lat_idx, divisor, None, None).unwrap();
 
         assert_eq!(decoded.len(), mc.len());
         assert_eq!(decoded.node_slice(0), mc.node_slice(0));
         assert_eq!(decoded.node_slice(1), mc.node_slice(1));
-
-        // Test get_and_clear + collect + un_ghost
-        assert!(decoded.get_and_clear(n0.pack_id()).is_some());
-        assert!(decoded.get_and_clear(n0.pack_id()).is_none());
-        decoded.un_ghost();
-        assert!(decoded.get_and_clear(n0.pack_id()).is_some());
-        let freed = decoded.collect(0);
-        assert!(freed > 0);
-        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded.get_node(n0.pack_id()), Some(mc.node_slice(0)));
+        assert!(decoded.get_node(ext.pack_id()).is_none());
     }
 }

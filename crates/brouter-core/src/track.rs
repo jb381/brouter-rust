@@ -52,11 +52,6 @@ impl MessageData {
     }
 
     #[inline]
-    pub fn is_good_oneway(&self) -> bool {
-        (self.classifiermask & 2) != 0
-    }
-
-    #[inline]
     pub fn is_roundabout(&self) -> bool {
         (self.classifiermask & 4) != 0
     }
@@ -161,7 +156,6 @@ pub struct OsmTrack {
     pub plain_ascend: i32,
     pub cost: i32,
     pub energy: i32,
-    pub showspeed: bool,
     pub show_speed_profile: bool,
     pub show_time: bool,
     pub export_waypoints: bool,
@@ -458,11 +452,6 @@ impl OsmTrack {
         self.energy = self.nodes.last().map_or(0, |n| n.energy() as i32);
     }
 
-    /// Convenience wrapper using a constant elevation filter (meters).
-    pub fn recalc_stats(&mut self, elevation_filter_m: f64) {
-        self.recalc_stats_with_filter(|_| elevation_filter_m);
-    }
-
     /// Computes speed-profile rows (`[index, vmaxExplicit, vmax, vmin, vnode, extraTime]`)
     /// matching `OsmTrack.aggregateSpeedProfile`.
     pub fn aggregate_speed_profile(&self) -> Vec<[i32; 6]> {
@@ -526,14 +515,5 @@ impl OsmTrack {
             res.push(last.to_tsv_row());
         }
         res
-    }
-
-    pub fn equals_coords(&self, other: &Self) -> bool {
-        self.nodes.len() == other.nodes.len()
-            && self
-                .nodes
-                .iter()
-                .zip(&other.nodes)
-                .all(|(a, b)| a.coord == b.coord)
     }
 }

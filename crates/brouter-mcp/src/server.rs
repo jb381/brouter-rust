@@ -36,9 +36,10 @@ use crate::types::{
     Coordinate, ExportRouteGpxRequest, ExportRouteGpxResponse, GeocodeRequest, GeocodeResponse,
     GetPointInfoRequest, GetPointInfoResponse, GetProfileSourceRequest, GetProfileSourceResponse,
     ListProfilesRequest, ListProfilesResponse, ListSegmentsResponse, NogoCircleInput,
-    NogoShapeInput, PlanRoundtripRequest, PlanRouteRequest, PointInfoItem, RouteSummaryResponse,
-    SegmentTileInfo, ValidateProfileRequest, ValidateProfileResponse, build_ui_permalink,
-    summarize_route, to_waypoint_input, validate_export_filename,
+    NogoShapeInput, PlanRoundtripRequest, PlanRouteRequest, PointInfoItem, RouteRequestParams,
+    RouteSummaryResponse, SegmentTileInfo, ValidateProfileRequest, ValidateProfileResponse,
+    build_ui_permalink, round_distance_km, summarize_route, to_waypoint_input,
+    track_bbox_and_elevation, validate_export_filename,
 };
 
 const MAX_WAYPOINTS: usize = 50;
@@ -91,7 +92,15 @@ enum CommitPhase {
     Cancelled,
 }
 
-struct CancelOnDrop(Arc<AtomicBool>);
+/// RAII guard that sets an `AtomicBool` cancellation flag when dropped.
+#[derive(Debug)]
+pub struct CancelOnDrop(Arc<AtomicBool>);
+
+impl CancelOnDrop {
+    pub fn new(flag: Arc<AtomicBool>) -> Self {
+        Self(flag)
+    }
+}
 
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
@@ -99,10 +108,16 @@ impl Drop for CancelOnDrop {
     }
 }
 
-struct TempFileGuard(Option<PathBuf>);
+/// RAII guard that removes a temporary file on drop unless disarmed.
+#[derive(Debug)]
+pub struct TempFileGuard(Option<PathBuf>);
 
 impl TempFileGuard {
-    fn disarm(&mut self) {
+    pub fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    pub fn disarm(&mut self) {
         self.0 = None;
     }
 }
@@ -267,30 +282,26 @@ impl BrouterMcpServer {
             }
         };
 
+        let map_join = |res: Result<Result<T, String>, tokio::task::JoinError>| match res {
+            Ok(inner) => inner,
+            Err(e) => Err(format!("internal worker failure: {e}")),
+        };
+
         tokio::select! {
             biased;
             () = ctx.ct.cancelled() => {
                 if let Some(err) = try_abort("operation cancelled".to_owned()) {
                     return Err(err);
                 }
-                match handle.await {
-                    Ok(inner) => inner,
-                    Err(e) => Err(format!("internal worker failure: {e}")),
-                }
+                map_join(handle.await)
             }
             () = tokio::time::sleep_until(deadline) => {
                 if let Some(err) = try_abort(format!("operation timed out after {timeout_secs} s")) {
                     return Err(err);
                 }
-                match handle.await {
-                    Ok(inner) => inner,
-                    Err(e) => Err(format!("internal worker failure: {e}")),
-                }
+                map_join(handle.await)
             }
-            res = &mut handle => match res {
-                Ok(inner) => inner,
-                Err(e) => Err(format!("internal worker failure: {e}")),
-            }
+            res = &mut handle => map_join(res),
         }
     }
 
@@ -327,6 +338,88 @@ impl BrouterMcpServer {
         Ok(out)
     }
 
+    fn prepare_point_to_point_request(
+        tool_name: &str,
+        route: &RouteRequestParams,
+        format: OutputFormat,
+        track_name: Option<String>,
+    ) -> Result<RoutingRequest, String> {
+        if route.waypoints.len() < 2 {
+            return Err(format!("{tool_name} requires at least 2 waypoints"));
+        }
+        if route.waypoints.len() > MAX_WAYPOINTS {
+            return Err(format!("too many waypoints (max {MAX_WAYPOINTS})"));
+        }
+        for (idx, wp) in route.waypoints.iter().enumerate() {
+            wp.validate(&format!("waypoints[{idx}]"))?;
+        }
+        if route.alternative_idx > 3 {
+            return Err("alternative_idx must be between 0 and 3".to_owned());
+        }
+        let timode = route.turn_instruction_mode.unwrap_or(3);
+        if !(0..=9).contains(&timode) {
+            return Err(format!(
+                "invalid turn_instruction_mode `{timode}`: must be between 0 and 9"
+            ));
+        }
+        let nogos = Self::convert_nogos(&route.nogos, &route.nogo_polylines, &route.nogo_polygons)?;
+
+        let last_idx = route.waypoints.len() - 1;
+        let wp_inputs = route
+            .waypoints
+            .iter()
+            .enumerate()
+            .map(|(idx, wp)| {
+                let default_name = if idx == 0 {
+                    "from".to_owned()
+                } else if idx == last_idx {
+                    "to".to_owned()
+                } else {
+                    format!("via{idx}")
+                };
+                to_waypoint_input(wp, default_name)
+            })
+            .collect();
+
+        let mut routing_req = RoutingRequest::new(wp_inputs);
+        routing_req.format = format;
+        routing_req.alternative_idx = route.alternative_idx;
+        routing_req.nogos = nogos;
+        routing_req.turn_instruction_mode = Some(TurnInstructionMode::from_code(timode));
+        routing_req.track_name = track_name;
+        if let Some(h) = route.heading_deg {
+            if !h.is_finite() || !(-360.0..=360.0).contains(&h) {
+                return Err("heading_deg must be finite and in [-360, 360]".to_owned());
+            }
+            routing_req.heading = Some(h.round() as i32);
+        }
+        Ok(routing_req)
+    }
+
+    fn compile_and_route(
+        profiles: &Arc<dyn ProfileRepository>,
+        segments: &Arc<dyn SegmentSource>,
+        profile_name: &str,
+        overrides: &HashMap<String, String>,
+        req: &mut RoutingRequest,
+        cancel: Arc<AtomicBool>,
+        remaining: Duration,
+    ) -> Result<brouter_core::RouteOutput, String> {
+        let compiled = profiles
+            .get_compiled(profile_name, overrides)
+            .map_err(|e| e.to_string())?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err("operation cancelled".to_owned());
+        }
+        let remaining_ms = remaining.as_millis().clamp(1, u128::from(u64::MAX)) as u64;
+        req.timeout_ms = Some(remaining_ms);
+        let engine = RoutingEngine::new(Arc::clone(segments), compiled);
+        engine.route_with_cancel(req, cancel).map_err(|e| match e {
+            RoutingError::Cancelled => "routing cancelled".to_owned(),
+            other => other.to_string(),
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn execute_route_summary(
         &self,
@@ -349,19 +442,15 @@ impl BrouterMcpServer {
         let has_heading = req.heading.is_some();
 
         self.run_blocking_cancellable(ctx, move |cancel, remaining| {
-            let compiled = profiles
-                .get_compiled(&profile_name, &overrides)
-                .map_err(|e| e.to_string())?;
-            if cancel.load(Ordering::Relaxed) {
-                return Err("operation cancelled".to_owned());
-            }
-            let remaining_ms = remaining.as_millis().clamp(1, u128::from(u64::MAX)) as u64;
-            req.timeout_ms = Some(remaining_ms);
-            let engine = RoutingEngine::new(segments, compiled);
-            let output = engine.route_with_cancel(&req, cancel).map_err(|e| match e {
-                RoutingError::Cancelled => "routing cancelled".to_owned(),
-                other => other.to_string(),
-            })?;
+            let output = Self::compile_and_route(
+                &profiles,
+                &segments,
+                &profile_name,
+                &overrides,
+                &mut req,
+                cancel,
+                remaining,
+            )?;
             summarize_route(
                 &output,
                 &profile_name,
@@ -639,65 +728,22 @@ impl BrouterMcpServer {
         ctx: RequestContext<RoleServer>,
         Parameters(req): Parameters<PlanRouteRequest>,
     ) -> Result<Json<RouteSummaryResponse>, String> {
-        if req.waypoints.len() < 2 {
-            return Err("plan_route requires at least 2 waypoints".to_owned());
-        }
-        if req.waypoints.len() > MAX_WAYPOINTS {
-            return Err(format!("too many waypoints (max {MAX_WAYPOINTS})"));
-        }
-        for (idx, wp) in req.waypoints.iter().enumerate() {
-            wp.validate(&format!("waypoints[{idx}]"))?;
-        }
-        if req.alternative_idx > 3 {
-            return Err("alternative_idx must be between 0 and 3".to_owned());
-        }
-        let timode = req.turn_instruction_mode.unwrap_or(3);
-        if !(0..=9).contains(&timode) {
-            return Err(format!(
-                "invalid turn_instruction_mode `{timode}`: must be between 0 and 9"
-            ));
-        }
-        let has_polylines = !req.nogo_polylines.is_empty();
-        let nogos = Self::convert_nogos(&req.nogos, &req.nogo_polylines, &req.nogo_polygons)?;
-
-        let last_idx = req.waypoints.len() - 1;
-        let wp_inputs = req
-            .waypoints
-            .iter()
-            .enumerate()
-            .map(|(idx, wp)| {
-                let default_name = if idx == 0 {
-                    "from".to_owned()
-                } else if idx == last_idx {
-                    "to".to_owned()
-                } else {
-                    format!("via{idx}")
-                };
-                to_waypoint_input(wp, default_name)
-            })
-            .collect();
-
-        let mut routing_req = RoutingRequest::new(wp_inputs);
-        routing_req.format = OutputFormat::GeoJson;
-        routing_req.alternative_idx = req.alternative_idx;
-        routing_req.nogos = nogos;
-        routing_req.turn_instruction_mode = Some(TurnInstructionMode::from_code(timode));
-        if let Some(h) = req.heading_deg {
-            if !h.is_finite() || !(-360.0..=360.0).contains(&h) {
-                return Err("heading_deg must be finite and in [-360, 360]".to_owned());
-            }
-            routing_req.heading = Some(h.round() as i32);
-        }
-
+        let routing_req = Self::prepare_point_to_point_request(
+            "plan_route",
+            &req.route,
+            OutputFormat::GeoJson,
+            None,
+        )?;
+        let has_polylines = !req.route.nogo_polylines.is_empty();
         let summary = self
             .execute_route_summary(
                 &ctx,
-                req.profile,
-                req.profile_overrides,
+                req.route.profile,
+                req.route.profile_overrides,
                 routing_req,
-                req.waypoints,
-                req.nogos,
-                req.nogo_polygons,
+                req.route.waypoints,
+                req.route.nogos,
+                req.route.nogo_polygons,
                 has_polylines,
                 req.max_turns,
                 req.include_gpx,
@@ -971,87 +1017,33 @@ impl BrouterMcpServer {
             "GPX file export is disabled; start the server with --export-dir <DIR>".to_owned()
         })?;
         validate_export_filename(&req.filename)?;
-        if req.waypoints.len() < 2 {
-            return Err("export_route_gpx requires at least 2 waypoints".to_owned());
-        }
-        if req.waypoints.len() > MAX_WAYPOINTS {
-            return Err(format!("too many waypoints (max {MAX_WAYPOINTS})"));
-        }
-        for (idx, wp) in req.waypoints.iter().enumerate() {
-            wp.validate(&format!("waypoints[{idx}]"))?;
-        }
-        if req.alternative_idx > 3 {
-            return Err("alternative_idx must be between 0 and 3".to_owned());
-        }
-        let timode = req.turn_instruction_mode.unwrap_or(3);
-        if !(0..=9).contains(&timode) {
-            return Err(format!(
-                "invalid turn_instruction_mode `{timode}`: must be between 0 and 9"
-            ));
-        }
-        let has_polylines = !req.nogo_polylines.is_empty();
-        let nogos = Self::convert_nogos(&req.nogos, &req.nogo_polylines, &req.nogo_polygons)?;
-
-        let last_idx = req.waypoints.len() - 1;
-        let wp_inputs = req
-            .waypoints
-            .iter()
-            .enumerate()
-            .map(|(idx, wp)| {
-                let default_name = if idx == 0 {
-                    "from".to_owned()
-                } else if idx == last_idx {
-                    "to".to_owned()
-                } else {
-                    format!("via{idx}")
-                };
-                to_waypoint_input(wp, default_name)
-            })
-            .collect();
-
-        let mut routing_req = RoutingRequest::new(wp_inputs);
-        routing_req.format = OutputFormat::Gpx;
-        routing_req.alternative_idx = req.alternative_idx;
-        routing_req.nogos = nogos;
-        routing_req.turn_instruction_mode = Some(TurnInstructionMode::from_code(timode));
-        routing_req.track_name = req.track_name;
-        if let Some(h) = req.heading_deg {
-            if !h.is_finite() || !(-360.0..=360.0).contains(&h) {
-                return Err("heading_deg must be finite and in [-360, 360]".to_owned());
-            }
-            routing_req.heading = Some(h.round() as i32);
-        }
+        let mut routing_req = Self::prepare_point_to_point_request(
+            "export_route_gpx",
+            &req.route,
+            OutputFormat::Gpx,
+            req.track_name,
+        )?;
+        let has_polylines = !req.route.nogo_polylines.is_empty();
 
         let profiles = Arc::clone(&self.profiles);
         let segments = Arc::clone(&self.segments);
         let ui_url = self.ui_base_url.clone();
         let has_heading = routing_req.heading.is_some();
-        let profile_name = req.profile;
-        let overrides = req.profile_overrides;
-        let waypoints = req.waypoints;
-        let nogos_input = req.nogos;
-        let nogo_polygons_input = req.nogo_polygons;
+        let route = req.route;
         let filename = req.filename;
         let overwrite = req.overwrite;
-        let alt = req.alternative_idx;
 
         let resp = self
             .run_blocking_with_commit(&ctx, move |cancel, remaining, commit_phase| {
-                let compiled = profiles
-                    .get_compiled(&profile_name, &overrides)
-                    .map_err(|e| e.to_string())?;
-                if cancel.load(Ordering::Relaxed) {
-                    return Err("operation cancelled".to_owned());
-                }
-                let remaining_ms = remaining.as_millis().clamp(1, u128::from(u64::MAX)) as u64;
-                routing_req.timeout_ms = Some(remaining_ms);
-                let engine = RoutingEngine::new(segments, compiled);
-                let output = engine
-                    .route_with_cancel(&routing_req, Arc::clone(&cancel))
-                    .map_err(|e| match e {
-                        RoutingError::Cancelled => "routing cancelled".to_owned(),
-                        other => other.to_string(),
-                    })?;
+                let output = Self::compile_and_route(
+                    &profiles,
+                    &segments,
+                    &route.profile,
+                    &route.profile_overrides,
+                    &mut routing_req,
+                    Arc::clone(&cancel),
+                    remaining,
+                )?;
                 let track = output
                     .track
                     .as_ref()
@@ -1063,37 +1055,21 @@ impl BrouterMcpServer {
                 };
 
                 // Pre-compute response metadata before entering the commit phase
-                let mut min_lon = f64::INFINITY;
-                let mut min_lat = f64::INFINITY;
-                let mut max_lon = f64::NEG_INFINITY;
-                let mut max_lat = f64::NEG_INFINITY;
-                for node in &track.nodes {
-                    let ll = node.coord.to_lon_lat();
-                    min_lon = min_lon.min(ll.lon);
-                    min_lat = min_lat.min(ll.lat);
-                    max_lon = max_lon.max(ll.lon);
-                    max_lat = max_lat.max(ll.lat);
-                }
-                let bbox = (!track.nodes.is_empty()).then_some(crate::types::BoundingBox {
-                    min_lon,
-                    min_lat,
-                    max_lon,
-                    max_lat,
-                });
+                let (bbox, _, _) = track_bbox_and_elevation(track);
                 let ui_permalink = build_ui_permalink(
                     ui_url.as_deref(),
-                    &waypoints,
-                    &nogos_input,
-                    &nogo_polygons_input,
-                    &profile_name,
-                    &overrides,
-                    alt,
+                    &route.waypoints,
+                    &route.nogos,
+                    &route.nogo_polygons,
+                    &route.profile,
+                    &route.profile_overrides,
+                    route.alternative_idx,
                     has_heading,
                     has_polylines,
                     bbox.as_ref(),
                 );
                 let distance_m = track.distance;
-                let distance_km = (f64::from(distance_m) / 10.0).round() / 100.0;
+                let distance_km = round_distance_km(distance_m);
                 let filtered_ascend_m = track.ascend;
                 let total_time_s = track.total_seconds();
                 let bytes_written = gpx_text.len();
@@ -1110,8 +1086,8 @@ impl BrouterMcpServer {
                     path: saved_path.display().to_string(),
                     filename,
                     bytes_written,
-                    profile: profile_name,
-                    alternative_idx: alt,
+                    profile: route.profile,
+                    alternative_idx: route.alternative_idx,
                     distance_m,
                     distance_km,
                     filtered_ascend_m,
@@ -1188,15 +1164,7 @@ impl ServerHandler for BrouterMcpServer {
                     .map_err(|e| McpError::internal_error(e, None))?;
                 let json = serde_json::to_string_pretty(&list)
                     .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-                Ok(ReadResourceResult::new(vec![
-                    ResourceContents::TextResourceContents {
-                        uri,
-                        mime_type: Some("application/json".to_owned()),
-                        text: json,
-                        meta: None,
-                    },
-                ])
-                .into())
+                Ok(text_resource(uri, "application/json", json))
             }
             "brouter://segments" => {
                 let segments = Arc::clone(&self.segments);
@@ -1212,15 +1180,7 @@ impl ServerHandler for BrouterMcpServer {
                     .map_err(|e| McpError::internal_error(e, None))?;
                 let json = serde_json::to_string_pretty(&tiles)
                     .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-                Ok(ReadResourceResult::new(vec![
-                    ResourceContents::TextResourceContents {
-                        uri,
-                        mime_type: Some("application/json".to_owned()),
-                        text: json,
-                        meta: None,
-                    },
-                ])
-                .into())
+                Ok(text_resource(uri, "application/json", json))
             }
             "brouter://openapi" => {
                 let Some(yaml) = &self.openapi_yaml else {
@@ -1229,15 +1189,7 @@ impl ServerHandler for BrouterMcpServer {
                         None,
                     ));
                 };
-                Ok(ReadResourceResult::new(vec![
-                    ResourceContents::TextResourceContents {
-                        uri,
-                        mime_type: Some("application/yaml".to_owned()),
-                        text: yaml.clone(),
-                        meta: None,
-                    },
-                ])
-                .into())
+                Ok(text_resource(uri, "application/yaml", yaml.clone()))
             }
             _ => Err(McpError::resource_not_found(
                 format!("unknown resource URI: {uri}"),
@@ -1245,6 +1197,16 @@ impl ServerHandler for BrouterMcpServer {
             )),
         }
     }
+}
+
+fn text_resource(uri: String, mime_type: &str, text: String) -> ReadResourceResponse {
+    ReadResourceResult::new(vec![ResourceContents::TextResourceContents {
+        uri,
+        mime_type: Some(mime_type.to_owned()),
+        text,
+        meta: None,
+    }])
+    .into()
 }
 
 /// Runs [`BrouterMcpServer`] over standard input/output (MCP stdio transport) until EOF.

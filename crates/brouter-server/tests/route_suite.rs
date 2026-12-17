@@ -6,9 +6,10 @@
 //!   marked `#[ignore]` so CI stays fast without the 760 MiB `.rd5` tile set. Run it locally via:
 //!   `cargo test --release -p brouter-server --test route_suite -- --ignored --nocapture`
 
+mod common;
+
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -55,27 +56,27 @@ struct ExpectedBounds {
     expect_voice_hints: bool,
 }
 
-fn workspace_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_path_buf()
-}
-
 fn load_suite() -> RouteSuite {
-    let path = workspace_root().join("fixtures/route-suite/routes.json");
+    let path = common::workspace_root().join("fixtures/route-suite/routes.json");
     let raw = fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("failed to read route suite {}: {e}", path.display()));
     serde_json::from_str(&raw)
         .unwrap_or_else(|e| panic!("failed to parse route suite {}: {e}", path.display()))
 }
 
+fn build_raw_params(case: &RouteCase) -> HashMap<String, String> {
+    let mut raw_params = case.params.clone();
+    raw_params.insert("lonlats".to_owned(), case.lonlats.clone());
+    raw_params.insert("profile".to_owned(), case.profile.clone());
+    raw_params
+        .entry("format".to_owned())
+        .or_insert_with(|| "geojson".to_owned());
+    raw_params
+}
+
 #[test]
 fn route_suite_corpus_schema_and_diversity() {
-    let root = workspace_root();
-    let profiles_dir = root.join("fixtures/profiles2");
+    let profiles_dir = common::profiles_dir();
     let suite = load_suite();
 
     assert_eq!(suite.schema_version, 1);
@@ -119,13 +120,7 @@ fn route_suite_corpus_schema_and_diversity() {
             profile_path.display()
         );
 
-        let mut raw_params = case.params.clone();
-        raw_params.insert("lonlats".to_owned(), case.lonlats.clone());
-        raw_params.insert("profile".to_owned(), case.profile.clone());
-        raw_params
-            .entry("format".to_owned())
-            .or_insert_with(|| "geojson".to_owned());
-
+        let raw_params = build_raw_params(case);
         let parsed = parse_route_params(&raw_params)
             .unwrap_or_else(|e| panic!("route {} failed param parsing: {e}", case.id));
         assert_eq!(
@@ -228,19 +223,15 @@ fn route_suite_corpus_schema_and_diversity() {
 #[test]
 #[ignore = "requires segments-full/ .rd5 tiles; run with cargo test --release -p brouter-server --test route_suite -- --ignored --nocapture"]
 fn route_suite_full_functional_verification() {
-    let root = workspace_root();
+    let root = common::workspace_root();
     let segments_dir = root.join("segments-full");
     assert!(
         segments_dir.is_dir(),
         "segments-full directory not found at {}",
         segments_dir.display()
     );
-    let profiles_dir = root.join("fixtures/profiles2");
     let suite = load_suite();
-    let profiles = Arc::new(
-        ProfileStore::new(&profiles_dir.join("lookups.dat"), &profiles_dir, None, None)
-            .expect("load ProfileStore"),
-    );
+    let profiles = common::new_profile_store(None);
     let source: Arc<dyn SegmentSource> = Arc::new(FileSegmentSource::new(&segments_dir));
 
     let threads = std::thread::available_parallelism()
@@ -307,13 +298,7 @@ fn verify_single_route(
     source: &Arc<dyn SegmentSource>,
     profiles: &ProfileStore,
 ) -> Result<(), String> {
-    let mut raw_params = case.params.clone();
-    raw_params.insert("lonlats".to_owned(), case.lonlats.clone());
-    raw_params.insert("profile".to_owned(), case.profile.clone());
-    raw_params
-        .entry("format".to_owned())
-        .or_insert_with(|| "geojson".to_owned());
-
+    let raw_params = build_raw_params(case);
     let parsed = parse_route_params(&raw_params).map_err(|e| format!("params: {e}"))?;
     let mut req = parsed.request;
     req.timeout_ms = Some(60_000);

@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 use std::collections::HashSet;
 
 use brouter_codec::WaypointMatcher;
-use brouter_util::{RawCoord, direction, direction_diff, lon_lat_to_meter_scales};
+use brouter_util::{RawCoord, SegmentGeo, direction, direction_diff, lon_lat_to_meter_scales};
 
 const MAX_CANDIDATES: usize = 5;
 
@@ -31,11 +31,6 @@ pub struct NodePairSet {
 impl NodePairSet {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    pub fn add_pair(&mut self, n1: u64, n2: u64) {
-        self.pairs.insert((n1, n2));
-        self.pairs.insert((n2, n1));
     }
 
     pub fn add_temp_pair(&mut self, n1: u64, n2: u64) {
@@ -199,15 +194,17 @@ impl<'a> WaypointMatcherImpl<'a> {
 
     fn check_segment(&mut self, lon1: i32, lat1: i32, lon2: i32, lat2: i32) {
         let [dlon2m, dlat2m] = lon_lat_to_meter_scales((lat1 + lat2) >> 1);
-        let dx = f64::from(lon2 - lon1) * dlon2m;
-        let dy = f64::from(lat2 - lat1) * dlat2m;
-        let d = (dy * dy + dx * dx).sqrt();
-        if d == 0.0 {
+        let seg = SegmentGeo::new(
+            RawCoord::new(lon1, lat1),
+            RawCoord::new(lon2, lat2),
+            dlon2m,
+            dlat2m,
+        );
+        if seg.d == 0.0 {
             return;
         }
 
-        let len = self.waypoints.len();
-        for i in 0..len {
+        for i in 0..self.waypoints.len() {
             if !self.use_as_start_way && i == 0 {
                 continue;
             }
@@ -222,50 +219,11 @@ impl<'a> WaypointMatcherImpl<'a> {
                 continue;
             }
 
-            let wp = mwp.waypoint;
-            let x1 = f64::from(lon1 - wp.ilon) * dlon2m;
-            let y1 = f64::from(lat1 - wp.ilat) * dlat2m;
-            let x2 = f64::from(lon2 - wp.ilon) * dlon2m;
-            let y2 = f64::from(lat2 - wp.ilat) * dlat2m;
-            let r12 = x1 * x1 + y1 * y1;
-            let r22 = x2 * x2 + y2 * y2;
-            let mut radius = if r12 < r22 {
-                (y1 * dx - x1 * dy).abs() / d
-            } else {
-                (y2 * dx - x2 * dy).abs() / d
-            };
-
-            if radius <= mwp.radius {
-                let mut s1 = x1 * dx + y1 * dy;
-                let mut s2 = x2 * dx + y2 * dy;
-                if s1 < 0.0 {
-                    s1 = -s1;
-                    s2 = -s2;
-                }
-                if s2 > 0.0 {
-                    radius = (if s1 < s2 { r12 } else { r22 }).sqrt();
-                    if radius > mwp.radius {
-                        continue;
-                    }
-                }
-                mwp.radius = radius;
+            if let Some(proj) = seg.project_point(mwp.waypoint, mwp.radius, true) {
+                mwp.radius = proj.radius;
                 mwp.has_update = true;
                 self.any_update = true;
-
-                let cp = if s2 < 0.0 {
-                    let way_fraction = -s2 / (d * d);
-                    let xm = x2 - way_fraction * dx;
-                    let ym = y2 - way_fraction * dy;
-                    RawCoord::new(
-                        (xm / dlon2m + f64::from(wp.ilon)) as i32,
-                        (ym / dlat2m + f64::from(wp.ilat)) as i32,
-                    )
-                } else if s1 > s2 {
-                    RawCoord::new(lon2, lat2)
-                } else {
-                    RawCoord::new(lon1, lat1)
-                };
-                mwp.crosspoint = Some(cp);
+                mwp.crosspoint = Some(proj.point);
             }
         }
     }

@@ -88,6 +88,34 @@ pub fn sanitize_track_name(raw: &str) -> String {
         .collect()
 }
 
+fn get_nonempty<'a>(params: &'a HashMap<String, String>, key: &str) -> Option<&'a str> {
+    params
+        .get(key)
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty())
+}
+
+fn parse_opt_param<T: std::str::FromStr>(
+    params: &HashMap<String, String>,
+    name: &'static str,
+    kind: &'static str,
+) -> Result<Option<T>, ParamError> {
+    let Some(raw) = get_nonempty(params, name) else {
+        return Ok(None);
+    };
+    raw.trim()
+        .parse::<T>()
+        .map(Some)
+        .map_err(|_| ParamError::Invalid {
+            name,
+            message: format!("invalid {kind} `{raw}`"),
+        })
+}
+
+fn parse_bool_flag(params: &HashMap<String, String>, key: &str) -> bool {
+    get_nonempty(params, key).is_some_and(|v| v.trim().parse::<i32>().unwrap_or(0) != 0)
+}
+
 fn check_lon_lat(name: &'static str, lon: f64, lat: f64) -> Result<(), ParamError> {
     if !lon.is_finite()
         || !lat.is_finite()
@@ -102,34 +130,38 @@ fn check_lon_lat(name: &'static str, lon: f64, lat: f64) -> Result<(), ParamErro
     Ok(())
 }
 
+fn parse_coord_pair(
+    name: &'static str,
+    lon_str: &str,
+    lat_str: &str,
+    part: &str,
+) -> Result<(f64, f64), ParamError> {
+    let lon: f64 = lon_str.trim().parse().map_err(|_| ParamError::Invalid {
+        name,
+        message: format!("invalid lon in `{part}`"),
+    })?;
+    let lat: f64 = lat_str.trim().parse().map_err(|_| ParamError::Invalid {
+        name,
+        message: format!("invalid lat in `{part}`"),
+    })?;
+    check_lon_lat(name, lon, lat)?;
+    Ok((lon, lat))
+}
+
 /// Parses `lonlats` string (`lon,lat[,d|m]|lon,lat|...` or `;`-separated, allowing mixed separators).
 pub fn parse_lonlats(raw: &str) -> Result<Vec<WaypointInput>, ParamError> {
     let mut waypoints = Vec::new();
     for (idx, part) in raw.split(['|', ';']).filter(|s| !s.trim().is_empty()).enumerate() {
         let mut fields = part.split(',').map(str::trim);
-        let lon: f64 = fields
-            .next()
-            .ok_or_else(|| ParamError::Invalid {
-                name: "lonlats",
-                message: format!("missing lon at waypoint {idx}"),
-            })?
-            .parse()
-            .map_err(|_| ParamError::Invalid {
-                name: "lonlats",
-                message: format!("invalid lon in `{part}`"),
-            })?;
-        let lat: f64 = fields
-            .next()
-            .ok_or_else(|| ParamError::Invalid {
-                name: "lonlats",
-                message: format!("missing lat at waypoint {idx}"),
-            })?
-            .parse()
-            .map_err(|_| ParamError::Invalid {
-                name: "lonlats",
-                message: format!("invalid lat in `{part}`"),
-            })?;
-        check_lon_lat("lonlats", lon, lat)?;
+        let lon_str = fields.next().ok_or_else(|| ParamError::Invalid {
+            name: "lonlats",
+            message: format!("missing lon at waypoint {idx}"),
+        })?;
+        let lat_str = fields.next().ok_or_else(|| ParamError::Invalid {
+            name: "lonlats",
+            message: format!("missing lat at waypoint {idx}"),
+        })?;
+        let (lon, lat) = parse_coord_pair("lonlats", lon_str, lat_str, part)?;
 
         let name = if idx == 0 {
             "from".to_owned()
@@ -148,9 +180,10 @@ pub fn parse_lonlats(raw: &str) -> Result<Vec<WaypointInput>, ParamError> {
     }
 
     if waypoints.len() >= 2
-        && let Some(last) = waypoints.last_mut() {
-            last.name = "to".to_owned();
-        }
+        && let Some(last) = waypoints.last_mut()
+    {
+        last.name = "to".to_owned();
+    }
     Ok(waypoints)
 }
 
@@ -165,19 +198,11 @@ pub fn parse_nogos(raw: &str) -> Result<Vec<NogoArea>, ParamError> {
                 message: format!("expected lon,lat,radius[,weight], got `{part}`"),
             });
         }
-        let lon: f64 = fields[0].parse().map_err(|_| ParamError::Invalid {
-            name: "nogos",
-            message: format!("invalid lon in `{part}`"),
-        })?;
-        let lat: f64 = fields[1].parse().map_err(|_| ParamError::Invalid {
-            name: "nogos",
-            message: format!("invalid lat in `{part}`"),
-        })?;
+        let (lon, lat) = parse_coord_pair("nogos", fields[0], fields[1], part)?;
         let radius: f64 = fields[2].parse().map_err(|_| ParamError::Invalid {
             name: "nogos",
             message: format!("invalid radius in `{part}`"),
         })?;
-        check_lon_lat("nogos", lon, lat)?;
         if !radius.is_finite() || radius < 0.0 {
             return Err(ParamError::Invalid {
                 name: "nogos",
@@ -264,25 +289,12 @@ pub fn parse_pois(raw: &str) -> Result<Vec<Poi>, ParamError> {
     let mut pois = Vec::new();
     for part in raw.split('|').filter(|s| !s.trim().is_empty()) {
         let mut fields = part.splitn(3, ',');
-        let lon: f64 = fields
-            .next()
-            .unwrap_or("")
-            .trim()
-            .parse()
-            .map_err(|_| ParamError::Invalid {
-                name: "pois",
-                message: format!("invalid lon in `{part}`"),
-            })?;
-        let lat: f64 = fields
-            .next()
-            .unwrap_or("")
-            .trim()
-            .parse()
-            .map_err(|_| ParamError::Invalid {
-                name: "pois",
-                message: format!("invalid lat in `{part}`"),
-            })?;
-        check_lon_lat("pois", lon, lat)?;
+        let (lon, lat) = parse_coord_pair(
+            "pois",
+            fields.next().unwrap_or(""),
+            fields.next().unwrap_or(""),
+            part,
+        )?;
         let name = fields.next().unwrap_or("poi").trim().to_owned();
         pois.push(Poi {
             name,
@@ -295,20 +307,15 @@ pub fn parse_pois(raw: &str) -> Result<Vec<Poi>, ParamError> {
 
 /// Converts a raw `/brouter` parameter map into a validated [`ParsedRouteParams`].
 pub fn parse_route_params(params: &HashMap<String, String>) -> Result<ParsedRouteParams, ParamError> {
-    let lonlats = params
-        .get("lonlats")
-        .filter(|s| !s.trim().is_empty())
-        .ok_or(ParamError::Missing("lonlats"))?;
-    let profile = params
-        .get("profile")
-        .filter(|s| !s.trim().is_empty())
+    let lonlats = get_nonempty(params, "lonlats").ok_or(ParamError::Missing("lonlats"))?;
+    let profile = get_nonempty(params, "profile")
         .ok_or(ParamError::Missing("profile"))?
-        .clone();
+        .to_owned();
 
     let mut waypoints = parse_lonlats(lonlats)?;
 
     // Apply `straight=idx1,idx2,...` direct routing indices
-    if let Some(straight) = params.get("straight").filter(|s| !s.trim().is_empty()) {
+    if let Some(straight) = get_nonempty(params, "straight") {
         for tok in straight.split(',').map(str::trim).filter(|s| !s.is_empty()) {
             let idx: usize = tok.parse().map_err(|_| ParamError::Invalid {
                 name: "straight",
@@ -322,139 +329,88 @@ pub fn parse_route_params(params: &HashMap<String, String>) -> Result<ParsedRout
 
     let mut request = RoutingRequest::new(waypoints);
 
-    if let Some(n) = params.get("nogos").filter(|s| !s.trim().is_empty()) {
+    if let Some(n) = get_nonempty(params, "nogos") {
         request.nogos.extend(parse_nogos(n)?);
     }
-    if let Some(p) = params.get("polylines").filter(|s| !s.trim().is_empty()) {
+    if let Some(p) = get_nonempty(params, "polylines") {
         request.nogos.extend(parse_nogo_shapes(p, false)?);
     }
-    if let Some(p) = params.get("polygons").filter(|s| !s.trim().is_empty()) {
+    if let Some(p) = get_nonempty(params, "polygons") {
         request.nogos.extend(parse_nogo_shapes(p, true)?);
     }
-    if let Some(p) = params.get("pois").filter(|s| !s.trim().is_empty()) {
+    if let Some(p) = get_nonempty(params, "pois") {
         request.pois = parse_pois(p)?;
     }
 
-    if let Some(alt) = params.get("alternativeidx").filter(|s| !s.trim().is_empty()) {
-        let idx: i32 = alt.trim().parse().map_err(|_| ParamError::Invalid {
-            name: "alternativeidx",
-            message: format!("invalid integer `{alt}`"),
-        })?;
+    if let Some(idx) = parse_opt_param::<i32>(params, "alternativeidx", "integer")? {
         request.alternative_idx = idx.clamp(0, 3) as u8;
     }
 
-    let explicit_format = if let Some(fmt) = params.get("format").filter(|s| !s.trim().is_empty()) {
+    let explicit_format = get_nonempty(params, "format").map(|fmt| {
         let f = OutputFormat::parse(fmt);
         request.format = f;
-        Some(f)
-    } else {
-        None
-    };
+        f
+    });
 
-    if let Some(tn) = params.get("trackname").filter(|s| !s.trim().is_empty()) {
+    if let Some(tn) = get_nonempty(params, "trackname") {
         let clean = sanitize_track_name(tn);
         if !clean.is_empty() {
             request.track_name = Some(clean);
         }
     }
 
-    if let Some(v) = params.get("exportWaypoints").filter(|s| !s.trim().is_empty()) {
-        request.export_waypoints = v.trim().parse::<i32>().unwrap_or(0) != 0;
-    }
-    if let Some(v) = params
-        .get("exportCorrectedWaypoints")
-        .filter(|s| !s.trim().is_empty())
-    {
-        request.export_corrected_waypoints = v.trim().parse::<i32>().unwrap_or(0) != 0;
-    }
+    request.export_waypoints = parse_bool_flag(params, "exportWaypoints");
+    request.export_corrected_waypoints = parse_bool_flag(params, "exportCorrectedWaypoints");
 
-    if let Some(ti) = params.get("timode").filter(|s| !s.trim().is_empty()) {
-        let code: i32 = ti.trim().parse().map_err(|_| ParamError::Invalid {
-            name: "timode",
-            message: format!("invalid integer `{ti}`"),
-        })?;
+    if let Some(code) = parse_opt_param::<i32>(params, "timode", "integer")? {
         request.turn_instruction_mode = Some(TurnInstructionMode::from_code(code));
     }
 
-    if let Some(h) = params.get("heading").filter(|s| !s.trim().is_empty()) {
-        let deg: f32 = h.trim().parse().map_err(|_| ParamError::Invalid {
-            name: "heading",
-            message: format!("invalid float `{h}`"),
-        })?;
+    if let Some(deg) = parse_opt_param::<f32>(params, "heading", "float")? {
         if !deg.is_finite() {
             return Err(ParamError::Invalid {
                 name: "heading",
-                message: format!("non-finite heading `{h}`"),
+                message: format!("non-finite heading `{deg}`"),
             });
         }
         request.heading = Some(deg.round() as i32);
     }
 
-    if let Some(em) = params.get("engineMode").filter(|s| !s.trim().is_empty()) {
-        let code: i32 = em.trim().parse().map_err(|_| ParamError::Invalid {
-            name: "engineMode",
-            message: format!("invalid integer `{em}`"),
-        })?;
+    if let Some(code) = parse_opt_param::<i32>(params, "engineMode", "integer")? {
         request.engine_mode = EngineMode::from_code(code);
     }
 
-    if let Some(rd) = params
-        .get("roundtripDistance")
-        .filter(|s| !s.trim().is_empty())
-    {
-        let dist_m: f64 = rd.trim().parse().map_err(|_| ParamError::Invalid {
-            name: "roundtripDistance",
-            message: format!("invalid float `{rd}`"),
-        })?;
+    if let Some(dist_m) = parse_opt_param::<f64>(params, "roundtripDistance", "float")? {
         if !dist_m.is_finite() || dist_m <= 0.0 || dist_m > 100_000.0 {
             return Err(ParamError::Invalid {
                 name: "roundtripDistance",
-                message: format!("must be finite and in (0, 100000] meters, got `{rd}`"),
+                message: format!("must be finite and in (0, 100000] meters, got `{dist_m}`"),
             });
         }
         request.roundtrip_distance_m = Some(dist_m);
     }
 
-    if let Some(rdir) = params
-        .get("roundtripDirection")
-        .filter(|s| !s.trim().is_empty())
-    {
-        let deg: f64 = rdir.trim().parse().map_err(|_| ParamError::Invalid {
-            name: "roundtripDirection",
-            message: format!("invalid float `{rdir}`"),
-        })?;
+    if let Some(deg) = parse_opt_param::<f64>(params, "roundtripDirection", "float")? {
         if !deg.is_finite() || !(-360.0..=360.0).contains(&deg) {
             return Err(ParamError::Invalid {
                 name: "roundtripDirection",
-                message: format!("must be finite and in [-360, 360], got `{rdir}`"),
+                message: format!("must be finite and in [-360, 360], got `{deg}`"),
             });
         }
         request.roundtrip_direction_deg = Some(deg);
     }
 
-    if let Some(rpts) = params
-        .get("roundtripPoints")
-        .filter(|s| !s.trim().is_empty())
-    {
-        let pts: usize = rpts.trim().parse().map_err(|_| ParamError::Invalid {
-            name: "roundtripPoints",
-            message: format!("invalid integer `{rpts}`"),
-        })?;
+    if let Some(pts) = parse_opt_param::<usize>(params, "roundtripPoints", "integer")? {
         if !(3..=12).contains(&pts) {
             return Err(ParamError::Invalid {
                 name: "roundtripPoints",
-                message: format!("must be between 3 and 12, got `{rpts}`"),
+                message: format!("must be between 3 and 12, got `{pts}`"),
             });
         }
         request.roundtrip_points = Some(pts);
     }
 
-    if let Some(same) = params
-        .get("allowSameway")
-        .filter(|s| !s.trim().is_empty())
-    {
-        request.allow_same_way_back = same.trim().parse::<i32>().unwrap_or(0) != 0;
-    }
+    request.allow_same_way_back = parse_bool_flag(params, "allowSameway");
 
     // Collect `profile:<key>=<val>` dynamic overrides
     let mut profile_overrides = HashMap::new();

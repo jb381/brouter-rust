@@ -164,6 +164,113 @@ pub fn direction_diff(b1: f64, b2: f64) -> f64 {
     r.abs()
 }
 
+/// Precomputed local metric projection geometry for a directed segment `(p1 -> p2)`.
+#[derive(Debug, Clone, Copy)]
+pub struct SegmentGeo {
+    pub p1: crate::coord::RawCoord,
+    pub p2: crate::coord::RawCoord,
+    pub dx: f64,
+    pub dy: f64,
+    pub d: f64,
+    pub dlon2m: f64,
+    pub dlat2m: f64,
+}
+
+/// Result of projecting a target coordinate onto a [`SegmentGeo`].
+#[derive(Debug, Clone, Copy)]
+pub struct SegmentProjection {
+    pub radius: f64,
+    /// Fraction measured from `p2` toward `p1` (matching Java's `wayFraction`).
+    pub way_fraction: f64,
+    pub point: crate::coord::RawCoord,
+}
+
+impl SegmentGeo {
+    #[inline]
+    pub fn new(
+        p1: crate::coord::RawCoord,
+        p2: crate::coord::RawCoord,
+        dlon2m: f64,
+        dlat2m: f64,
+    ) -> Self {
+        let dx = f64::from(p2.ilon - p1.ilon) * dlon2m;
+        let dy = f64::from(p2.ilat - p1.ilat) * dlat2m;
+        Self {
+            p1,
+            p2,
+            dx,
+            dy,
+            d: (dy * dy + dx * dx).sqrt(),
+            dlon2m,
+            dlat2m,
+        }
+    }
+
+    /// Projects `target` onto this segment if within `max_radius` meters.
+    ///
+    /// When `inclusive_perp` is `true`, uses `<=` on the initial perpendicular distance check
+    /// (waypoint matching); otherwise uses strict `<` (nogo/endpoint check).
+    #[inline]
+    pub fn project_point(
+        &self,
+        target: crate::coord::RawCoord,
+        max_radius: f64,
+        inclusive_perp: bool,
+    ) -> Option<SegmentProjection> {
+        let x1 = f64::from(self.p1.ilon - target.ilon) * self.dlon2m;
+        let y1 = f64::from(self.p1.ilat - target.ilat) * self.dlat2m;
+        let x2 = f64::from(self.p2.ilon - target.ilon) * self.dlon2m;
+        let y2 = f64::from(self.p2.ilat - target.ilat) * self.dlat2m;
+        let r12 = x1 * x1 + y1 * y1;
+        let r22 = x2 * x2 + y2 * y2;
+        let mut radius = if r12 < r22 {
+            (y1 * self.dx - x1 * self.dy).abs() / self.d
+        } else {
+            (y2 * self.dx - x2 * self.dy).abs() / self.d
+        };
+        if if inclusive_perp {
+            radius > max_radius
+        } else {
+            radius >= max_radius
+        } {
+            return None;
+        }
+        let mut s1 = x1 * self.dx + y1 * self.dy;
+        let mut s2 = x2 * self.dx + y2 * self.dy;
+        if s1 < 0.0 {
+            s1 = -s1;
+            s2 = -s2;
+        }
+        if s2 > 0.0 {
+            radius = (if s1 < s2 { r12 } else { r22 }).sqrt();
+            if radius > max_radius {
+                return None;
+            }
+        }
+        let (way_fraction, point) = if s2 < 0.0 {
+            let wf = -s2 / (self.d * self.d);
+            let xm = x2 - wf * self.dx;
+            let ym = y2 - wf * self.dy;
+            (
+                wf,
+                crate::coord::RawCoord::new(
+                    (xm / self.dlon2m + f64::from(target.ilon)) as i32,
+                    (ym / self.dlat2m + f64::from(target.ilat)) as i32,
+                ),
+            )
+        } else if s1 > s2 {
+            (0.0, self.p2)
+        } else {
+            (1.0, self.p1)
+        };
+        Some(SegmentProjection {
+            radius,
+            way_fraction,
+            point,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

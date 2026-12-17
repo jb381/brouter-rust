@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use brouter_util::MixReader;
 
@@ -286,41 +286,34 @@ impl ElevationProvider {
         i16::MIN
     }
 
-    fn load_bef(&self, base_name: &str) -> Option<ElevationRaster> {
-        let filename = format!("{base_name}.bef");
+    fn load_raster(
+        &self,
+        filename: &str,
+        decode: impl Fn(&[u8]) -> Result<ElevationRaster>,
+    ) -> Option<ElevationRaster> {
         for dir in [self.primary_dir.as_deref(), self.fallback_dir.as_deref()]
             .into_iter()
             .flatten()
         {
-            let path = dir.join(&filename);
+            let path = dir.join(filename);
             if path.is_file()
                 && let Ok(bytes) = fs::read(&path)
-                    && let Ok(raster) = ElevationRaster::decode_bef(&bytes) {
-                        return Some(raster);
-                    }
+                && let Ok(raster) = decode(&bytes)
+            {
+                return Some(raster);
+            }
         }
         None
+    }
+
+    fn load_bef(&self, base_name: &str) -> Option<ElevationRaster> {
+        self.load_raster(&format!("{base_name}.bef"), ElevationRaster::decode_bef)
     }
 
     fn load_hgt(&self, base_name: &str, lat_deg: i32, lon_deg: i32) -> Option<ElevationRaster> {
-        let filename = format!("{base_name}.hgt");
-        for dir in [self.primary_dir.as_deref(), self.fallback_dir.as_deref()]
-            .into_iter()
-            .flatten()
-        {
-            let path = dir.join(&filename);
-            if path.is_file()
-                && let Ok(bytes) = fs::read(&path)
-                    && let Ok(raster) = ElevationRaster::decode_hgt(&bytes, lat_deg, lon_deg) {
-                        return Some(raster);
-                    }
-        }
-        None
-    }
-
-    pub fn load_bef_file(path: &Path) -> Result<ElevationRaster> {
-        let bytes = fs::read(path)?;
-        ElevationRaster::decode_bef(&bytes)
+        self.load_raster(&format!("{base_name}.hgt"), |b| {
+            ElevationRaster::decode_hgt(b, lat_deg, lon_deg)
+        })
     }
 }
 

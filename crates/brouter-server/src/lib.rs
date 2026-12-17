@@ -17,8 +17,10 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+    use axum::Router;
     use axum::body::Body;
     use axum::http::{Method, Request, StatusCode};
+    use axum::response::Response;
     use brouter_map_creator::{MapCreatorConfig, build_segments};
     use brouter_mapaccess::FileSegmentSource;
     use tokio::sync::Semaphore;
@@ -26,6 +28,44 @@ mod tests {
 
     use crate::http::{AppState, McpHttpConfig, build_router};
     use crate::profiles::ProfileStore;
+
+    async fn send_req(app: &Router, req: Request<Body>) -> Response {
+        app.clone().oneshot(req).await.unwrap()
+    }
+
+    async fn resp_bytes(resp: Response) -> Vec<u8> {
+        axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec()
+    }
+
+    async fn get_json(app: &Router, uri: &str) -> serde_json::Value {
+        let resp = send_req(app, Request::get(uri).body(Body::empty()).unwrap()).await;
+        assert_eq!(resp.status(), StatusCode::OK, "GET {uri}");
+        serde_json::from_slice(&resp_bytes(resp).await).unwrap()
+    }
+
+    async fn post_mcp_init(
+        app: &Router,
+        body: &serde_json::Value,
+        origin: Option<&str>,
+        auth: Option<&str>,
+    ) -> Response {
+        let mut builder = Request::builder()
+            .method(Method::POST)
+            .uri("/mcp")
+            .header("host", "127.0.0.1:17777")
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream");
+        if let Some(o) = origin {
+            builder = builder.header("origin", o);
+        }
+        if let Some(a) = auth {
+            builder = builder.header("authorization", a);
+        }
+        send_req(app, builder.body(Body::from(body.to_string())).unwrap()).await
+    }
 
     #[tokio::test]
     async fn server_endpoints_end_to_end() {
@@ -72,33 +112,15 @@ mod tests {
         });
 
         // 1. GET /api/profiles
-        let resp = app
-            .clone()
-            .oneshot(Request::get("/api/profiles").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
-        let list: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let list = get_json(&app, "/api/profiles").await;
         assert!(list.as_array().unwrap().len() >= 10);
 
         // 2. GET /api/segments
-        let resp = app
-            .clone()
-            .oneshot(Request::get("/api/segments").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
-        let segs: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let segs = get_json(&app, "/api/segments").await;
         assert_eq!(segs.as_array().unwrap().len(), 2);
 
         // 2b. GET /api/version
-        let resp = app
-            .clone()
-            .oneshot(Request::get("/api/version").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
+        let resp = send_req(&app, Request::get("/api/version").body(Body::empty()).unwrap()).await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(
             resp.headers()
@@ -106,26 +128,16 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("no-cache")
         );
-        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
-        let ver: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let ver: serde_json::Value = serde_json::from_slice(&resp_bytes(resp).await).unwrap();
         assert_eq!(ver["name"], "brouter-server");
         assert!(ver["version"].as_str().is_some_and(|v| !v.is_empty()));
 
         // 3. GET /brouter (GeoJSON route across Dreieich segment border)
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::get(
-                    "/brouter?lonlats=8.720897,50.002515|8.723658,49.997510&profile=trekking&alternativeidx=0&format=geojson&timode=3",
-                )
-                .body(Body::empty())
-                .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
-        let geojson: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let geojson = get_json(
+            &app,
+            "/brouter?lonlats=8.720897,50.002515|8.723658,49.997510&profile=trekking&alternativeidx=0&format=geojson&timode=3",
+        )
+        .await;
         assert_eq!(geojson["type"], "FeatureCollection");
         let coords = geojson["features"][0]["geometry"]["coordinates"]
             .as_array()
@@ -133,81 +145,66 @@ mod tests {
         assert_eq!(coords.len(), 51);
 
         // 4. POST /brouter (form-urlencoded with profile override)
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri("/brouter")
-                    .header("content-type", "application/x-www-form-urlencoded")
-                    .body(Body::from(
-                        "lonlats=8.723037,50.000491|8.712737,50.002899&profile=trekking&format=gpx&profile:avoid_unsafe=1.0",
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let resp = send_req(
+            &app,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/brouter")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(
+                    "lonlats=8.723037,50.000491|8.712737,50.002899&profile=trekking&format=gpx&profile:avoid_unsafe=1.0",
+                ))
+                .unwrap(),
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
-        let gpx = String::from_utf8(body.to_vec()).unwrap();
+        let gpx = String::from_utf8(resp_bytes(resp).await).unwrap();
         assert!(gpx.contains("<gpx"));
         assert!(gpx.contains("<trkpt"));
 
         // 5. POST /brouter/profile (upload custom profile & route with it)
         let trekking_src = fs::read_to_string("../../fixtures/profiles2/trekking.brf").unwrap();
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri("/brouter/profile")
-                    .body(Body::from(trekking_src))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let resp = send_req(
+            &app,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/brouter/profile")
+                .body(Body::from(trekking_src))
+                .unwrap(),
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
-        let upload_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let upload_json: serde_json::Value = serde_json::from_slice(&resp_bytes(resp).await).unwrap();
         let custom_id = upload_json["profileid"].as_str().unwrap();
         assert!(custom_id.starts_with("custom_"));
 
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::get(format!(
-                    "/brouter?lonlats=8.720897,50.002515|8.723658,49.997510&profile={custom_id}&format=csv"
-                ))
-                .body(Body::empty())
-                .unwrap(),
-            )
-            .await
-            .unwrap();
+        let resp = send_req(
+            &app,
+            Request::get(format!(
+                "/brouter?lonlats=8.720897,50.002515|8.723658,49.997510&profile={custom_id}&format=csv"
+            ))
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::OK);
 
         // 6. Invalid profile upload returns JSON error
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri("/brouter/profile")
-                    .body(Body::from("---context:way\nassign costfactor divide 1 0\n"))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let resp = send_req(
+            &app,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/brouter/profile")
+                .body(Body::from("---context:way\nassign costfactor divide 1 0\n"))
+                .unwrap(),
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
-        let err_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let err_json: serde_json::Value = serde_json::from_slice(&resp_bytes(resp).await).unwrap();
         assert!(err_json["error"].as_str().is_some());
 
         // 7. GET /api/openapi.yaml
-        let resp = app
-            .clone()
-            .oneshot(Request::get("/api/openapi.yaml").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
+        let resp = send_req(&app, Request::get("/api/openapi.yaml").body(Body::empty()).unwrap()).await;
         assert_eq!(resp.status(), StatusCode::OK);
         let ct = resp
             .headers()
@@ -215,18 +212,13 @@ mod tests {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
         assert!(ct.starts_with("application/yaml"));
-        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
-        let yaml = String::from_utf8(body.to_vec()).unwrap();
+        let yaml = String::from_utf8(resp_bytes(resp).await).unwrap();
         assert!(yaml.contains("openapi: 3.1.0"));
         assert!(yaml.contains("/brouter:"));
         assert!(yaml.contains("/api/segments:"));
 
         // 8. GET /api/docs
-        let resp = app
-            .clone()
-            .oneshot(Request::get("/api/docs").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
+        let resp = send_req(&app, Request::get("/api/docs").body(Body::empty()).unwrap()).await;
         assert_eq!(resp.status(), StatusCode::OK);
         let ct = resp
             .headers()
@@ -234,8 +226,7 @@ mod tests {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
         assert!(ct.starts_with("text/html"));
-        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
-        let html = String::from_utf8(body.to_vec()).unwrap();
+        let html = String::from_utf8(resp_bytes(resp).await).unwrap();
         assert!(html.contains("/api/openapi.yaml"));
         assert!(html.contains("BRouter Rust"));
 
@@ -250,40 +241,12 @@ mod tests {
                 "clientInfo": { "name": "test-client", "version": "1.0" }
             }
         });
-        let evil_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri("/mcp")
-                    .header("host", "127.0.0.1:17777")
-                    .header("origin", "https://evil.example")
-                    .header("content-type", "application/json")
-                    .header("accept", "application/json, text/event-stream")
-                    .body(Body::from(init_req.to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let evil_resp = post_mcp_init(&app, &init_req, Some("https://evil.example"), None).await;
         assert_eq!(evil_resp.status(), StatusCode::FORBIDDEN);
         assert!(evil_resp.headers().get("access-control-allow-origin").is_none());
 
         // 10. Streamable HTTP POST /mcp accepts trusted loopback Origin and returns Mcp-Session-Id
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri("/mcp")
-                    .header("host", "127.0.0.1:17777")
-                    .header("origin", "http://127.0.0.1:17777")
-                    .header("content-type", "application/json")
-                    .header("accept", "application/json, text/event-stream")
-                    .body(Body::from(init_req.to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let resp = post_mcp_init(&app, &init_req, Some("http://127.0.0.1:17777"), None).await;
         assert_eq!(resp.status(), StatusCode::OK);
         let session_id = resp
             .headers()
@@ -314,46 +277,20 @@ mod tests {
                 ..McpHttpConfig::default()
             }),
         });
-        let unauth = auth_app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri("/mcp")
-                    .header("host", "127.0.0.1:17777")
-                    .header("content-type", "application/json")
-                    .header("accept", "application/json, text/event-stream")
-                    .body(Body::from(init_req.to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let unauth = post_mcp_init(&auth_app, &init_req, None, None).await;
         assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
-        let authed = auth_app
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri("/mcp")
-                    .header("host", "127.0.0.1:17777")
-                    .header("authorization", "Bearer secret-token-123")
-                    .header("content-type", "application/json")
-                    .header("accept", "application/json, text/event-stream")
-                    .body(Body::from(init_req.to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let authed =
+            post_mcp_init(&auth_app, &init_req, None, Some("Bearer secret-token-123")).await;
         assert_eq!(authed.status(), StatusCode::OK);
 
         // 12. Path traversal rejection
-        let resp = app
-            .oneshot(
-                Request::get("/api/profiles/..%2F..%2Fetc%2Fpasswd")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let resp = send_req(
+            &app,
+            Request::get("/api/profiles/..%2F..%2Fetc%2Fpasswd")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
         assert!(resp.status().is_client_error());
 
         let _ = fs::remove_dir_all(&tmp);

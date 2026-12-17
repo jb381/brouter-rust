@@ -9,7 +9,7 @@ use tokio::sync::Mutex;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::types::{BoundingBox, GeocodeHit, GeocodeRequest, GeocodeResponse};
+use crate::types::{BoundingBox, GeocodeHit, GeocodeRequest, GeocodeResponse, is_valid_lon_lat};
 
 /// Default OSM Photon geocoding endpoint.
 pub const DEFAULT_PHOTON_URL: &str = "https://photon.komoot.io/api";
@@ -56,10 +56,7 @@ pub async fn run_geocode(
         return Err("bias_lon and bias_lat must both be provided together".to_owned());
     }
     if let (Some(lon), Some(lat)) = (req.bias_lon, req.bias_lat)
-        && (!lon.is_finite()
-            || !lat.is_finite()
-            || !(-180.0..=180.0).contains(&lon)
-            || !(-90.0..=90.0).contains(&lat))
+        && !is_valid_lon_lat(lon, lat)
     {
         return Err("bias_lon must be in [-180, 180] and bias_lat in [-90, 90]".to_owned());
     }
@@ -199,11 +196,7 @@ async fn query_photon(
             break;
         }
         let [lon, lat] = f.geometry.coordinates;
-        if !lon.is_finite()
-            || !lat.is_finite()
-            || !(-180.0..=180.0).contains(&lon)
-            || !(-90.0..=90.0).contains(&lat)
-        {
+        if !is_valid_lon_lat(lon, lat) {
             continue;
         }
         let p = f.properties;
@@ -337,11 +330,7 @@ async fn query_nominatim(
         let Ok(lat) = place.lat.parse::<f64>() else {
             continue;
         };
-        if !lon.is_finite()
-            || !lat.is_finite()
-            || !(-180.0..=180.0).contains(&lon)
-            || !(-90.0..=90.0).contains(&lat)
-        {
+        if !is_valid_lon_lat(lon, lat) {
             continue;
         }
         let bbox = place.boundingbox.and_then(|[s, n, w, e]| {

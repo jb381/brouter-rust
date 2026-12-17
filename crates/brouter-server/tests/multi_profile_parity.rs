@@ -1,45 +1,28 @@
 //! Multi-profile routing regression & parity tests, multi-point GetInfo/GetElev,
 //! and RFC 8259 GeoJSON escaping checks.
 
+mod common;
+
 use std::collections::HashMap;
-use std::fs;
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use brouter_core::{
     EngineMode, OutputFormat, Poi, RoutingEngine, RoutingRequest, TurnInstructionMode,
     WaypointInput,
 };
 use brouter_expressions::{CompiledProfile, LookupMetadata};
-use brouter_map_creator::{MapCreatorConfig, build_segments};
 use brouter_mapaccess::{FileSegmentSource, SegmentSource};
 use brouter_util::RawCoord;
 
 #[test]
 fn multi_profile_dreieich_parity_and_multipoint_info() {
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let tmp = std::env::temp_dir().join(format!("brouter_parity_{nonce}"));
-    let seg_dir = tmp.join("segments");
+    let tmp = common::temp_dir("brouter_parity");
+    let seg_dir = tmp.path().join("segments");
+    common::build_dreieich_segments(&seg_dir);
 
-    build_segments(&MapCreatorConfig {
-        pbf_path: PathBuf::from("../../fixtures/map-creator/dreieich.pbf"),
-        lookups_path: PathBuf::from("../../fixtures/profiles2/lookups.dat"),
-        filter_profile_path: PathBuf::from("../../fixtures/profiles2/all.brf"),
-        report_profile_path: Some(PathBuf::from("../../fixtures/profiles2/trekking.brf")),
-        check_profile_path: Some(PathBuf::from("../../fixtures/profiles2/softaccess.brf")),
-        elevation_dir: Some(PathBuf::from("../../fixtures/map-creator")),
-        elevation_fallback_dir: None,
-        output_dir: seg_dir.clone(),
-        skip_encoding_check: true,
-    })
-    .expect("build_segments");
-
+    let profiles_dir = common::profiles_dir();
     let lookups = Arc::new(
-        LookupMetadata::from_file("../../fixtures/profiles2/lookups.dat").expect("lookups"),
+        LookupMetadata::from_file(profiles_dir.join("lookups.dat")).expect("lookups"),
     );
     let source = Arc::new(FileSegmentSource::new(&seg_dir)) as Arc<dyn SegmentSource>;
     let uncached_source =
@@ -57,7 +40,7 @@ fn multi_profile_dreieich_parity_and_multipoint_info() {
     ] {
         let profile = Arc::new(
             CompiledProfile::from_file(
-                format!("../../fixtures/profiles2/{profile_name}.brf"),
+                profiles_dir.join(format!("{profile_name}.brf")),
                 Arc::clone(&lookups),
                 &empty,
             )
@@ -109,7 +92,7 @@ fn multi_profile_dreieich_parity_and_multipoint_info() {
     // 2. Multi-point GetInfo & GetElev
     let trekking = Arc::new(
         CompiledProfile::from_file(
-            "../../fixtures/profiles2/trekking.brf",
+            profiles_dir.join("trekking.brf"),
             Arc::clone(&lookups),
             &empty,
         )
@@ -144,6 +127,4 @@ fn multi_profile_dreieich_parity_and_multipoint_info() {
     assert_eq!(info_features[1]["geometry"], elev_features[1]["geometry"]);
     assert!(elev_features[0]["properties"]["message"].is_null());
     assert!(elev_features[1]["properties"]["message"].is_null());
-
-    let _ = fs::remove_dir_all(&tmp);
 }

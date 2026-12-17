@@ -191,10 +191,6 @@ impl RoutingEngine {
         self
     }
 
-    pub fn cancel_handle(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.cancel)
-    }
-
     /// Executes a `RoutingRequest` using an externally owned cancellation flag.
     pub fn route_with_cancel(
         mut self,
@@ -397,18 +393,6 @@ impl RoutingEngine {
         results
     }
 
-    /// Queries point elevation and matched way tags using an externally owned cancellation flag.
-    pub fn point_info_with_cancel(
-        mut self,
-        coord: RawCoord,
-        req: &RoutingRequest,
-        cancel: Arc<AtomicBool>,
-    ) -> Result<PointInfo> {
-        self.cancel = cancel;
-        let cfg = RoutingConfig::from_profile(&self.profile, req);
-        self.point_info(coord, cfg.waypoint_catching_range)
-    }
-
     fn do_get_info(&self, req: &RoutingRequest) -> Result<RouteOutput> {
         if req.waypoints.is_empty() {
             return Err(RoutingError::InvalidRequest(
@@ -517,7 +501,6 @@ impl RoutingEngine {
                     s_wp,
                     e_wp,
                     0.0,
-                    0.0,
                     None,
                     None,
                     None,
@@ -573,11 +556,16 @@ impl RoutingEngine {
 
                     let seg = if start_wp.wpt_type == WaypointType::Direct {
                         build_beeline_segment(start_wp, end_wp, leg + 1)
-                    } else if cfg.inverse_routing {
-                        ctx.inverse_direction = true;
+                    } else {
+                        let (s, e) = if cfg.inverse_routing {
+                            ctx.inverse_direction = true;
+                            (end_wp, start_wp)
+                        } else {
+                            (start_wp, end_wp)
+                        };
                         let leg_res = self.search_routed_leg(
-                            end_wp,
-                            start_wp,
+                            s,
+                            e,
                             ref_tracks[leg].as_ref(),
                             &model,
                             &mut ctx,
@@ -589,33 +577,12 @@ impl RoutingEngine {
                         ctx.inverse_direction = false;
                         match leg_res {
                             Ok(mut t) => {
-                                t.nodes.reverse();
-                                t.build_indices();
+                                if cfg.inverse_routing {
+                                    t.nodes.reverse();
+                                    t.build_indices();
+                                }
                                 t
                             }
-                            Err(RoutingError::NoTrackFound(ref msg)) if msg == "__ISLAND__" => {
-                                if island_pairs.freeze_count() < 5 {
-                                    island_pairs.freeze_temp_pairs();
-                                    retry_for_island = true;
-                                    break;
-                                }
-                                return Err(RoutingError::NoTrackFound("island detected".into()));
-                            }
-                            Err(e) => return Err(e),
-                        }
-                    } else {
-                        match self.search_routed_leg(
-                            start_wp,
-                            end_wp,
-                            ref_tracks[leg].as_ref(),
-                            &model,
-                            &mut ctx,
-                            &mut cache,
-                            &mut way_eval,
-                            &mut node_eval,
-                            &mut island_pairs,
-                        ) {
-                            Ok(t) => t,
                             Err(RoutingError::NoTrackFound(ref msg)) if msg == "__ISLAND__" => {
                                 if island_pairs.freeze_count() < 5 {
                                     island_pairs.freeze_temp_pairs();
@@ -657,7 +624,6 @@ impl RoutingEngine {
                 total_track.pois = req.pois.clone();
                 total_track.export_waypoints = req.export_waypoints;
                 total_track.export_corrected_waypoints = req.export_corrected_waypoints;
-                total_track.showspeed = cfg.show_speed;
                 total_track.show_speed_profile = cfg.show_speed_profile;
                 total_track.show_time = cfg.show_time;
 
@@ -779,7 +745,6 @@ impl RoutingEngine {
         island_pairs: &mut NodePairSet,
     ) -> Result<OsmTrack> {
         let mut track: Option<OsmTrack> = None;
-        let mut last_air_factor = 0.0f64;
         let coeffs = [ctx.config.pass1_coefficient, ctx.config.pass2_coefficient];
 
         for (pass_idx, &air_factor) in coeffs.iter().enumerate() {
@@ -790,7 +755,6 @@ impl RoutingEngine {
                 start_wp,
                 end_wp,
                 air_factor,
-                last_air_factor,
                 track.as_ref(),
                 ref_track,
                 None,
@@ -805,7 +769,6 @@ impl RoutingEngine {
                 AstarOutcome::Found(mut t) => {
                     t.build_indices();
                     track = Some(*t);
-                    last_air_factor = air_factor;
                 }
                 AstarOutcome::Island => {
                     return Err(RoutingError::NoTrackFound("__ISLAND__".into()));
@@ -822,7 +785,6 @@ impl RoutingEngine {
         let mut detailed_track = match self.run_astar(
             start_wp,
             end_wp,
-            0.0,
             0.0,
             None,
             ref_track,
@@ -849,7 +811,6 @@ impl RoutingEngine {
         start_wp: &MatchedWaypoint,
         end_wp: &MatchedWaypoint,
         air_distance_cost_factor: f64,
-        last_air_distance_cost_factor: f64,
         cost_cutting_track: Option<&OsmTrack>,
         ref_track: Option<&OsmTrack>,
         guide_track: Option<&OsmTrack>,
@@ -868,7 +829,6 @@ impl RoutingEngine {
             cache.detailed = detail_mode;
         }
         island_pairs.clear_temp_pairs();
-        let _ = last_air_distance_cost_factor;
         let timeout_ms = ctx.config.timeout_ms;
         #[cfg(not(target_arch = "wasm32"))]
         let pass_start = Instant::now();

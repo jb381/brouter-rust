@@ -1,89 +1,54 @@
-//! Edge-reduced median filter and byte-slice interner.
+//! Byte-slice interner and fast non-cryptographic integer hasher.
 
 use std::collections::HashSet;
+use std::hash::{BuildHasher, Hasher};
 use std::sync::Arc;
 
-use crate::error::{Result, UtilError};
+/// Fast non-cryptographic hasher for trusted internal integer and pointer keys.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct FastBuildHasher;
 
-/// Median filter with additional edge reduction (port of `ReducedMedianFilter`).
-#[derive(Debug, Clone)]
-pub struct ReducedMedianFilter {
-    weights: Vec<f64>,
-    values: Vec<i32>,
+#[derive(Debug, Default)]
+pub struct FastHasher(u64);
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0 ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0 ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
 }
 
-impl ReducedMedianFilter {
-    pub fn with_capacity(cap: usize) -> Self {
-        Self {
-            weights: Vec::with_capacity(cap),
-            values: Vec::with_capacity(cap),
-        }
-    }
+impl BuildHasher for FastBuildHasher {
+    type Hasher = FastHasher;
 
-    pub fn reset(&mut self) {
-        self.weights.clear();
-        self.values.clear();
-    }
-
-    pub fn add_sample(&mut self, weight: f64, value: i32) {
-        if weight.is_nan() || weight <= 0.0 {
-            return;
-        }
-        for (i, &v) in self.values.iter().enumerate() {
-            if v == value {
-                self.weights[i] += weight;
-                return;
-            }
-        }
-        self.weights.push(weight);
-        self.values.push(value);
-    }
-
-    pub fn calc_edge_reduced_median(&mut self, fraction: f64) -> Result<f64> {
-        let trim = (1.0 - fraction) / 2.0;
-        self.remove_edge_weight(trim, true)?;
-        self.remove_edge_weight(trim, false)?;
-
-        let mut total_weight = 0.0;
-        let mut total_value = 0.0;
-        for (&w, &v) in self.weights.iter().zip(self.values.iter()) {
-            total_weight += w;
-            total_value += w * f64::from(v);
-        }
-        Ok(total_value / total_weight)
-    }
-
-    fn remove_edge_weight(&mut self, mut excess_weight: f64, high: bool) -> Result<()> {
-        while excess_weight > 0.0 {
-            let mut total_weight = 0.0;
-            let mut minmax = 0i32;
-            for (&w, &v) in self.weights.iter().zip(self.values.iter()) {
-                if w > 0.0 {
-                    if total_weight == 0.0 || (if high { v > minmax } else { v < minmax }) {
-                        minmax = v;
-                    }
-                    total_weight += w;
-                }
-            }
-            if total_weight < excess_weight {
-                return Err(UtilError::InsufficientFilterWeight {
-                    requested: excess_weight,
-                    available: total_weight,
-                });
-            }
-            for (w, &v) in self.weights.iter_mut().zip(self.values.iter()) {
-                if v == minmax && *w > 0.0 {
-                    if excess_weight > *w {
-                        excess_weight -= *w;
-                        *w = 0.0;
-                    } else {
-                        *w -= excess_weight;
-                        excess_weight = 0.0;
-                    }
-                }
-            }
-        }
-        Ok(())
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastHasher(0)
     }
 }
 
@@ -119,18 +84,6 @@ impl ByteArrayUnifier {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn reduced_median_matches_expected() {
-        let mut f = ReducedMedianFilter::with_capacity(8);
-        f.add_sample(0.2, 10);
-        f.add_sample(0.2, 20);
-        f.add_sample(0.2, 30);
-        f.add_sample(0.2, 40);
-        f.add_sample(0.2, 50);
-        let res = f.calc_edge_reduced_median(0.6).unwrap();
-        assert!((res - 30.0).abs() < 1e-9);
-    }
 
     #[test]
     fn unifier_deduplicates_slices() {

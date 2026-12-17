@@ -9,14 +9,14 @@ pub use repository::{
     ProfileChoiceOption, ProfileInfo, ProfileParamInfo, ProfileRepoError, ProfileRepository,
 };
 pub use server::{
-    BrouterMcpServer, LocalSessionManager, McpConfig, StreamableHttpServerConfig,
-    StreamableHttpService, serve_stdio, streamable_http_service,
+    BrouterMcpServer, CancelOnDrop, LocalSessionManager, McpConfig, StreamableHttpServerConfig,
+    StreamableHttpService, TempFileGuard, serve_stdio, streamable_http_service,
 };
 pub use types::{
     BoundingBox, Coordinate, ExportRouteGpxRequest, ExportRouteGpxResponse, GeocodeHit,
     GeocodeRequest, GeocodeResponse, GetPointInfoRequest, GetPointInfoResponse,
     GetProfileSourceRequest, GetProfileSourceResponse, ListProfilesRequest, ListProfilesResponse,
     ListSegmentsResponse, NogoCircleInput, NogoShapeInput, PlanRoundtripRequest, PlanRouteRequest,
-    PointInfoItem, RouteSummaryResponse, SegmentTileInfo, TagDistanceShare, TurnInstruction,
-    ValidateProfileRequest, ValidateProfileResponse,
+    PointInfoItem, RouteRequestParams, RouteSummaryResponse, SegmentTileInfo, TagDistanceShare,
+    TurnInstruction, ValidateProfileRequest, ValidateProfileResponse,
 };

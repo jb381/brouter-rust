@@ -41,6 +41,24 @@ fn format_energy_kwh(joules: i32) -> String {
     }
 }
 
+fn write_gpx_wpt(s: &mut String, coord: RawCoord, name: &str, wtype: &str) {
+    let _ = writeln!(
+        s,
+        " <wpt lon=\"{}\" lat=\"{}\">\n  <name>{}</name>\n  <type>{wtype}</type>\n </wpt>",
+        coord.format_lon(),
+        coord.format_lat(),
+        escape_xml10(name)
+    );
+}
+
+fn wp_type_label(wpt_type: WaypointType) -> &'static str {
+    match wpt_type {
+        WaypointType::Direct => "beeline",
+        WaypointType::Meeting => "via",
+        _ => "shaping",
+    }
+}
+
 /// Formats an `OsmTrack` as GPX 1.1 matching `btools.router.FormatGpx`.
 pub fn format_gpx(track: &OsmTrack) -> String {
     let mut s = String::with_capacity(track.nodes.len() * 64 + 1024);
@@ -64,50 +82,18 @@ pub fn format_gpx(track: &OsmTrack) -> String {
     );
     let _ = writeln!(s, " creator=\"BRouter-{BROUTER_VERSION}\" version=\"1.1\">");
 
-    // POIs
     for poi in &track.pois {
-        let _ = writeln!(
-            s,
-            " <wpt lon=\"{}\" lat=\"{}\">",
-            poi.coord.format_lon(),
-            poi.coord.format_lat()
-        );
-        let _ = writeln!(s, "  <name>{}</name>", escape_xml10(&poi.name));
-        let _ = writeln!(s, "  <type>poi</type>");
-        let _ = writeln!(s, " </wpt>");
+        write_gpx_wpt(&mut s, poi.coord, &poi.name, "poi");
     }
-
-    // Optional exported waypoints
     if track.export_waypoints {
         for wp in &track.matched_waypoints {
-            let _ = writeln!(
-                s,
-                " <wpt lon=\"{}\" lat=\"{}\">",
-                wp.waypoint.format_lon(),
-                wp.waypoint.format_lat()
-            );
-            let _ = writeln!(s, "  <name>{}</name>", escape_xml10(&wp.name));
-            let wtype = match wp.wpt_type {
-                WaypointType::Direct => "beeline",
-                WaypointType::Meeting => "via",
-                _ => "shaping",
-            };
-            let _ = writeln!(s, "  <type>{wtype}</type>");
-            let _ = writeln!(s, " </wpt>");
+            write_gpx_wpt(&mut s, wp.waypoint, &wp.name, wp_type_label(wp.wpt_type));
         }
     }
     if track.export_corrected_waypoints {
         for wp in &track.matched_waypoints {
             if let Some(cp) = wp.corrected_point.or(wp.crosspoint) {
-                let _ = writeln!(
-                    s,
-                    " <wpt lon=\"{}\" lat=\"{}\">",
-                    cp.format_lon(),
-                    cp.format_lat()
-                );
-                let _ = writeln!(s, "  <name>{}</name>", escape_xml10(&wp.name));
-                let _ = writeln!(s, "  <type>corrected</type>");
-                let _ = writeln!(s, " </wpt>");
+                write_gpx_wpt(&mut s, cp, &wp.name, "corrected");
             }
         }
     }
@@ -354,12 +340,12 @@ pub fn format_geojson(track: &OsmTrack) -> String {
     }
     if track.export_waypoints {
         for wp in &track.matched_waypoints {
-            let wtype = match wp.wpt_type {
-                WaypointType::Direct => "beeline",
-                WaypointType::Meeting => "via",
-                _ => "shaping",
-            };
-            extra_features.push(point_feature(wtype, &wp.name, wp.waypoint, i16::MIN));
+            extra_features.push(point_feature(
+                wp_type_label(wp.wpt_type),
+                &wp.name,
+                wp.waypoint,
+                i16::MIN,
+            ));
         }
     }
     if track.export_corrected_waypoints {
@@ -432,63 +418,52 @@ pub fn format_kml(track: &OsmTrack) -> String {
     s.push_str("      </LineString>\n");
     s.push_str("    </Placemark>\n");
 
-    if !track.pois.is_empty() {
-        s.push_str("    <Folder>\n");
-        s.push_str("      <name>POIs</name>\n");
-        for poi in &track.pois {
-            s.push_str("      <Placemark>\n");
-            let _ = writeln!(s, "        <name>{}</name>", escape_xml10(&poi.name));
-            s.push_str("        <Point><coordinates>");
-            if poi.selev == i16::MIN {
-                let _ = write!(s, "{},{}", poi.coord.format_lon(), poi.coord.format_lat());
-            } else {
-                let _ = write!(
-                    s,
-                    "{},{},{:.2}",
-                    poi.coord.format_lon(),
-                    poi.coord.format_lat(),
-                    f64::from(poi.selev) / 4.0
-                );
-            }
-            s.push_str("</coordinates></Point>\n");
-            s.push_str("      </Placemark>\n");
+    let write_kml_folder = |s: &mut String, title: &str, items: &[(String, RawCoord, i16)]| {
+        if items.is_empty() {
+            return;
         }
-        s.push_str("    </Folder>\n");
-    }
-
-    if track.export_waypoints && !track.matched_waypoints.is_empty() {
-        s.push_str("    <Folder>\n");
-        s.push_str("      <name>Waypoints</name>\n");
-        for wp in &track.matched_waypoints {
-            s.push_str("      <Placemark>\n");
-            let _ = writeln!(s, "        <name>{}</name>", escape_xml10(&wp.name));
-            let _ = writeln!(
+        let _ = writeln!(s, "    <Folder>\n      <name>{title}</name>");
+        for (name, coord, selev) in items {
+            let _ = write!(
                 s,
-                "        <Point><coordinates>{},{}</coordinates></Point>",
-                wp.waypoint.format_lon(),
-                wp.waypoint.format_lat()
+                "      <Placemark>\n        <name>{}</name>\n        <Point><coordinates>{},{}",
+                escape_xml10(name),
+                coord.format_lon(),
+                coord.format_lat()
             );
-            s.push_str("      </Placemark>\n");
-        }
-        s.push_str("    </Folder>\n");
-    }
-    if track.export_corrected_waypoints && !track.matched_waypoints.is_empty() {
-        s.push_str("    <Folder>\n");
-        s.push_str("      <name>CorrectedWaypoints</name>\n");
-        for wp in &track.matched_waypoints {
-            if let Some(cp) = wp.corrected_point.or(wp.crosspoint) {
-                s.push_str("      <Placemark>\n");
-                let _ = writeln!(s, "        <name>{}</name>", escape_xml10(&wp.name));
-                let _ = writeln!(
-                    s,
-                    "        <Point><coordinates>{},{}</coordinates></Point>",
-                    cp.format_lon(),
-                    cp.format_lat()
-                );
-                s.push_str("      </Placemark>\n");
+            if *selev != i16::MIN {
+                let _ = write!(s, ",{:.2}", f64::from(*selev) / 4.0);
             }
+            s.push_str("</coordinates></Point>\n      </Placemark>\n");
         }
         s.push_str("    </Folder>\n");
+    };
+
+    let poi_items: Vec<_> = track
+        .pois
+        .iter()
+        .map(|p| (p.name.clone(), p.coord, p.selev))
+        .collect();
+    write_kml_folder(&mut s, "POIs", &poi_items);
+    if track.export_waypoints {
+        let wp_items: Vec<_> = track
+            .matched_waypoints
+            .iter()
+            .map(|w| (w.name.clone(), w.waypoint, i16::MIN))
+            .collect();
+        write_kml_folder(&mut s, "Waypoints", &wp_items);
+    }
+    if track.export_corrected_waypoints {
+        let corr_items: Vec<_> = track
+            .matched_waypoints
+            .iter()
+            .filter_map(|w| {
+                w.corrected_point
+                    .or(w.crosspoint)
+                    .map(|cp| (w.name.clone(), cp, i16::MIN))
+            })
+            .collect();
+        write_kml_folder(&mut s, "CorrectedWaypoints", &corr_items);
     }
 
     s.push_str("  </Document>\n");
@@ -506,10 +481,6 @@ pub fn format_csv(track: &OsmTrack) -> String {
         s.push('\n');
     }
     s
-}
-
-pub fn format_waypoint_gpx(name: &str, coord: RawCoord, selev: i16, desc: Option<&str>) -> String {
-    format_waypoints_gpx(&[(name, coord, selev, desc)])
 }
 
 /// Formats one or more snapped info/elevation waypoints as GPX 1.1 `<wpt>` elements.
@@ -537,15 +508,6 @@ pub fn format_waypoints_gpx(items: &[(&str, RawCoord, i16, Option<&str>)]) -> St
     }
     s.push_str("</gpx>\n");
     s
-}
-
-pub fn format_waypoint_geojson(
-    name: &str,
-    coord: RawCoord,
-    selev: i16,
-    desc: Option<&str>,
-) -> String {
-    format_waypoints_geojson(&[(name, coord, selev, desc)])
 }
 
 /// Formats one or more snapped info/elevation waypoints as a GeoJSON `FeatureCollection`.
