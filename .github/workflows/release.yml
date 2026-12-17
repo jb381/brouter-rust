@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -16,6 +20,7 @@ jobs:
   build-binaries:
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -35,9 +40,13 @@ jobs:
           targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-${{ matrix.target }}
 
       - name: Build release binary
         shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
           export BROUTER_GIT_SHA="${GITHUB_SHA:0:7}"
@@ -45,10 +54,12 @@ jobs:
             export BROUTER_RELEASE_TAG="${GITHUB_REF_NAME}"
             export BROUTER_VERSION="${GITHUB_REF_NAME#v}"
           fi
-          cargo build --release --locked --target ${{ matrix.target }} -p brouter-server --bin brouter
+          cargo build --release --locked --target "${TARGET}" -p brouter-server --bin brouter
 
       - name: Package release archive
         shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
@@ -56,9 +67,9 @@ jobs:
           else
             VER="dev-${GITHUB_SHA::7}"
           fi
-          STAGE="brouter-${VER}-${{ matrix.target }}"
+          STAGE="brouter-${VER}-${TARGET}"
           mkdir -p "${STAGE}"
-          cp "target/${{ matrix.target }}/release/brouter" "${STAGE}/"
+          cp "target/${TARGET}/release/brouter" "${STAGE}/"
           cp README.md LICENSE CHANGELOG.md "${STAGE}/"
           cp -r fixtures/profiles2 "${STAGE}/profiles2"
           tar -czf "${STAGE}.tar.gz" "${STAGE}"
@@ -67,11 +78,13 @@ jobs:
         with:
           name: brouter-${{ matrix.target }}
           path: brouter-*.tar.gz
+          retention-days: 1
           if-no-files-found: error
 
   build-ui:
     name: Build Web UI WASM Bundle
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -83,6 +96,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: crates/brouter-ui
+          shared-key: ui-release-wasm
 
       - name: Install Trunk
         uses: taiki-e/install-action@trunk
@@ -118,6 +132,7 @@ jobs:
         with:
           name: brouter-ui-dist
           path: brouter-ui-dist-*.tar.gz
+          retention-days: 1
           if-no-files-found: error
 
   publish:
@@ -127,6 +142,7 @@ jobs:
     permissions:
       contents: write
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/download-artifact@v4
         with:

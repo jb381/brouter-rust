@@ -48,6 +48,7 @@ jobs:
   check-config:
     name: Check GCP Config & Release Metadata
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       configured: ${{ steps.check.outputs.configured }}
       version: ${{ steps.meta.outputs.version }}
@@ -101,6 +102,7 @@ jobs:
           GCP_WIF_PROVIDER: ${{ vars.GCP_WIF_PROVIDER }}
           GCP_DEPLOY_SA: ${{ vars.GCP_DEPLOY_SA }}
           GCS_SEGMENTS_BUCKET: ${{ vars.GCS_SEGMENTS_BUCKET }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           missing=()
           [[ -z "$GCP_PROJECT_ID" ]] && missing+=(GCP_PROJECT_ID)
@@ -115,7 +117,7 @@ jobs:
               echo "Missing GitHub repository variables: \`${missing[*]}\`."
               echo "Follow \`docs/deploy-gcp.md\` to bootstrap GCP Workload Identity Federation and set these variables."
             } >> "$GITHUB_STEP_SUMMARY"
-            if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
               echo "::error::Missing required GitHub repository variables: ${missing[*]}"
               exit 1
             fi
@@ -130,6 +132,7 @@ jobs:
       needs.check-config.outputs.configured == 'true' &&
       (github.event_name != 'workflow_dispatch' || inputs.deploy_backend)
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
 
@@ -188,6 +191,7 @@ jobs:
           RUNTIME_SA: ${{ vars.GCP_RUNTIME_SA }}
           GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
           GCP_WIF_PROVIDER: ${{ vars.GCP_WIF_PROVIDER }}
+          GCS_SEGMENTS_BUCKET: ${{ vars.GCS_SEGMENTS_BUCKET }}
         run: |
           sa_flag=()
           if [[ -n "$RUNTIME_SA" ]]; then
@@ -252,7 +256,7 @@ jobs:
             --clear-volumes \
             --clear-volume-mounts \
             --add-volume="name=gcs-cache,type=in-memory,size-limit=1536Mi" \
-            --add-volume="name=segments,type=cloud-storage,bucket=${{ vars.GCS_SEGMENTS_BUCKET }},readonly=true,mount-options=cache-dir=cr-volume:gcs-cache;file-cache-max-size-mb=1536;file-cache-cache-file-for-range-read=true;file-cache-enable-parallel-downloads=true;metadata-cache-ttl-secs=300" \
+            --add-volume="name=segments,type=cloud-storage,bucket=${GCS_SEGMENTS_BUCKET},readonly=true,mount-options=cache-dir=cr-volume:gcs-cache;file-cache-max-size-mb=1536;file-cache-cache-file-for-range-read=true;file-cache-enable-parallel-downloads=true;metadata-cache-ttl-secs=300" \
             --add-volume-mount="volume=gcs-cache,mount-path=/tmp/gcs-cache" \
             --add-volume-mount="volume=segments,mount-path=/data/segments" \
             --set-env-vars="RUST_LOG=info" \
@@ -276,6 +280,7 @@ jobs:
         env:
           IMAGE: ${{ env.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ env.ARTIFACT_REPO }}/${{ env.CLOUD_RUN_SERVICE }}:${{ github.sha }}
           RUNTIME_SA: ${{ vars.GCP_RUNTIME_SA }}
+          GCS_SEGMENTS_BUCKET: ${{ vars.GCS_SEGMENTS_BUCKET }}
         run: |
           sa_flag=()
           if [[ -n "$RUNTIME_SA" ]]; then
@@ -291,20 +296,19 @@ jobs:
             --max-retries=1 \
             --clear-volumes \
             --clear-volume-mounts \
-            --add-volume="name=segments,type=cloud-storage,bucket=${{ vars.GCS_SEGMENTS_BUCKET }}" \
+            --add-volume="name=segments,type=cloud-storage,bucket=${GCS_SEGMENTS_BUCKET}" \
             --add-volume-mount="volume=segments,mount-path=/data/segments" \
             --set-env-vars="REGION_PRESET=europe,MAX_AGE_DAYS=7" \
             "${sa_flag[@]}"
 
-  deploy-frontend:
-    name: Deploy Frontend (Firebase Hosting)
-    needs: [check-config, deploy-backend]
+  build-frontend:
+    name: Build Frontend (Leptos WASM)
+    needs: check-config
     if: >-
-      always() &&
       needs.check-config.outputs.configured == 'true' &&
-      (needs.deploy-backend.result == 'success' || needs.deploy-backend.result == 'skipped') &&
       (github.event_name != 'workflow_dispatch' || inputs.deploy_frontend)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -316,6 +320,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: crates/brouter-ui
+          shared-key: ui-release-wasm
 
       - name: Install Trunk
         uses: taiki-e/install-action@trunk
@@ -328,6 +333,34 @@ jobs:
           BROUTER_RELEASE_TAG: ${{ needs.check-config.outputs.release_tag }}
         run: trunk build --release --locked
 
+      - name: Upload built Web UI bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: brouter-ui-dist-deploy
+          path: crates/brouter-ui/dist
+          retention-days: 1
+          if-no-files-found: error
+
+  deploy-frontend:
+    name: Deploy Frontend (Firebase Hosting)
+    needs: [check-config, deploy-backend, build-frontend]
+    if: >-
+      always() &&
+      needs.check-config.outputs.configured == 'true' &&
+      (needs.deploy-backend.result == 'success' || needs.deploy-backend.result == 'skipped') &&
+      needs.build-frontend.result == 'success' &&
+      (github.event_name != 'workflow_dispatch' || inputs.deploy_frontend)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download built Web UI bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: brouter-ui-dist-deploy
+          path: crates/brouter-ui/dist
+
       - name: Authenticate to Google Cloud (WIF)
         uses: google-github-actions/auth@v2
         with:
@@ -339,16 +372,26 @@ jobs:
         with:
           node-version: "22"
 
+      - name: Cache npm cache for firebase-tools
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: firebase-tools-13-${{ runner.os }}
+
       - name: Deploy static bundle & rewrites to Firebase Hosting
+        env:
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          DEPLOY_VERSION: ${{ needs.check-config.outputs.version }}
+          DEPLOY_GIT_SHA: ${{ needs.check-config.outputs.git_sha }}
         run: |
           npx --yes firebase-tools@13 deploy \
             --only hosting \
-            --project "${{ vars.GCP_PROJECT_ID }}" \
+            --project "${GCP_PROJECT_ID}" \
             --non-interactive
           {
             echo "### Deployed Frontend"
             echo "- **URL:** https://${PUBLIC_DOMAIN}"
-            echo "- **Version:** \`v${{ needs.check-config.outputs.version }}\` (\`${{ needs.check-config.outputs.git_sha }}\`)"
+            echo "- **Version:** \`v${DEPLOY_VERSION}\` (\`${DEPLOY_GIT_SHA}\`)"
           } >> "$GITHUB_STEP_SUMMARY"
 
   sync-segments:
@@ -361,6 +404,7 @@ jobs:
       github.event_name == 'workflow_dispatch' &&
       inputs.trigger_segment_sync
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Authenticate to Google Cloud (WIF)
         uses: google-github-actions/auth@v2
@@ -374,8 +418,10 @@ jobs:
           project_id: ${{ vars.GCP_PROJECT_ID }}
 
       - name: Start Cloud Run segment sync job (async)
+        env:
+          REGION_PRESET: ${{ inputs.region_preset }}
         run: |
           gcloud run jobs execute "${SYNC_JOB_NAME}" \
             --region="${GCP_REGION}" \
-            --update-env-vars="REGION_PRESET=${{ inputs.region_preset }}" \
+            --update-env-vars="REGION_PRESET=${REGION_PRESET}" \
             --async

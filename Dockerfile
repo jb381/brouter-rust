@@ -80,6 +80,7 @@ RUN rustup target add wasm32-unknown-unknown \
 
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+COPY fixtures/profiles2 ./fixtures/profiles2
 
 ARG BROUTER_VERSION=""
 ARG BROUTER_GIT_SHA=""
@@ -88,7 +89,10 @@ ENV BROUTER_VERSION=${BROUTER_VERSION} \
     BROUTER_GIT_SHA=${BROUTER_GIT_SHA} \
     BROUTER_RELEASE_TAG=${BROUTER_RELEASE_TAG}
 
-RUN cd crates/brouter-ui && trunk build --release --locked
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/src/crates/brouter-ui/target \
+    cd crates/brouter-ui && trunk build --release --locked
 
 # ---------------------------------------------------------------------------
 # Stage 4: Default all-in-one runtime (server + embedded Web UI + MCP)
