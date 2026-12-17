@@ -10,7 +10,7 @@ use brouter_core::{
     WaypointInput,
 };
 use brouter_expressions::{CompiledProfile, LookupMetadata};
-use brouter_mapaccess::{GraphArena, MemorySegmentSource, rd5_diff::write_rd5_container};
+use brouter_mapaccess::{GraphArena, MemorySegmentSource, NodesCache, rd5_diff::write_rd5_container};
 use brouter_util::{RawCoord, destination};
 
 struct Rng(u64);
@@ -400,4 +400,126 @@ fn antimeridian_polar_destination_and_graph_arena_overflow_blobs() {
     assert_eq!(arena.link_description(arena.link(lid)), Some(&[1, 2, 3, 4][..]));
     assert_eq!(arena.link_geometry(arena.link(lid)).map(<[u8]>::len), Some(70_000));
     assert_eq!(arena.link_geometry(arena.link(lid)).unwrap()[69_999], 0xAB);
+}
+
+#[test]
+fn graph_arena_interns_descriptions_and_reset_releases_memory() {
+    assert_eq!(std::mem::size_of::<brouter_mapaccess::OsmNode>(), 20);
+    assert_eq!(std::mem::size_of::<brouter_mapaccess::OsmLink>(), 24);
+
+    let mut arena = GraphArena::new();
+    let tag_a = b"highway=track;tracktype=grade2;surface=gravel";
+    let tag_b = b"highway=cycleway;surface=asphalt";
+
+    let first_a = arena.push_interned_blob(tag_a);
+    let first_b = arena.push_interned_blob(tag_b);
+    assert!(first_a.interned_id().is_some());
+    assert!(first_b.interned_id().is_some());
+    assert_ne!(first_a.interned_id(), first_b.interned_id());
+    for _ in 0..500 {
+        assert_eq!(arena.push_interned_blob(tag_a), first_a);
+        assert_eq!(arena.push_interned_blob(tag_b), first_b);
+    }
+    let stats_before = arena.memory_stats();
+    assert!(
+        stats_before.blobs_bytes < 512,
+        "repeated interned tags must not duplicate bytes in arena.blobs (got {} bytes)",
+        stats_before.blobs_bytes
+    );
+
+    // Small `NodesCache::reset_graph` clears in place and advances arena generation;
+    // large arenas (> 4 MiB) release backing buffers back to zero.
+    let lookups = Arc::new(
+        LookupMetadata::from_file("../../fixtures/profiles2/lookups.dat").expect("lookups"),
+    );
+    let profile = Arc::new(
+        CompiledProfile::from_file(
+            "../../fixtures/profiles2/trekking.brf",
+            Arc::clone(&lookups),
+            &HashMap::new(),
+        )
+        .expect("trekking"),
+    );
+    let (mem, coords) = build_three_corridor_rd5(&lookups);
+    let mut cache = NodesCache::new(Arc::new(mem), lookups.lookup_version, false);
+    let mut way_eval = brouter_expressions::WayEvaluator::new(profile);
+    cache
+        .load_tile_for(coords[0].ilon, coords[0].ilat, &mut way_eval, None, false)
+        .expect("load tile");
+    let gen_before = cache.arena.generation();
+    assert!(cache.arena.node_count() > 0);
+    cache.reset_graph();
+    assert_eq!(cache.arena.node_count(), 0);
+    assert_ne!(
+        cache.arena.generation(),
+        gen_before,
+        "reset_graph must advance arena generation to invalidate evaluator ID cache"
+    );
+
+    // Push > 4 MiB into the arena and confirm reset_graph releases backing buffers.
+    let big = vec![0x5Au8; 5 * 1024 * 1024];
+    let _ = cache.arena.push_blob(&big);
+    assert!(cache.arena.memory_stats().total_bytes() > 4 * 1024 * 1024);
+    cache.reset_graph();
+    assert_eq!(
+        cache.arena.memory_stats().total_bytes(),
+        0,
+        "reset_graph must drop arena capacity once it exceeds the 4 MiB reuse threshold"
+    );
+}
+
+#[test]
+fn compact_trace_and_admissible_pass2_match_exact_dijkstra_cost() {
+    let lookups = Arc::new(
+        LookupMetadata::from_file("../../fixtures/profiles2/lookups.dat").expect("lookups"),
+    );
+    let (mem, coords) = build_three_corridor_rd5(&lookups);
+    let source: Arc<dyn brouter_mapaccess::SegmentSource> = Arc::new(mem);
+
+    // Compare greedy Pass 1 + admissible Pass 2 (`pass1=4.0, pass2=0.0` like gravel.brf)
+    // against pure single-pass optimal search (`pass1=-1, pass2=0`).
+    let mut overrides_greedy = HashMap::new();
+    overrides_greedy.insert("pass1coefficient".to_owned(), "4.0".to_owned());
+    overrides_greedy.insert("pass2coefficient".to_owned(), "0.0".to_owned());
+    let profile_greedy = Arc::new(
+        CompiledProfile::from_file(
+            "../../fixtures/profiles2/trekking.brf",
+            Arc::clone(&lookups),
+            &overrides_greedy,
+        )
+        .expect("greedy profile"),
+    );
+
+    let mut overrides_exact = HashMap::new();
+    overrides_exact.insert("pass1coefficient".to_owned(), "-1".to_owned());
+    overrides_exact.insert("pass2coefficient".to_owned(), "0.0".to_owned());
+    let profile_exact = Arc::new(
+        CompiledProfile::from_file(
+            "../../fixtures/profiles2/trekking.brf",
+            Arc::clone(&lookups),
+            &overrides_exact,
+        )
+        .expect("exact profile"),
+    );
+
+    let mut req = RoutingRequest::new(vec![
+        WaypointInput::from_coord("from", coords[0]),
+        WaypointInput::from_coord("to", coords[6]),
+    ]);
+    req.format = OutputFormat::GeoJson;
+
+    let out_greedy = RoutingEngine::new(Arc::clone(&source), profile_greedy)
+        .route(&req)
+        .expect("greedy multi-pass route");
+    let out_exact = RoutingEngine::new(source, profile_exact)
+        .route(&req)
+        .expect("exact route");
+
+    let t_greedy = out_greedy.track.as_ref().expect("track");
+    let t_exact = out_exact.track.as_ref().expect("track");
+    assert_eq!(t_greedy.cost, t_exact.cost, "multi-pass cost must match exact optimum");
+    assert_eq!(
+        t_greedy.distance, t_exact.distance,
+        "multi-pass distance must match exact optimum"
+    );
 }

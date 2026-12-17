@@ -102,14 +102,14 @@ All operations are exposed via the single `brouter` binary (`./target/release/br
 
 | Subcommand | Description |
 |---|---|
-| `serve` | Run the Axum HTTP server + `/mcp` + `/api/docs` + optional Web UI (`--segments`, `--profiles`, `--custom-profiles`, `--export-dir`, `--ui-dir`, `--bind`, `--threads`, `--timeout-secs`, `--auto-download`, `--offline`, `--no-mcp`, `--mcp-allowed-host`, `--mcp-allowed-origin`, `--mcp-bearer-token`) |
+| `serve` | Run the Axum HTTP server + `/mcp` + `/api/docs` + optional Web UI (`--segments`, `--profiles`, `--custom-profiles`, `--export-dir`, `--ui-dir`, `--bind`, `--threads`, `--timeout-secs`, `--tile-cache-mb`, `--auto-download`, `--offline`, `--no-mcp`, `--mcp-allowed-host`, `--mcp-allowed-origin`, `--mcp-bearer-token`) |
 | `download` | Download and strictly CRC32-verify 5°×5° `.rd5` tiles (`--output`, `--bbox min_lon,min_lat,max_lon,max_lat`, `--base-url`, `--force`, `[TILES...]`) |
 | `route` | Compute a single route on the CLI (`--segments`, `--profile`, `--lonlats`, `--format gpx\|geojson\|kml\|csv`, `--alternative-idx`, `--timode`, `--param key=val`, `-o`) |
 | `check <path>` | Verify CRC32 checksums and container structure for a `.rd5` file or directory |
 | `build-segments` | Compile an OSM `.pbf` + optional `.bef`/`.hgt` DEM tiles into `.rd5` segments |
 | `diff <old> <new> <out.df5>` | Generate a `.df5` delta patch between two `.rd5` segment files |
 | `patch <base> <patch.df5> <out.rd5>` | Apply a `.df5` delta patch to a base `.rd5` file |
-| `mcp` | Run the Model Context Protocol (MCP) server over stdio (`--segments`, `--profiles`, `--custom-profiles`, `--export-dir`, `--ui-url`, `--offline`, `--auto-download`, `--threads`, `--timeout-secs`) |
+| `mcp` | Run the Model Context Protocol (MCP) server over stdio (`--segments`, `--profiles`, `--custom-profiles`, `--export-dir`, `--ui-url`, `--offline`, `--auto-download`, `--threads`, `--timeout-secs`, `--tile-cache-mb`) |
 
 ## HTTP API
 

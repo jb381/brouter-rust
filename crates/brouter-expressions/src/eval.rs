@@ -116,6 +116,8 @@ struct CachedEval {
     outputs: Box<[f32]>,
 }
 
+const UNSET_ENTRY: u32 = u32::MAX;
+
 /// Per-query mutable scratch & cache for `---context:way`.
 ///
 /// Implements `brouter_codec::TagValueValidator` directly so `.rd5` tiles can
@@ -131,6 +133,9 @@ pub struct WayEvaluator {
     /// so no other live allocation can share the same non-empty address.
     ptr_cache: HashMap<usize, usize, FastPtrBuildHasher>,
     bytes_cache: HashMap<Arc<[u8]>, usize>,
+    /// O(1) direct array cache indexed by `GraphArena` dense interned `desc_id` for the active arena generation.
+    id_cache_gen: usize,
+    id_cache: Vec<u32>,
     unifier: ByteArrayUnifier,
     decode_forbidden: bool,
     last_entry: Option<usize>,
@@ -150,9 +155,11 @@ impl WayEvaluator {
             profile,
             vars,
             lookup_data,
-            entries: Vec::with_capacity(4096),
-            ptr_cache: HashMap::with_capacity_and_hasher(8192, FastPtrBuildHasher),
-            bytes_cache: HashMap::with_capacity(4096),
+            entries: Vec::with_capacity(512),
+            ptr_cache: HashMap::with_capacity_and_hasher(512, FastPtrBuildHasher),
+            bytes_cache: HashMap::with_capacity(512),
+            id_cache_gen: 0,
+            id_cache: Vec::new(),
             unifier: ByteArrayUnifier::new(),
             decode_forbidden: true,
             last_entry: None,
@@ -168,6 +175,56 @@ impl WayEvaluator {
 
     pub fn set_decode_forbidden(&mut self, decode_forbidden: bool) {
         self.decode_forbidden = decode_forbidden;
+    }
+
+    /// Evaluates the way expression using an O(1) direct array lookup keyed by `GraphArena`'s
+    /// dense interned `desc_id` (falling back to `evaluate` when `desc_id` is `None`).
+    #[inline]
+    pub fn evaluate_by_id(
+        &mut self,
+        inverse_direction: bool,
+        arena_gen: usize,
+        desc_id: Option<u32>,
+        ab: &[u8],
+    ) -> WayBuiltins {
+        let Some(id) = desc_id else {
+            return self.evaluate(inverse_direction, ab);
+        };
+        if self.id_cache_gen != arena_gen {
+            self.id_cache.clear();
+            self.id_cache_gen = arena_gen;
+        }
+        let slot = id as usize;
+        if let Some(&cached) = self.id_cache.get(slot)
+            && cached != UNSET_ENTRY
+        {
+            let idx = cached as usize;
+            self.last_entry = Some(idx);
+            self.last_offset = if inverse_direction { self.n_outputs } else { 0 };
+            let entry = &self.entries[idx];
+            return if inverse_direction {
+                entry.rev
+            } else {
+                entry.fwd
+            };
+        }
+        let idx = if let Some(&i) = self.bytes_cache.get(ab) {
+            i
+        } else {
+            self.evaluate_slow(ab)
+        };
+        if slot >= self.id_cache.len() {
+            self.id_cache.resize(slot + 1, UNSET_ENTRY);
+        }
+        self.id_cache[slot] = idx as u32;
+        self.last_entry = Some(idx);
+        self.last_offset = if inverse_direction { self.n_outputs } else { 0 };
+        let entry = &self.entries[idx];
+        if inverse_direction {
+            entry.rev
+        } else {
+            entry.fwd
+        }
     }
 
     /// Evaluates the way expression for `ab` (using fast pointer + content cache) and returns built-ins.
@@ -214,6 +271,7 @@ impl WayEvaluator {
             self.entries.clear();
             self.ptr_cache.clear();
             self.bytes_cache.clear();
+            self.id_cache.clear();
             self.last_entry = None;
         }
         let key = self.unifier.unify(ab);
