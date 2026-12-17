@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] - Vibepacking and Explore improvements
+
+### Added
+- Add the Vibepacking profile for gravel rides and loaded bikepacking (#18).
+
+### Fixed
+- Improve Explore Places searches along routes and in map areas with Postpass, regional fallback and caching (#17).
+
 ## [0.7.0] - Elevation profile selection
 
 ### Added
