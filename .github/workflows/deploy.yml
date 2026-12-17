@@ -253,6 +253,7 @@ jobs:
             --clear-volume-mounts \
             --add-volume="name=gcs-cache,type=in-memory,size-limit=1536Mi" \
             --add-volume="name=segments,type=cloud-storage,bucket=${{ vars.GCS_SEGMENTS_BUCKET }},readonly=true,mount-options=cache-dir=cr-volume:gcs-cache;file-cache-max-size-mb=1536;file-cache-cache-file-for-range-read=true;file-cache-enable-parallel-downloads=true;metadata-cache-ttl-secs=300" \
+            --add-volume-mount="volume=gcs-cache,mount-path=/tmp/gcs-cache" \
             --add-volume-mount="volume=segments,mount-path=/data/segments" \
             --set-env-vars="RUST_LOG=info" \
             --set-secrets="BROUTER_MCP_TOKEN=${MCP_TOKEN_SECRET}:latest" \
