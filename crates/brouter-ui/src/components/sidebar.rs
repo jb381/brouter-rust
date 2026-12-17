@@ -11,7 +11,7 @@ use crate::api::{
 use crate::components::explore_panel::ExplorePanel;
 use crate::components::icons::{
     BrandLogo, IconArrow, IconBan, IconBike, IconCamera, IconCar, IconClose, IconCompass,
-    IconDatabase, IconDownload, IconFlag, IconFoot, IconLock, IconPanelLeft, IconPolygon,
+    IconDatabase, IconDownload, IconFlag, IconFoot, IconLock, IconLoop, IconPanelLeft, IconPolygon,
     IconReverse, IconRoute, IconSettings,
 };
 use crate::components::instructions::{DataTab, TurnsTab};
@@ -66,12 +66,11 @@ fn BreakdownBar(title: &'static str, items: Vec<TagShare>) -> impl IntoView {
     if items.is_empty() {
         return view! { <div style="display:none"></div> }.into_any();
     }
-    let bar_items = items.clone();
     view! {
         <div class="breakdown-block">
             <div class="breakdown-title">{title}</div>
             <div class="breakdown-bar" role="img" aria-label=title>
-                {bar_items.into_iter().map(|it| {
+                {items.iter().map(|it| {
                     let w = format!("{:.2}%", it.percent.max(0.5));
                     let style = format!("width:{w}; background:{};", it.color);
                     let tip = format!("{}: {:.1}% ({})", it.label, it.percent, format_distance(it.distance_m));
@@ -81,10 +80,16 @@ fn BreakdownBar(title: &'static str, items: Vec<TagShare>) -> impl IntoView {
             <div class="breakdown-legend">
                 {items.into_iter().map(|it| {
                     let dot_style = format!("background:{};", it.color);
+                    let label = it.label.replace(['_', ':'], " ");
+                    let share = if it.percent < 1.0 {
+                        "<1%".to_owned()
+                    } else {
+                        format!("{:.0}%", it.percent)
+                    };
                     view! {
                         <span class="breakdown-pill" title=format_distance(it.distance_m)>
                             <span class="breakdown-dot" style=dot_style></span>
-                            <span>{format!("{} {:.0}%", it.label, it.percent)}</span>
+                            <span>{format!("{label} {share}")}</span>
                         </span>
                     }
                 }).collect_view()}
@@ -148,6 +153,7 @@ pub fn AlternativesSelector(
                     <button
                         class="nav-alt-btn"
                         class:active=move || state.alternative_idx.get() == idx
+                        aria-pressed=move || (state.alternative_idx.get() == idx).to_string()
                         on:click=move |_| state.alternative_idx.set(idx)
                     >{label}</button>
                 }
@@ -212,6 +218,33 @@ pub fn ProfilePicker(state: UiState) -> impl IntoView {
                     }
                 />
             </select>
+        </div>
+    }
+}
+
+#[component]
+fn WaypointActions(state: UiState) -> impl IntoView {
+    let locked = move || state.active_leg.get().is_some();
+    let count = move || state.waypoints.read().len();
+    view! {
+        <div class="waypoint-actions">
+            <button title="Reverse route" hidden=move || locked() || count() < 2
+                on:click=move |_| {
+                    state.push_history();
+                    state.waypoints.update(|v| reverse_waypoints(v));
+                }
+            ><IconReverse />"Reverse"</button>
+            <button class="clear-stops" hidden=move || count() == 0 || (locked() && count() <= 2)
+                on:click=move |_| {
+                    state.push_history();
+                    if locked() {
+                        state.clear_intermediate_vias();
+                    } else {
+                        state.waypoints.set(Vec::new());
+                        state.error.set(None);
+                    }
+                }
+            >{move || if locked() { "Clear vias" } else { "Clear" }}</button>
         </div>
     }
 }
@@ -339,12 +372,6 @@ pub fn Sidebar(
                     view! {
                         <button class:current=current aria-pressed=move || current().to_string()
                             on:click=move |_| state.sidebar_tab.set(tab)>
-                            {match tab {
-                                SidebarTab::Waypoints => view! { <IconRoute /> }.into_any(),
-                                SidebarTab::Explore => view! { <IconCompass /> }.into_any(),
-                                SidebarTab::Turns => view! { <IconBike /> }.into_any(),
-                                _ => view! { <IconSettings /> }.into_any(),
-                            }}
                             {name}
                         </button>
                     }
@@ -364,6 +391,9 @@ pub fn Sidebar(
                     SidebarTab::Photos => "Photos",
                     SidebarTab::About => "About",
                 }}</h1>
+                {move || (active_tab() == SidebarTab::Waypoints).then(|| view! {
+                    <WaypointActions state=state />
+                })}
             </div>
 
             <div class="sidebar-scroll" node_ref=scroll>
@@ -517,44 +547,7 @@ pub fn Sidebar(
                                     </div>
                                 })
                             })}
-                            <div class="subcard">
-                                <span class="field-title">"Routing profile"</span>
-                                <ProfilePicker state=state />
-                            </div>
-                            <div class="subcard stops">
-                                <div class="subcard-header">
-                                    <span class="field-title">"Waypoints"</span>
-                                    <div class="btn-row">
-                                        <button
-                                            title="Reverse route"
-                                            disabled=move || state.waypoints.read().len() < 2 || state.active_leg.get().is_some()
-                                            on:click=move |_| {
-                                                state.push_history();
-                                                state.waypoints.update(|v| reverse_waypoints(v));
-                                            }
-                                        ><IconReverse />"Reverse"</button>
-                                        {move || {
-                                            let is_locked = state.active_leg.get().is_some();
-                                            let len = state.waypoints.read().len();
-                                            if is_locked {
-                                                (len > 2).then(|| view! {
-                                                    <button class="clear-stops" on:click=move |_| {
-                                                        state.push_history();
-                                                        state.clear_intermediate_vias();
-                                                    }>"Clear vias"</button>
-                                                }).into_any()
-                                            } else {
-                                                (len > 0).then(|| view! {
-                                                    <button class="clear-stops" on:click=move |_| {
-                                                        state.push_history();
-                                                        state.waypoints.set(Vec::new());
-                                                        state.error.set(None);
-                                                    }>"Clear"</button>
-                                                }).into_any()
-                                            }
-                                        }}
-                                    </div>
-                                </div>
+                            <div class="subcard stops" role="group" aria-label="Waypoints">
                                 {move || {
                                     let wpts = state.waypoints.get();
                                     let len = wpts.len();
@@ -590,7 +583,8 @@ pub fn Sidebar(
                                                             <button
                                                                 class="wpt-direct-btn"
                                                                 class:active=is_direct
-                                                                title="Toggle direct beeline leg to next waypoint"
+                                                                aria-pressed=is_direct.to_string()
+                                                                title="Use a straight line to the next waypoint"
                                                                 on:click=move |_| {
                                                                     state.push_history();
                                                                     state.waypoints.update(|list| {
@@ -641,16 +635,28 @@ pub fn Sidebar(
                                     } else {
                                         match state.waypoints.read().len() {
                                             0 => "Search or tap the map to start.",
-                                            1 => "Choose your destination to calculate a route.",
+                                            1 => "Search or tap the map for your destination.",
                                             _ => "Tap the route to add a stop.",
                                         }
                                     }
                                 }}</p>
                             </div>
-                            <div class="subcard">
-                                <span class="field-title">"Route alternatives"</span>
+                            <div class="profile-row">
+                                <span class="field-title">"Routing profile"</span>
+                                <ProfilePicker state=state />
+                            </div>
+                            <div hidden=move || state.waypoints.read().len() < 2 && state.alternative_idx.get() == 0>
                                 <AlternativesSelector state=state aria_label="Alternative Route" main_label="Main route" />
                             </div>
+                            <button class="roundtrip-link" hidden=move || { state.waypoints.read().len() >= 2 }
+                                on:click=move |_| {
+                                    state.draw_mode.set(DrawMode::Waypoint);
+                                    state.roundtrip_open.set(true);
+                                    state.reveal_map();
+                                }
+                            >
+                                <IconLoop />"Create round trip"<IconArrow />
+                            </button>
                             <details class="avoid">
                                 <summary><IconBan />{move || {
                                     let count = state.nogos.read().len() + state.nogo_polygons.read().len();
@@ -797,16 +803,6 @@ pub fn Sidebar(
                                     <BreakdownBar title="Surfaces" items=r.surface_breakdown.clone() />
                                 </div>
                             })}
-                            <button class="loop-card" hidden=move || state.route.read().is_some()
-                                on:click=move |_| {
-                                    state.draw_mode.set(DrawMode::Waypoint);
-                                    state.roundtrip_open.set(true);
-                                    state.reveal_map();
-                                }
-                            >
-                                <strong>"Plan a round trip"</strong>
-                                <span>"Generate a loop" <IconArrow /></span>
-                            </button>
                         </div>
                     }.into_any(),
 

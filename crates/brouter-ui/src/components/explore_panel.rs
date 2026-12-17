@@ -8,7 +8,7 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::api::RoutePoint;
 use crate::components::icons::{
-    IconCamera, IconClose, IconCompass, IconMapPin, IconPin, IconSun, IconWind,
+    IconCamera, IconCheck, IconClose, IconCompass, IconPin, IconSun, IconWind,
 };
 use crate::components::sidebar::format_distance;
 use crate::enrichment::{
@@ -283,11 +283,7 @@ pub fn ExplorePanel(state: UiState, photos_only: bool) -> impl IntoView {
             // ----------------------------------------------------------------
             <div class="subcard explore-card" hidden=move || photos_only || state.explore_section.get() != ExploreSection::Places>
                 <div class="subcard-header">
-                    <span class="subcard-title explore-section-head">
-                        <IconMapPin />
-                        <span>"Find a stop"</span>
-                        <span class="hint-sub">"OpenStreetMap"</span>
-                    </span>
+                    <span class="subcard-title">"Find a stop"</span>
                     {move || (!state.pois.read().is_empty()).then(|| view! {
                         <button
                             class="btn-compact"
@@ -308,6 +304,7 @@ pub fn ExplorePanel(state: UiState, photos_only: bool) -> impl IntoView {
                             >
                                 <span class="poi-chip-dot" style=dot_style></span>
                                 <span>{cat.label()}</span>
+                                <IconCheck />
                                 {move || {
                                     let counts = count_pois_by_category(&state.pois.get());
                                     counts.get(&cat).copied().filter(|&n| n > 0).map(|n| view! {
@@ -341,7 +338,8 @@ pub fn ExplorePanel(state: UiState, photos_only: bool) -> impl IntoView {
                 <div class="explore-action-row">
                     <button
                         class="primary explore-btn"
-                        disabled=move || state.poi_loading.get() || state.loading.get() || state.route.read().is_none()
+                        hidden=move || state.route.read().is_none()
+                        disabled=move || state.poi_loading.get() || state.loading.get()
                         title="Find selected POIs along the computed route corridor"
                         on:click=search_pois_along_route
                     >
@@ -349,10 +347,11 @@ pub fn ExplorePanel(state: UiState, photos_only: bool) -> impl IntoView {
                     </button>
                     <button
                         class="explore-btn"
+                        class:primary=move || state.route.read().is_none()
                         disabled=move || state.poi_loading.get()
                         title="Search selected POIs in the current map viewport"
                         on:click=search_pois_in_area
-                    >"This area"</button>
+                    >{move || if state.route.read().is_some() { "This area" } else { "Search this area" }}</button>
                 </div>
 
                 {move || state.poi_error.get().map(|err| view! {
