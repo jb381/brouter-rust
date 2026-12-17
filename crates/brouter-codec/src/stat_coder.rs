@@ -1,5 +1,7 @@
 //! Statistical bit-level coding primitives matching `btools.codec.StatCoderContext`.
 
+use std::ops::{Deref, DerefMut};
+
 use brouter_util::{BitReader, BitWriter};
 
 const NOISY_BITS_TABLE: [u8; 1024] = {
@@ -36,6 +38,21 @@ pub struct StatBitReader<'a> {
     inner: BitReader<'a>,
 }
 
+impl<'a> Deref for StatBitReader<'a> {
+    type Target = BitReader<'a>;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl<'a> DerefMut for StatBitReader<'a> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
+    }
+}
+
 impl<'a> StatBitReader<'a> {
     #[inline]
     pub fn new(data: &'a [u8]) -> Self {
@@ -52,31 +69,6 @@ impl<'a> StatBitReader<'a> {
     #[inline]
     pub fn inner_mut(&mut self) -> &mut BitReader<'a> {
         &mut self.inner
-    }
-
-    #[inline]
-    pub fn decode_bit(&mut self) -> bool {
-        self.inner.decode_bit()
-    }
-
-    #[inline]
-    pub fn decode_bounded(&mut self, max: u32) -> u32 {
-        self.inner.decode_bounded(max)
-    }
-
-    #[inline]
-    pub fn decode_var_bits(&mut self) -> u32 {
-        self.inner.decode_var_bits()
-    }
-
-    #[inline]
-    pub fn decode_bits(&mut self, count: u32) -> u32 {
-        self.inner.decode_bits(count)
-    }
-
-    #[inline]
-    pub fn decode_bits_reverse(&mut self, count: u32) -> u32 {
-        self.inner.decode_bits_reverse(count)
     }
 
     /// Decodes an unsigned integer with `noisy_bits` least-significant noisy bits.
@@ -156,6 +148,21 @@ pub struct StatBitWriter {
     inner: BitWriter,
 }
 
+impl Deref for StatBitWriter {
+    type Target = BitWriter;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl DerefMut for StatBitWriter {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
+    }
+}
+
 impl StatBitWriter {
     pub fn new() -> Self {
         Self::default()
@@ -170,26 +177,6 @@ impl StatBitWriter {
     #[inline]
     pub fn inner_mut(&mut self) -> &mut BitWriter {
         &mut self.inner
-    }
-
-    #[inline]
-    pub fn bit_position(&self) -> usize {
-        self.inner.bit_position()
-    }
-
-    #[inline]
-    pub fn encode_bit(&mut self, value: bool) {
-        self.inner.encode_bit(value);
-    }
-
-    #[inline]
-    pub fn encode_bounded(&mut self, max: u32, value: u32) {
-        self.inner.encode_bounded(max, value);
-    }
-
-    #[inline]
-    pub fn encode_var_bits(&mut self, value: u32) {
-        self.inner.encode_var_bits(value);
     }
 
     /// Encodes an unsigned integer with `noisy_bits` least-significant noisy bits.

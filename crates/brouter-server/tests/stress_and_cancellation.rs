@@ -1,53 +1,27 @@
 //! Concurrency/cancellation storm tests, live atomic tile hot-swap & corruption rejection,
 //! and adversarial `.rd5` / `.df5` / geometry fuzz-resilience tests.
 
-use std::fs;
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+mod common;
 
-use brouter_map_creator::{MapCreatorConfig, build_segments};
+use std::fs;
+use std::sync::Arc;
+use std::time::Duration;
+
 use brouter_mapaccess::{
     FileSegmentSource, PhysicalFile, SegmentReader, SegmentSource, decode_geometry,
     rd5_diff::apply_rd5_diff, source::MemorySegmentReader,
 };
 use brouter_server::http::{AppState, McpHttpConfig, build_router};
-use brouter_server::profiles::ProfileStore;
 use brouter_util::RawCoord;
 use tokio::sync::Semaphore;
 
 #[tokio::test]
 async fn concurrency_cancellation_storm_and_atomic_tile_hotswap() {
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let tmp = std::env::temp_dir().join(format!("brouter_stress_{nonce}"));
-    let seg_dir = tmp.join("segments");
-    let custom_dir = tmp.join("custom");
-
-    build_segments(&MapCreatorConfig {
-        pbf_path: PathBuf::from("../../fixtures/map-creator/dreieich.pbf"),
-        lookups_path: PathBuf::from("../../fixtures/profiles2/lookups.dat"),
-        filter_profile_path: PathBuf::from("../../fixtures/profiles2/all.brf"),
-        report_profile_path: Some(PathBuf::from("../../fixtures/profiles2/trekking.brf")),
-        check_profile_path: Some(PathBuf::from("../../fixtures/profiles2/softaccess.brf")),
-        elevation_dir: Some(PathBuf::from("../../fixtures/map-creator")),
-        elevation_fallback_dir: None,
-        output_dir: seg_dir.clone(),
-        skip_encoding_check: true,
-    })
-    .expect("build_segments");
-
-    let profiles = Arc::new(
-        ProfileStore::new(
-            &PathBuf::from("../../fixtures/profiles2/lookups.dat"),
-            PathBuf::from("../../fixtures/profiles2"),
-            Some(custom_dir),
-            None,
-        )
-        .expect("ProfileStore"),
-    );
+    let tmp = common::temp_dir("brouter_stress");
+    let seg_dir = tmp.path().join("segments");
+    let custom_dir = tmp.path().join("custom");
+    common::build_dreieich_segments(&seg_dir);
+    let profiles = common::new_profile_store(Some(custom_dir));
 
     let concurrency = Arc::new(Semaphore::new(2));
     let app = build_router(AppState {
@@ -183,7 +157,6 @@ async fn concurrency_cancellation_storm_and_atomic_tile_hotswap() {
     assert_eq!(ok_again.status().as_u16(), 200, "route must recover after restoring valid tile");
 
     server_handle.abort();
-    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[test]
@@ -223,15 +196,10 @@ fn adversarial_rd5_delta_and_geometry_fuzz_never_panics() {
     }
 
     // Verify FileSegmentSource + PhysicalFile safely reject truncated files on disk
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let tmp = std::env::temp_dir().join(format!("brouter_fuzz_seg_{nonce}"));
-    fs::create_dir_all(&tmp).unwrap();
-    fs::write(tmp.join("E5_N50.rd5"), vec![0xFFu8; 64]).unwrap();
-    let fs_src = FileSegmentSource::new(&tmp);
+    let tmp = common::temp_dir("brouter_fuzz_seg");
+    fs::create_dir_all(tmp.path()).unwrap();
+    fs::write(tmp.path().join("E5_N50.rd5"), vec![0xFFu8; 64]).unwrap();
+    let fs_src = FileSegmentSource::new(tmp.path());
     let reader = fs_src.open_segment("E5_N50").unwrap().expect("segment exists");
     assert!(PhysicalFile::open(reader, None).is_err());
-    let _ = fs::remove_dir_all(&tmp);
 }

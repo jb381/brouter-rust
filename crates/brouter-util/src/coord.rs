@@ -14,11 +14,6 @@ impl LonLat {
     pub const fn new(lon: f64, lat: f64) -> Self {
         Self { lon, lat }
     }
-
-    #[inline]
-    pub fn to_raw(self) -> RawCoord {
-        RawCoord::from_lon_lat(self.lon, self.lat)
-    }
 }
 
 /// BRouter's integer micro-degree coordinate representation.
@@ -104,72 +99,6 @@ impl RawCoord {
     pub fn format_lat(self) -> String {
         Self::format_deg(self.ilat, Self::LAT_OFFSET)
     }
-
-    /// Distance in meters using BRouter's `CheapRuler`.
-    #[inline]
-    pub fn distance_to(self, other: Self) -> f64 {
-        crate::geo::distance(self.ilon, self.ilat, other.ilon, other.ilat)
-    }
-}
-
-/// BRouter's fixed-point 0.25m elevation encoding (`i16::MIN` means unknown/missing).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-pub struct Elevation(pub i16);
-
-impl Elevation {
-    pub const MISSING: Self = Self(i16::MIN);
-
-    #[inline]
-    pub const fn from_raw(selev: i16) -> Self {
-        Self(selev)
-    }
-
-    /// Converts meters to 0.25m fixed-point elevation matching Java's truncation toward zero.
-    #[inline]
-    pub fn from_meters(meters: f64) -> Self {
-        if !meters.is_finite() {
-            return Self::MISSING;
-        }
-        let raw = (meters * 4.0) as i32;
-        if raw <= i32::from(i16::MIN) {
-            Self(i16::MIN + 1)
-        } else if raw > i32::from(i16::MAX) {
-            Self(i16::MAX)
-        } else {
-            Self(raw as i16)
-        }
-    }
-
-    #[inline]
-    pub const fn raw(self) -> i16 {
-        self.0
-    }
-
-    #[inline]
-    pub const fn is_missing(self) -> bool {
-        self.0 == i16::MIN
-    }
-
-    #[inline]
-    pub fn meters(self) -> Option<f64> {
-        if self.is_missing() {
-            None
-        } else {
-            Some(f64::from(self.0) / 4.0)
-        }
-    }
-
-    #[inline]
-    pub fn meters_or_zero(self) -> f64 {
-        self.meters().unwrap_or(0.0)
-    }
-}
-
-impl Default for Elevation {
-    fn default() -> Self {
-        Self::MISSING
-    }
 }
 
 #[cfg(test)]
@@ -191,14 +120,5 @@ mod tests {
         let c = RawCoord::from_lon_lat(-0.123456, -12.000001);
         assert_eq!(c.format_lon(), "-0.123456");
         assert_eq!(c.format_lat(), "-12.000001");
-    }
-
-    #[test]
-    fn elevation_encoding() {
-        assert!(Elevation::MISSING.is_missing());
-        assert_eq!(Elevation::MISSING.meters(), None);
-        let e = Elevation::from_meters(123.5);
-        assert_eq!(e.raw(), 494);
-        assert_eq!(e.meters(), Some(123.5));
     }
 }

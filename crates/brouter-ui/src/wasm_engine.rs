@@ -16,9 +16,14 @@ use brouter_mapaccess::{
 };
 use brouter_util::RawCoord;
 
+use leptos::prelude::{GetUntracked, LocalStorage, Set, StoredValue, UpdateValue, WithValue};
+use wasm_bindgen_futures::{JsFuture, spawn_local};
+
 use crate::api::{
-    ComputedRoute, NogoCircle, NogoPolygon, SegmentInfo, WaypointPt, parse_route_geojson,
+    ComputedRoute, NogoCircle, NogoPolygon, SegmentInfo, WaypointPt, fetch_profile_source,
+    parse_route_geojson,
 };
+use crate::state::{EngineBackend, UiState};
 
 const EMBEDDED_LOOKUPS: &str = include_str!("../../../fixtures/profiles2/lookups.dat");
 const WASM_ROUTE_TIMEOUT_MS: u64 = 15_000;
@@ -88,42 +93,116 @@ impl LocalExports {
         track
     }
 
-    pub fn gpx(&self) -> String {
-        format_track(&self.track, OutputFormat::Gpx)
-    }
-
-    pub fn gpx_with_pois(&self, pois: &[crate::enrichment::PinnedPoi]) -> String {
+    pub fn export(
+        &self,
+        fmt: OutputFormat,
+        pois: &[crate::enrichment::PinnedPoi],
+    ) -> String {
         if pois.is_empty() {
-            return self.gpx();
+            if matches!(fmt, OutputFormat::GeoJson) {
+                return self.geojson.clone();
+            }
+            return format_track(&self.track, fmt);
         }
-        format_track(&self.track_with_pois(pois), OutputFormat::Gpx)
+        format_track(&self.track_with_pois(pois), fmt)
     }
+}
 
-    pub fn geojson(&self) -> &str {
-        &self.geojson
+/// Resolves a profile's `.brf` source from the local WASM cache or embedded built-ins,
+/// falling back to fetching and caching it from the server.
+pub async fn resolve_or_fetch_profile_source(
+    wasm_store: StoredValue<WasmRouterStore, LocalStorage>,
+    prof: &str,
+) -> Result<String, String> {
+    if let Some(cached) = wasm_store.with_value(|s| s.resolve_profile_source(prof)) {
+        return Ok(cached);
     }
-
-    pub fn geojson_with_pois(&self, pois: &[crate::enrichment::PinnedPoi]) -> String {
-        if pois.is_empty() {
-            return self.geojson().to_owned();
+    match fetch_profile_source(prof).await {
+        Ok(src) => {
+            wasm_store.update_value(|s| s.cache_profile_source(prof.to_owned(), src.clone()));
+            Ok(src)
         }
-        format_track(&self.track_with_pois(pois), OutputFormat::GeoJson)
+        Err(e) => Err(format!(
+            "Profile `{prof}` is not embedded for offline WASM mode and could not be fetched ({e}). Switch to tretvieh/fastbike/gravel."
+        )),
     }
+}
 
-    pub fn kml(&self) -> String {
-        format_track(&self.track, OutputFormat::Kml)
+/// Converts a browser `FileList` into a `Vec<web_sys::File>`.
+pub fn file_list_to_vec(files: &web_sys::FileList) -> Vec<web_sys::File> {
+    (0..files.length()).filter_map(|i| files.get(i)).collect()
+}
+
+/// Reads and validates `.rd5` files into browser WASM memory, updating `local_segments`
+/// and auto-switching to `EngineBackend::LocalWasm` unless the user manually toggled backend.
+pub fn load_rd5_files_into_wasm(
+    rd5_files: Vec<web_sys::File>,
+    state: UiState,
+    wasm_store: StoredValue<WasmRouterStore, LocalStorage>,
+    status_out: Option<leptos::prelude::RwSignal<Option<String>>>,
+) {
+    if rd5_files.is_empty() {
+        return;
     }
-
-    pub fn kml_with_pois(&self, pois: &[crate::enrichment::PinnedPoi]) -> String {
-        if pois.is_empty() {
-            return self.kml();
+    let upload_gen = state.wasm_upload_gen.get_untracked();
+    let backend_gen = state.backend_user_gen.get_untracked();
+    if let Some(sig) = status_out {
+        sig.set(Some(format!("Loading {} .rd5 file(s)...", rd5_files.len())));
+    }
+    spawn_local(async move {
+        let mut loaded = 0usize;
+        let mut last_err = None;
+        for file in rd5_files {
+            let name = file.name();
+            match JsFuture::from(file.array_buffer()).await {
+                Ok(buf) => {
+                    if state.wasm_upload_gen.get_untracked() != upload_gen {
+                        return;
+                    }
+                    let bytes = js_sys::Uint8Array::new(&buf).to_vec();
+                    let mut res = Err(String::new());
+                    wasm_store.update_value(|store| {
+                        res = store.insert_rd5(&name, bytes);
+                    });
+                    match res {
+                        Ok(_) => loaded += 1,
+                        Err(e) => {
+                            if status_out.is_none() {
+                                state.error.set(Some(e.clone()));
+                            }
+                            last_err = Some(e);
+                        }
+                    }
+                }
+                Err(_) => {
+                    let msg = format!("Could not read .rd5 file {name}");
+                    if status_out.is_none() {
+                        state.error.set(Some(msg.clone()));
+                    }
+                    last_err = Some(msg);
+                }
+            }
         }
-        format_track(&self.track_with_pois(pois), OutputFormat::Kml)
-    }
-
-    pub fn csv(&self) -> String {
-        format_track(&self.track, OutputFormat::Csv)
-    }
+        if state.wasm_upload_gen.get_untracked() != upload_gen {
+            return;
+        }
+        if loaded > 0 || status_out.is_some() {
+            let segs = wasm_store.with_value(|s| s.list_segments());
+            state.local_segments.set(segs);
+            if loaded > 0 && state.backend_user_gen.get_untracked() == backend_gen {
+                state.engine_backend.set(EngineBackend::LocalWasm);
+            }
+            if status_out.is_none() && loaded > 0 {
+                state.error.set(None);
+            }
+        }
+        if let Some(sig) = status_out {
+            sig.set(Some(match last_err {
+                Some(err) => format!("Loaded {loaded}; error: {err}"),
+                None => format!("Loaded {loaded} .rd5 tile(s) into browser WASM memory."),
+            }));
+        }
+    });
 }
 
 /// Complete result of a local in-browser WASM route or roundtrip computation.
@@ -521,10 +600,10 @@ mod tests {
             assert!(bundle.route.points.len() >= 2);
             if name == "tretvieh" {
                 base_dist = bundle.route.distance_m;
-                assert!(bundle.exports.gpx().contains("<trkpt"));
-                assert!(bundle.exports.geojson().contains("FeatureCollection"));
-                assert!(bundle.exports.kml().contains("<coordinates>"));
-                assert!(bundle.exports.csv().contains("Longitude\tLatitude"));
+                assert!(bundle.exports.export(OutputFormat::Gpx, &[]).contains("<trkpt"));
+                assert!(bundle.exports.export(OutputFormat::GeoJson, &[]).contains("FeatureCollection"));
+                assert!(bundle.exports.export(OutputFormat::Kml, &[]).contains("<coordinates>"));
+                assert!(bundle.exports.export(OutputFormat::Csv, &[]).contains("Longitude\tLatitude"));
 
                 let pinned = vec![crate::enrichment::PinnedPoi {
                     id: "node/99".into(),
@@ -533,9 +612,9 @@ mod tests {
                     lat: mid.1,
                     category: crate::enrichment::PoiCategory::Bike,
                 }];
-                assert!(bundle.exports.gpx_with_pois(&pinned).contains("<name>Bike Repair</name>"));
-                assert!(bundle.exports.geojson_with_pois(&pinned).contains("Bike Repair"));
-                assert!(bundle.exports.kml_with_pois(&pinned).contains("Bike Repair"));
+                assert!(bundle.exports.export(OutputFormat::Gpx, &pinned).contains("<name>Bike Repair</name>"));
+                assert!(bundle.exports.export(OutputFormat::GeoJson, &pinned).contains("Bike Repair"));
+                assert!(bundle.exports.export(OutputFormat::Kml, &pinned).contains("Bike Repair"));
             }
         }
 

@@ -21,6 +21,6 @@ pub use source::{
     segment_base_name,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use source::FileSegmentSource;
+pub use source::{FileSegmentReader, FileSegmentSource};
 pub use turn_restriction::{TurnRestriction, is_turn_forbidden};
 pub use waypoint::{MatchedWaypoint, NodePairSet, WaypointCandidate, WaypointMatcherImpl, WaypointType};

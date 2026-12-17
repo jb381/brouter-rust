@@ -7,7 +7,10 @@ pub mod stat_coder;
 pub mod tag_value;
 
 pub use error::{CodecError, Result};
-pub use micro_cache::{MicroCache, MicroCacheBuilder};
+pub use micro_cache::{
+    MicroCache, MicroCacheBuilder, MicroCacheVisitor, decode_micro_cache, expand_morton,
+    shrink_morton,
+};
 pub use noisy_diff::{NoisyDiffDecoder, NoisyDiffEncoder};
 pub use stat_coder::{StatBitReader, StatBitWriter};
 pub use tag_value::{AccessType, TagValueDecoder, TagValueEncoder, TagValueValidator, TagValueWrapper};

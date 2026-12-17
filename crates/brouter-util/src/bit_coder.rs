@@ -98,21 +98,6 @@ impl<'a> BitReader<'a> {
     }
 
     #[inline]
-    pub fn set_bit_position(&mut self, pos: usize) {
-        let byte_idx = pos >> 3;
-        let bit_off = (pos & 7) as u32;
-        if byte_idx < self.data.len() {
-            self.idx = byte_idx + 1;
-            self.bits = 8 - bit_off;
-            self.b = u32::from(self.data[byte_idx]) >> bit_off;
-        } else {
-            self.idx = self.data.len();
-            self.bits = 0;
-            self.b = 0;
-        }
-    }
-
-    #[inline]
     fn fill_buffer(&mut self) {
         while self.bits < 24 {
             if self.idx < self.data.len() {
@@ -358,14 +343,6 @@ impl BitWriter {
         }
     }
 
-    /// Encodes `count` bits of `value` LSB-first.
-    #[inline]
-    pub fn encode_bits(&mut self, count: u32, value: u32) {
-        for i in 0..count {
-            self.encode_bit(((value >> i) & 1) != 0);
-        }
-    }
-
     /// Encodes `count` bits of `value` MSB-first (inverse of `decode_bits_reverse`).
     #[inline]
     pub fn encode_bits_reverse(&mut self, count: u32, value: u32) {
@@ -439,18 +416,5 @@ mod tests {
         for &(count, val) in &cases {
             assert_eq!(r.decode_bits_reverse(count), val);
         }
-    }
-
-    #[test]
-    fn bit_position_seek() {
-        let mut w = BitWriter::new();
-        w.encode_var_bits(42);
-        let pos = w.bit_position();
-        w.encode_var_bits(1337);
-        let data = w.finish();
-
-        let mut r = BitReader::new(&data);
-        r.set_bit_position(pos);
-        assert_eq!(r.decode_var_bits(), 1337);
     }
 }

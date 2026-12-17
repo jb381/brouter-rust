@@ -27,13 +27,17 @@ pub struct Coordinate {
     pub direct: bool,
 }
 
+/// Returns `true` when `(lon, lat)` are finite WGS84 coordinates within valid bounds.
+pub fn is_valid_lon_lat(lon: f64, lat: f64) -> bool {
+    lon.is_finite()
+        && lat.is_finite()
+        && (-180.0..=180.0).contains(&lon)
+        && (-90.0..=90.0).contains(&lat)
+}
+
 impl Coordinate {
     pub fn validate(&self, field: &str) -> Result<(), String> {
-        if !self.lon.is_finite()
-            || !self.lat.is_finite()
-            || !(-180.0..=180.0).contains(&self.lon)
-            || !(-90.0..=90.0).contains(&self.lat)
-        {
+        if !is_valid_lon_lat(self.lon, self.lat) {
             return Err(format!(
                 "invalid {field} coordinate ({}, {}): lon must be in [-180, 180] and lat in [-90, 90]",
                 self.lon, self.lat
@@ -63,11 +67,7 @@ pub struct NogoCircleInput {
 
 impl NogoCircleInput {
     pub fn validate(&self) -> Result<(), String> {
-        if !self.lon.is_finite()
-            || !self.lat.is_finite()
-            || !(-180.0..=180.0).contains(&self.lon)
-            || !(-90.0..=90.0).contains(&self.lat)
-        {
+        if !is_valid_lon_lat(self.lon, self.lat) {
             return Err(format!("invalid nogo center ({}, {})", self.lon, self.lat));
         }
         if !self.radius_m.is_finite() || self.radius_m <= 0.0 || self.radius_m > 100_000.0 {
@@ -191,8 +191,10 @@ fn default_max_turns() -> usize {
     30
 }
 
+/// Shared point-to-point routing parameters embedded in [`PlanRouteRequest`] and
+/// [`ExportRouteGpxRequest`] via `#[serde(flatten)]`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
-pub struct PlanRouteRequest {
+pub struct RouteRequestParams {
     /// Ordered list of 2..=50 waypoints (`[start, ...vias, destination]`).
     #[schemars(length(min = 2, max = 50))]
     pub waypoints: Vec<Coordinate>,
@@ -226,6 +228,12 @@ pub struct PlanRouteRequest {
     #[serde(default)]
     #[schemars(range(min = -360.0, max = 360.0))]
     pub heading_deg: Option<f32>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct PlanRouteRequest {
+    #[serde(flatten)]
+    pub route: RouteRequestParams,
     /// Maximum turn instructions returned in the summary (default `30`, set `0` to omit).
     #[serde(default = "default_max_turns")]
     pub max_turns: usize,
@@ -467,45 +475,14 @@ pub struct GeocodeResponse {
 /// Request to compute a route and save its GPX directly to the server's configured `--export-dir`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct ExportRouteGpxRequest {
-    /// Ordered list of 2..=50 waypoints (`[start, ...vias, destination]`).
-    #[schemars(length(min = 2, max = 50))]
-    pub waypoints: Vec<Coordinate>,
+    #[serde(flatten)]
+    pub route: RouteRequestParams,
     /// Output filename inside `--export-dir` (e.g. `"frankfurt-mainz.gpx"`; ASCII `[A-Za-z0-9._-]`, must end with `.gpx`).
     #[schemars(length(min = 5, max = 120))]
     pub filename: String,
     /// Allow overwriting an existing file with the same name in `--export-dir` (default `false`).
     #[serde(default)]
     pub overwrite: bool,
-    /// Routing profile name (default `"trekking"`).
-    #[serde(default = "default_profile")]
-    pub profile: String,
-    /// Alternative route index (`0..=3`, default `0`).
-    #[serde(default)]
-    #[schemars(range(min = 0, max = 3))]
-    pub alternative_idx: u8,
-    /// Optional circular no-go areas (max 50 total across circles/polylines/polygons).
-    #[serde(default)]
-    #[schemars(length(max = 50))]
-    pub nogos: Vec<NogoCircleInput>,
-    /// Optional polyline no-go barriers (each with 2..=200 vertices).
-    #[serde(default)]
-    #[schemars(length(max = 50))]
-    pub nogo_polylines: Vec<NogoShapeInput>,
-    /// Optional closed polygon no-go zones (each with 3..=200 vertices).
-    #[serde(default)]
-    #[schemars(length(max = 50))]
-    pub nogo_polygons: Vec<NogoShapeInput>,
-    /// Optional `.brf` `%param%` overrides.
-    #[serde(default)]
-    pub profile_overrides: HashMap<String, String>,
-    /// Optional turn instruction mode (`0..=9`, default `3`).
-    #[serde(default)]
-    #[schemars(range(min = 0, max = 9))]
-    pub turn_instruction_mode: Option<i32>,
-    /// Optional initial travel heading in degrees (`-360.0..=360.0`).
-    #[serde(default)]
-    #[schemars(range(min = -360.0, max = 360.0))]
-    pub heading_deg: Option<f32>,
     /// Optional track name embedded inside the GPX `<name>` tag.
     #[serde(default)]
     #[schemars(length(min = 1, max = 120))]
@@ -716,6 +693,48 @@ fn aggregate_tag_breakdown(track: &OsmTrack, key: &str, limit: usize) -> Vec<Tag
         .collect()
 }
 
+/// Computes the WGS84 bounding box and optional `(min_ele_m, max_ele_m)` over a track in one pass.
+pub fn track_bbox_and_elevation(track: &OsmTrack) -> (Option<BoundingBox>, Option<f64>, Option<f64>) {
+    if track.nodes.is_empty() {
+        return (None, None, None);
+    }
+    let mut min_lon = f64::INFINITY;
+    let mut min_lat = f64::INFINITY;
+    let mut max_lon = f64::NEG_INFINITY;
+    let mut max_lat = f64::NEG_INFINITY;
+    let mut ele_min = f64::INFINITY;
+    let mut ele_max = f64::NEG_INFINITY;
+
+    for node in &track.nodes {
+        let ll = node.coord.to_lon_lat();
+        min_lon = min_lon.min(ll.lon);
+        min_lat = min_lat.min(ll.lat);
+        max_lon = max_lon.max(ll.lon);
+        max_lat = max_lat.max(ll.lat);
+        if node.selev != i16::MIN {
+            let e = f64::from(node.selev) / 4.0;
+            ele_min = ele_min.min(e);
+            ele_max = ele_max.max(e);
+        }
+    }
+
+    (
+        Some(BoundingBox {
+            min_lon,
+            min_lat,
+            max_lon,
+            max_lat,
+        }),
+        ele_min.is_finite().then_some((ele_min * 10.0).round() / 10.0),
+        ele_max.is_finite().then_some((ele_max * 10.0).round() / 10.0),
+    )
+}
+
+/// Converts integer distance in meters to kilometers rounded to 2 decimal places.
+pub fn round_distance_km(distance_m: i32) -> f64 {
+    (f64::from(distance_m) / 10.0).round() / 100.0
+}
+
 /// Converts a computed `RouteOutput` (whose `formatted` field is already GeoJSON) into a
 /// concise, structured `RouteSummaryResponse`.
 #[allow(clippy::too_many_arguments)]
@@ -739,36 +758,7 @@ pub fn summarize_route(
         .as_ref()
         .ok_or_else(|| "routing engine returned no track".to_owned())?;
 
-    let mut min_lon = f64::INFINITY;
-    let mut min_lat = f64::INFINITY;
-    let mut max_lon = f64::NEG_INFINITY;
-    let mut max_lat = f64::NEG_INFINITY;
-    let mut ele_min = f64::INFINITY;
-    let mut ele_max = f64::NEG_INFINITY;
-
-    for node in &track.nodes {
-        let ll = node.coord.to_lon_lat();
-        min_lon = min_lon.min(ll.lon);
-        min_lat = min_lat.min(ll.lat);
-        max_lon = max_lon.max(ll.lon);
-        max_lat = max_lat.max(ll.lat);
-        if node.selev != i16::MIN {
-            let e = f64::from(node.selev) / 4.0;
-            ele_min = ele_min.min(e);
-            ele_max = ele_max.max(e);
-        }
-    }
-
-    let bbox = if !track.nodes.is_empty() {
-        Some(BoundingBox {
-            min_lon,
-            min_lat,
-            max_lon,
-            max_lat,
-        })
-    } else {
-        None
-    };
+    let (bbox, elevation_min_m, elevation_max_m) = track_bbox_and_elevation(track);
 
     let mut turns = Vec::new();
     let total_turns = track.voice_hints.as_ref().map_or(0, |vh| vh.list.len());
@@ -840,19 +830,15 @@ pub fn summarize_route(
         profile: profile.to_owned(),
         alternative_idx,
         distance_m: track.distance,
-        distance_km: (f64::from(track.distance) / 10.0).round() / 100.0,
+        distance_km: round_distance_km(track.distance),
         filtered_ascend_m: track.ascend,
         plain_ascend_m: track.plain_ascend,
         total_time_s: track.total_seconds(),
         total_energy_j: track.energy,
         cost: track.cost,
         track_point_count: track.nodes.len(),
-        elevation_min_m: ele_min
-            .is_finite()
-            .then_some((ele_min * 10.0).round() / 10.0),
-        elevation_max_m: ele_max
-            .is_finite()
-            .then_some((ele_max * 10.0).round() / 10.0),
+        elevation_min_m,
+        elevation_max_m,
         bbox,
         highway_breakdown: aggregate_tag_breakdown(track, "highway", 8),
         surface_breakdown: aggregate_tag_breakdown(track, "surface", 8),
@@ -1030,5 +1016,52 @@ mod tests {
         assert!(validate_export_filename("route.txt").is_err());
         assert!(validate_export_filename("a..b.gpx").is_err());
         assert!(validate_export_filename("bad name.gpx").is_err());
+    }
+
+    #[test]
+    fn flattened_route_request_schemas_preserve_flat_wire_format() {
+        let plan_schema = serde_json::to_value(schemars::schema_for!(PlanRouteRequest)).unwrap();
+        let plan_props = plan_schema["properties"].as_object().unwrap();
+        assert!(!plan_props.contains_key("route"));
+        for key in [
+            "waypoints",
+            "profile",
+            "alternative_idx",
+            "nogos",
+            "nogo_polylines",
+            "nogo_polygons",
+            "profile_overrides",
+            "turn_instruction_mode",
+            "heading_deg",
+            "max_turns",
+            "include_gpx",
+            "include_geojson",
+        ] {
+            assert!(plan_props.contains_key(key), "PlanRouteRequest schema missing `{key}`");
+        }
+
+        let export_schema =
+            serde_json::to_value(schemars::schema_for!(ExportRouteGpxRequest)).unwrap();
+        let export_props = export_schema["properties"].as_object().unwrap();
+        assert!(!export_props.contains_key("route"));
+        for key in [
+            "waypoints",
+            "filename",
+            "overwrite",
+            "profile",
+            "alternative_idx",
+            "nogos",
+            "nogo_polylines",
+            "nogo_polygons",
+            "profile_overrides",
+            "turn_instruction_mode",
+            "heading_deg",
+            "track_name",
+        ] {
+            assert!(
+                export_props.contains_key(key),
+                "ExportRouteGpxRequest schema missing `{key}`"
+            );
+        }
     }
 }

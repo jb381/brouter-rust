@@ -1,16 +1,14 @@
 //! Arena-backed OSM routing graph, `DirectWeaver`, and `NodesCache`.
 
 use std::collections::{HashMap, HashSet};
-use std::hash::{BuildHasher, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use brouter_codec::{
-    AccessType, NoisyDiffDecoder, StatBitReader, TagValueDecoder, TagValueValidator,
-    WaypointMatcher,
+    MicroCacheVisitor, TagValueValidator, TagValueWrapper, WaypointMatcher, decode_micro_cache,
 };
 use brouter_expressions::WayEvaluator;
-use brouter_util::{ByteWriter, RawCoord};
+use brouter_util::{ByteWriter, FastBuildHasher, RawCoord};
 
 use crate::error::{MapAccessError, Result};
 use crate::geometry::{TransferNode, decode_geometry};
@@ -41,72 +39,6 @@ static NEXT_ARENA_GEN: AtomicUsize = AtomicUsize::new(1);
 
 const NODE_HOLLOW_BIT: u8 = 1;
 const NODE_HAS_RESTRICTIONS_BIT: u8 = 2;
-
-/// Fast non-cryptographic integer hasher for trusted internal `u64` / `u32` graph keys.
-#[derive(Debug, Default, Clone, Copy)]
-struct FastIntBuildHasher;
-
-#[derive(Default)]
-struct FastIntHasher {
-    state: u64,
-}
-
-impl Hasher for FastIntHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        // SplitMix64 finalizer mixes upper (lon) and lower (lat) 32-bit halves uniformly
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.state = self
-                .state
-                .rotate_left(5)
-                .bitxor(u64::from(b))
-                .wrapping_mul(0x517c_c1b7_2722_0a95);
-        }
-    }
-
-    #[inline]
-    fn write_u32(&mut self, i: u32) {
-        self.state = (self.state ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        self.state = (self.state ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-
-    #[inline]
-    fn write_usize(&mut self, i: usize) {
-        self.write_u64(i as u64);
-    }
-}
-
-trait BitXorExt {
-    fn bitxor(self, rhs: Self) -> Self;
-}
-
-impl BitXorExt for u64 {
-    #[inline]
-    fn bitxor(self, rhs: Self) -> Self {
-        self ^ rhs
-    }
-}
-
-impl BuildHasher for FastIntBuildHasher {
-    type Hasher = FastIntHasher;
-
-    #[inline]
-    fn build_hasher(&self) -> Self::Hasher {
-        FastIntHasher { state: 0 }
-    }
-}
 
 /// Compact 4-byte handle to an immutable byte slice stored in `GraphArena`.
 ///
@@ -300,9 +232,9 @@ pub struct GraphArena {
     blobs: Vec<u8>,
     overflow_blobs: Vec<Box<[u8]>>,
     interned_descs: Vec<BlobRef>,
-    by_pos: HashMap<u64, NodeId, FastIntBuildHasher>,
-    restrictions: HashMap<NodeId, Vec<TurnRestriction>, FastIntBuildHasher>,
-    desc_intern: HashMap<u64, u32, FastIntBuildHasher>,
+    by_pos: HashMap<u64, NodeId, FastBuildHasher>,
+    restrictions: HashMap<NodeId, Vec<TurnRestriction>, FastBuildHasher>,
+    desc_intern: HashMap<u64, u32, FastBuildHasher>,
 }
 
 impl Default for GraphArena {
@@ -384,11 +316,6 @@ impl GraphArena {
     #[inline]
     pub fn link(&self, id: LinkId) -> &OsmLink {
         &self.links[id.0 as usize]
-    }
-
-    #[inline]
-    pub fn link_mut(&mut self, id: LinkId) -> &mut OsmLink {
-        &mut self.links[id.0 as usize]
     }
 
     /// Appends an immutable byte slice into the contiguous blob arena (with overflow fallback).
@@ -502,16 +429,6 @@ impl GraphArena {
         self.restrictions.get(&id).map_or(&[], Vec::as_slice)
     }
 
-    #[inline]
-    pub fn get_by_coord(&self, coord: RawCoord) -> Option<NodeId> {
-        self.by_pos.get(&coord.pack_id()).copied()
-    }
-
-    #[inline]
-    pub fn get_by_id64(&self, id64: u64) -> Option<NodeId> {
-        self.by_pos.get(&id64).copied()
-    }
-
     /// Returns an existing `NodeId` for `coord`, or inserts a new hollow proxy node.
     pub fn get_or_create_hollow(&mut self, coord: RawCoord) -> NodeId {
         let key = coord.pack_id();
@@ -553,24 +470,6 @@ impl GraphArena {
         self.nodes[n1.0 as usize].first_link = link_id.0;
         self.nodes[n2.0 as usize].first_link = link_id.0;
         link_id
-    }
-
-    /// Convenience wrapper accepting optional byte slices (used by tests & synthetic graphs).
-    pub fn push_link(
-        &mut self,
-        source: NodeId,
-        target: NodeId,
-        is_reverse: bool,
-        description: Option<Arc<[u8]>>,
-        geometry: Option<Arc<[u8]>>,
-    ) -> LinkId {
-        let desc = description
-            .as_deref()
-            .map_or(BlobRef::NONE, |b| self.push_blob(b));
-        let geom = geometry
-            .as_deref()
-            .map_or(BlobRef::NONE, |b| self.push_blob(b));
-        self.push_link_blobs(source, target, is_reverse, desc, geom)
     }
 
     /// Adds or completes an external link from `source` to `target_coord`, matching `OsmNode.addLink`.
@@ -648,6 +547,159 @@ impl<'a> Iterator for LinkIter<'a> {
     }
 }
 
+struct DirectWeaveVisitor<'a> {
+    arena: &'a mut GraphArena,
+    node_ids: Vec<NodeId>,
+    geom_writer: ByteWriter,
+    trans_scratch: Vec<TransferNode>,
+    way_desc_blobs: HashMap<usize, BlobRef, FastBuildHasher>,
+    node_desc_blobs: HashMap<usize, BlobRef, FastBuildHasher>,
+}
+
+impl MicroCacheVisitor for DirectWeaveVisitor<'_> {
+    fn on_header(&mut self, _faid: &[u32], coords: &[RawCoord], _net_data_size: usize) {
+        self.node_ids.reserve(coords.len());
+        for &coord in coords {
+            let nid = self.arena.get_or_create_hollow(coord);
+            let node = self.arena.node_mut(nid);
+            if node.is_hollow() {
+                node.set_hollow(false);
+                node.visit_id = 1;
+            }
+            self.node_ids.push(nid);
+        }
+    }
+
+    fn on_restriction(
+        &mut self,
+        n: usize,
+        exceptions: i16,
+        is_positive: bool,
+        from_lon: i32,
+        from_lat: i32,
+        to_lon: i32,
+        to_lat: i32,
+    ) {
+        self.arena.add_restriction(
+            self.node_ids[n],
+            TurnRestriction {
+                exceptions,
+                is_positive,
+                from_lon,
+                from_lat,
+                to_lon,
+                to_lat,
+            },
+        );
+    }
+
+    fn on_node_meta(&mut self, n: usize, selev: i16, node_tags: Option<&TagValueWrapper>) {
+        let nid = self.node_ids[n];
+        let node_blob = match node_tags {
+            Some(w) => *self
+                .node_desc_blobs
+                .entry(w.data.as_ptr() as usize)
+                .or_insert_with(|| self.arena.push_interned_blob(&w.data)),
+            None => BlobRef::NONE,
+        };
+        self.arena.node_mut(nid).selev = selev;
+        self.arena.set_node_description(nid, node_blob);
+    }
+
+    fn on_link_start(
+        &mut self,
+        _n: usize,
+        _target_idx: usize,
+        _is_reverse: bool,
+        _dlon: i32,
+        _dlat: i32,
+        _way_tags: Option<&TagValueWrapper>,
+    ) {
+        self.geom_writer.clear();
+    }
+
+    fn on_transfer_node(
+        &mut self,
+        dlon: i32,
+        dlat: i32,
+        ele_diff: i32,
+        way_tags: Option<&TagValueWrapper>,
+    ) {
+        if way_tags.is_some() {
+            self.geom_writer.write_var_i32(dlon);
+            self.geom_writer.write_var_i32(dlat);
+            self.geom_writer.write_var_i32(ele_diff);
+        }
+    }
+
+    fn on_reverse_match(&mut self, n: usize, link_coord: RawCoord, m: &mut dyn WaypointMatcher) {
+        let nid = self.node_ids[n];
+        if let Some(lid) = self.arena.node(nid).first_link_id() {
+            let link = self.arena.link(lid);
+            let t = link.target(nid);
+            if self.arena.node(t).coord == link_coord
+                && let Some(geom) = self.arena.link_geometry(link)
+            {
+                let _ = decode_geometry(
+                    geom,
+                    self.arena.node(nid).coord,
+                    self.arena.node(nid).selev,
+                    link_coord,
+                    self.arena.node(t).selev,
+                    true,
+                    &mut self.trans_scratch,
+                );
+                for tn in &self.trans_scratch {
+                    m.transfer_node(tn.coord.ilon, tn.coord.ilat);
+                }
+            }
+        }
+    }
+
+    fn on_link_end(
+        &mut self,
+        n: usize,
+        target_idx: usize,
+        is_reverse: bool,
+        link_coord: RawCoord,
+        way_tags: Option<&TagValueWrapper>,
+    ) {
+        if let Some(wt) = way_tags {
+            let nid = self.node_ids[n];
+            let geometry = if !self.geom_writer.is_empty() {
+                self.arena.push_blob(self.geom_writer.as_slice())
+            } else {
+                BlobRef::NONE
+            };
+            let desc = *self
+                .way_desc_blobs
+                .entry(wt.data.as_ptr() as usize)
+                .or_insert_with(|| self.arena.push_interned_blob(&wt.data));
+
+            if target_idx != n {
+                let target_nid = self.node_ids[target_idx];
+                self.arena
+                    .push_link_blobs(nid, target_nid, is_reverse, desc, geometry);
+            } else {
+                self.arena
+                    .add_external_link_blobs(nid, link_coord, is_reverse, desc, geometry);
+                self.arena.node_mut(nid).visit_id = 1;
+            }
+        }
+    }
+}
+
+struct MatchOnlyVisitor;
+
+impl MicroCacheVisitor for MatchOnlyVisitor {
+    fn on_header(&mut self, _: &[u32], _: &[RawCoord], _: usize) {}
+    fn on_restriction(&mut self, _: usize, _: i16, _: bool, _: i32, _: i32, _: i32, _: i32) {}
+    fn on_node_meta(&mut self, _: usize, _: i16, _: Option<&TagValueWrapper>) {}
+    fn on_link_start(&mut self, _: usize, _: usize, _: bool, _: i32, _: i32, _: Option<&TagValueWrapper>) {}
+    fn on_transfer_node(&mut self, _: i32, _: i32, _: i32, _: Option<&TagValueWrapper>) {}
+    fn on_link_end(&mut self, _: usize, _: usize, _: bool, _: RawCoord, _: Option<&TagValueWrapper>) {}
+}
+
 /// Decodes a statistically compressed `.rd5` micro-cache directly into `GraphArena`
 /// (idiomatic Rust port of `btools.mapaccess.DirectWeaver`).
 pub fn direct_weave(
@@ -656,242 +708,29 @@ pub fn direct_weave(
     lat_idx: i32,
     divisor: i32,
     arena: &mut GraphArena,
-    mut way_validator: Option<&mut dyn TagValueValidator>,
-    mut waypoint_matcher: Option<&mut dyn WaypointMatcher>,
+    way_validator: Option<&mut dyn TagValueValidator>,
+    waypoint_matcher: Option<&mut dyn WaypointMatcher>,
 ) -> Result<usize> {
     if encoded.is_empty() {
         return Ok(0);
     }
-    let cell_size = 1_000_000 / divisor;
-    let lon_base = lon_idx * cell_size;
-    let lat_base = lat_idx * cell_size;
-
-    let mut bc = StatBitReader::new(encoded);
-    let way_tag_coder = TagValueDecoder::from_reader(
-        bc.inner_mut(),
-        way_validator.as_deref_mut().map(|v| v as &mut dyn TagValueValidator),
-    );
-    let node_tag_coder = TagValueDecoder::from_reader(bc.inner_mut(), None);
-    let node_idx_diff = NoisyDiffDecoder::from_reader(&mut bc)?;
-    let node_ele_diff = NoisyDiffDecoder::from_reader(&mut bc)?;
-    let ext_lon_diff = NoisyDiffDecoder::from_reader(&mut bc)?;
-    let ext_lat_diff = NoisyDiffDecoder::from_reader(&mut bc)?;
-    let trans_ele_diff = NoisyDiffDecoder::from_reader(&mut bc)?;
-
-    let size = bc.decode_noisy_number(5) as usize;
-    let mut faid = vec![0u32; size];
-    bc.decode_sorted_array(&mut faid, 29);
-
-    let mut node_ids = Vec::with_capacity(size);
-    for &id32 in &faid {
-        let coord = expand_morton(lon_base, lat_base, id32);
-        let nid = arena.get_or_create_hollow(coord);
-        let node = arena.node_mut(nid);
-        if node.is_hollow() {
-            node.set_hollow(false);
-            node.visit_id = 1;
-        }
-        node_ids.push(nid);
-    }
-
-    let _net_data_size = bc.decode_noisy_number(10);
-    let mut geom_writer = ByteWriter::with_capacity(128);
-    let mut trans_scratch: Vec<TransferNode> = Vec::new();
-    let mut way_desc_blobs: HashMap<usize, BlobRef, FastIntBuildHasher> = HashMap::default();
-    let mut node_desc_blobs: HashMap<usize, BlobRef, FastIntBuildHasher> = HashMap::default();
-    let mut selev: i32 = 0;
-
-    for n in 0..size {
-        let nid = node_ids[n];
-        let coord = arena.node(nid).coord;
-        let ilon = coord.ilon;
-        let ilat = coord.ilat;
-
-        let mut tr_exceptions: i16 = 0;
-        loop {
-            let feature_id = bc.decode_var_bits();
-            if feature_id == 0 {
-                break;
-            }
-            if feature_id == 13 {
-                // empty delta node
-                break;
-            }
-            let bit_size = bc.decode_noisy_number(5);
-            if feature_id == 2 {
-                tr_exceptions = bc.decode_bounded(1023) as i16;
-            } else if feature_id == 1 {
-                let tr = TurnRestriction {
-                    exceptions: tr_exceptions,
-                    is_positive: bc.decode_bit(),
-                    from_lon: ilon + bc.decode_noisy_diff(10),
-                    from_lat: ilat + bc.decode_noisy_diff(10),
-                    to_lon: ilon + bc.decode_noisy_diff(10),
-                    to_lat: ilat + bc.decode_noisy_diff(10),
-                };
-                tr_exceptions = 0;
-                arena.add_restriction(nid, tr);
-            } else {
-                for _ in 0..bit_size {
-                    bc.decode_bit();
-                }
-            }
-        }
-
-        selev = selev.wrapping_add(node_ele_diff.decode_signed(&mut bc));
-        let node_tags = node_tag_coder.decode_tag_value_set(bc.inner_mut());
-        let node_blob = match node_tags {
-            Some(w) => {
-                let ptr_key = w.data.as_ptr() as usize;
-                *node_desc_blobs
-                    .entry(ptr_key)
-                    .or_insert_with(|| arena.push_interned_blob(&w.data))
-            }
-            None => BlobRef::NONE,
-        };
-        arena.node_mut(nid).selev = selev as i16;
-        arena.set_node_description(nid, node_blob);
-
-        let links = bc.decode_noisy_number(1);
-        for _ in 0..links {
-            let diff = node_idx_diff.decode_signed(&mut bc);
-            let target_idx_signed = n as i64 + i64::from(diff);
-            if target_idx_signed < 0 || target_idx_signed >= size as i64 {
-                return Err(MapAccessError::CorruptFile {
-                    file: "micro-cache".into(),
-                    detail: format!("internal node index out of range: {target_idx_signed}"),
-                });
-            }
-            let target_idx = target_idx_signed as usize;
-
-            let (is_reverse, mut dlon_remaining, mut dlat_remaining) = if target_idx != n {
-                let tc = arena.node(node_ids[target_idx]).coord;
-                (false, tc.ilon - ilon, tc.ilat - ilat)
-            } else {
-                let rev = bc.decode_bit();
-                let dlon = ext_lon_diff.decode_signed(&mut bc);
-                let dlat = ext_lat_diff.decode_signed(&mut bc);
-                (rev, dlon, dlat)
-            };
-
-            let way_tags = way_tag_coder.decode_tag_value_set(bc.inner_mut());
-            let link_coord = RawCoord::new(ilon + dlon_remaining, ilat + dlat_remaining);
-            geom_writer.clear();
-
-            let matchable = way_tags.is_some_and(|w| w.access_type >= AccessType::Normal);
-
-            if !is_reverse {
-                let mut active_matcher = false;
-                if matchable
-                    && let (Some(wt), Some(m)) = (way_tags, waypoint_matcher.as_deref_mut()) {
-                        let use_as_start = match way_validator.as_deref_mut() {
-                            Some(v) => v.check_start_way(&wt.data),
-                            None => true,
-                        };
-                        if m.start(ilon, ilat, link_coord.ilon, link_coord.ilat, use_as_start) {
-                            active_matcher = true;
-                        }
-                    }
-
-                let trans_count = bc.decode_var_bits() as usize;
-                let mut count = (trans_count + 1) as i32;
-                for _ in 0..trans_count {
-                    let dlon = bc.decode_predicted_value(dlon_remaining / count);
-                    let dlat = bc.decode_predicted_value(dlat_remaining / count);
-                    dlon_remaining -= dlon;
-                    dlat_remaining -= dlat;
-                    count -= 1;
-                    let ele_diff = trans_ele_diff.decode_signed(&mut bc);
-
-                    if way_tags.is_some() {
-                        geom_writer.write_var_i32(dlon);
-                        geom_writer.write_var_i32(dlat);
-                        geom_writer.write_var_i32(ele_diff);
-                    }
-                    if active_matcher
-                        && let Some(m) = waypoint_matcher.as_deref_mut() {
-                            m.transfer_node(
-                                link_coord.ilon - dlon_remaining,
-                                link_coord.ilat - dlat_remaining,
-                            );
-                        }
-                }
-                if active_matcher
-                    && let Some(m) = waypoint_matcher.as_deref_mut() {
-                        m.end();
-                    }
-            } else if matchable
-                && let (Some(wt), Some(m)) = (way_tags, waypoint_matcher.as_deref_mut()) {
-                    let use_as_start = match way_validator.as_deref_mut() {
-                        Some(v) => v.check_start_way(&wt.data),
-                        None => true,
-                    };
-                    if m.start(ilon, ilat, link_coord.ilon, link_coord.ilat, use_as_start) {
-                        // Match existing forward geometry if already linked
-                        if let Some(lid) = arena.node(nid).first_link_id() {
-                            let link = arena.link(lid);
-                            let t = link.target(nid);
-                            if arena.node(t).coord == link_coord
-                                && let Some(geom) = arena.link_geometry(link) {
-                                    let _ = decode_geometry(
-                                        geom,
-                                        coord,
-                                        arena.node(nid).selev,
-                                        link_coord,
-                                        arena.node(t).selev,
-                                        true,
-                                        &mut trans_scratch,
-                                    );
-                                    for tn in &trans_scratch {
-                                        m.transfer_node(tn.coord.ilon, tn.coord.ilat);
-                                    }
-                                }
-                        }
-                        m.end();
-                    }
-                }
-
-            if let Some(wt) = way_tags {
-                let geometry = if !geom_writer.is_empty() {
-                    arena.push_blob(geom_writer.as_slice())
-                } else {
-                    BlobRef::NONE
-                };
-                let ptr_key = wt.data.as_ptr() as usize;
-                let desc = *way_desc_blobs
-                    .entry(ptr_key)
-                    .or_insert_with(|| arena.push_interned_blob(&wt.data));
-
-                if target_idx != n {
-                    let target_nid = node_ids[target_idx];
-                    arena.push_link_blobs(nid, target_nid, is_reverse, desc, geometry);
-                } else {
-                    arena.add_external_link_blobs(nid, link_coord, is_reverse, desc, geometry);
-                    arena.node_mut(nid).visit_id = 1;
-                }
-            }
-        }
-    }
-
-    Ok(size)
-}
-
-#[inline]
-fn expand_morton(lon_base: i32, lat_base: i32, mut id32: u32) -> RawCoord {
-    let mut dlon = 0i32;
-    let mut dlat = 0i32;
-    let mut bm = 1i32;
-    while bm < 0x8000 {
-        if (id32 & 1) != 0 {
-            dlon |= bm;
-        }
-        if (id32 & 2) != 0 {
-            dlat |= bm;
-        }
-        id32 >>= 2;
-        bm <<= 1;
-    }
-    RawCoord::new(lon_base + dlon, lat_base + dlat)
+    let mut visitor = DirectWeaveVisitor {
+        arena,
+        node_ids: Vec::new(),
+        geom_writer: ByteWriter::with_capacity(128),
+        trans_scratch: Vec::new(),
+        way_desc_blobs: HashMap::default(),
+        node_desc_blobs: HashMap::default(),
+    };
+    Ok(decode_micro_cache(
+        encoded,
+        lon_idx,
+        lat_idx,
+        divisor,
+        way_validator,
+        waypoint_matcher,
+        &mut visitor,
+    )?)
 }
 
 /// High-level node & tile cache managing `.rd5` files and lazy tile weaving into `GraphArena`.
@@ -1003,14 +842,15 @@ impl NodesCache {
 
         way_eval.set_decode_forbidden(self.detailed);
         if self.woven_tiles.contains(&tile_key) {
-            // Already woven; only run waypoint matcher pass over decoded micro-cache
-            let _ = brouter_codec::MicroCache::decode(
+            // Already woven; run zero-allocation waypoint matcher pass over tile
+            let _ = decode_micro_cache(
                 &payload,
                 lon_idx,
                 lat_idx,
                 divisor,
                 Some(way_eval as &mut dyn TagValueValidator),
                 matcher,
+                &mut MatchOnlyVisitor,
             )?;
         } else {
             direct_weave(
@@ -1122,17 +962,11 @@ impl NodesCache {
         let len = waypoints.len();
         for i in 0..len {
             let prev_direct = i > 0 && waypoints[i - 1].wpt_type == WaypointType::Direct;
-            if waypoints[i].crosspoint.is_none() {
-                if len > 1 && i == len - 1 && prev_direct {
-                    waypoints[i].crosspoint = Some(waypoints[i].waypoint);
-                    waypoints[i].wpt_type = WaypointType::Direct;
-                } else {
-                    return Ok(false);
-                }
-            }
             if len > 1 && i == len - 1 && prev_direct {
                 waypoints[i].crosspoint = Some(waypoints[i].waypoint);
                 waypoints[i].wpt_type = WaypointType::Direct;
+            } else if waypoints[i].crosspoint.is_none() {
+                return Ok(false);
             }
         }
         Ok(true)

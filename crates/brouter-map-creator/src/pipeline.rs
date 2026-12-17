@@ -11,7 +11,7 @@ use brouter_codec::{MicroCache, MicroCacheBuilder};
 use brouter_expressions::{CompiledProfile, LookupMetadata, WayEvaluator};
 use brouter_mapaccess::rd5_diff::write_rd5_container_with_minor;
 use brouter_mapaccess::segment_base_name;
-use brouter_util::{ByteArrayUnifier, ByteWriter, RawCoord, calc_angle};
+use brouter_util::{ByteArrayUnifier, ByteWriter, RawCoord};
 use tracing::info;
 
 use crate::dp_filter::{DpPoint, dp_filter};
@@ -91,7 +91,6 @@ struct RawRestriction {
     from_lat: i32,
     to_lon: i32,
     to_lat: i32,
-    bad_way_match: bool,
 }
 
 impl RawRestriction {
@@ -100,44 +99,11 @@ impl RawRestriction {
     }
 
     fn is_valid(&self) -> bool {
-        let valid = self.from_lon != 0
+        self.from_lon != 0
             && self.to_lon != 0
             && (self.restriction.starts_with("only_") || self.restriction.starts_with("no_"))
-            && !self.restriction.contains("on_red");
-        let _ = self.bad_way_match;
-        let _ = self.check_geometry();
-        valid && self.restriction_key == "restriction"
-    }
-
-    fn check_geometry(&self) -> bool {
-        let a = calc_angle(
-            self.from_lon,
-            self.from_lat,
-            self.via_lon,
-            self.via_lat,
-            self.to_lon,
-            self.to_lat,
-        )
-        .angle_deg;
-        let mut t = if let Some(s) = self.restriction.strip_prefix("only_") {
-            s
-        } else if let Some(s) = self.restriction.strip_prefix("no_") {
-            s
-        } else {
-            return false;
-        };
-        if self.restriction_key.ends_with(":conditional")
-            && let Some(idx) = t.find('@') {
-                t = t[..idx].trim();
-            }
-        match t {
-            "left_turn" => a < -5.0 && a > -175.0,
-            "right_turn" => a > 5.0 && a < 175.0,
-            "straight_on" => a > -85.0 && a < 85.0,
-            "u_turn" => !(-95.0..=95.0).contains(&a),
-            "entry" | "exit" => true,
-            _ => false,
-        }
+            && !self.restriction.contains("on_red")
+            && self.restriction_key == "restriction"
     }
 }
 
@@ -384,7 +350,6 @@ impl PbfVisitor for CutCollector {
                         from_lat: 0,
                         to_lon: 0,
                         to_lat: 0,
-                        bad_way_match: false,
                     });
                 } else {
                     // Multi-via or incomplete restriction: keep placeholder so via node is not collapsed
@@ -402,7 +367,6 @@ impl PbfVisitor for CutCollector {
                             from_lat: 0,
                             to_lon: 0,
                             to_lat: 0,
-                            bad_way_match: true,
                         });
                     }
                 }
@@ -958,7 +922,7 @@ fn resolve_restriction(
     }
     let n1_lon = nodes[n1].ilon;
     let n1_lat = nodes[n1].ilat;
-    let is_end = first_idx == Some(n2) || last_idx == Some(n2);
+    let _ = (first_idx, last_idx);
     let mut mark_n1_survivor = false;
 
     for r in &mut nodes[n2].restrictions {
@@ -966,17 +930,11 @@ fn resolve_restriction(
             r.from_lon = n1_lon;
             r.from_lat = n1_lat;
             mark_n1_survivor = true;
-            if !is_end {
-                r.bad_way_match = true;
-            }
         }
         if r.to_wid == wid && (r.to_lon == 0 || !check_from) {
             r.to_lon = n1_lon;
             r.to_lat = n1_lat;
             mark_n1_survivor = true;
-            if !is_end {
-                r.bad_way_match = true;
-            }
         }
     }
     if mark_n1_survivor {
@@ -984,36 +942,46 @@ fn resolve_restriction(
     }
 }
 
+fn walk_transfer_chain(
+    nodes: &[LinkerNode],
+    edges: &[LinkerEdge],
+    start_idx: usize,
+    edge0: usize,
+    mut chain: Option<&mut Vec<usize>>,
+) -> Option<usize> {
+    let mut cur_edge = Some(edge0);
+    let mut origin = start_idx;
+    let mut steps = 0usize;
+    while let Some(ei) = cur_edge {
+        steps += 1;
+        if steps > 100_000 {
+            return None;
+        }
+        let target = edges[ei].other(origin);
+        if let Some(c) = chain.as_deref_mut() {
+            c.push(target);
+        }
+        if !nodes[target].is_transfer_node() {
+            return Some(target);
+        }
+        cur_edge = nodes[target]
+            .links
+            .iter()
+            .copied()
+            .find(|&next_e| edges[next_e].other(target) != origin);
+        origin = target;
+    }
+    None
+}
+
 fn check_duplicate_targets(nodes: &mut [LinkerNode], edges: &[LinkerEdge], start_idx: usize) {
     let mut targets: HashMap<usize, usize> = HashMap::new();
     let link_list = nodes[start_idx].links.clone();
 
     for edge0 in link_list {
-        let mut cur_edge = Some(edge0);
-        let mut origin = start_idx;
-        let mut target = start_idx;
-        let mut steps = 0usize;
-
-        while let Some(ei) = cur_edge {
-            steps += 1;
-            if steps > 100_000 {
-                cur_edge = None;
-                break;
-            }
-            target = edges[ei].other(origin);
-            if !nodes[target].is_transfer_node() {
-                break;
-            }
-            cur_edge = nodes[target]
-                .links
-                .iter()
-                .copied()
-                .find(|&next_e| edges[next_e].other(target) != origin);
-            origin = target;
-        }
-        if cur_edge.is_none() {
+        let Some(target) = walk_transfer_chain(nodes, edges, start_idx, edge0, None) else {
             continue;
-        }
+        };
         if let Some(old_edge) = targets.insert(target, edge0) {
             unify_duplicate_link(nodes, edges, start_idx, old_edge);
             unify_duplicate_link(nodes, edges, start_idx, edge0);
@@ -1069,32 +1037,10 @@ fn write_node_data2(
     for &edge0 in &node.links {
         chain.clear();
         chain.push(n_idx);
-
-        let mut cur_edge = Some(edge0);
-        let mut origin = n_idx;
-        let mut target = n_idx;
-        let mut steps = 0usize;
-
-        while let Some(ei) = cur_edge {
-            steps += 1;
-            if steps > 100_000 {
-                cur_edge = None;
-                break;
-            }
-            target = edges[ei].other(origin);
-            chain.push(target);
-
-            if !nodes[target].is_transfer_node() {
-                break;
-            }
-            cur_edge = nodes[target]
-                .links
-                .iter()
-                .copied()
-                .find(|&next_e| edges[next_e].other(target) != origin);
-            origin = target;
-        }
-        if cur_edge.is_none() || target == n_idx {
+        let Some(target) = walk_transfer_chain(nodes, edges, n_idx, edge0, Some(&mut chain)) else {
+            continue;
+        };
+        if target == n_idx {
             continue;
         }
         has_links = true;

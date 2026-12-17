@@ -10,6 +10,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use brouter_expressions::{CompiledProfile, LookupMetadata, ProfileParamMeta};
+use brouter_mcp::TempFileGuard;
 use serde::Serialize;
 use thiserror::Error;
 
@@ -101,10 +102,6 @@ impl ProfileStore {
         })
     }
 
-    pub fn lookups(&self) -> &Arc<LookupMetadata> {
-        &self.lookups
-    }
-
     /// Validates that a profile identifier contains no path separators or traversal.
     fn validate_id(name: &str) -> Result<&str, ProfileStoreError> {
         let trimmed = name.strip_suffix(".brf").unwrap_or(name);
@@ -131,26 +128,23 @@ impl ProfileStore {
     }
 
     fn resolve_path(&self, clean: &str) -> Option<PathBuf> {
-        if let Some(custom_id) = clean.strip_prefix(CUSTOM_PREFIX) {
-            if let Some(dir) = &self.custom_dir {
-                let path = dir.join(format!("{custom_id}.brf"));
-                if path.exists() {
-                    return Some(path);
-                }
-            }
+        let (dir, stem) = if let Some(id) = clean.strip_prefix(CUSTOM_PREFIX) {
+            (self.custom_dir.as_deref()?, id)
+        } else if let Some(id) = clean.strip_prefix(SHARED_PREFIX) {
+            (self.shared_dir.as_deref()?, id)
+        } else {
+            (self.profiles_dir.as_path(), clean)
+        };
+        let path = dir.join(format!("{stem}.brf"));
+        path.exists().then_some(path)
+    }
+
+    fn lookup_memory_custom<T>(&self, clean: &str, f: impl FnOnce(u64, &str) -> T) -> Option<T> {
+        if !clean.starts_with(CUSTOM_PREFIX) {
             return None;
         }
-        if let Some(shared_id) = clean.strip_prefix(SHARED_PREFIX) {
-            if let Some(dir) = &self.shared_dir {
-                let path = dir.join(format!("{shared_id}.brf"));
-                if path.exists() {
-                    return Some(path);
-                }
-            }
-            return None;
-        }
-        let path = self.profiles_dir.join(format!("{clean}.brf"));
-        if path.exists() { Some(path) } else { None }
+        let guard = self.memory_custom.read().ok()?;
+        guard.get(clean).map(|(gen_id, src)| f(*gen_id, src))
     }
 
     fn resolve_source(&self, name: &str) -> Result<(String, SourceVersion), ProfileStoreError> {
@@ -159,26 +153,17 @@ impl ProfileStore {
             let mtime = Self::reject_symlink(&path)?;
             return Ok((fs::read_to_string(path)?, SourceVersion::Disk(mtime)));
         }
-        if clean.starts_with(CUSTOM_PREFIX)
-            && let Ok(guard) = self.memory_custom.read()
-            && let Some((gen_id, src)) = guard.get(clean)
-        {
-            return Ok((src.clone(), SourceVersion::Memory(*gen_id)));
-        }
-        Err(ProfileStoreError::NotFound(clean.to_owned()))
+        self.lookup_memory_custom(clean, |gen_id, src| {
+            (src.to_owned(), SourceVersion::Memory(gen_id))
+        })
+        .ok_or_else(|| ProfileStoreError::NotFound(clean.to_owned()))
     }
 
     fn current_source_version(&self, clean: &str) -> Result<Option<SourceVersion>, ProfileStoreError> {
         if let Some(path) = self.resolve_path(clean) {
             return Ok(Some(SourceVersion::Disk(Self::reject_symlink(&path)?)));
         }
-        if clean.starts_with(CUSTOM_PREFIX)
-            && let Ok(guard) = self.memory_custom.read()
-            && let Some((gen_id, _)) = guard.get(clean)
-        {
-            return Ok(Some(SourceVersion::Memory(*gen_id)));
-        }
-        Ok(None)
+        Ok(self.lookup_memory_custom(clean, |gen_id, _| SourceVersion::Memory(gen_id)))
     }
 
     /// Reads the raw `.brf` source text for a profile (used by the Leptos profile editor).
@@ -309,17 +294,14 @@ impl ProfileStore {
                 .write(true)
                 .create_new(true)
                 .open(&tmp_path)?;
-            if let Err(err) = tmp_file.write_all(body.as_bytes()).and_then(|()| tmp_file.sync_all()) {
-                drop(tmp_file);
-                let _ = fs::remove_file(&tmp_path);
-                return Err(err.into());
-            }
+            let mut guard = TempFileGuard::new(tmp_path.clone());
+            tmp_file
+                .write_all(body.as_bytes())
+                .and_then(|()| tmp_file.sync_all())?;
             drop(tmp_file);
             let tmp_mtime = fs::metadata(&tmp_path).and_then(|m| m.modified()).ok();
-            if let Err(err) = fs::rename(&tmp_path, &final_path) {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(err.into());
-            }
+            fs::rename(&tmp_path, &final_path)?;
+            guard.disarm();
             SourceVersion::Disk(tmp_mtime)
         } else {
             let gen_id = seq;
@@ -373,14 +355,7 @@ impl ProfileStore {
         let mut summaries = Vec::with_capacity(names.len());
         for name in names {
             if let Ok(profile) = self.get_compiled(&name, &empty) {
-                summaries.push(ProfileSummary {
-                    name: name.clone(),
-                    model: profile.model_class.clone().unwrap_or_else(|| "StdModel".into()),
-                    valid_for_bikes: profile.global_bool("validForBikes", false),
-                    valid_for_cars: profile.global_bool("validForCars", false),
-                    valid_for_foot: profile.global_bool("validForFoot", false),
-                    params: profile.declared_params.clone(),
-                });
+                summaries.push(Self::summary_from_compiled(&name, &profile));
             }
         }
         Ok(summaries)

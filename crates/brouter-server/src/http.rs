@@ -18,10 +18,10 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use brouter_core::{RoutingEngine, RoutingError};
-use brouter_mapaccess::{SegmentBounds, SegmentSource};
+use brouter_mapaccess::SegmentSource;
 use brouter_mcp::{
-    BrouterMcpServer, McpConfig, ProfileRepository, StreamableHttpServerConfig,
-    streamable_http_service,
+    BrouterMcpServer, CancelOnDrop, McpConfig, ProfileRepository, SegmentTileInfo,
+    StreamableHttpServerConfig, streamable_http_service,
 };
 use serde::Serialize;
 use tokio::sync::Semaphore;
@@ -140,9 +140,12 @@ async fn mcp_guard_middleware(
             .and_then(|s| s.strip_prefix("Bearer "));
         let ok = provided.is_some_and(|tok| constant_time_eq(tok.as_bytes(), expected.as_bytes()));
         if !ok {
-            let mut headers = HeaderMap::new();
-            headers.insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-            return (StatusCode::UNAUTHORIZED, headers, "Unauthorized\n").into_response();
+            return (
+                StatusCode::UNAUTHORIZED,
+                [(WWW_AUTHENTICATE, "Bearer")],
+                "Unauthorized\n",
+            )
+                .into_response();
         }
     }
 
@@ -190,29 +193,6 @@ fn current_version_info() -> VersionInfoJson {
         version: BUILD_VERSION,
         git_sha: (!BUILD_GIT_SHA.is_empty()).then_some(BUILD_GIT_SHA),
         release_tag: (!BUILD_RELEASE_TAG.is_empty()).then_some(BUILD_RELEASE_TAG),
-    }
-}
-
-#[derive(Debug, Serialize)]
-struct SegmentInfoJson {
-    name: String,
-    min_lon: i32,
-    min_lat: i32,
-    max_lon: i32,
-    max_lat: i32,
-    size_bytes: u64,
-}
-
-impl From<SegmentBounds> for SegmentInfoJson {
-    fn from(b: SegmentBounds) -> Self {
-        Self {
-            name: b.name,
-            min_lon: b.lon_min,
-            min_lat: b.lat_min,
-            max_lon: b.lon_max,
-            max_lat: b.lat_max,
-            size_bytes: b.size_bytes,
-        }
     }
 }
 
@@ -331,27 +311,30 @@ pub fn build_router(state: AppState) -> Router {
 }
 
 async fn handle_version() -> Response {
-    let mut headers = HeaderMap::new();
-    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    (StatusCode::OK, headers, axum::Json(current_version_info())).into_response()
+    (
+        StatusCode::OK,
+        [(CACHE_CONTROL, "no-cache")],
+        axum::Json(current_version_info()),
+    )
+        .into_response()
 }
 
 async fn handle_openapi_yaml() -> Response {
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        CONTENT_TYPE,
-        HeaderValue::from_static("application/yaml; charset=utf-8"),
-    );
-    (StatusCode::OK, headers, OPENAPI_YAML).into_response()
+    (
+        StatusCode::OK,
+        [(CONTENT_TYPE, "application/yaml; charset=utf-8")],
+        OPENAPI_YAML,
+    )
+        .into_response()
 }
 
 async fn handle_api_docs() -> Response {
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        CONTENT_TYPE,
-        HeaderValue::from_static("text/html; charset=utf-8"),
-    );
-    (StatusCode::OK, headers, API_DOCS_HTML).into_response()
+    (
+        StatusCode::OK,
+        [(CONTENT_TYPE, "text/html; charset=utf-8")],
+        API_DOCS_HTML,
+    )
+        .into_response()
 }
 
 async fn handle_robots() -> &'static str {
@@ -376,14 +359,6 @@ async fn handle_route_body(
         query.insert(k, v);
     }
     execute_route(state, query).await
-}
-
-struct CancelOnDrop(Arc<AtomicBool>);
-
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
-    }
 }
 
 async fn execute_route(state: AppState, raw_params: HashMap<String, String>) -> Response {
@@ -412,7 +387,7 @@ async fn execute_route(state: AppState, raw_params: HashMap<String, String>) -> 
     };
 
     let cancel = Arc::new(AtomicBool::new(false));
-    let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
+    let _cancel_guard = CancelOnDrop::new(Arc::clone(&cancel));
     let worker_cancel = Arc::clone(&cancel);
 
     let profiles = Arc::clone(&state.profiles);
@@ -530,17 +505,13 @@ async fn upload_profile_inner(
     id: Option<String>,
     body: Bytes,
 ) -> Response {
+    const JSON_CT: [(HeaderName, &str); 1] = [(CONTENT_TYPE, "application/json; charset=utf-8")];
     let permit = match state.concurrency.clone().acquire_owned().await {
         Ok(p) => p,
         Err(_) => {
-            let mut headers = HeaderMap::new();
-            headers.insert(
-                CONTENT_TYPE,
-                HeaderValue::from_static("application/json; charset=utf-8"),
-            );
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
-                headers,
+                JSON_CT,
                 "{\"error\":\"shutting down\"}",
             )
                 .into_response();
@@ -554,24 +525,18 @@ async fn upload_profile_inner(
     })
     .await;
 
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        CONTENT_TYPE,
-        HeaderValue::from_static("application/json; charset=utf-8"),
-    );
-
     match res {
         Ok(Ok(profile_id)) => {
             let payload = serde_json::json!({ "profileid": profile_id }).to_string();
-            (StatusCode::OK, headers, payload).into_response()
+            (StatusCode::OK, JSON_CT, payload).into_response()
         }
         Ok(Err(e)) => {
             let payload = serde_json::json!({ "error": e.to_string() }).to_string();
-            (StatusCode::OK, headers, payload).into_response()
+            (StatusCode::OK, JSON_CT, payload).into_response()
         }
         Err(e) => {
             let payload = serde_json::json!({ "error": format!("internal error: {e}") }).to_string();
-            (StatusCode::INTERNAL_SERVER_ERROR, headers, payload).into_response()
+            (StatusCode::INTERNAL_SERVER_ERROR, JSON_CT, payload).into_response()
         }
     }
 }
@@ -591,14 +556,12 @@ async fn handle_get_profile_source(
 ) -> Response {
     let profiles = Arc::clone(&state.profiles);
     match tokio::task::spawn_blocking(move || profiles.read_source(&name)).await {
-        Ok(Ok(src)) => {
-            let mut headers = HeaderMap::new();
-            headers.insert(
-                CONTENT_TYPE,
-                HeaderValue::from_static("text/plain; charset=utf-8"),
-            );
-            (StatusCode::OK, headers, src).into_response()
-        }
+        Ok(Ok(src)) => (
+            StatusCode::OK,
+            [(CONTENT_TYPE, "text/plain; charset=utf-8")],
+            src,
+        )
+            .into_response(),
         Ok(Err(ProfileStoreError::NotFound(n))) => {
             (StatusCode::NOT_FOUND, format!("profile {n} not found")).into_response()
         }
@@ -611,7 +574,7 @@ async fn handle_list_segments(State(state): State<AppState>) -> Response {
     let segments = Arc::clone(&state.segments);
     match tokio::task::spawn_blocking(move || segments.list_segments()).await {
         Ok(list) => {
-            let json_list: Vec<SegmentInfoJson> = list.into_iter().map(Into::into).collect();
+            let json_list: Vec<SegmentTileInfo> = list.into_iter().map(Into::into).collect();
             axum::Json(json_list).into_response()
         }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),

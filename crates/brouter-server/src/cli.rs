@@ -11,9 +11,10 @@ use brouter_core::{OutputFormat, RoutingEngine, RoutingRequest, TurnInstructionM
 use brouter_expressions::{CompiledProfile, LookupMetadata};
 use brouter_map_creator::{MapCreatorConfig, build_segments};
 use brouter_mapaccess::rd5_diff::{apply_rd5_diff, diff_rd5};
+use brouter_mapaccess::source::MemorySegmentReader;
 use brouter_mapaccess::{FileSegmentSource, PhysicalFile, SegmentReader, SegmentSource};
 use brouter_mcp::{BrouterMcpServer, McpConfig, ProfileRepository, serve_stdio};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
@@ -37,40 +38,65 @@ pub struct Cli {
     pub command: Commands,
 }
 
+/// Shared runtime flags for `brouter serve` and `brouter mcp`.
+#[derive(Debug, Args)]
+pub struct CommonRuntimeArgs {
+    /// Directory containing 5°×5° `.rd5` segment files
+    #[arg(long)]
+    pub segments: PathBuf,
+    /// Directory containing `.brf` profiles and `lookups.dat`
+    #[arg(long)]
+    pub profiles: PathBuf,
+    /// Explicit path to `lookups.dat` (defaults to `<profiles>/lookups.dat`)
+    #[arg(long)]
+    pub lookups: Option<PathBuf>,
+    /// Optional directory for uploaded or saved custom profiles
+    #[arg(long)]
+    pub custom_profiles: Option<PathBuf>,
+    /// Optional directory for shared profiles
+    #[arg(long)]
+    pub shared_profiles: Option<PathBuf>,
+    /// Optional base URL of a running BRouter Web UI (e.g. `http://127.0.0.1:17777`) for clickable MCP route permalinks
+    #[arg(long)]
+    pub ui_url: Option<String>,
+    /// Max concurrent routing requests/tasks
+    #[arg(long, default_value_t = 4)]
+    pub threads: usize,
+    /// Max routing time per request/call in seconds
+    #[arg(long, default_value_t = 60)]
+    pub timeout_secs: u64,
+    /// Cross-request verified 1/32° micro-tile LRU cache budget in MiB (0 disables)
+    #[arg(long, default_value_t = 64)]
+    pub tile_cache_mb: usize,
+    /// Optional directory where MCP `export_route_gpx` is allowed to write `.gpx` files
+    #[arg(long)]
+    pub export_dir: Option<PathBuf>,
+    /// Disable outbound network calls (such as MCP `geocode`)
+    #[arg(long, default_value_t = false)]
+    pub offline: bool,
+    /// Opt-in rate-limited public Nominatim fallback for MCP `geocode` when Photon fails
+    #[arg(long, default_value_t = false)]
+    pub allow_nominatim_fallback: bool,
+    /// Automatically download missing 5°×5° `.rd5` tiles on demand with CRC32 verification
+    #[arg(long, default_value_t = false)]
+    pub auto_download: bool,
+    /// Base URL for `--auto-download` `.rd5` segment mirror
+    #[arg(long, default_value = DEFAULT_SEGMENTS_BASE_URL)]
+    pub segments_base_url: String,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum Commands {
     /// Start the HTTP routing server (compatible with brouter-web & optional built-in Leptos UI)
     Serve {
-        /// Directory containing 5°×5° `.rd5` segment files
-        #[arg(long)]
-        segments: PathBuf,
-        /// Directory containing `.brf` profiles and `lookups.dat`
-        #[arg(long)]
-        profiles: PathBuf,
-        /// Explicit path to `lookups.dat` (defaults to `<profiles>/lookups.dat`)
-        #[arg(long)]
-        lookups: Option<PathBuf>,
-        /// Optional directory for uploaded custom profiles
-        #[arg(long)]
-        custom_profiles: Option<PathBuf>,
-        /// Optional directory for shared profiles
-        #[arg(long)]
-        shared_profiles: Option<PathBuf>,
+        #[command(flatten)]
+        runtime: CommonRuntimeArgs,
         /// Optional built Leptos UI `dist/` directory to serve at `/`
         #[arg(long)]
         ui_dir: Option<PathBuf>,
         /// Address to bind HTTP listener on
         #[arg(long, default_value = "127.0.0.1:17777")]
         bind: SocketAddr,
-        /// Max concurrent routing requests
-        #[arg(long, default_value_t = 4)]
-        threads: usize,
-        /// Max routing time per request in seconds
-        #[arg(long, default_value_t = 60)]
-        timeout_secs: u64,
-        /// Cross-request verified 1/32° micro-tile LRU cache budget in MiB (0 disables)
-        #[arg(long, default_value_t = 64)]
-        tile_cache_mb: usize,
         /// Use RFC 7946 `application/geo+json` instead of legacy `application/vnd.geo+json`
         #[arg(long, default_value_t = false)]
         rfc_mime_type: bool,
@@ -89,24 +115,6 @@ pub enum Commands {
         /// Optional Bearer token required on `/mcp` (`Authorization: Bearer <token>`; also reads `BROUTER_MCP_TOKEN`)
         #[arg(long)]
         mcp_bearer_token: Option<String>,
-        /// Opt-in rate-limited public Nominatim fallback for MCP `geocode` when Photon fails
-        #[arg(long, default_value_t = false)]
-        allow_nominatim_fallback: bool,
-        /// Optional base URL of the Web UI for clickable MCP route permalinks
-        #[arg(long)]
-        ui_url: Option<String>,
-        /// Optional directory where MCP `export_route_gpx` is allowed to write `.gpx` files
-        #[arg(long)]
-        export_dir: Option<PathBuf>,
-        /// Disable outbound network calls (such as MCP `geocode`)
-        #[arg(long, default_value_t = false)]
-        offline: bool,
-        /// Automatically download missing 5°×5° `.rd5` tiles on demand with CRC32 verification
-        #[arg(long, default_value_t = false)]
-        auto_download: bool,
-        /// Base URL for `--auto-download` `.rd5` segment mirror
-        #[arg(long, default_value = DEFAULT_SEGMENTS_BASE_URL)]
-        segments_base_url: String,
     },
 
     /// Compute a single route from the command line
@@ -211,143 +219,72 @@ pub enum Commands {
 
     /// Start the Model Context Protocol (MCP) server over stdio
     Mcp {
-        /// Directory containing 5°×5° `.rd5` segment files
-        #[arg(long)]
-        segments: PathBuf,
-        /// Directory containing `.brf` profiles and `lookups.dat`
-        #[arg(long)]
-        profiles: PathBuf,
-        /// Explicit path to `lookups.dat` (defaults to `<profiles>/lookups.dat`)
-        #[arg(long)]
-        lookups: Option<PathBuf>,
-        /// Optional directory for saving validated custom profiles
-        #[arg(long)]
-        custom_profiles: Option<PathBuf>,
-        /// Optional directory for shared profiles
-        #[arg(long)]
-        shared_profiles: Option<PathBuf>,
-        /// Optional base URL of a running BRouter Web UI (e.g. `http://127.0.0.1:17777`) for clickable route permalinks
-        #[arg(long)]
-        ui_url: Option<String>,
-        /// Max concurrent routing tasks
-        #[arg(long, default_value_t = 4)]
-        threads: usize,
-        /// Max routing time per tool call in seconds
-        #[arg(long, default_value_t = 60)]
-        timeout_secs: u64,
-        /// Cross-request verified 1/32° micro-tile LRU cache budget in MiB (0 disables)
-        #[arg(long, default_value_t = 64)]
-        tile_cache_mb: usize,
-        /// Optional directory where `export_route_gpx` is allowed to write `.gpx` files
-        #[arg(long)]
-        export_dir: Option<PathBuf>,
-        /// Disable outbound network tools such as `geocode`
-        #[arg(long, default_value_t = false)]
-        offline: bool,
-        /// Opt-in rate-limited public Nominatim fallback for `geocode` when Photon fails
-        #[arg(long, default_value_t = false)]
-        allow_nominatim_fallback: bool,
-        /// Automatically download missing 5°×5° `.rd5` tiles on demand with CRC32 verification
-        #[arg(long, default_value_t = false)]
-        auto_download: bool,
-        /// Base URL for `--auto-download` `.rd5` segment mirror
-        #[arg(long, default_value = DEFAULT_SEGMENTS_BASE_URL)]
-        segments_base_url: String,
+        #[command(flatten)]
+        runtime: CommonRuntimeArgs,
     },
 }
 
-#[derive(Debug)]
-struct BytesReader {
-    name: String,
-    data: Vec<u8>,
+fn read_segment_file(path: &Path) -> std::io::Result<Arc<dyn SegmentReader>> {
+    Ok(Arc::new(MemorySegmentReader::new(
+        path.display().to_string(),
+        fs::read(path)?,
+    )))
 }
 
-impl BytesReader {
-    fn from_file(path: &Path) -> std::io::Result<Self> {
-        Ok(Self {
-            name: path.display().to_string(),
-            data: fs::read(path)?,
-        })
-    }
+struct RuntimeResources {
+    profiles: Arc<ProfileStore>,
+    segments: Arc<dyn SegmentSource>,
 }
 
-impl SegmentReader for BytesReader {
-    fn name(&self) -> &str {
-        &self.name
+fn init_runtime(
+    runtime: &CommonRuntimeArgs,
+) -> Result<RuntimeResources, Box<dyn std::error::Error>> {
+    if runtime.offline && runtime.auto_download {
+        return Err("--offline cannot be combined with --auto-download".into());
     }
-
-    fn len(&self) -> u64 {
-        self.data.len() as u64
-    }
-
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> brouter_mapaccess::Result<()> {
-        let start = offset as usize;
-        let end = start.checked_add(buf.len()).ok_or_else(|| {
-            brouter_mapaccess::MapAccessError::CorruptFile {
-                file: self.name.clone(),
-                detail: "offset overflow".into(),
-            }
-        })?;
-        if end > self.data.len() {
-            return Err(brouter_mapaccess::MapAccessError::CorruptFile {
-                file: self.name.clone(),
-                detail: "unexpected EOF".into(),
-            });
-        }
-        buf.copy_from_slice(&self.data[start..end]);
-        Ok(())
-    }
+    let lookups_path = runtime
+        .lookups
+        .clone()
+        .unwrap_or_else(|| runtime.profiles.join("lookups.dat"));
+    let profiles = Arc::new(ProfileStore::new(
+        &lookups_path,
+        &runtime.profiles,
+        runtime.custom_profiles.clone(),
+        runtime.shared_profiles.clone(),
+    )?);
+    let file_source = Arc::new(
+        FileSegmentSource::new(&runtime.segments)
+            .with_tile_cache_bytes(runtime.tile_cache_mb.saturating_mul(1024 * 1024)),
+    );
+    let segments: Arc<dyn SegmentSource> = if runtime.auto_download {
+        Arc::new(DownloadOnDemandSegmentSource::new(
+            file_source,
+            runtime.segments_base_url.clone(),
+            tokio::runtime::Handle::current(),
+        )?)
+    } else {
+        file_source
+    };
+    Ok(RuntimeResources { profiles, segments })
 }
 
 pub async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
         Commands::Serve {
-            segments,
-            profiles,
-            lookups,
-            custom_profiles,
-            shared_profiles,
+            runtime,
             ui_dir,
             bind,
-            threads,
-            timeout_secs,
-            tile_cache_mb,
             rfc_mime_type,
             no_mcp,
             mcp_stateless,
             mcp_allowed_hosts,
             mcp_allowed_origins,
             mcp_bearer_token,
-            allow_nominatim_fallback,
-            ui_url,
-            export_dir,
-            offline,
-            auto_download,
-            segments_base_url,
         } => {
-            if offline && auto_download {
-                return Err("--offline cannot be combined with --auto-download".into());
-            }
-            let lookups_path = lookups.unwrap_or_else(|| profiles.join("lookups.dat"));
-            let store = Arc::new(ProfileStore::new(
-                &lookups_path,
-                &profiles,
-                custom_profiles,
-                shared_profiles,
-            )?);
-            let file_source = Arc::new(
-                FileSegmentSource::new(&segments)
-                    .with_tile_cache_bytes(tile_cache_mb.saturating_mul(1024 * 1024)),
-            );
-            let seg_source: Arc<dyn SegmentSource> = if auto_download {
-                Arc::new(DownloadOnDemandSegmentSource::new(
-                    file_source,
-                    segments_base_url,
-                    tokio::runtime::Handle::current(),
-                )?)
-            } else {
-                file_source
-            };
+            let RuntimeResources {
+                profiles: store,
+                segments: seg_source,
+            } = init_runtime(&runtime)?;
 
             let mcp_ct = CancellationToken::new();
             let mcp = if no_mcp {
@@ -406,7 +343,7 @@ pub async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
 
-                let effective_ui_url = ui_url.or_else(|| {
+                let effective_ui_url = runtime.ui_url.or_else(|| {
                     ui_dir.as_ref().map(|_| {
                         let host = if bind.ip().is_unspecified() {
                             "127.0.0.1".to_owned()
@@ -421,10 +358,10 @@ pub async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     allowed_origins,
                     bearer_token,
                     ui_base_url: effective_ui_url,
-                    export_dir,
-                    offline,
+                    export_dir: runtime.export_dir,
+                    offline: runtime.offline,
                     geocode_base_url: None,
-                    allow_nominatim_fallback,
+                    allow_nominatim_fallback: runtime.allow_nominatim_fallback,
                     stateless: mcp_stateless,
                     cancellation_token: mcp_ct.clone(),
                 })
@@ -433,15 +370,21 @@ pub async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let state = AppState {
                 segments: seg_source,
                 profiles: store,
-                concurrency: Arc::new(Semaphore::new(threads.max(1))),
-                max_running_time: Duration::from_secs(timeout_secs.max(1)),
+                concurrency: Arc::new(Semaphore::new(runtime.threads.max(1))),
+                max_running_time: Duration::from_secs(runtime.timeout_secs.max(1)),
                 use_rfc_mime_type: rfc_mime_type,
                 ui_dist_dir: ui_dir,
                 mcp,
             };
             let app = build_router(state);
             let listener = tokio::net::TcpListener::bind(bind).await?;
-            info!(%bind, mcp = !no_mcp, mcp_stateless, auto_download, "BRouter HTTP server listening");
+            info!(
+                %bind,
+                mcp = !no_mcp,
+                mcp_stateless,
+                auto_download = runtime.auto_download,
+                "BRouter HTTP server listening"
+            );
             axum::serve(listener, app)
                 .with_graceful_shutdown(async move {
                     shutdown_signal().await;
@@ -517,7 +460,7 @@ pub async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 return Err(format!("no .rd5 files found in {}", path.display()).into());
             }
             for f in files {
-                let pf = PhysicalFile::open(Arc::new(BytesReader::from_file(&f)?), None)?;
+                let pf = PhysicalFile::open(read_segment_file(&f)?, None)?;
                 pf.check_integrity()?;
                 println!("OK: {}", f.display());
             }
@@ -606,9 +549,7 @@ pub async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             new_rd5,
             out_df5,
         } => {
-            let old_bytes = Arc::new(BytesReader::from_file(&old_rd5)?);
-            let new_bytes = Arc::new(BytesReader::from_file(&new_rd5)?);
-            let delta = diff_rd5(old_bytes, new_bytes)?;
+            let delta = diff_rd5(read_segment_file(&old_rd5)?, read_segment_file(&new_rd5)?)?;
             fs::write(&out_df5, &delta)?;
             println!("Wrote {} bytes to {}", delta.len(), out_df5.display());
         }
@@ -618,67 +559,38 @@ pub async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             patch_df5,
             out_rd5,
         } => {
-            let base_bytes = Arc::new(BytesReader::from_file(&base_rd5)?);
-            let patch_bytes = Arc::new(BytesReader::from_file(&patch_df5)?);
-            let patched = apply_rd5_diff(base_bytes, patch_bytes)?;
+            let patched = apply_rd5_diff(
+                read_segment_file(&base_rd5)?,
+                read_segment_file(&patch_df5)?,
+            )?;
             fs::write(&out_rd5, &patched)?;
             println!("Wrote {} bytes to {}", patched.len(), out_rd5.display());
         }
 
-        Commands::Mcp {
-            segments,
-            profiles,
-            lookups,
-            custom_profiles,
-            shared_profiles,
-            ui_url,
-            threads,
-            timeout_secs,
-            tile_cache_mb,
-            export_dir,
-            offline,
-            allow_nominatim_fallback,
-            auto_download,
-            segments_base_url,
-        } => {
-            if offline && auto_download {
-                return Err("--offline cannot be combined with --auto-download".into());
-            }
-            let lookups_path = lookups.unwrap_or_else(|| profiles.join("lookups.dat"));
-            let store = Arc::new(ProfileStore::new(
-                &lookups_path,
-                &profiles,
-                custom_profiles,
-                shared_profiles,
-            )?) as Arc<dyn ProfileRepository>;
-            let file_source = Arc::new(
-                FileSegmentSource::new(&segments)
-                    .with_tile_cache_bytes(tile_cache_mb.saturating_mul(1024 * 1024)),
-            );
-            let seg_source: Arc<dyn SegmentSource> = if auto_download {
-                Arc::new(DownloadOnDemandSegmentSource::new(
-                    file_source,
-                    segments_base_url,
-                    tokio::runtime::Handle::current(),
-                )?)
-            } else {
-                file_source
-            };
+        Commands::Mcp { runtime } => {
+            let RuntimeResources {
+                profiles: store,
+                segments: seg_source,
+            } = init_runtime(&runtime)?;
             let server = BrouterMcpServer::new(
                 seg_source,
-                store,
+                store as Arc<dyn ProfileRepository>,
                 McpConfig {
-                    max_concurrency: threads.max(1),
-                    timeout: Duration::from_secs(timeout_secs.max(1)),
-                    ui_base_url: ui_url,
+                    max_concurrency: runtime.threads.max(1),
+                    timeout: Duration::from_secs(runtime.timeout_secs.max(1)),
+                    ui_base_url: runtime.ui_url,
                     openapi_yaml: Some(OPENAPI_YAML.to_owned()),
-                    export_dir,
-                    offline,
+                    export_dir: runtime.export_dir,
+                    offline: runtime.offline,
                     geocode_base_url: None,
-                    allow_nominatim_fallback,
+                    allow_nominatim_fallback: runtime.allow_nominatim_fallback,
                 },
             );
-            info!(offline, auto_download, "BRouter MCP server starting on stdio");
+            info!(
+                offline = runtime.offline,
+                auto_download = runtime.auto_download,
+                "BRouter MCP server starting on stdio"
+            );
             serve_stdio(server)
                 .await
                 .map_err(|e| -> Box<dyn std::error::Error> { e })?;

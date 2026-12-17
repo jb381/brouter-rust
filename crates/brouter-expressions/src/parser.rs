@@ -7,7 +7,7 @@ use std::sync::Arc;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
-use crate::ast::Expr;
+use crate::ast::{BinOp, Expr};
 use crate::error::{ExprError, Result};
 use crate::lookup::{LookupMetadata, LookupTable};
 
@@ -93,10 +93,6 @@ impl CompiledContext {
     #[inline]
     pub fn is_lookup_idx_used(&self, idx: usize) -> bool {
         self.lookup_idx_used.get(idx).copied().unwrap_or(false)
-    }
-
-    pub fn set_all_tags_used(&mut self) {
-        self.lookup_idx_used.fill(true);
     }
 
     pub fn output_var_index(&mut self, name: &str) -> Result<usize> {
@@ -400,51 +396,8 @@ impl<'a, 'f> ParserState<'a, 'f> {
                     else_br: Box::new(else_br),
                 }
             }
-            "or" => Expr::Or(
-                Box::new(self.parse_required(level + 1, None)?),
-                Box::new(self.parse_required(level + 1, None)?),
-            ),
-            "xor" => Expr::Xor(
-                Box::new(self.parse_required(level + 1, None)?),
-                Box::new(self.parse_required(level + 1, None)?),
-            ),
-            "and" => Expr::And(
-                Box::new(self.parse_required(level + 1, None)?),
-                Box::new(self.parse_required(level + 1, None)?),
-            ),
-            "add" => Expr::Add(
-                Box::new(self.parse_required(level + 1, None)?),
-                Box::new(self.parse_required(level + 1, None)?),
-            ),
-            "sub" => Expr::Sub(
-                Box::new(self.parse_required(level + 1, None)?),
-                Box::new(self.parse_required(level + 1, None)?),
-            ),
-            "multiply" => Expr::Mul(
-                Box::new(self.parse_required(level + 1, None)?),
-                Box::new(self.parse_required(level + 1, None)?),
-            ),
-            "divide" => Expr::Div(
-                Box::new(self.parse_required(level + 1, None)?),
-                Box::new(self.parse_required(level + 1, None)?),
-            ),
-            "max" => Expr::Max(
-                Box::new(self.parse_required(level + 1, None)?),
-                Box::new(self.parse_required(level + 1, None)?),
-            ),
-            "min" => Expr::Min(
-                Box::new(self.parse_required(level + 1, None)?),
-                Box::new(self.parse_required(level + 1, None)?),
-            ),
-            "equal" => Expr::Eq(
-                Box::new(self.parse_required(level + 1, None)?),
-                Box::new(self.parse_required(level + 1, None)?),
-            ),
-            "greater" => Expr::Gt(
-                Box::new(self.parse_required(level + 1, None)?),
-                Box::new(self.parse_required(level + 1, None)?),
-            ),
-            "lesser" => Expr::Lt(
+            tok if BinOp::from_token(tok).is_some() => Expr::Binary(
+                BinOp::from_token(tok).unwrap(),
                 Box::new(self.parse_required(level + 1, None)?),
                 Box::new(self.parse_required(level + 1, None)?),
             ),

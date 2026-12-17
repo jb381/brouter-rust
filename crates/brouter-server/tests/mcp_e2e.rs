@@ -1,29 +1,68 @@
 //! End-to-end MCP client <-> server protocol integration tests over an in-memory duplex transport.
 
-use std::fs;
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+mod common;
 
-use brouter_map_creator::{MapCreatorConfig, build_segments};
+use std::fs;
+use std::sync::Arc;
+use std::time::Duration;
+
 use brouter_mapaccess::{FileSegmentSource, SegmentSource};
 use brouter_mcp::{BrouterMcpServer, McpConfig, ProfileRepository};
 use brouter_server::http::OPENAPI_YAML;
-use brouter_server::profiles::ProfileStore;
 use rmcp::ServiceExt;
-use rmcp::model::{CallToolRequestParams, ReadResourceRequestParams, ResourceContents};
+use rmcp::model::{CallToolRequestParams, CallToolResult, ReadResourceRequestParams, ResourceContents};
 use serde_json::json;
+
+async fn call_tool(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+    name: &'static str,
+    args: Option<serde_json::Value>,
+) -> CallToolResult {
+    let mut params = CallToolRequestParams::new(name);
+    if let Some(v) = args {
+        params = params.with_arguments(v.as_object().unwrap().clone());
+    }
+    client.call_tool(params).await.expect(name)
+}
+
+async fn call_tool_ok(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+    name: &'static str,
+    args: Option<serde_json::Value>,
+) -> serde_json::Value {
+    let res = call_tool(client, name, args).await;
+    assert_ne!(
+        res.is_error,
+        Some(true),
+        "tool `{name}` returned error: {res:?}"
+    );
+    res.structured_content
+        .unwrap_or_else(|| panic!("tool `{name}` missing structured_content"))
+}
+
+async fn post_mcp(
+    client: &reqwest::Client,
+    url: &str,
+    host: &str,
+    token: Option<&str>,
+    body: &serde_json::Value,
+) -> reqwest::Response {
+    let mut req = client
+        .post(url)
+        .header("Accept", "application/json, text/event-stream")
+        .header("Host", host);
+    if let Some(tok) = token {
+        req = req.header("Authorization", format!("Bearer {tok}"));
+    }
+    req.json(body).send().await.unwrap()
+}
 
 #[tokio::test]
 async fn mcp_protocol_tools_and_resources_end_to_end() {
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let tmp = std::env::temp_dir().join(format!("brouter_mcp_e2e_{nonce}"));
-    let seg_dir = tmp.join("segments");
-    let custom_dir = tmp.join("custom");
-    let export_dir = tmp.join("exports");
+    let tmp = common::temp_dir("brouter_mcp_e2e");
+    let seg_dir = tmp.path().join("segments");
+    let custom_dir = tmp.path().join("custom");
+    let export_dir = tmp.path().join("exports");
     fs::create_dir_all(&export_dir).unwrap();
 
     // Start a tiny local mock Photon server so `geocode` is tested deterministically offline
@@ -56,29 +95,8 @@ async fn mcp_protocol_tools_and_resources_end_to_end() {
     });
 
     // Compile real Dreieich .rd5 test segments
-    build_segments(&MapCreatorConfig {
-        pbf_path: PathBuf::from("../../fixtures/map-creator/dreieich.pbf"),
-        lookups_path: PathBuf::from("../../fixtures/profiles2/lookups.dat"),
-        filter_profile_path: PathBuf::from("../../fixtures/profiles2/all.brf"),
-        report_profile_path: Some(PathBuf::from("../../fixtures/profiles2/trekking.brf")),
-        check_profile_path: Some(PathBuf::from("../../fixtures/profiles2/softaccess.brf")),
-        elevation_dir: Some(PathBuf::from("../../fixtures/map-creator")),
-        elevation_fallback_dir: None,
-        output_dir: seg_dir.clone(),
-        skip_encoding_check: true,
-    })
-    .expect("build_segments failed");
-
-    let profiles = Arc::new(
-        ProfileStore::new(
-            &PathBuf::from("../../fixtures/profiles2/lookups.dat"),
-            PathBuf::from("../../fixtures/profiles2"),
-            Some(custom_dir),
-            None,
-        )
-        .expect("ProfileStore::new"),
-    ) as Arc<dyn ProfileRepository>;
-
+    common::build_dreieich_segments(&seg_dir);
+    let profiles = common::new_profile_store(Some(custom_dir)) as Arc<dyn ProfileRepository>;
     let segments = Arc::new(FileSegmentSource::new(&seg_dir)) as Arc<dyn SegmentSource>;
 
     let server = BrouterMcpServer::new(
@@ -144,91 +162,57 @@ async fn mcp_protocol_tools_and_resources_end_to_end() {
     }
 
     // 3. Call list_profiles (filtered to bikes)
-    let res = client
-        .call_tool(
-            CallToolRequestParams::new("list_profiles")
-                .with_arguments(json!({"mode": "bike"}).as_object().unwrap().clone()),
-        )
-        .await
-        .expect("list_profiles");
-    assert_ne!(res.is_error, Some(true));
-    let sc = res.structured_content.expect("structured_content");
+    let sc = call_tool_ok(&client, "list_profiles", Some(json!({"mode": "bike"}))).await;
     assert!(sc["count"].as_u64().unwrap() >= 4);
 
     // 4. Call list_segments
-    let res = client
-        .call_tool(CallToolRequestParams::new("list_segments"))
-        .await
-        .expect("list_segments");
-    assert_ne!(res.is_error, Some(true));
-    let sc = res.structured_content.expect("structured_content");
+    let sc = call_tool_ok(&client, "list_segments", None).await;
     assert_eq!(sc["count"], 2);
 
     // 5. Call plan_route across Dreieich segment boundary
-    let res = client
-        .call_tool(
-            CallToolRequestParams::new("plan_route").with_arguments(
-                json!({
-                    "waypoints": [
-                        {"lon": 8.720897, "lat": 50.002515, "name": "Start"},
-                        {"lon": 8.723658, "lat": 49.997510, "name": "End"}
-                    ],
-                    "profile": "trekking",
-                    "include_gpx": true
-                })
-                .as_object()
-                .unwrap()
-                .clone(),
-            ),
-        )
-        .await
-        .expect("plan_route");
-    assert_ne!(res.is_error, Some(true));
-    let sc = res.structured_content.expect("structured_content");
+    let sc = call_tool_ok(
+        &client,
+        "plan_route",
+        Some(json!({
+            "waypoints": [
+                {"lon": 8.720897, "lat": 50.002515, "name": "Start"},
+                {"lon": 8.723658, "lat": 49.997510, "name": "End"}
+            ],
+            "profile": "trekking",
+            "include_gpx": true
+        })),
+    )
+    .await;
     assert!(sc["distance_m"].as_i64().unwrap() > 500);
     assert!(sc["ui_permalink"].as_str().unwrap().starts_with("http://127.0.0.1:17777/#map="));
     assert!(sc["gpx"].as_str().unwrap().contains("<gpx"));
 
     // 6. Call get_point_info
-    let res = client
-        .call_tool(
-            CallToolRequestParams::new("get_point_info").with_arguments(
-                json!({
-                    "points": [{"lon": 8.720897, "lat": 50.002515}],
-                    "profile": "trekking"
-                })
-                .as_object()
-                .unwrap()
-                .clone(),
-            ),
-        )
-        .await
-        .expect("get_point_info");
-    assert_ne!(res.is_error, Some(true));
-    let sc = res.structured_content.expect("structured_content");
+    let sc = call_tool_ok(
+        &client,
+        "get_point_info",
+        Some(json!({
+            "points": [{"lon": 8.720897, "lat": 50.002515}],
+            "profile": "trekking"
+        })),
+    )
+    .await;
     let first = &sc["results"][0];
     assert!(first["error"].is_null());
     assert!(first["elevation_m"].as_f64().is_some());
 
     // 7. Call plan_roundtrip and verify its ui_permalink contains >= 2 loop waypoints
-    let res = client
-        .call_tool(
-            CallToolRequestParams::new("plan_roundtrip").with_arguments(
-                json!({
-                    "start": {"lon": 8.720897, "lat": 50.002515},
-                    "radius_km": 0.4,
-                    "loop_points": 3,
-                    "profile": "trekking"
-                })
-                .as_object()
-                .unwrap()
-                .clone(),
-            ),
-        )
-        .await
-        .expect("plan_roundtrip");
-    assert_ne!(res.is_error, Some(true));
-    let sc = res.structured_content.expect("roundtrip structured_content");
+    let sc = call_tool_ok(
+        &client,
+        "plan_roundtrip",
+        Some(json!({
+            "start": {"lon": 8.720897, "lat": 50.002515},
+            "radius_km": 0.4,
+            "loop_points": 3,
+            "profile": "trekking"
+        })),
+    )
+    .await;
     assert!(sc["distance_m"].as_i64().unwrap() > 100);
     let rt_link = sc["ui_permalink"]
         .as_str()
@@ -246,137 +230,90 @@ async fn mcp_protocol_tools_and_resources_end_to_end() {
     );
 
     // 8. Call validate_profile (save=true) and then route with saved custom profile
-    let trekking_src = fs::read_to_string("../../fixtures/profiles2/trekking.brf").unwrap();
-    let res = client
-        .call_tool(
-            CallToolRequestParams::new("validate_profile").with_arguments(
-                json!({
-                    "source": trekking_src,
-                    "save": true
-                })
-                .as_object()
-                .unwrap()
-                .clone(),
-            ),
-        )
-        .await
-        .expect("validate_profile save");
-    assert_ne!(res.is_error, Some(true));
-    let sc = res.structured_content.expect("structured_content");
+    let trekking_src = fs::read_to_string(common::profiles_dir().join("trekking.brf")).unwrap();
+    let sc = call_tool_ok(
+        &client,
+        "validate_profile",
+        Some(json!({ "source": trekking_src, "save": true })),
+    )
+    .await;
     let saved_id = sc["saved_profile_id"].as_str().unwrap().to_owned();
     assert!(saved_id.starts_with("custom_"));
 
-    let res = client
-        .call_tool(
-            CallToolRequestParams::new("plan_route").with_arguments(
-                json!({
-                    "waypoints": [
-                        {"lon": 8.720897, "lat": 50.002515},
-                        {"lon": 8.723658, "lat": 49.997510}
-                    ],
-                    "profile": saved_id
-                })
-                .as_object()
-                .unwrap()
-                .clone(),
-            ),
-        )
-        .await
-        .expect("plan_route with saved custom profile");
-    assert_ne!(res.is_error, Some(true));
-    let sc = res.structured_content.expect("custom route structured_content");
+    let sc = call_tool_ok(
+        &client,
+        "plan_route",
+        Some(json!({
+            "waypoints": [
+                {"lon": 8.720897, "lat": 50.002515},
+                {"lon": 8.723658, "lat": 49.997510}
+            ],
+            "profile": saved_id
+        })),
+    )
+    .await;
     assert!(sc["distance_m"].as_i64().unwrap() > 500);
 
     // 9. Invalid profile produces a tool-level error (`is_error = true`), not a protocol crash
-    let res = client
-        .call_tool(
-            CallToolRequestParams::new("validate_profile").with_arguments(
-                json!({
-                    "source": "---context:way\nassign costfactor divide 1 0\n",
-                    "save": false
-                })
-                .as_object()
-                .unwrap()
-                .clone(),
-            ),
-        )
-        .await
-        .expect("validate_profile invalid");
+    let res = call_tool(
+        &client,
+        "validate_profile",
+        Some(json!({
+            "source": "---context:way\nassign costfactor divide 1 0\n",
+            "save": false
+        })),
+    )
+    .await;
     assert_eq!(res.is_error, Some(true));
 
     // 10. Call geocode against local mock Photon server
-    let res = client
-        .call_tool(
-            CallToolRequestParams::new("geocode").with_arguments(
-                json!({ "query": "Dreieich", "limit": 3 })
-                    .as_object()
-                    .unwrap()
-                    .clone(),
-            ),
-        )
-        .await
-        .expect("geocode");
-    assert_ne!(res.is_error, Some(true));
-    let sc = res.structured_content.expect("geocode structured_content");
+    let sc = call_tool_ok(&client, "geocode", Some(json!({ "query": "Dreieich", "limit": 3 }))).await;
     assert_eq!(sc["provider"], "photon");
     assert_eq!(sc["results"].as_array().unwrap().len(), 1);
     assert_eq!(sc["results"][0]["bbox"]["min_lat"], 49.99);
     assert_eq!(sc["results"][0]["bbox"]["max_lat"], 50.02);
 
     // 11. Call plan_route with a nogo_polygon
-    let res = client
-        .call_tool(
-            CallToolRequestParams::new("plan_route").with_arguments(
-                json!({
-                    "waypoints": [
-                        {"lon": 8.720897, "lat": 50.002515},
-                        {"lon": 8.723658, "lat": 49.997510}
-                    ],
-                    "nogo_polygons": [{
-                        "points": [
-                            {"lon": 8.7215, "lat": 50.0002},
-                            {"lon": 8.7222, "lat": 50.0002},
-                            {"lon": 8.7222, "lat": 50.0008},
-                            {"lon": 8.7215, "lat": 50.0008}
-                        ],
-                        "weight": 5000.0
-                    }],
-                    "profile": "trekking"
-                })
-                .as_object()
-                .unwrap()
-                .clone(),
-            ),
-        )
-        .await
-        .expect("plan_route with nogo_polygon");
-    assert_ne!(res.is_error, Some(true));
-    let sc = res.structured_content.expect("polygon route");
+    let sc = call_tool_ok(
+        &client,
+        "plan_route",
+        Some(json!({
+            "waypoints": [
+                {"lon": 8.720897, "lat": 50.002515},
+                {"lon": 8.723658, "lat": 49.997510}
+            ],
+            "nogo_polygons": [{
+                "points": [
+                    {"lon": 8.7215, "lat": 50.0002},
+                    {"lon": 8.7222, "lat": 50.0002},
+                    {"lon": 8.7222, "lat": 50.0008},
+                    {"lon": 8.7215, "lat": 50.0008}
+                ],
+                "weight": 5000.0
+            }],
+            "profile": "trekking"
+        })),
+    )
+    .await;
     assert!(sc["distance_m"].as_i64().unwrap() > 500);
     assert!(sc["ui_permalink"].is_null());
 
     // 12. Call export_route_gpx: writes cleanly, blocks overwrite by default, allows overwrite=true, rejects traversal
-    let res = client
-        .call_tool(
-            CallToolRequestParams::new("export_route_gpx").with_arguments(
-                json!({
-                    "waypoints": [
-                        {"lon": 8.720897, "lat": 50.002515},
-                        {"lon": 8.723658, "lat": 49.997510}
-                    ],
-                    "filename": "dreieich-test.gpx",
-                    "profile": "trekking",
-                    "track_name": "Dreieich Test"
-                })
-                .as_object()
-                .unwrap()
-                .clone(),
-            ),
-        )
-        .await
-        .expect("export_route_gpx");
-    assert_ne!(res.is_error, Some(true));
-    let sc = res.structured_content.expect("export_route_gpx sc");
+    let dreieich_wpts = json!([
+        {"lon": 8.720897, "lat": 50.002515},
+        {"lon": 8.723658, "lat": 49.997510}
+    ]);
+    let sc = call_tool_ok(
+        &client,
+        "export_route_gpx",
+        Some(json!({
+            "waypoints": dreieich_wpts,
+            "filename": "dreieich-test.gpx",
+            "profile": "trekking",
+            "track_name": "Dreieich Test"
+        })),
+    )
+    .await;
     assert_eq!(sc["filename"], "dreieich-test.gpx");
     assert!(sc["bytes_written"].as_u64().unwrap() > 200);
     let written = fs::read_to_string(export_dir.join("dreieich-test.gpx")).unwrap();
@@ -384,72 +321,46 @@ async fn mcp_protocol_tools_and_resources_end_to_end() {
     assert!(written.contains("<trkpt"));
 
     // Second call with overwrite=false must fail
-    let res = client
-        .call_tool(
-            CallToolRequestParams::new("export_route_gpx").with_arguments(
-                json!({
-                    "waypoints": [
-                        {"lon": 8.720897, "lat": 50.002515},
-                        {"lon": 8.723658, "lat": 49.997510}
-                    ],
-                    "filename": "dreieich-test.gpx",
-                    "overwrite": false
-                })
-                .as_object()
-                .unwrap()
-                .clone(),
-            ),
-        )
-        .await
-        .expect("export_route_gpx no-overwrite");
+    let res = call_tool(
+        &client,
+        "export_route_gpx",
+        Some(json!({
+            "waypoints": dreieich_wpts,
+            "filename": "dreieich-test.gpx",
+            "overwrite": false
+        })),
+    )
+    .await;
     assert_eq!(res.is_error, Some(true));
 
     // Overwrite=true succeeds
-    let res = client
-        .call_tool(
-            CallToolRequestParams::new("export_route_gpx").with_arguments(
-                json!({
-                    "waypoints": [
-                        {"lon": 8.720897, "lat": 50.002515},
-                        {"lon": 8.723658, "lat": 49.997510}
-                    ],
-                    "filename": "dreieich-test.gpx",
-                    "overwrite": true
-                })
-                .as_object()
-                .unwrap()
-                .clone(),
-            ),
-        )
-        .await
-        .expect("export_route_gpx overwrite");
-    assert_ne!(res.is_error, Some(true));
+    let _ = call_tool_ok(
+        &client,
+        "export_route_gpx",
+        Some(json!({
+            "waypoints": dreieich_wpts,
+            "filename": "dreieich-test.gpx",
+            "overwrite": true
+        })),
+    )
+    .await;
 
     // Path traversal rejected
-    let res = client
-        .call_tool(
-            CallToolRequestParams::new("export_route_gpx").with_arguments(
-                json!({
-                    "waypoints": [
-                        {"lon": 8.720897, "lat": 50.002515},
-                        {"lon": 8.723658, "lat": 49.997510}
-                    ],
-                    "filename": "../escape.gpx"
-                })
-                .as_object()
-                .unwrap()
-                .clone(),
-            ),
-        )
-        .await
-        .expect("export_route_gpx traversal");
+    let res = call_tool(
+        &client,
+        "export_route_gpx",
+        Some(json!({
+            "waypoints": dreieich_wpts,
+            "filename": "../escape.gpx"
+        })),
+    )
+    .await;
     assert_eq!(res.is_error, Some(true));
 
     // 13. Clean shutdown
     mock_handle.abort();
     client.cancel().await.expect("client cancel");
     let _ = server_task.await;
-    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[tokio::test]
@@ -460,27 +371,12 @@ async fn download_tile_and_auto_download_end_to_end() {
         DownloadOnDemandSegmentSource, DownloadOutcome, build_download_client, download_tile,
     };
 
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let tmp = std::env::temp_dir().join(format!("brouter_dl_e2e_{nonce}"));
-    let source_seg_dir = tmp.join("mirror_segments");
-    let cli_dl_dir = tmp.join("cli_downloads");
-    let auto_dl_dir = tmp.join("auto_downloads");
+    let tmp = common::temp_dir("brouter_dl_e2e");
+    let source_seg_dir = tmp.path().join("mirror_segments");
+    let cli_dl_dir = tmp.path().join("cli_downloads");
+    let auto_dl_dir = tmp.path().join("auto_downloads");
 
-    build_segments(&MapCreatorConfig {
-        pbf_path: PathBuf::from("../../fixtures/map-creator/dreieich.pbf"),
-        lookups_path: PathBuf::from("../../fixtures/profiles2/lookups.dat"),
-        filter_profile_path: PathBuf::from("../../fixtures/profiles2/all.brf"),
-        report_profile_path: Some(PathBuf::from("../../fixtures/profiles2/trekking.brf")),
-        check_profile_path: Some(PathBuf::from("../../fixtures/profiles2/softaccess.brf")),
-        elevation_dir: Some(PathBuf::from("../../fixtures/map-creator")),
-        elevation_fallback_dir: None,
-        output_dir: source_seg_dir.clone(),
-        skip_encoding_check: true,
-    })
-    .expect("build_segments failed");
+    common::build_dreieich_segments(&source_seg_dir);
 
     // Serve valid .rd5 files + a corrupt W5_N50.rd5 tile from a local Axum mirror
     let mirror_dir = source_seg_dir.clone();
@@ -528,11 +424,11 @@ async fn download_tile_and_auto_download_end_to_end() {
         DownloadOnDemandSegmentSource::new(file_src, base_url, tokio::runtime::Handle::current())
             .unwrap(),
     ) as Arc<dyn SegmentSource>;
-    let lookups =
-        Arc::new(LookupMetadata::from_file("../../fixtures/profiles2/lookups.dat").unwrap());
+    let profiles_dir = common::profiles_dir();
+    let lookups = Arc::new(LookupMetadata::from_file(profiles_dir.join("lookups.dat")).unwrap());
     let profile = Arc::new(
         CompiledProfile::from_file(
-            "../../fixtures/profiles2/trekking.brf",
+            profiles_dir.join("trekking.brf"),
             lookups,
             &std::collections::HashMap::new(),
         )
@@ -543,8 +439,9 @@ async fn download_tile_and_auto_download_end_to_end() {
         WaypointInput::from_lon_lat("to", 8.723658, 49.997510),
     ]);
     let auto_src_clone = Arc::clone(&auto_src);
+    let profile_clone = Arc::clone(&profile);
     let out = tokio::task::spawn_blocking(move || {
-        RoutingEngine::new(auto_src_clone, profile).route(&req)
+        RoutingEngine::new(auto_src_clone, profile_clone).route(&req)
     })
     .await
     .unwrap()
@@ -554,16 +451,6 @@ async fn download_tile_and_auto_download_end_to_end() {
     assert!(auto_dl_dir.join("E5_N45.rd5").is_file());
 
     // 4. Overlapping soft no-gos combine additively regardless of ordering
-    let lookups2 =
-        Arc::new(LookupMetadata::from_file("../../fixtures/profiles2/lookups.dat").unwrap());
-    let profile2 = Arc::new(
-        CompiledProfile::from_file(
-            "../../fixtures/profiles2/trekking.brf",
-            lookups2,
-            &std::collections::HashMap::new(),
-        )
-        .unwrap(),
-    );
     let circle_soft = brouter_core::NogoArea::circle(
         "c1",
         brouter_util::RawCoord::from_lon_lat(8.7220, 50.0005),
@@ -590,7 +477,7 @@ async fn download_tile_and_auto_download_end_to_end() {
     r_ba.nogos = vec![poly_zero, circle_soft];
 
     let src_ab = Arc::clone(&auto_src);
-    let prof_ab = Arc::clone(&profile2);
+    let prof_ab = Arc::clone(&profile);
     let (res_ab, res_ba) = tokio::task::spawn_blocking(move || {
         let a = RoutingEngine::new(Arc::clone(&src_ab), Arc::clone(&prof_ab))
             .route(&r_ab)
@@ -626,7 +513,6 @@ async fn download_tile_and_auto_download_end_to_end() {
     ));
 
     mirror_handle.abort();
-    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[tokio::test]
@@ -715,30 +601,17 @@ async fn mcp_streamable_http_stateless_mode_and_security() {
     assert!(matches!(
         parsed_cli.command,
         brouter_server::cli::Commands::Serve {
+            runtime: brouter_server::cli::CommonRuntimeArgs { export_dir: None, .. },
             mcp_stateless: true,
             no_mcp: false,
-            export_dir: None,
             ..
         }
     ));
 
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let tmp = std::env::temp_dir().join(format!("brouter_mcp_stateless_{nonce}"));
-    let seg_dir = tmp.join("segments");
+    let tmp = common::temp_dir("brouter_mcp_stateless");
+    let seg_dir = tmp.path().join("segments");
     fs::create_dir_all(&seg_dir).unwrap();
-
-    let profiles = Arc::new(
-        ProfileStore::new(
-            &PathBuf::from("../../fixtures/profiles2/lookups.dat"),
-            PathBuf::from("../../fixtures/profiles2"),
-            None,
-            None,
-        )
-        .expect("ProfileStore"),
-    );
+    let profiles = common::new_profile_store(None);
 
     let app = build_router(AppState {
         segments: Arc::new(FileSegmentSource::new(&seg_dir)),
@@ -774,6 +647,8 @@ async fn mcp_streamable_http_stateless_mode_and_security() {
         .build()
         .unwrap();
     let mcp_url = format!("http://{addr}/mcp");
+    let token = Some("test-secret-token");
+    let run_host = "brouter-api-12345.europe-west1.run.app";
 
     let list_tools_body = json!({
         "jsonrpc": "2.0",
@@ -783,35 +658,20 @@ async fn mcp_streamable_http_stateless_mode_and_security() {
     });
 
     // 2. Missing Bearer token -> 401 Unauthorized
-    let resp = client
-        .post(&mcp_url)
-        .header("Accept", "application/json, text/event-stream")
-        .header("Host", "brouter-api-12345.europe-west1.run.app")
-        .json(&list_tools_body)
-        .send()
-        .await
-        .unwrap();
+    let resp = post_mcp(&client, &mcp_url, run_host, None, &list_tools_body).await;
     assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
 
     // 3. Disallowed Host header even with valid Bearer token -> 403 Forbidden
-    let resp = client
-        .post(&mcp_url)
-        .header("Authorization", "Bearer test-secret-token")
-        .header("Accept", "application/json, text/event-stream")
-        .header("Host", "evil.example.com")
-        .json(&list_tools_body)
-        .send()
-        .await
-        .unwrap();
+    let resp = post_mcp(&client, &mcp_url, "evil.example.com", token, &list_tools_body).await;
     assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
 
     // 4. Proxied Cloud Run Host + valid Bearer: initialize returns single-shot JSON with no Mcp-Session-Id
-    let init_resp = client
-        .post(&mcp_url)
-        .header("Authorization", "Bearer test-secret-token")
-        .header("Accept", "application/json, text/event-stream")
-        .header("Host", "brouter-api-12345.europe-west1.run.app")
-        .json(&json!({
+    let init_resp = post_mcp(
+        &client,
+        &mcp_url,
+        run_host,
+        token,
+        &json!({
             "jsonrpc": "2.0",
             "id": 1,
             "method": "initialize",
@@ -820,10 +680,9 @@ async fn mcp_streamable_http_stateless_mode_and_security() {
                 "capabilities": {},
                 "clientInfo": {"name": "stateless-test", "version": "0.1.0"}
             }
-        }))
-        .send()
-        .await
-        .unwrap();
+        }),
+    )
+    .await;
     assert_eq!(init_resp.status(), reqwest::StatusCode::OK);
     assert!(
         init_resp.headers().get("mcp-session-id").is_none(),
@@ -843,15 +702,7 @@ async fn mcp_streamable_http_stateless_mode_and_security() {
     assert_eq!(init_json["result"]["serverInfo"]["name"], "brouter-rust");
 
     // 5. Stateless tools/list works WITHOUT any Mcp-Session-Id header
-    let tools_resp = client
-        .post(&mcp_url)
-        .header("Authorization", "Bearer test-secret-token")
-        .header("Accept", "application/json, text/event-stream")
-        .header("Host", "brouter-api-12345.europe-west1.run.app")
-        .json(&list_tools_body)
-        .send()
-        .await
-        .unwrap();
+    let tools_resp = post_mcp(&client, &mcp_url, run_host, token, &list_tools_body).await;
     assert_eq!(tools_resp.status(), reqwest::StatusCode::OK);
     let tools_json: serde_json::Value = tools_resp.json().await.unwrap();
     let tools = tools_json["result"]["tools"]
@@ -863,12 +714,12 @@ async fn mcp_streamable_http_stateless_mode_and_security() {
     );
 
     // 6. Stateless tools/call (`list_profiles`) succeeds with no session state
-    let call_resp = client
-        .post(&mcp_url)
-        .header("Authorization", "Bearer test-secret-token")
-        .header("Accept", "application/json, text/event-stream")
-        .header("Host", "brouter.courses")
-        .json(&json!({
+    let call_resp = post_mcp(
+        &client,
+        &mcp_url,
+        "brouter.courses",
+        token,
+        &json!({
             "jsonrpc": "2.0",
             "id": 3,
             "method": "tools/call",
@@ -876,10 +727,9 @@ async fn mcp_streamable_http_stateless_mode_and_security() {
                 "name": "list_profiles",
                 "arguments": {}
             }
-        }))
-        .send()
-        .await
-        .unwrap();
+        }),
+    )
+    .await;
     assert_eq!(call_resp.status(), reqwest::StatusCode::OK);
     let call_json: serde_json::Value = call_resp.json().await.unwrap();
     assert_eq!(call_json["result"]["isError"], false);
@@ -891,12 +741,12 @@ async fn mcp_streamable_http_stateless_mode_and_security() {
     );
 
     // 7. `export_route_gpx` returns clean tool error when `--export-dir` is omitted
-    let export_resp = client
-        .post(&mcp_url)
-        .header("Authorization", "Bearer test-secret-token")
-        .header("Accept", "application/json, text/event-stream")
-        .header("Host", "brouter.courses")
-        .json(&json!({
+    let export_resp = post_mcp(
+        &client,
+        &mcp_url,
+        "brouter.courses",
+        token,
+        &json!({
             "jsonrpc": "2.0",
             "id": 4,
             "method": "tools/call",
@@ -911,10 +761,9 @@ async fn mcp_streamable_http_stateless_mode_and_security() {
                     "filename": "test.gpx"
                 }
             }
-        }))
-        .send()
-        .await
-        .unwrap();
+        }),
+    )
+    .await;
     assert_eq!(export_resp.status(), reqwest::StatusCode::OK);
     let export_json: serde_json::Value = export_resp.json().await.unwrap();
     assert_eq!(export_json["result"]["isError"], true);
@@ -954,5 +803,4 @@ async fn mcp_streamable_http_stateless_mode_and_security() {
     assert_eq!(del_resp.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED);
 
     server_handle.abort();
-    let _ = fs::remove_dir_all(&tmp);
 }

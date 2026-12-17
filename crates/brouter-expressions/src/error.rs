@@ -18,12 +18,6 @@ pub enum ExprError {
     #[error("profile '{profile}' missing expressions for context '{context}'")]
     MissingContext { profile: String, context: String },
 
-    #[error("unknown lookup name: {0}")]
-    UnknownLookupName(String),
-
-    #[error("unknown lookup value '{value}' for key '{name}'")]
-    UnknownLookupValue { name: String, value: String },
-
     #[error("division by zero in expression")]
     DivisionByZero,
 }

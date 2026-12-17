@@ -33,6 +33,25 @@ tags:
 
 paths:
   /brouter:
+    parameters:
+      - $ref: '#/components/parameters/AlternativeIdx'
+      - $ref: '#/components/parameters/Format'
+      - $ref: '#/components/parameters/TurnInstructionMode'
+      - $ref: '#/components/parameters/Nogos'
+      - $ref: '#/components/parameters/Polylines'
+      - $ref: '#/components/parameters/Polygons'
+      - $ref: '#/components/parameters/Pois'
+      - $ref: '#/components/parameters/Straight'
+      - $ref: '#/components/parameters/TrackName'
+      - $ref: '#/components/parameters/ExportWaypoints'
+      - $ref: '#/components/parameters/ExportCorrectedWaypoints'
+      - $ref: '#/components/parameters/Heading'
+      - $ref: '#/components/parameters/EngineMode'
+      - $ref: '#/components/parameters/RoundtripDistance'
+      - $ref: '#/components/parameters/RoundtripDirection'
+      - $ref: '#/components/parameters/RoundtripPoints'
+      - $ref: '#/components/parameters/AllowSameway'
+
     get:
       tags: [Routing]
       operationId: computeRouteGet
@@ -53,23 +72,6 @@ paths:
       parameters:
         - $ref: '#/components/parameters/LonLats'
         - $ref: '#/components/parameters/Profile'
-        - $ref: '#/components/parameters/AlternativeIdx'
-        - $ref: '#/components/parameters/Format'
-        - $ref: '#/components/parameters/TurnInstructionMode'
-        - $ref: '#/components/parameters/Nogos'
-        - $ref: '#/components/parameters/Polylines'
-        - $ref: '#/components/parameters/Polygons'
-        - $ref: '#/components/parameters/Pois'
-        - $ref: '#/components/parameters/Straight'
-        - $ref: '#/components/parameters/TrackName'
-        - $ref: '#/components/parameters/ExportWaypoints'
-        - $ref: '#/components/parameters/ExportCorrectedWaypoints'
-        - $ref: '#/components/parameters/Heading'
-        - $ref: '#/components/parameters/EngineMode'
-        - $ref: '#/components/parameters/RoundtripDistance'
-        - $ref: '#/components/parameters/RoundtripDirection'
-        - $ref: '#/components/parameters/RoundtripPoints'
-        - $ref: '#/components/parameters/AllowSameway'
       responses:
         '200':
           $ref: '#/components/responses/RouteSuccess'
@@ -94,23 +96,6 @@ paths:
       parameters:
         - $ref: '#/components/parameters/LonLatsOptional'
         - $ref: '#/components/parameters/ProfileOptional'
-        - $ref: '#/components/parameters/AlternativeIdx'
-        - $ref: '#/components/parameters/Format'
-        - $ref: '#/components/parameters/TurnInstructionMode'
-        - $ref: '#/components/parameters/Nogos'
-        - $ref: '#/components/parameters/Polylines'
-        - $ref: '#/components/parameters/Polygons'
-        - $ref: '#/components/parameters/Pois'
-        - $ref: '#/components/parameters/Straight'
-        - $ref: '#/components/parameters/TrackName'
-        - $ref: '#/components/parameters/ExportWaypoints'
-        - $ref: '#/components/parameters/ExportCorrectedWaypoints'
-        - $ref: '#/components/parameters/Heading'
-        - $ref: '#/components/parameters/EngineMode'
-        - $ref: '#/components/parameters/RoundtripDistance'
-        - $ref: '#/components/parameters/RoundtripDirection'
-        - $ref: '#/components/parameters/RoundtripPoints'
-        - $ref: '#/components/parameters/AllowSameway'
       requestBody:
         required: false
         content:
@@ -139,23 +124,6 @@ paths:
       parameters:
         - $ref: '#/components/parameters/LonLatsOptional'
         - $ref: '#/components/parameters/ProfileOptional'
-        - $ref: '#/components/parameters/AlternativeIdx'
-        - $ref: '#/components/parameters/Format'
-        - $ref: '#/components/parameters/TurnInstructionMode'
-        - $ref: '#/components/parameters/Nogos'
-        - $ref: '#/components/parameters/Polylines'
-        - $ref: '#/components/parameters/Polygons'
-        - $ref: '#/components/parameters/Pois'
-        - $ref: '#/components/parameters/Straight'
-        - $ref: '#/components/parameters/TrackName'
-        - $ref: '#/components/parameters/ExportWaypoints'
-        - $ref: '#/components/parameters/ExportCorrectedWaypoints'
-        - $ref: '#/components/parameters/Heading'
-        - $ref: '#/components/parameters/EngineMode'
-        - $ref: '#/components/parameters/RoundtripDistance'
-        - $ref: '#/components/parameters/RoundtripDirection'
-        - $ref: '#/components/parameters/RoundtripPoints'
-        - $ref: '#/components/parameters/AllowSameway'
       requestBody:
         required: false
         content:

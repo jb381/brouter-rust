@@ -9,7 +9,15 @@ use std::collections::{HashMap, HashSet};
 use gloo_net::http::Request;
 use serde::{Deserialize, Serialize};
 
-use crate::api::{ComputedRoute, RoutePoint};
+use crate::api::{ComputedRoute, RoutePoint, encode_uri_component, haversine_m};
+
+struct PoiCategoryMeta {
+    id: &'static str,
+    label: &'static str,
+    short_label: &'static str,
+    color: &'static str,
+    badge_char: &'static str,
+}
 
 /// Curated OpenStreetMap POI categories tailored to cycling, bikepacking, and hiking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -35,65 +43,23 @@ impl PoiCategory {
         Self::Shelter,
     ];
 
-    pub const fn id(self) -> &'static str {
+    const fn meta(self) -> PoiCategoryMeta {
         match self {
-            Self::Bike => "bike",
-            Self::Water => "water",
-            Self::FoodShop => "food_shop",
-            Self::Lodging => "lodging",
-            Self::Cafe => "cafe",
-            Self::Transport => "transport",
-            Self::Shelter => "shelter",
+            Self::Bike => PoiCategoryMeta { id: "bike", label: "Bike & repair", short_label: "Bike", color: "#2563eb", badge_char: "B" },
+            Self::Water => PoiCategoryMeta { id: "water", label: "Drinking water", short_label: "Water", color: "#0284c7", badge_char: "W" },
+            Self::FoodShop => PoiCategoryMeta { id: "food_shop", label: "Shops & bakeries", short_label: "Shop", color: "#16a34a", badge_char: "S" },
+            Self::Lodging => PoiCategoryMeta { id: "lodging", label: "Hotels & camp", short_label: "Stay", color: "#7c3aed", badge_char: "H" },
+            Self::Cafe => PoiCategoryMeta { id: "cafe", label: "Cafés & food", short_label: "Café", color: "#d97706", badge_char: "C" },
+            Self::Transport => PoiCategoryMeta { id: "transport", label: "Train stations", short_label: "Rail", color: "#475569", badge_char: "T" },
+            Self::Shelter => PoiCategoryMeta { id: "shelter", label: "Toilets & shelter", short_label: "Rest", color: "#0d9488", badge_char: "R" },
         }
     }
 
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Bike => "Bike & repair",
-            Self::Water => "Drinking water",
-            Self::FoodShop => "Shops & bakeries",
-            Self::Lodging => "Hotels & camp",
-            Self::Cafe => "Cafés & food",
-            Self::Transport => "Train stations",
-            Self::Shelter => "Toilets & shelter",
-        }
-    }
-
-    pub const fn short_label(self) -> &'static str {
-        match self {
-            Self::Bike => "Bike",
-            Self::Water => "Water",
-            Self::FoodShop => "Shop",
-            Self::Lodging => "Stay",
-            Self::Cafe => "Café",
-            Self::Transport => "Rail",
-            Self::Shelter => "Rest",
-        }
-    }
-
-    pub const fn color(self) -> &'static str {
-        match self {
-            Self::Bike => "#2563eb",
-            Self::Water => "#0284c7",
-            Self::FoodShop => "#16a34a",
-            Self::Lodging => "#7c3aed",
-            Self::Cafe => "#d97706",
-            Self::Transport => "#475569",
-            Self::Shelter => "#0d9488",
-        }
-    }
-
-    pub const fn badge_char(self) -> &'static str {
-        match self {
-            Self::Bike => "B",
-            Self::Water => "W",
-            Self::FoodShop => "S",
-            Self::Lodging => "H",
-            Self::Cafe => "C",
-            Self::Transport => "T",
-            Self::Shelter => "R",
-        }
-    }
+    pub const fn id(self) -> &'static str { self.meta().id }
+    pub const fn label(self) -> &'static str { self.meta().label }
+    pub const fn short_label(self) -> &'static str { self.meta().short_label }
+    pub const fn color(self) -> &'static str { self.meta().color }
+    pub const fn badge_char(self) -> &'static str { self.meta().badge_char }
 
     /// Returns Overpass QL tag filter clauses for this category.
     fn overpass_clauses(self) -> &'static [&'static str] {
@@ -160,7 +126,6 @@ pub struct OsmPoi {
     pub opening_hours: Option<String>,
     pub website: Option<String>,
     pub phone: Option<String>,
-    pub wikimedia_commons: Option<String>,
     pub osm_url: String,
     pub route_dist_m: Option<f64>,
     pub off_route_m: Option<f64>,
@@ -293,10 +258,8 @@ pub struct WeatherCheckpoint {
     pub lon: f64,
     pub dist_m: f64,
     pub eta_utc_secs: i64,
-    pub travel_bearing_deg: f64,
     pub temp_c: f64,
     pub precip_prob_pct: u8,
-    pub precip_mm: f64,
     pub wind_speed_kmh: f64,
     pub wind_from_deg: f64,
     pub weather_code: u16,
@@ -356,15 +319,6 @@ pub struct DaylightAssessment {
 // ---------------------------------------------------------------------------
 // Geometry & Math Helpers
 // ---------------------------------------------------------------------------
-
-pub fn haversine_m(lon1: f64, lat1: f64, lon2: f64, lat2: f64) -> f64 {
-    let r = 6_371_000.0;
-    let dlat = (lat2 - lat1).to_radians();
-    let dlon = (lon2 - lon1).to_radians();
-    let a = (dlat * 0.5).sin().powi(2)
-        + lat1.to_radians().cos() * lat2.to_radians().cos() * (dlon * 0.5).sin().powi(2);
-    2.0 * r * a.sqrt().atan2((1.0 - a).sqrt())
-}
 
 /// Forward azimuth bearing in degrees `[0, 360)` from point 1 to point 2.
 pub fn initial_bearing_deg(lon1: f64, lat1: f64, lon2: f64, lat2: f64) -> f64 {
@@ -687,6 +641,17 @@ pub fn in_europe_mirror_region(lat: f64, lon: f64) -> bool {
     (36.0..=71.0).contains(&lat) && (-11.0..=30.0).contains(&lon)
 }
 
+fn build_overpass_query(categories: &[PoiCategory], timeout_s: u32, filter: &str) -> String {
+    let mut body = format!("[out:json][timeout:{timeout_s}];\n(\n");
+    for &cat in categories {
+        for clause in cat.overpass_clauses() {
+            body.push_str(&format!("  nwr{clause}({filter});\n"));
+        }
+    }
+    body.push_str(");\nout center 250;");
+    body
+}
+
 /// Builds an Overpass QL query for selected categories inside a map viewport bounding box.
 pub fn build_overpass_bbox_query(categories: &[PoiCategory], bounds: MapBounds) -> Option<String> {
     if categories.is_empty() || !bounds.is_valid() {
@@ -696,14 +661,7 @@ pub fn build_overpass_bbox_query(categories: &[PoiCategory], bounds: MapBounds) 
         "{:.5},{:.5},{:.5},{:.5}",
         bounds.south, bounds.west, bounds.north, bounds.east
     );
-    let mut body = String::from("[out:json][timeout:18];\n(\n");
-    for &cat in categories {
-        for clause in cat.overpass_clauses() {
-            body.push_str(&format!("  nwr{clause}({bbox});\n"));
-        }
-    }
-    body.push_str(");\nout center 250;");
-    Some(body)
+    Some(build_overpass_query(categories, 18, &bbox))
 }
 
 /// Builds an Overpass QL query for selected categories within `radius_m` of a route polyline.
@@ -720,22 +678,12 @@ pub fn build_overpass_corridor_query(
     if samples.len() < 2 {
         return None;
     }
-    let mut coord_list = String::with_capacity(samples.len() * 20);
-    for (i, (lat, lon)) in samples.iter().enumerate() {
-        if i > 0 {
-            coord_list.push(',');
-        }
-        coord_list.push_str(&format!("{lat:.5},{lon:.5}"));
-    }
-    let r = radius_m.clamp(100, 5000);
-    let mut body = String::from("[out:json][timeout:20];\n(\n");
-    for &cat in categories {
-        for clause in cat.overpass_clauses() {
-            body.push_str(&format!("  nwr{clause}(around:{r},{coord_list});\n"));
-        }
-    }
-    body.push_str(");\nout center 250;");
-    Some(body)
+    let coords: Vec<String> = samples
+        .iter()
+        .map(|(lat, lon)| format!("{lat:.5},{lon:.5}"))
+        .collect();
+    let filter = format!("around:{},{}", radius_m.clamp(100, 5000), coords.join(","));
+    Some(build_overpass_query(categories, 20, &filter))
 }
 
 fn classify_osm_tags(tags: &serde_json::Map<String, serde_json::Value>, allowed: &[PoiCategory]) -> Option<PoiCategory> {
@@ -855,23 +803,11 @@ pub fn parse_overpass_response(
         if !seen.insert(key.clone()) {
             continue;
         }
-        let (lat, lon) = match (
-            el.get("lat").and_then(|v| v.as_f64()),
-            el.get("lon").and_then(|v| v.as_f64()),
-        ) {
-            (Some(la), Some(lo)) => (la, lo),
-            _ => {
-                let Some(center) = el.get("center") else {
-                    continue;
-                };
-                match (
-                    center.get("lat").and_then(|v| v.as_f64()),
-                    center.get("lon").and_then(|v| v.as_f64()),
-                ) {
-                    (Some(la), Some(lo)) => (la, lo),
-                    _ => continue,
-                }
-            }
+        let lat_lon = |obj: &serde_json::Value| {
+            Some((obj.get("lat")?.as_f64()?, obj.get("lon")?.as_f64()?))
+        };
+        let Some((lat, lon)) = lat_lon(el).or_else(|| el.get("center").and_then(lat_lon)) else {
+            continue;
         };
         if !lat.is_finite() || !lon.is_finite() {
             continue;
@@ -909,16 +845,11 @@ pub fn parse_overpass_response(
             .and_then(|u| sanitize_http_url(&u));
         let phone = get_tag("phone").or_else(|| get_tag("contact:phone"));
         let opening_hours = get_tag("opening_hours");
-        let wikimedia_commons = get_tag("wikimedia_commons");
         let osm_url = format!("https://www.openstreetmap.org/{el_type}/{el_id}");
 
-        let (route_dist_m, off_route_m) = match route_points {
-            Some(pts) => match project_onto_route(pts, lon, lat) {
-                Some((rd, off)) => (Some(rd), Some(off)),
-                None => (None, None),
-            },
-            None => (None, None),
-        };
+        let (route_dist_m, off_route_m) = route_points
+            .and_then(|pts| project_onto_route(pts, lon, lat))
+            .map_or((None, None), |(rd, off)| (Some(rd), Some(off)));
 
         pois.push(OsmPoi {
             id: key,
@@ -930,7 +861,6 @@ pub fn parse_overpass_response(
             opening_hours,
             website,
             phone,
-            wikimedia_commons,
             osm_url,
             route_dist_m,
             off_route_m,
@@ -1206,42 +1136,52 @@ pub fn parse_panoramax_search(
     Ok(out)
 }
 
-/// Fetches scenic geotagged Wikimedia Commons photos near a list of `(lat, lon)` anchor points.
-pub async fn fetch_wikimedia_photos(
+async fn fetch_photos_for_anchors<FUrl, FParse, FSort>(
+    provider: &str,
     anchors: &[(f64, f64)],
-    radius_m: u32,
-    route_points: Option<&[RoutePoint]>,
-) -> Result<Vec<PhotoItem>, String> {
+    min_spacing_m: Option<f64>,
+    max_items: usize,
+    build_url: FUrl,
+    parse: FParse,
+    fallback_cmp: FSort,
+) -> Result<Vec<PhotoItem>, String>
+where
+    FUrl: Fn(f64, f64) -> String,
+    FParse: Fn(&str) -> Result<Vec<PhotoItem>, String>,
+    FSort: Fn(&PhotoItem, &PhotoItem) -> std::cmp::Ordering,
+{
     if anchors.is_empty() {
         return Ok(Vec::new());
     }
-    let r = radius_m.clamp(250, 10_000);
     let mut seen = HashSet::new();
     let mut all = Vec::new();
     let mut last_err = None;
 
     for &(lat, lon) in anchors.iter().take(4) {
-        let url = format!(
-            "https://commons.wikimedia.org/w/api.php?action=query&format=json&origin=*&generator=geosearch&ggsnamespace=6&ggscoord={lat:.5}%7C{lon:.5}&ggsradius={r}&ggslimit=12&prop=imageinfo%7Ccoordinates&iiprop=url%7Cextmetadata&iiurlwidth=480"
-        );
+        let url = build_url(lat, lon);
         match Request::get(&url).send().await {
             Ok(resp) if resp.ok() => {
                 if let Ok(text) = resp.text().await
-                    && let Ok(items) = parse_wikimedia_geosearch(&text, route_points)
+                    && let Ok(items) = parse(&text)
                 {
                     for item in items {
-                        if seen.insert(item.id.clone()) {
-                            all.push(item);
+                        if !seen.insert(item.id.clone()) {
+                            continue;
                         }
+                        if let Some(min_m) = min_spacing_m
+                            && anchors.len() > 1
+                            && all
+                                .iter()
+                                .any(|p: &PhotoItem| haversine_m(p.lon, p.lat, item.lon, item.lat) < min_m)
+                        {
+                            continue;
+                        }
+                        all.push(item);
                     }
                 }
             }
-            Ok(resp) => {
-                last_err = Some(format!("Wikimedia HTTP {}", resp.status()));
-            }
-            Err(e) => {
-                last_err = Some(format!("Wikimedia network error: {e}"));
-            }
+            Ok(resp) => last_err = Some(format!("{provider} HTTP {}", resp.status())),
+            Err(e) => last_err = Some(format!("{provider} network error: {e}")),
         }
     }
 
@@ -1253,10 +1193,33 @@ pub async fn fetch_wikimedia_photos(
 
     all.sort_by(|a, b| match (a.route_dist_m, b.route_dist_m) {
         (Some(da), Some(db)) => da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal),
-        _ => a.title.cmp(&b.title),
+        _ => fallback_cmp(a, b),
     });
-    all.truncate(24);
+    all.truncate(max_items);
     Ok(all)
+}
+
+/// Fetches scenic geotagged Wikimedia Commons photos near a list of `(lat, lon)` anchor points.
+pub async fn fetch_wikimedia_photos(
+    anchors: &[(f64, f64)],
+    radius_m: u32,
+    route_points: Option<&[RoutePoint]>,
+) -> Result<Vec<PhotoItem>, String> {
+    let r = radius_m.clamp(250, 10_000);
+    fetch_photos_for_anchors(
+        "Wikimedia",
+        anchors,
+        None,
+        24,
+        |lat, lon| {
+            format!(
+                "https://commons.wikimedia.org/w/api.php?action=query&format=json&origin=*&generator=geosearch&ggsnamespace=6&ggscoord={lat:.5}%7C{lon:.5}&ggsradius={r}&ggslimit=12&prop=imageinfo%7Ccoordinates&iiprop=url%7Cextmetadata&iiurlwidth=480"
+            )
+        },
+        |text| parse_wikimedia_geosearch(text, route_points),
+        |a, b| a.title.cmp(&b.title),
+    )
+    .await
 }
 
 /// Fetches Panoramax street-level imagery near anchor coordinates (or inside a small search radius).
@@ -1266,65 +1229,26 @@ pub async fn fetch_panoramax_photos(
     limit_per_anchor: usize,
     route_points: Option<&[RoutePoint]>,
 ) -> Result<Vec<PhotoItem>, String> {
-    if anchors.is_empty() {
-        return Ok(Vec::new());
-    }
     let delta = half_deg.clamp(0.0008, 0.04);
     let lim = limit_per_anchor.clamp(1, 20);
-    let mut seen = HashSet::new();
-    let mut all = Vec::new();
-    let mut last_err = None;
-
-    for &(lat, lon) in anchors.iter().take(4) {
-        let min_lon = (lon - delta).max(-180.0);
-        let max_lon = (lon + delta).min(180.0);
-        let min_lat = (lat - delta).max(-89.9);
-        let max_lat = (lat + delta).min(89.9);
-        let url = format!(
-            "https://api.panoramax.xyz/api/search?bbox={min_lon:.5},{min_lat:.5},{max_lon:.5},{max_lat:.5}&limit={lim}"
-        );
-        match Request::get(&url).send().await {
-            Ok(resp) if resp.ok() => {
-                if let Ok(text) = resp.text().await
-                    && let Ok(items) = parse_panoramax_search(&text, route_points)
-                {
-                    // Keep spatially separated photos (at least ~35 m apart) when browsing along a route
-                    for item in items {
-                        if !seen.insert(item.id.clone()) {
-                            continue;
-                        }
-                        if anchors.len() > 1
-                            && all
-                                .iter()
-                                .any(|p: &PhotoItem| haversine_m(p.lon, p.lat, item.lon, item.lat) < 35.0)
-                        {
-                            continue;
-                        }
-                        all.push(item);
-                    }
-                }
-            }
-            Ok(resp) => {
-                last_err = Some(format!("Panoramax HTTP {}", resp.status()));
-            }
-            Err(e) => {
-                last_err = Some(format!("Panoramax network error: {e}"));
-            }
-        }
-    }
-
-    if all.is_empty()
-        && let Some(err) = last_err
-    {
-        return Err(err);
-    }
-
-    all.sort_by(|a, b| match (a.route_dist_m, b.route_dist_m) {
-        (Some(da), Some(db)) => da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal),
-        _ => a.id.cmp(&b.id),
-    });
-    all.truncate(20);
-    Ok(all)
+    fetch_photos_for_anchors(
+        "Panoramax",
+        anchors,
+        Some(35.0),
+        20,
+        |lat, lon| {
+            let min_lon = (lon - delta).max(-180.0);
+            let max_lon = (lon + delta).min(180.0);
+            let min_lat = (lat - delta).max(-89.9);
+            let max_lat = (lat + delta).min(89.9);
+            format!(
+                "https://api.panoramax.xyz/api/search?bbox={min_lon:.5},{min_lat:.5},{max_lon:.5},{max_lat:.5}&limit={lim}"
+            )
+        },
+        |text| parse_panoramax_search(text, route_points),
+        |a, b| a.id.cmp(&b.id),
+    )
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -1477,7 +1401,7 @@ pub fn parse_open_meteo_response(
         };
         let temp_c = get_f64("temperature_2m")?;
         let precip_prob_pct = get_f64("precipitation_probability")?.clamp(0.0, 100.0).round() as u8;
-        let precip_mm = get_f64("precipitation")?.max(0.0);
+        let _ = get_f64("precipitation")?;
         let wind_speed_kmh = get_f64("wind_speed_10m")?.max(0.0);
         let wind_from_deg = get_f64("wind_direction_10m")?.rem_euclid(360.0);
         let weather_code = get_f64("weather_code")?.clamp(0.0, 999.0).round() as u16;
@@ -1488,10 +1412,8 @@ pub fn parse_open_meteo_response(
             lon: spec.lon,
             dist_m: spec.dist_m,
             eta_utc_secs: spec.eta_utc_secs,
-            travel_bearing_deg: spec.travel_bearing_deg,
             temp_c,
             precip_prob_pct,
-            precip_mm,
             wind_speed_kmh,
             wind_from_deg,
             weather_code,
@@ -1571,18 +1493,6 @@ pub fn count_pois_by_category(pois: &[OsmPoi]) -> HashMap<PoiCategory, usize> {
     counts
 }
 
-fn encode_uri_component(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1597,7 +1507,6 @@ mod tests {
         ComputedRoute {
             distance_m: 11_120,
             filtered_ascend_m: 40,
-            plain_ascend_m: 40,
             total_time_s: 3600,
             total_energy_j: 500_000,
             cost: 12_000,
@@ -1605,7 +1514,6 @@ mod tests {
             slope_segments_json: "[]".into(),
             points,
             voice_hints: Vec::new(),
-            message_headers: Vec::new(),
             message_rows: Vec::new(),
             highway_breakdown: Vec::new(),
             surface_breakdown: Vec::new(),

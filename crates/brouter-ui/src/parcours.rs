@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::api::{ComputedRoute, WaypointPt, haversine_m};
+use crate::api::{ComputedRoute, WaypointPt, downsample_lon_lat, haversine_m, is_valid_lon_lat};
 
 /// High-contrast jewel/magenta/teal palette for mandatory parcours overlays,
 /// deliberately distinct from BRouter's green-blue-yellow-orange-red slope ramp.
@@ -274,31 +274,20 @@ fn extract_tag_text(xml: &str, open_tag: &str, close_tag: &str) -> Option<String
 }
 
 fn extract_gpx_track_name(xml: &str) -> Option<String> {
-    if let Some(trk_pos) = xml.find("<trk") {
-        let after_trk = &xml[trk_pos..];
-        let limit = after_trk
-            .find("<trkseg")
-            .or_else(|| after_trk.find("</trk>"))
-            .unwrap_or(after_trk.len());
-        if let Some(name) = extract_tag_text(&after_trk[..limit], "<name>", "</name>") {
-            return Some(name);
-        }
-    }
-    if let Some(rte_pos) = xml.find("<rte") {
-        let after_rte = &xml[rte_pos..];
-        let limit = after_rte
-            .find("<rtept")
-            .or_else(|| after_rte.find("</rte>"))
-            .unwrap_or(after_rte.len());
-        if let Some(name) = extract_tag_text(&after_rte[..limit], "<name>", "</name>") {
-            return Some(name);
-        }
-    }
-    if let Some(meta_pos) = xml.find("<metadata") {
-        let after_meta = &xml[meta_pos..];
-        let limit = after_meta.find("</metadata>").unwrap_or(after_meta.len());
-        if let Some(name) = extract_tag_text(&after_meta[..limit], "<name>", "</name>") {
-            return Some(name);
+    for (open, inner_stop, close) in [
+        ("<trk", Some("<trkseg"), "</trk>"),
+        ("<rte", Some("<rtept"), "</rte>"),
+        ("<metadata", None, "</metadata>"),
+    ] {
+        if let Some(pos) = xml.find(open) {
+            let after = &xml[pos..];
+            let limit = inner_stop
+                .and_then(|s| after.find(s))
+                .or_else(|| after.find(close))
+                .unwrap_or(after.len());
+            if let Some(name) = extract_tag_text(&after[..limit], "<name>", "</name>") {
+                return Some(name);
+            }
         }
     }
     None
@@ -362,10 +351,7 @@ pub fn parse_gpx_track(xml: &str, filename: &str) -> Result<ParsedGpxTrack, Stri
             if let (Some(lat), Some(lon)) =
                 (extract_xml_attr(attrs, "lat"), extract_xml_attr(attrs, "lon"))
                 && let (Ok(lat_f), Ok(lon_f)) = (lat.parse::<f64>(), lon.parse::<f64>())
-                && lat_f.is_finite()
-                && lon_f.is_finite()
-                && (-90.0..=90.0).contains(&lat_f)
-                && (-180.0..=180.0).contains(&lon_f)
+                && is_valid_lon_lat(lon_f, lat_f)
             {
                 points.push(GpxTrackPoint {
                     lon: lon_f,
@@ -494,6 +480,40 @@ fn write_trkpt(out: &mut String, lat: f64, lon: f64, ele: Option<f64>) {
     }
 }
 
+fn write_wpt(out: &mut String, lat: f64, lon: f64, name: &str, sym: Option<&str>) {
+    let name_xml = escape_xml(name);
+    match sym {
+        Some(s) => out.push_str(&format!(
+            "  <wpt lat=\"{lat:.6}\" lon=\"{lon:.6}\"><name>{name_xml}</name><sym>{s}</sym></wpt>\n"
+        )),
+        None => out.push_str(&format!(
+            "  <wpt lat=\"{lat:.6}\" lon=\"{lon:.6}\"><name>{name_xml}</name></wpt>\n"
+        )),
+    }
+}
+
+fn write_gpx_document(
+    title: &str,
+    est_pts: usize,
+    write_wpts: impl FnOnce(&mut String),
+    write_trkpts: impl FnOnce(&mut String),
+) -> String {
+    let title_xml = escape_xml(title);
+    let mut out = String::with_capacity(est_pts * 72 + 1024);
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    out.push_str("<gpx xmlns=\"http://www.topografix.com/GPX/1/1\" version=\"1.1\" creator=\"BRouter.rs Ultra-Cycling Planner\">\n");
+    out.push_str(&format!("  <metadata><name>{title_xml}</name></metadata>\n"));
+    write_wpts(&mut out);
+    out.push_str("  <trk>\n");
+    out.push_str(&format!("    <name>{title_xml}</name>\n"));
+    out.push_str("    <trkseg>\n");
+    write_trkpts(&mut out);
+    out.push_str("    </trkseg>\n");
+    out.push_str("  </trk>\n");
+    out.push_str("</gpx>\n");
+    out
+}
+
 /// Generates a standards-compliant GPX 1.1 document for a single routed free leg.
 pub fn export_free_leg_gpx(
     leg_index_1based: usize,
@@ -502,37 +522,35 @@ pub fn export_free_leg_gpx(
     route: &ComputedRoute,
 ) -> String {
     let title = format!("Leg {leg_index_1based}: {from_name} -> {to_name}");
-    let title_xml = escape_xml(&title);
-    let mut out = String::with_capacity(route.points.len() * 72 + 512);
-    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-    out.push_str("<gpx xmlns=\"http://www.topografix.com/GPX/1/1\" version=\"1.1\" creator=\"BRouter.rs Ultra-Cycling Planner\">\n");
-    out.push_str(&format!("  <metadata><name>{title_xml}</name></metadata>\n"));
-    if let Some(first) = route.points.first() {
-        out.push_str(&format!(
-            "  <wpt lat=\"{:.6}\" lon=\"{:.6}\"><name>{}</name></wpt>\n",
-            first.lat,
-            first.lon,
-            escape_xml(&format!("Leg {leg_index_1based} Start ({from_name} End)"))
-        ));
-    }
-    if let Some(last) = route.points.last() {
-        out.push_str(&format!(
-            "  <wpt lat=\"{:.6}\" lon=\"{:.6}\"><name>{}</name></wpt>\n",
-            last.lat,
-            last.lon,
-            escape_xml(&format!("Leg {leg_index_1based} End ({to_name} Start)"))
-        ));
-    }
-    out.push_str("  <trk>\n");
-    out.push_str(&format!("    <name>{title_xml}</name>\n"));
-    out.push_str("    <trkseg>\n");
-    for pt in &route.points {
-        write_trkpt(&mut out, pt.lat, pt.lon, pt.ele);
-    }
-    out.push_str("    </trkseg>\n");
-    out.push_str("  </trk>\n");
-    out.push_str("</gpx>\n");
-    out
+    write_gpx_document(
+        &title,
+        route.points.len(),
+        |out| {
+            if let Some(first) = route.points.first() {
+                write_wpt(
+                    out,
+                    first.lat,
+                    first.lon,
+                    &format!("Leg {leg_index_1based} Start ({from_name} End)"),
+                    None,
+                );
+            }
+            if let Some(last) = route.points.last() {
+                write_wpt(
+                    out,
+                    last.lat,
+                    last.lon,
+                    &format!("Leg {leg_index_1based} End ({to_name} Start)"),
+                    None,
+                );
+            }
+        },
+        |out| {
+            for pt in &route.points {
+                write_trkpt(out, pt.lat, pt.lon, pt.ele);
+            }
+        },
+    )
 }
 
 /// Generates a stitched full-race GPX 1.1 document combining all mandatory parcours segments
@@ -543,7 +561,6 @@ pub fn export_stitched_race_gpx(
     segments: &[ParcoursSegment],
     free_legs: &HashMap<FreeLegKey, SavedFreeLeg>,
 ) -> String {
-    let title_xml = escape_xml(race_name);
     let est_pts: usize = segments.iter().map(|s| s.points.len()).sum::<usize>()
         + segments
             .windows(2)
@@ -552,65 +569,59 @@ pub fn export_stitched_race_gpx(
             .map(|r| r.points.len())
             .sum::<usize>();
 
-    let mut out = String::with_capacity(est_pts * 72 + 1024);
-    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-    out.push_str("<gpx xmlns=\"http://www.topografix.com/GPX/1/1\" version=\"1.1\" creator=\"BRouter.rs Ultra-Cycling Planner\">\n");
-    out.push_str(&format!("  <metadata><name>{title_xml}</name></metadata>\n"));
-
-    // Add parcours start/end waypoints so bike computers alert on mandatory section boundaries
-    for (idx, seg) in segments.iter().enumerate() {
-        let num = idx + 1;
-        if let Some(first) = seg.points.first() {
-            out.push_str(&format!(
-                "  <wpt lat=\"{:.6}\" lon=\"{:.6}\"><name>{}</name><sym>Flag, Blue</sym></wpt>\n",
-                first.lat,
-                first.lon,
-                escape_xml(&format!("P{num} Start: {}", seg.name))
-            ));
-        }
-        if let Some(last) = seg.points.last() {
-            out.push_str(&format!(
-                "  <wpt lat=\"{:.6}\" lon=\"{:.6}\"><name>{}</name><sym>Flag, Green</sym></wpt>\n",
-                last.lat,
-                last.lon,
-                escape_xml(&format!("P{num} End: {}", seg.name))
-            ));
-        }
-    }
-
-    out.push_str("  <trk>\n");
-    out.push_str(&format!("    <name>{title_xml}</name>\n"));
-    out.push_str("    <trkseg>\n");
-
-    let mut last_written: Option<(f64, f64)> = None;
-    let mut push_point = |lat: f64, lon: f64, ele: Option<f64>| {
-        if let Some((prev_lon, prev_lat)) = last_written
-            && haversine_m(prev_lon, prev_lat, lon, lat) < 1.5
-        {
-            return;
-        }
-        write_trkpt(&mut out, lat, lon, ele);
-        last_written = Some((lon, lat));
-    };
-
-    for (idx, seg) in segments.iter().enumerate() {
-        for pt in &seg.points {
-            push_point(pt.lat, pt.lon, pt.ele);
-        }
-        if let Some(next_seg) = segments.get(idx + 1)
-            && let Some(leg) = free_legs.get(&(seg.id, next_seg.id))
-            && let Some(ref route) = leg.route
-        {
-            for pt in &route.points {
-                push_point(pt.lat, pt.lon, pt.ele);
+    write_gpx_document(
+        race_name,
+        est_pts,
+        |out| {
+            // Add parcours start/end waypoints so bike computers alert on mandatory section boundaries
+            for (idx, seg) in segments.iter().enumerate() {
+                let num = idx + 1;
+                if let Some(first) = seg.points.first() {
+                    write_wpt(
+                        out,
+                        first.lat,
+                        first.lon,
+                        &format!("P{num} Start: {}", seg.name),
+                        Some("Flag, Blue"),
+                    );
+                }
+                if let Some(last) = seg.points.last() {
+                    write_wpt(
+                        out,
+                        last.lat,
+                        last.lon,
+                        &format!("P{num} End: {}", seg.name),
+                        Some("Flag, Green"),
+                    );
+                }
             }
-        }
-    }
-
-    out.push_str("    </trkseg>\n");
-    out.push_str("  </trk>\n");
-    out.push_str("</gpx>\n");
-    out
+        },
+        |out| {
+            let mut last_written: Option<(f64, f64)> = None;
+            let mut push_point = |lat: f64, lon: f64, ele: Option<f64>| {
+                if let Some((prev_lon, prev_lat)) = last_written
+                    && haversine_m(prev_lon, prev_lat, lon, lat) < 1.5
+                {
+                    return;
+                }
+                write_trkpt(out, lat, lon, ele);
+                last_written = Some((lon, lat));
+            };
+            for (idx, seg) in segments.iter().enumerate() {
+                for pt in &seg.points {
+                    push_point(pt.lat, pt.lon, pt.ele);
+                }
+                if let Some(next_seg) = segments.get(idx + 1)
+                    && let Some(leg) = free_legs.get(&(seg.id, next_seg.id))
+                    && let Some(ref route) = leg.route
+                {
+                    for pt in &route.points {
+                        push_point(pt.lat, pt.lon, pt.ele);
+                    }
+                }
+            }
+        },
+    )
 }
 
 /// Builds a JSON coordinate array `[[lon, lat], ...]` covering all visible parcours segments
@@ -620,29 +631,14 @@ pub fn collect_race_fit_coords_json(
     free_legs: &HashMap<FreeLegKey, SavedFreeLeg>,
 ) -> Option<String> {
     let mut coords: Vec<[f64; 2]> = Vec::new();
-    for seg in segments {
-        if !seg.visible {
-            continue;
-        }
-        let step = (seg.points.len() / 200).max(1);
-        for pt in seg.points.iter().step_by(step) {
-            coords.push([pt.lon, pt.lat]);
-        }
-        if let Some(last) = seg.points.last() {
-            coords.push([last.lon, last.lat]);
-        }
+    for seg in segments.iter().filter(|s| s.visible) {
+        coords.extend(downsample_lon_lat(&seg.points, 200, |p| [p.lon, p.lat]));
     }
     for pair in segments.windows(2) {
         if let Some(leg) = free_legs.get(&(pair[0].id, pair[1].id))
             && let Some(ref r) = leg.route
         {
-            let step = (r.points.len() / 200).max(1);
-            for pt in r.points.iter().step_by(step) {
-                coords.push([pt.lon, pt.lat]);
-            }
-            if let Some(last) = r.points.last() {
-                coords.push([last.lon, last.lat]);
-            }
+            coords.extend(downsample_lon_lat(&r.points, 200, |p| [p.lon, p.lat]));
         }
     }
     if coords.len() < 2 {
@@ -660,7 +656,6 @@ mod tests {
         ComputedRoute {
             distance_m: dist_m,
             filtered_ascend_m: asc_m,
-            plain_ascend_m: asc_m,
             total_time_s: time_s,
             total_energy_j: 0,
             cost: dist_m,
@@ -678,7 +673,6 @@ mod tests {
                 })
                 .collect(),
             voice_hints: Vec::new(),
-            message_headers: Vec::new(),
             message_rows: Vec::new(),
             highway_breakdown: Vec::new(),
             surface_breakdown: Vec::new(),

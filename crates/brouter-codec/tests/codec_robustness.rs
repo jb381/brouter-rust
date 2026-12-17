@@ -283,14 +283,14 @@ fn micro_cache_randomized_topologies_round_trip() {
 
         let mc = builder.finish();
         let encoded = mc.encode().expect("encode micro-cache");
-        let mut decoded = MicroCache::decode(&encoded, lon_idx, lat_idx, divisor, None, None)
+        let decoded = MicroCache::decode(&encoded, lon_idx, lat_idx, divisor, None, None)
             .unwrap_or_else(|e| panic!("trial {trial} decode failed: {e}"));
         assert_eq!(decoded.len(), coords.len(), "trial {trial} node count");
 
         // Verify every node's coordinate, elevation, and incident edge targets/tags survive round-trip
         for (orig, &c) in coords.iter().enumerate() {
             let raw = decoded
-                .get_and_clear(c.pack_id())
+                .get_node(c.pack_id())
                 .unwrap_or_else(|| panic!("trial {trial} missing node {orig}"));
             let mut r = brouter_util::ByteReader::new(raw);
             let has_tr = r.read_bool().expect("tr flag");

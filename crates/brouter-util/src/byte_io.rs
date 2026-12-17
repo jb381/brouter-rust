@@ -1,9 +1,32 @@
-//! Zero-copy `ByteReader<'a>`, owning `ByteWriter`, and stream codecs
-//! (`DiffReader`/`DiffWriter`, `MixReader`/`MixWriter`) matching `btools.util.*`.
+//! Zero-copy `ByteReader<'a>`, owning `ByteWriter`, and `MixReader` matching `btools.util.*`.
 
-use std::io::{Read, Write};
+use std::io::Read;
 
 use crate::error::{Result, UtilError};
+
+macro_rules! impl_be_readers {
+    ($($name:ident -> $ty:ty),* $(,)?) => {
+        $(
+            #[inline]
+            pub fn $name(&mut self) -> Result<$ty> {
+                const N: usize = std::mem::size_of::<$ty>();
+                let b: [u8; N] = self.take(N)?.try_into().unwrap();
+                Ok(<$ty>::from_be_bytes(b))
+            }
+        )*
+    };
+}
+
+macro_rules! impl_be_writers {
+    ($($name:ident($ty:ty)),* $(,)?) => {
+        $(
+            #[inline]
+            pub fn $name(&mut self, v: $ty) {
+                self.buf.extend_from_slice(&v.to_be_bytes());
+            }
+        )*
+    };
+}
 
 /// Zero-copy big-endian + varint reader matching `btools.util.ByteDataReader`.
 #[derive(Debug, Clone)]
@@ -19,18 +42,8 @@ impl<'a> ByteReader<'a> {
     }
 
     #[inline]
-    pub const fn with_offset(data: &'a [u8], pos: usize) -> Self {
-        Self { data, pos }
-    }
-
-    #[inline]
     pub const fn position(&self) -> usize {
         self.pos
-    }
-
-    #[inline]
-    pub fn set_position(&mut self, pos: usize) {
-        self.pos = pos.min(self.data.len());
     }
 
     #[inline]
@@ -67,80 +80,30 @@ impl<'a> ByteReader<'a> {
     }
 
     #[inline]
-    pub fn read_i8(&mut self) -> Result<i8> {
-        Ok(self.read_u8()? as i8)
-    }
-
-    #[inline]
     pub fn read_bool(&mut self) -> Result<bool> {
         Ok(self.read_u8()? != 0)
     }
 
-    #[inline]
-    pub fn read_i16(&mut self) -> Result<i16> {
-        let b = self.take(2)?;
-        Ok(i16::from_be_bytes([b[0], b[1]]))
-    }
-
-    #[inline]
-    pub fn read_u16(&mut self) -> Result<u16> {
-        let b = self.take(2)?;
-        Ok(u16::from_be_bytes([b[0], b[1]]))
-    }
-
-    #[inline]
-    pub fn read_i32(&mut self) -> Result<i32> {
-        let b = self.take(4)?;
-        Ok(i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
-    }
-
-    #[inline]
-    pub fn read_u32(&mut self) -> Result<u32> {
-        let b = self.take(4)?;
-        Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
-    }
-
-    #[inline]
-    pub fn read_i64(&mut self) -> Result<i64> {
-        let b = self.take(8)?;
-        Ok(i64::from_be_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
-    }
-
-    #[inline]
-    pub fn read_u64(&mut self) -> Result<u64> {
-        let b = self.take(8)?;
-        Ok(u64::from_be_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
-    }
+    impl_be_readers!(
+        read_i16 -> i16,
+        read_i32 -> i32,
+        read_u32 -> u32,
+        read_i64 -> i64,
+        read_u64 -> u64,
+    );
 
     #[inline]
     pub fn read_var_u32(&mut self) -> Result<u32> {
-        let b = self.read_u8()?;
-        let mut v = u32::from(b & 0x7f);
-        if (b & 0x80) == 0 {
-            return Ok(v);
+        let mut v = 0u32;
+        for shift in [0u32, 7, 14, 21] {
+            let b = self.read_u8()?;
+            v |= u32::from(b & 0x7f) << shift;
+            if (b & 0x80) == 0 {
+                return Ok(v);
+            }
         }
         let b = self.read_u8()?;
-        v |= u32::from(b & 0x7f) << 7;
-        if (b & 0x80) == 0 {
-            return Ok(v);
-        }
-        let b = self.read_u8()?;
-        v |= u32::from(b & 0x7f) << 14;
-        if (b & 0x80) == 0 {
-            return Ok(v);
-        }
-        let b = self.read_u8()?;
-        v |= u32::from(b & 0x7f) << 21;
-        if (b & 0x80) == 0 {
-            return Ok(v);
-        }
-        let b = self.read_u8()?;
-        v |= u32::from(b & 0x0f) << 28;
-        Ok(v)
+        Ok(v | (u32::from(b & 0x0f) << 28))
     }
 
     /// Note: BRouter uses sign-magnitude `(v & 1) == 0 ? (v >> 1) : -(v >> 1)` with Java's
@@ -192,6 +155,20 @@ impl<'a> ByteReader<'a> {
         }
         let size = end_pointer - self.pos;
         Ok(Some(self.take(size)?))
+    }
+}
+
+#[inline]
+fn encode_var_u32(mut v: u32, out: &mut [u8; 5]) -> usize {
+    let mut len = 0;
+    loop {
+        let b = (v & 0x7f) as u8;
+        v >>= 7;
+        out[len] = if v == 0 { b } else { b | 0x80 };
+        len += 1;
+        if v == 0 {
+            return len;
+        }
     }
 }
 
@@ -247,35 +224,13 @@ impl ByteWriter {
         self.buf.push(u8::from(v));
     }
 
-    #[inline]
-    pub fn write_i16(&mut self, v: i16) {
-        self.buf.extend_from_slice(&v.to_be_bytes());
-    }
-
-    #[inline]
-    pub fn write_u16(&mut self, v: u16) {
-        self.buf.extend_from_slice(&v.to_be_bytes());
-    }
-
-    #[inline]
-    pub fn write_i32(&mut self, v: i32) {
-        self.buf.extend_from_slice(&v.to_be_bytes());
-    }
-
-    #[inline]
-    pub fn write_u32(&mut self, v: u32) {
-        self.buf.extend_from_slice(&v.to_be_bytes());
-    }
-
-    #[inline]
-    pub fn write_i64(&mut self, v: i64) {
-        self.buf.extend_from_slice(&v.to_be_bytes());
-    }
-
-    #[inline]
-    pub fn write_u64(&mut self, v: u64) {
-        self.buf.extend_from_slice(&v.to_be_bytes());
-    }
+    impl_be_writers!(
+        write_i16(i16),
+        write_i32(i32),
+        write_u32(u32),
+        write_i64(i64),
+        write_u64(u64),
+    );
 
     #[inline]
     pub fn write_bytes(&mut self, data: &[u8]) {
@@ -283,16 +238,10 @@ impl ByteWriter {
     }
 
     #[inline]
-    pub fn write_var_u32(&mut self, mut v: u32) {
-        loop {
-            let b = (v & 0x7f) as u8;
-            v >>= 7;
-            if v == 0 {
-                self.buf.push(b);
-                break;
-            }
-            self.buf.push(b | 0x80);
-        }
+    pub fn write_var_u32(&mut self, v: u32) {
+        let mut tmp = [0u8; 5];
+        let n = encode_var_u32(v, &mut tmp);
+        self.buf.extend_from_slice(&tmp[..n]);
     }
 
     #[inline]
@@ -338,155 +287,17 @@ impl ByteWriter {
     pub fn inject_size(&mut self, placeholder_offset: usize) {
         let data_size = (self.buf.len() - placeholder_offset - 1) as u32;
         let mut prefix = [0u8; 5];
-        let mut prefix_len = 0usize;
-        let mut v = data_size;
-        loop {
-            let b = (v & 0x7f) as u8;
-            v >>= 7;
-            if v == 0 {
-                prefix[prefix_len] = b;
-                prefix_len += 1;
-                break;
-            }
-            prefix[prefix_len] = b | 0x80;
-            prefix_len += 1;
-        }
+        let prefix_len = encode_var_u32(data_size, &mut prefix);
         if prefix_len == 1 {
             self.buf[placeholder_offset] = prefix[0];
         } else {
-            let extra = prefix_len - 1;
             let old_len = self.buf.len();
-            self.buf.resize(old_len + extra, 0);
+            self.buf.resize(old_len + prefix_len - 1, 0);
             self.buf
                 .copy_within(placeholder_offset + 1..old_len, placeholder_offset + prefix_len);
             self.buf[placeholder_offset..placeholder_offset + prefix_len]
                 .copy_from_slice(&prefix[..prefix_len]);
         }
-    }
-}
-
-/// Streaming var-length diff decoder matching `DiffCoderDataInputStream`.
-#[derive(Debug)]
-pub struct DiffReader<R> {
-    inner: R,
-    last_values: [i64; 10],
-}
-
-impl<R: Read> DiffReader<R> {
-    pub fn new(inner: R) -> Self {
-        Self {
-            inner,
-            last_values: [0; 10],
-        }
-    }
-
-    pub fn into_inner(self) -> R {
-        self.inner
-    }
-
-    pub fn inner_mut(&mut self) -> &mut R {
-        &mut self.inner
-    }
-
-    pub fn read_u8(&mut self) -> Result<u8> {
-        let mut b = [0u8; 1];
-        self.inner.read_exact(&mut b)?;
-        Ok(b[0])
-    }
-
-    pub fn read_unsigned(&mut self) -> Result<u64> {
-        let mut v = 0u64;
-        let mut shift = 0u32;
-        loop {
-            let b = self.read_u8()?;
-            if shift == 63 && b > 1 {
-                return Err(UtilError::VarintOverflow);
-            }
-            v |= u64::from(b & 0x7f) << shift;
-            if (b & 0x80) == 0 {
-                return Ok(v);
-            }
-            shift += 7;
-            if shift >= 64 {
-                return Err(UtilError::VarintOverflow);
-            }
-        }
-    }
-
-    pub fn read_signed(&mut self) -> Result<i64> {
-        let v = self.read_unsigned()? as i64;
-        let shifted = v >> 1;
-        Ok(if (v & 1) == 0 {
-            shifted
-        } else {
-            shifted.wrapping_neg()
-        })
-    }
-
-    pub fn read_diffed(&mut self, idx: usize) -> Result<i64> {
-        let d = self.read_signed()?;
-        let v = self.last_values[idx].wrapping_add(d);
-        self.last_values[idx] = v;
-        Ok(v)
-    }
-}
-
-/// Streaming var-length diff encoder matching `DiffCoderDataOutputStream`.
-#[derive(Debug)]
-pub struct DiffWriter<W> {
-    inner: W,
-    last_values: [i64; 10],
-}
-
-impl<W: Write> DiffWriter<W> {
-    pub fn new(inner: W) -> Self {
-        Self {
-            inner,
-            last_values: [0; 10],
-        }
-    }
-
-    pub fn into_inner(self) -> W {
-        self.inner
-    }
-
-    pub fn inner_mut(&mut self) -> &mut W {
-        &mut self.inner
-    }
-
-    pub fn write_unsigned(&mut self, mut v: u64) -> Result<()> {
-        loop {
-            let mut b = (v & 0x7f) as u8;
-            v >>= 7;
-            if v != 0 {
-                b |= 0x80;
-            }
-            self.inner.write_all(&[b])?;
-            if v == 0 {
-                return Ok(());
-            }
-        }
-    }
-
-    pub fn write_signed(&mut self, v: i64) -> Result<()> {
-        let encoded = if v < 0 {
-            ((v.unsigned_abs()) << 1) | 1
-        } else {
-            (v as u64) << 1
-        };
-        self.write_unsigned(encoded)
-    }
-
-    pub fn write_diffed(&mut self, v: i64, idx: usize) -> Result<()> {
-        let d = v.wrapping_sub(self.last_values[idx]);
-        self.write_signed(d)?;
-        self.last_values[idx] = v;
-        Ok(())
-    }
-
-    pub fn flush(&mut self) -> Result<()> {
-        self.inner.flush()?;
-        Ok(())
     }
 }
 
@@ -516,11 +327,8 @@ impl<R: Read> MixReader<R> {
     fn fill_buffer(&mut self) -> Result<()> {
         let mut buf = [0u8; 1];
         while self.bits < 24 {
-            match self.inner.read(&mut buf)? {
-                0 => {}
-                _ => {
-                    self.b |= u32::from(buf[0]) << self.bits;
-                }
+            if self.inner.read(&mut buf)? != 0 {
+                self.b |= u32::from(buf[0]) << self.bits;
             }
             self.bits += 8;
         }
@@ -578,115 +386,6 @@ impl<R: Read> MixReader<R> {
     }
 }
 
-/// Streaming run-length + diff bit-coded integer encoder matching `MixCoderDataOutputStream`.
-#[derive(Debug)]
-pub struct MixWriter<W> {
-    inner: W,
-    last_value: i32,
-    last_last_value: i32,
-    rep_count: u32,
-    diff_shift: i32,
-    bm: u16,
-    b: u8,
-}
-
-impl<W: Write> MixWriter<W> {
-    pub fn new(inner: W) -> Self {
-        Self {
-            inner,
-            last_value: 0,
-            last_last_value: 0,
-            rep_count: 0,
-            diff_shift: 0,
-            bm: 1,
-            b: 0,
-        }
-    }
-
-    pub fn into_inner(self) -> W {
-        self.inner
-    }
-
-    fn encode_bit(&mut self, value: bool) -> Result<()> {
-        if self.bm == 0x100 {
-            self.inner.write_all(&[self.b])?;
-            self.bm = 1;
-            self.b = 0;
-        }
-        if value {
-            self.b |= self.bm as u8;
-        }
-        self.bm <<= 1;
-        Ok(())
-    }
-
-    fn encode_bounded(&mut self, mut max: u32, value: u32) -> Result<()> {
-        let mut im = 1u32;
-        while im <= max {
-            if self.bm == 0x100 {
-                self.inner.write_all(&[self.b])?;
-                self.bm = 1;
-                self.b = 0;
-            }
-            if (value & im) != 0 {
-                self.b |= self.bm as u8;
-                max -= im;
-            }
-            self.bm <<= 1;
-            match im.checked_shl(1) {
-                Some(next) if next != 0 => im = next,
-                _ => break,
-            }
-        }
-        Ok(())
-    }
-
-    fn encode_var_bits(&mut self, mut value: u32) -> Result<()> {
-        let mut range = 0u32;
-        while value > range {
-            self.encode_bit(false)?;
-            value -= range + 1;
-            range = 2 * range + 1;
-        }
-        self.encode_bit(true)?;
-        self.encode_bounded(range, value)
-    }
-
-    pub fn write_mixed(&mut self, v: i32) -> Result<()> {
-        if v != self.last_value && self.rep_count > 0 {
-            let d = self.last_value.wrapping_sub(self.last_last_value);
-            self.last_last_value = self.last_value;
-
-            let negative = d < 0;
-            self.encode_bit(negative)?;
-            let mag = d.unsigned_abs();
-            self.encode_var_bits(mag.wrapping_sub(self.diff_shift as u32))?;
-            self.encode_var_bits(self.rep_count - 1)?;
-
-            self.diff_shift = 1;
-            self.rep_count = 0;
-        }
-        self.last_value = v;
-        self.rep_count += 1;
-        Ok(())
-    }
-
-    /// Finalizes the stream, flushing any pending run and partial byte, and returns the writer.
-    pub fn finish(mut self) -> Result<W> {
-        let v = self.last_value;
-        self.write_mixed(v.wrapping_add(1))?;
-        self.last_value = v;
-        self.rep_count = 0;
-        if self.bm > 1 {
-            self.inner.write_all(&[self.b])?;
-            self.bm = 1;
-            self.b = 0;
-        }
-        self.inner.flush()?;
-        Ok(self.inner)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -735,34 +434,10 @@ mod tests {
     }
 
     #[test]
-    fn diff_coder_round_trip() {
-        let mut buf = Vec::new();
-        let vals = [100i64, 105, 102, 5000, -10, -10, 0, 1_000_000_000];
-        {
-            let mut w = DiffWriter::new(&mut buf);
-            for &v in &vals {
-                w.write_diffed(v, 0).unwrap();
-            }
-            w.flush().unwrap();
-        }
-        let mut r = DiffReader::new(Cursor::new(&buf));
-        for &expected in &vals {
-            assert_eq!(r.read_diffed(0).unwrap(), expected);
-        }
-    }
-
-    #[test]
-    fn mix_coder_round_trip() {
-        let mut buf = Vec::new();
+    fn mix_coder_decodes_runs_and_diffs() {
+        let encoded = [0x70, 0x26, 0xe5, 0x23, 0x08, 0xe0, 0xd9];
         let seq = [10, 10, 10, 12, 12, 5, -3, -3, -3, -3, 100, 101];
-        {
-            let mut w = MixWriter::new(&mut buf);
-            for &v in &seq {
-                w.write_mixed(v).unwrap();
-            }
-            w.finish().unwrap();
-        }
-        let mut r = MixReader::new(Cursor::new(&buf));
+        let mut r = MixReader::new(Cursor::new(&encoded));
         for &expected in &seq {
             assert_eq!(r.read_mixed().unwrap(), expected);
         }

@@ -8,7 +8,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
 use wasm_bindgen::closure::Closure;
 
-use crate::api::{NogoCircle, NogoPolygon, SegmentInfo, WaypointPt};
+use crate::api::{NogoCircle, NogoPolygon, SegmentInfo, WaypointPt, downsample_lon_lat};
 use crate::enrichment::{
     MapBounds, OsmPoi, PhotoItem, PinnedPoi, RouteWeatherReport, format_hhmm_local,
     wmo_weather_label,
@@ -38,6 +38,20 @@ fn call_bridge(method: &str, args: &Array) {
     let _ = func.apply(&obj, args);
 }
 
+fn send_json<T: Serialize + ?Sized>(method: &str, value: &T) {
+    if let Ok(json) = serde_json::to_string(value) {
+        call_bridge(method, &Array::of1(&JsValue::from_str(&json)));
+    }
+}
+
+macro_rules! push_cb {
+    ($args:expr, $ty:ty, $cb:expr) => {{
+        let closure = Closure::<$ty>::new($cb);
+        $args.push(closure.as_ref());
+        closure.forget();
+    }};
+}
+
 /// Initializes the Leaflet map and registers Rust callbacks for map clicks, waypoint drags,
 /// right-clicks, route line clicks (via-point insertion), saved free-leg clicks, and viewport changes.
 #[allow(clippy::too_many_arguments)]
@@ -62,57 +76,27 @@ pub fn init_map<F1, F2, F3, F4, F5, F6, F7, F8>(
     F7: Fn(u64, u64) + 'static,
     F8: Fn(u8, f64, f64, bool) + 'static,
 {
-    let cb_click = Closure::<dyn Fn(f64, f64)>::new(on_click);
-    let cb_drag = Closure::<dyn Fn(u32, f64, f64)>::new(move |idx, lon, lat| {
-        on_drag(idx as usize, lon, lat);
-    });
-    let cb_rc = Closure::<dyn Fn(u32)>::new(move |idx| {
-        on_right_click(idx as usize);
-    });
-    let cb_nogo_rc = Closure::<dyn Fn(u32)>::new(move |idx| {
-        on_nogo_right_click(idx as usize);
-    });
-    let cb_nogo_poly_rc = Closure::<dyn Fn(u32)>::new(move |idx| {
-        on_nogo_polygon_right_click(idx as usize);
-    });
-    let cb_route_click = Closure::<dyn Fn(f64, f64)>::new(on_route_click);
-    let cb_saved_leg_click = Closure::<dyn Fn(f64, f64)>::new(move |from_id, to_id| {
+    let args = Array::new();
+    args.push(&JsValue::from_str(container_id));
+    push_cb!(args, dyn Fn(f64, f64), on_click);
+    push_cb!(args, dyn Fn(u32, f64, f64), move |idx, lon, lat| on_drag(idx as usize, lon, lat));
+    push_cb!(args, dyn Fn(u32), move |idx| on_right_click(idx as usize));
+    push_cb!(args, dyn Fn(u32), move |idx| on_nogo_right_click(idx as usize));
+    push_cb!(args, dyn Fn(u32), move |idx| on_nogo_polygon_right_click(idx as usize));
+    push_cb!(args, dyn Fn(f64, f64), on_route_click);
+    push_cb!(args, dyn Fn(f64, f64), move |from_id, to_id| {
         if from_id >= 0.0 && to_id >= 0.0 {
             on_saved_leg_click(from_id as u64, to_id as u64);
         }
     });
-    let cb_view = Closure::<dyn Fn(f64, f64, f64, bool)>::new(
-        move |zoom: f64, lat: f64, lon: f64, private: bool| {
-            let z = zoom.round().clamp(1.0, 20.0) as u8;
-            on_view_change(z, lat, lon, private);
-        },
-    );
-
-    let args = Array::new();
-    args.push(&JsValue::from_str(container_id));
-    args.push(cb_click.as_ref());
-    args.push(cb_drag.as_ref());
-    args.push(cb_rc.as_ref());
-    args.push(cb_nogo_rc.as_ref());
-    args.push(cb_nogo_poly_rc.as_ref());
-    args.push(cb_route_click.as_ref());
-    args.push(cb_saved_leg_click.as_ref());
-    args.push(cb_view.as_ref());
+    push_cb!(args, dyn Fn(f64, f64, f64, bool), move |zoom: f64, lat: f64, lon: f64, private: bool| {
+        on_view_change(zoom.round().clamp(1.0, 20.0) as u8, lat, lon, private);
+    });
     let (lat, lon, zoom) = initial_view;
     args.push(&JsValue::from_f64(lat));
     args.push(&JsValue::from_f64(lon));
     args.push(&JsValue::from_f64(f64::from(zoom)));
     call_bridge("init", &args);
-
-    // Keep closures alive for the lifetime of the SPA page
-    cb_click.forget();
-    cb_drag.forget();
-    cb_rc.forget();
-    cb_nogo_rc.forget();
-    cb_nogo_poly_rc.forget();
-    cb_route_click.forget();
-    cb_saved_leg_click.forget();
-    cb_view.forget();
 }
 
 pub fn invalidate_size() {
@@ -135,24 +119,15 @@ pub fn sync_waypoints(waypoints: &[WaypointPt], lock_endpoints: bool, locked: bo
 }
 
 pub fn sync_nogos(nogos: &[NogoCircle]) {
-    if let Ok(json) = serde_json::to_string(nogos) {
-        let args = Array::of1(&JsValue::from_str(&json));
-        call_bridge("setNogos", &args);
-    }
+    send_json("setNogos", nogos);
 }
 
 pub fn sync_nogo_polygons(polygons: &[NogoPolygon]) {
-    if let Ok(json) = serde_json::to_string(polygons) {
-        let args = Array::of1(&JsValue::from_str(&json));
-        call_bridge("setNogoPolygons", &args);
-    }
+    send_json("setNogoPolygons", polygons);
 }
 
 pub fn sync_draft_polygon(points: &[(f64, f64)]) {
-    if let Ok(json) = serde_json::to_string(points) {
-        let args = Array::of1(&JsValue::from_str(&json));
-        call_bridge("setDraftPolygon", &args);
-    }
+    send_json("setDraftPolygon", points);
 }
 
 pub fn sync_route_styled(
@@ -184,38 +159,18 @@ pub fn sync_parcours_segments(segments: &[ParcoursSegment]) {
     let payload: Vec<JsParcoursSegment<'_>> = segments
         .iter()
         .enumerate()
-        .map(|(idx, seg)| {
-            // Downsample extremely dense GPX tracks only for map rendering (>3000 pts)
-            // while always preserving exact start and end coordinates.
-            let n = seg.points.len();
-            let step = (n / 2500).max(1);
-            let mut coords: Vec<[f64; 2]> = seg
-                .points
-                .iter()
-                .step_by(step)
-                .map(|p| [p.lon, p.lat])
-                .collect();
-            if let Some(last) = seg.points.last()
-                && coords.last() != Some(&[last.lon, last.lat])
-            {
-                coords.push([last.lon, last.lat]);
-            }
-            JsParcoursSegment {
-                id: seg.id,
-                index: idx,
-                name: &seg.name,
-                color: seg.color,
-                visible: seg.visible,
-                distance_m: seg.distance_m,
-                ascent_m: seg.ascent_m,
-                coords,
-            }
+        .map(|(idx, seg)| JsParcoursSegment {
+            id: seg.id,
+            index: idx,
+            name: &seg.name,
+            color: seg.color,
+            visible: seg.visible,
+            distance_m: seg.distance_m,
+            ascent_m: seg.ascent_m,
+            coords: downsample_lon_lat(&seg.points, 2500, |p| [p.lon, p.lat]),
         })
         .collect();
-    if let Ok(json) = serde_json::to_string(&payload) {
-        let args = Array::of1(&JsValue::from_str(&json));
-        call_bridge("setParcoursSegments", &args);
-    }
+    send_json("setParcoursSegments", &payload);
 }
 
 #[derive(Serialize)]
@@ -251,19 +206,6 @@ pub fn sync_saved_free_legs(
             && let Some(ref route) = leg.route
             && route.points.len() >= 2
         {
-            let n = route.points.len();
-            let step = (n / 1800).max(1);
-            let mut coords: Vec<[f64; 2]> = route
-                .points
-                .iter()
-                .step_by(step)
-                .map(|p| [p.lon, p.lat])
-                .collect();
-            if let Some(last) = route.points.last()
-                && coords.last() != Some(&[last.lon, last.lat])
-            {
-                coords.push([last.lon, last.lat]);
-            }
             payload.push(JsSavedFreeLeg {
                 from_id: from.id,
                 to_id: to.id,
@@ -274,7 +216,7 @@ pub fn sync_saved_free_legs(
                 distance_m: route.distance_m,
                 ascent_m: route.filtered_ascend_m,
                 profile: leg.effective_profile(),
-                coords,
+                coords: downsample_lon_lat(&route.points, 1800, |p| [p.lon, p.lat]),
             });
         } else if let (Some(start), Some(end)) = (from.end_coord(), to.start_coord()) {
             payload.push(JsSavedFreeLeg {
@@ -291,17 +233,11 @@ pub fn sync_saved_free_legs(
             });
         }
     }
-    if let Ok(json) = serde_json::to_string(&payload) {
-        let args = Array::of1(&JsValue::from_str(&json));
-        call_bridge("setSavedFreeLegs", &args);
-    }
+    send_json("setSavedFreeLegs", &payload);
 }
 
 pub fn sync_segments(segments: &[SegmentInfo]) {
-    if let Ok(json) = serde_json::to_string(segments) {
-        let args = Array::of1(&JsValue::from_str(&json));
-        call_bridge("setSegments", &args);
-    }
+    send_json("setSegments", segments);
 }
 
 pub fn set_hover_marker(pos: Option<(f64, f64)>) {
@@ -349,14 +285,11 @@ pub fn register_enrichment_callbacks<F1, F2, F3>(
     F2: Fn(String) + 'static,
     F3: Fn(String) + 'static,
 {
-    let cb_via = Closure::<dyn Fn(f64, f64)>::new(on_poi_add_via);
-    let cb_pin = Closure::<dyn Fn(String)>::new(on_poi_toggle_pin);
-    let cb_photo = Closure::<dyn Fn(String)>::new(on_photo_select);
-    let args = Array::of3(cb_via.as_ref(), cb_pin.as_ref(), cb_photo.as_ref());
+    let args = Array::new();
+    push_cb!(args, dyn Fn(f64, f64), on_poi_add_via);
+    push_cb!(args, dyn Fn(String), on_poi_toggle_pin);
+    push_cb!(args, dyn Fn(String), on_photo_select);
     call_bridge("setEnrichmentCallbacks", &args);
-    cb_via.forget();
-    cb_pin.forget();
-    cb_photo.forget();
 }
 
 /// Queries the current Leaflet map viewport bounds (`south, west, north, east, zoom`).
@@ -394,7 +327,6 @@ struct JsPoi<'a> {
 pub fn sync_pois(pois: &[OsmPoi], pinned: &[PinnedPoi]) {
     let mut payload: Vec<JsPoi<'_>> = Vec::with_capacity(pois.len() + pinned.len());
     for poi in pois {
-        let is_pinned = pinned.iter().any(|p| p.id == poi.id);
         payload.push(JsPoi {
             id: &poi.id,
             name: &poi.name,
@@ -409,14 +341,11 @@ pub fn sync_pois(pois: &[OsmPoi], pinned: &[PinnedPoi]) {
             phone: poi.phone.as_deref(),
             osm_url: &poi.osm_url,
             route_dist_m: poi.route_dist_m,
-            pinned: is_pinned,
+            pinned: pinned.iter().any(|p| p.id == poi.id),
         });
     }
     // Keep pinned POIs visible on the map even if the user clears or switches POI search results
-    for pin in pinned {
-        if pois.iter().any(|p| p.id == pin.id) {
-            continue;
-        }
+    for pin in pinned.iter().filter(|pin| !pois.iter().any(|p| p.id == pin.id)) {
         payload.push(JsPoi {
             id: &pin.id,
             name: &pin.name,
@@ -434,10 +363,7 @@ pub fn sync_pois(pois: &[OsmPoi], pinned: &[PinnedPoi]) {
             pinned: true,
         });
     }
-    if let Ok(json) = serde_json::to_string(&payload) {
-        let args = Array::of1(&JsValue::from_str(&json));
-        call_bridge("setPois", &args);
-    }
+    send_json("setPois", &payload);
 }
 
 #[derive(Serialize)]
@@ -471,10 +397,7 @@ pub fn sync_photos(photos: &[PhotoItem]) {
             route_dist_m: ph.route_dist_m,
         })
         .collect();
-    if let Ok(json) = serde_json::to_string(&payload) {
-        let args = Array::of1(&JsValue::from_str(&json));
-        call_bridge("setPhotos", &args);
-    }
+    send_json("setPhotos", &payload);
 }
 
 #[derive(Serialize)]
@@ -514,10 +437,7 @@ pub fn sync_weather(report: Option<&RouteWeatherReport>, tz_offset_east_min: i32
             .collect(),
         None => Vec::new(),
     };
-    if let Ok(json) = serde_json::to_string(&payload) {
-        let args = Array::of1(&JsValue::from_str(&json));
-        call_bridge("setWeatherPoints", &args);
-    }
+    send_json("setWeatherPoints", &payload);
 }
 
 pub fn register_gps(on_fix: impl Fn(String, f64, f64, f64) + 'static) {

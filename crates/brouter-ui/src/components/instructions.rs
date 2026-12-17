@@ -3,15 +3,68 @@
 
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
-use wasm_bindgen_futures::{JsFuture, spawn_local};
 
+use crate::api::SegmentInfo;
 use crate::components::icons::{IconCpu, IconDirections, TurnArrow};
 use crate::components::sidebar::format_distance;
 use crate::map_bridge;
 use crate::state::{EngineBackend, UiState};
-use crate::wasm_engine::WasmRouterStore;
+use crate::wasm_engine::{WasmRouterStore, file_list_to_vec, load_rd5_files_into_wasm};
 
 const PAGE_SIZE: usize = 150;
+
+#[component]
+fn LoadMoreBar(visible_count: RwSignal<usize>, limit: usize, total: usize) -> impl IntoView {
+    (limit < total).then(|| view! {
+        <div class="btn-row" style="margin-top:8px;">
+            <button on:click=move |_| visible_count.update(|n| *n += PAGE_SIZE)>
+                {format!("Show more (+{})", (total - limit).min(PAGE_SIZE))}
+            </button>
+            <button on:click=move |_| visible_count.set(total)>
+                {format!("Show all ({total})")}
+            </button>
+        </div>
+    })
+}
+
+#[component]
+fn SegmentTable(
+    name_heading: &'static str,
+    segments: RwSignal<Vec<SegmentInfo>>,
+    #[prop(optional)] margin_top: bool,
+) -> impl IntoView {
+    view! {
+        <table
+            class="data-table"
+            style=if margin_top { "margin-top:8px;" } else { "" }
+            hidden=move || segments.read().is_empty()
+        >
+            <thead>
+                <tr>
+                    <th>{name_heading}</th>
+                    <th>"Bounds"</th>
+                    <th style="text-align:right;">"Size"</th>
+                </tr>
+            </thead>
+            <tbody>
+                {move || segments.get().into_iter().map(|s| {
+                    let size_str = if s.size_bytes >= 1_048_576 {
+                        format!("{:.1} MB", s.size_bytes as f64 / 1_048_576.0)
+                    } else {
+                        format!("{:.1} KB", s.size_bytes as f64 / 1024.0)
+                    };
+                    view! {
+                        <tr>
+                            <td class="mono">{s.name}</td>
+                            <td style="font-size:11px;">{format!("{}..{}°E, {}..{}°N", s.min_lon, s.max_lon, s.min_lat, s.max_lat)}</td>
+                            <td style="text-align:right; white-space:nowrap;">{size_str}</td>
+                        </tr>
+                    }
+                }).collect_view()}
+            </tbody>
+        </table>
+    }
+}
 
 #[component]
 pub fn TurnsTab(state: UiState) -> impl IntoView {
@@ -97,16 +150,7 @@ pub fn TurnsTab(state: UiState) -> impl IntoView {
                             }).collect_view()}
                         </tbody>
                     </table>
-                    {(limit < total).then(|| view! {
-                        <div class="btn-row" style="margin-top:8px;">
-                            <button on:click=move |_| visible_count.update(|n| *n += PAGE_SIZE)>
-                                {format!("Show more (+{})", (total - limit).min(PAGE_SIZE))}
-                            </button>
-                            <button on:click=move |_| visible_count.set(total)>
-                                {format!("Show all ({total})")}
-                            </button>
-                        </div>
-                    })}
+                    <LoadMoreBar visible_count=visible_count limit=limit total=total />
                 </div>
             }.into_any()
         }}
@@ -128,60 +172,7 @@ pub fn DataTab(
     });
 
     let load_rd5_files = move |files: web_sys::FileList| {
-        let count = files.length();
-        if count == 0 {
-            return;
-        }
-        let mut file_vec = Vec::with_capacity(count as usize);
-        for i in 0..count {
-            if let Some(f) = files.get(i) {
-                file_vec.push(f);
-            }
-        }
-        let upload_gen = state.wasm_upload_gen.get_untracked();
-        let backend_gen = state.backend_user_gen.get_untracked();
-        wasm_status.set(Some(format!("Loading {} .rd5 file(s)...", file_vec.len())));
-        spawn_local(async move {
-            let mut loaded = 0usize;
-            let mut last_err = None;
-            for file in file_vec {
-                let name = file.name();
-                match JsFuture::from(file.array_buffer()).await {
-                    Ok(buf) => {
-                        if state.wasm_upload_gen.get_untracked() != upload_gen {
-                            return;
-                        }
-                        let bytes = js_sys::Uint8Array::new(&buf).to_vec();
-                        let mut res = Err(String::new());
-                        wasm_store.update_value(|store| {
-                            res = store.insert_rd5(&name, bytes);
-                        });
-                        match res {
-                            Ok(_) => loaded += 1,
-                            Err(e) => last_err = Some(e),
-                        }
-                    }
-                    Err(_) => {
-                        last_err = Some(format!("Failed reading file `{name}`"));
-                    }
-                }
-            }
-            if state.wasm_upload_gen.get_untracked() != upload_gen {
-                return;
-            }
-            let segs = wasm_store.with_value(|s| s.list_segments());
-            state.local_segments.set(segs);
-            if loaded > 0 && state.backend_user_gen.get_untracked() == backend_gen {
-                state.engine_backend.set(EngineBackend::LocalWasm);
-            }
-            if let Some(err) = last_err {
-                wasm_status.set(Some(format!("Loaded {loaded}; error: {err}")));
-            } else {
-                wasm_status.set(Some(format!(
-                    "Loaded {loaded} .rd5 tile(s) into browser WASM memory."
-                )));
-            }
-        });
+        load_rd5_files_into_wasm(file_list_to_vec(&files), state, wasm_store, Some(wasm_status));
     };
 
     view! {
@@ -256,36 +247,7 @@ pub fn DataTab(
                 {move || wasm_status.get().map(|msg| view! {
                     <p class="hint-sub" style="margin-top:6px;">{msg}</p>
                 })}
-                {move || {
-                    let local = state.local_segments.get();
-                    (!local.is_empty()).then(|| view! {
-                        <table class="data-table" style="margin-top:8px;">
-                            <thead>
-                                <tr>
-                                    <th>"Local WASM Tile"</th>
-                                    <th>"Bounds"</th>
-                                    <th style="text-align:right;">"Size"</th>
-                                </tr>
-                            </thead>
-                            <tbody>
-                                {local.into_iter().map(|s| {
-                                    let size_str = if s.size_bytes >= 1_048_576 {
-                                        format!("{:.1} MB", s.size_bytes as f64 / 1_048_576.0)
-                                    } else {
-                                        format!("{:.1} KB", s.size_bytes as f64 / 1024.0)
-                                    };
-                                    view! {
-                                        <tr>
-                                            <td class="mono">{s.name}</td>
-                                            <td style="font-size:11px;">{format!("{}..{}°E, {}..{}°N", s.min_lon, s.max_lon, s.min_lat, s.max_lat)}</td>
-                                            <td style="text-align:right; white-space:nowrap;">{size_str}</td>
-                                        </tr>
-                                    }
-                                }).collect_view()}
-                            </tbody>
-                        </table>
-                    })
-                }}
+                <SegmentTable name_heading="Local WASM Tile" segments=state.local_segments margin_top=true />
             </div>
 
             <div class="subcard" style="margin-top:10px;">
@@ -295,31 +257,7 @@ pub fn DataTab(
                 <p class="hint-sub" style="margin-bottom:6px;">
                     "Choose “Installed .rd5 Segments” in map layers to see tile boundaries."
                 </p>
-                <table class="data-table" hidden=move || state.segments.read().is_empty()>
-                    <thead>
-                        <tr>
-                            <th>"Segment"</th>
-                            <th>"Bounds"</th>
-                            <th style="text-align:right;">"Size"</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        {move || state.segments.get().into_iter().map(|s| {
-                            let size_str = if s.size_bytes >= 1_048_576 {
-                                format!("{:.1} MB", s.size_bytes as f64 / 1_048_576.0)
-                            } else {
-                                format!("{:.1} KB", s.size_bytes as f64 / 1024.0)
-                            };
-                            view! {
-                                <tr>
-                                    <td class="mono">{s.name}</td>
-                                    <td style="font-size:11px;">{format!("{}..{}°E, {}..{}°N", s.min_lon, s.max_lon, s.min_lat, s.max_lat)}</td>
-                                    <td style="text-align:right; white-space:nowrap;">{size_str}</td>
-                                </tr>
-                            }
-                        }).collect_view()}
-                    </tbody>
-                </table>
+                <SegmentTable name_heading="Segment" segments=state.segments />
             </div>
 
             {move || {
@@ -359,16 +297,7 @@ pub fn DataTab(
                                 }).collect_view()}
                             </tbody>
                         </table>
-                        {(limit < total).then(|| view! {
-                            <div class="btn-row" style="margin-top:8px;">
-                                <button on:click=move |_| visible_rows.update(|n| *n += PAGE_SIZE)>
-                                    {format!("Show more (+{})", (total - limit).min(PAGE_SIZE))}
-                                </button>
-                                <button on:click=move |_| visible_rows.set(total)>
-                                    {format!("Show all ({total})")}
-                                </button>
-                            </div>
-                        })}
+                        <LoadMoreBar visible_count=visible_rows limit=limit total=total />
                     </div>
                 }.into_any()
             }}

@@ -5,10 +5,22 @@ use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::{Element, MouseEvent};
 
-use crate::api::slope_color;
+use crate::api::{RoutePoint, slope_color, strided_indices};
 use crate::components::icons::{IconBike, IconDirections, IconElevation, IconMapPin, IconSun};
 use crate::map_bridge;
 use crate::state::{ExploreSection, RouteColorMode, SidebarTab, UiState};
+
+fn elevation_bounds(points: &[RoutePoint]) -> Option<(f64, f64)> {
+    let mut min_e = f64::INFINITY;
+    let mut max_e = f64::NEG_INFINITY;
+    for p in points {
+        if let Some(e) = p.ele {
+            min_e = min_e.min(e);
+            max_e = max_e.max(e);
+        }
+    }
+    min_e.is_finite().then_some((min_e, max_e))
+}
 
 #[component]
 pub fn ElevationChart(
@@ -55,15 +67,7 @@ pub fn ElevationChart(
                         "Elevation"
                     </button>
                     {move || state.route.read().as_ref().and_then(|r| {
-                        let mut min_e = f64::INFINITY;
-                        let mut max_e = f64::NEG_INFINITY;
-                        for p in &r.points {
-                            if let Some(e) = p.ele {
-                                min_e = min_e.min(e);
-                                max_e = max_e.max(e);
-                            }
-                        }
-                        min_e.is_finite().then(|| view! {
+                        elevation_bounds(&r.points).map(|(min_e, max_e)| view! {
                             <span class="ele-range-badge">
                                 {format!("{min_e:.0} m – {max_e:.0} m")}
                             </span>
@@ -133,19 +137,11 @@ pub fn ElevationChart(
                 }
 
                 let max_dist = pts.last().map_or(1.0, |p| p.cum_dist_m).max(1.0);
-                let mut min_ele = f64::INFINITY;
-                let mut max_ele = f64::NEG_INFINITY;
-                for p in &pts {
-                    if let Some(e) = p.ele {
-                        min_ele = min_ele.min(e);
-                        max_ele = max_ele.max(e);
-                    }
-                }
-                if !min_ele.is_finite() {
+                let Some((min_ele, max_ele)) = elevation_bounds(&pts) else {
                     return view! {
                         <div class="elevation-empty">"No elevation data available for this route."</div>
                     }.into_any();
-                }
+                };
 
                 let span = (max_ele - min_ele).max(10.0);
                 let plot_h = H - PAD_T - PAD_B;
@@ -153,12 +149,7 @@ pub fn ElevationChart(
                 let mid_ele = (min_ele + max_ele) * 0.5;
 
                 // Downsample rendered SVG vertices to <= 450 buckets for instant 60fps rendering on 600 km routes
-                let n = pts.len();
-                let step = (n / 450).max(1);
-                let mut sample_idx: Vec<usize> = (0..n).step_by(step).collect();
-                if *sample_idx.last().unwrap() != n - 1 {
-                    sample_idx.push(n - 1);
-                }
+                let sample_idx = strided_indices(pts.len(), 450);
 
                 let mut area_pts = String::with_capacity(sample_idx.len() * 14 + 32);
                 let mut colored_runs: Vec<(&'static str, String)> = Vec::new();

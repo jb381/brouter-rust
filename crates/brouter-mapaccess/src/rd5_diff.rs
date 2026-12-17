@@ -88,20 +88,24 @@ pub fn write_rd5_container_with_minor(
     out.into_vec()
 }
 
-/// Computes a `.df5` delta container representing `base -> updated`.
-pub fn diff_rd5(
-    base_reader: Arc<dyn SegmentReader>,
-    updated_reader: Arc<dyn SegmentReader>,
-) -> Result<Vec<u8>> {
-    let pf1 = PhysicalFile::open(base_reader, None)?;
-    let pf2 = PhysicalFile::open(updated_reader, None)?;
+fn transform_rd5_pair<F>(
+    op_name: &str,
+    a_reader: Arc<dyn SegmentReader>,
+    b_reader: Arc<dyn SegmentReader>,
+    combine: F,
+) -> Result<Vec<u8>>
+where
+    F: Fn(&MicroCache, &MicroCache) -> brouter_codec::Result<MicroCache>,
+{
+    let pf1 = PhysicalFile::open(a_reader, None)?;
+    let pf2 = PhysicalFile::open(b_reader, None)?;
     if pf1.divisor != 32 || pf2.divisor != 32 {
-        return Err(crate::error::MapAccessError::UnsupportedFormat(
-            "diff_rd5 requires divisor=32 containers".into(),
-        ));
+        return Err(crate::error::MapAccessError::UnsupportedFormat(format!(
+            "{op_name} requires divisor=32 containers"
+        )));
     }
 
-    let mut delta_tiles: [Option<Vec<Option<Vec<u8>>>>; 25] = std::array::from_fn(|_| None);
+    let mut out_tiles: [Option<Vec<Option<Vec<u8>>>>; 25] = std::array::from_fn(|_| None);
     let divisor = 32i32;
 
     for lon_deg in 0..5 {
@@ -113,33 +117,28 @@ pub fn diff_rd5(
                 continue;
             }
             let mut subs = vec![None; (divisor * divisor) as usize];
-            let mut any_diff = false;
+            let mut any = false;
 
             for lat_sub in 0..divisor {
                 for lon_sub in 0..divisor {
                     let sub_idx = (lat_sub * divisor + lon_sub) as usize;
-                    let lon_i = lon_deg * divisor + lon_sub;
-                    let lat_i = lat_deg * divisor + lat_sub;
-
-                    let mc1 = if f1.has_data() {
-                        f1.decode_micro_cache(lon_i, lat_i, None, None)?
-                    } else {
-                        MicroCache::empty(lon_i, lat_i, divisor)
+                    let (lon_i, lat_i) = (lon_deg * divisor + lon_sub, lat_deg * divisor + lat_sub);
+                    let load = |f: &OsmFile| -> Result<MicroCache> {
+                        if f.has_data() {
+                            f.decode_micro_cache(lon_i, lat_i, None, None)
+                        } else {
+                            Ok(MicroCache::empty(lon_i, lat_i, divisor))
+                        }
                     };
-                    let mc2 = if f2.has_data() {
-                        f2.decode_micro_cache(lon_i, lat_i, None, None)?
-                    } else {
-                        MicroCache::empty(lon_i, lat_i, divisor)
-                    };
-                    let delta = MicroCache::calc_delta(&mc1, &mc2)?;
-                    if !delta.is_empty() {
-                        subs[sub_idx] = Some(delta.encode()?);
-                        any_diff = true;
+                    let res = combine(&load(&f1)?, &load(&f2)?)?;
+                    if !res.is_empty() {
+                        subs[sub_idx] = Some(res.encode()?);
+                        any = true;
                     }
                 }
             }
-            if any_diff {
-                delta_tiles[tile_idx] = Some(subs);
+            if any {
+                out_tiles[tile_idx] = Some(subs);
             }
         }
     }
@@ -148,8 +147,16 @@ pub fn diff_rd5(
         pf2.lookup_version,
         pf2.creation_time,
         pf2.elevation_type,
-        &delta_tiles,
+        &out_tiles,
     ))
+}
+
+/// Computes a `.df5` delta container representing `base -> updated`.
+pub fn diff_rd5(
+    base_reader: Arc<dyn SegmentReader>,
+    updated_reader: Arc<dyn SegmentReader>,
+) -> Result<Vec<u8>> {
+    transform_rd5_pair("diff_rd5", base_reader, updated_reader, MicroCache::calc_delta)
 }
 
 /// Applies a `.df5` delta onto a base `.rd5`, producing the updated `.rd5` container.
@@ -157,63 +164,9 @@ pub fn apply_rd5_diff(
     base_reader: Arc<dyn SegmentReader>,
     delta_reader: Arc<dyn SegmentReader>,
 ) -> Result<Vec<u8>> {
-    let pf_base = PhysicalFile::open(base_reader, None)?;
-    let pf_delta = PhysicalFile::open(delta_reader, None)?;
-    if pf_base.divisor != 32 || pf_delta.divisor != 32 {
-        return Err(crate::error::MapAccessError::UnsupportedFormat(
-            "apply_rd5_diff requires divisor=32 containers".into(),
-        ));
-    }
-
-    let mut out_tiles: [Option<Vec<Option<Vec<u8>>>>; 25] = std::array::from_fn(|_| None);
-    let divisor = 32i32;
-
-    for lon_deg in 0..5 {
-        for lat_deg in 0..5 {
-            let tile_idx = (lon_deg * 5 + lat_deg) as usize;
-            let fb = OsmFile::open(&pf_base, lon_deg, lat_deg)?;
-            let fd = OsmFile::open(&pf_delta, lon_deg, lat_deg)?;
-            if !fb.has_data() && !fd.has_data() {
-                continue;
-            }
-            let mut subs = vec![None; (divisor * divisor) as usize];
-            let mut any_data = false;
-
-            for lat_sub in 0..divisor {
-                for lon_sub in 0..divisor {
-                    let sub_idx = (lat_sub * divisor + lon_sub) as usize;
-                    let lon_i = lon_deg * divisor + lon_sub;
-                    let lat_i = lat_deg * divisor + lat_sub;
-
-                    let mcb = if fb.has_data() {
-                        fb.decode_micro_cache(lon_i, lat_i, None, None)?
-                    } else {
-                        MicroCache::empty(lon_i, lat_i, divisor)
-                    };
-                    let mcd = if fd.has_data() {
-                        fd.decode_micro_cache(lon_i, lat_i, None, None)?
-                    } else {
-                        MicroCache::empty(lon_i, lat_i, divisor)
-                    };
-                    let merged = MicroCache::add_delta(&mcb, &mcd, false)?;
-                    if !merged.is_empty() {
-                        subs[sub_idx] = Some(merged.encode()?);
-                        any_data = true;
-                    }
-                }
-            }
-            if any_data {
-                out_tiles[tile_idx] = Some(subs);
-            }
-        }
-    }
-
-    Ok(write_rd5_container(
-        pf_delta.lookup_version,
-        pf_delta.creation_time,
-        pf_delta.elevation_type,
-        &out_tiles,
-    ))
+    transform_rd5_pair("apply_rd5_diff", base_reader, delta_reader, |b, d| {
+        MicroCache::add_delta(b, d, false)
+    })
 }
 
 #[cfg(test)]

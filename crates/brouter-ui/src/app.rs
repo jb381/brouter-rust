@@ -8,10 +8,10 @@ use wasm_bindgen::closure::Closure;
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 
 use crate::api::{
-    NogoCircle, NogoPolygon, PermalinkState, ProfileSummary, WaypointPt, build_roundtrip_url,
-    build_route_url, extract_missing_segment, fetch_profile_source, fetch_profiles, fetch_route,
-    fetch_segments, find_via_insert_index, format_permalink_hash, parse_permalink_hash,
-    parse_roundtrip_geojson,
+    ComputedRoute, NogoCircle, NogoPolygon, PermalinkState, ProfileSummary, WaypointPt,
+    build_roundtrip_url, build_route_url, extract_missing_segment, fetch_profiles, fetch_roundtrip,
+    fetch_route, fetch_segments, find_via_insert_index, format_permalink_hash,
+    parse_permalink_hash,
 };
 use crate::components::elevation_chart::ElevationChart;
 use crate::components::explore_panel::{PhotoLightboxModal, inspect_street_photo_at};
@@ -24,10 +24,13 @@ use crate::components::profile_editor::ProfileEditorModal;
 use crate::components::search_box::SearchBox;
 use crate::components::sidebar::{Sidebar, format_distance};
 use crate::map_bridge;
-use crate::parcours::{SavedFreeLeg, compute_race_totals};
+use crate::parcours::{FreeLegKey, SavedFreeLeg, compute_race_totals};
 use crate::ride::{NextStop, RideBanner, RouteStats};
 use crate::state::{DrawMode, EngineBackend, RouteColorMode, SidebarTab, UiState};
-use crate::wasm_engine::WasmRouterStore;
+use crate::wasm_engine::{
+    LocalExports, WasmRouterStore, file_list_to_vec, load_rd5_files_into_wasm,
+    resolve_or_fetch_profile_source,
+};
 
 // The initial map and a round trip without a start point share the same center.
 const DEFAULT_VIEW: (u8, f64, f64) = (13, 50.109, 8.682);
@@ -67,13 +70,92 @@ fn offline_fallback_profiles() -> Vec<ProfileSummary> {
         .iter()
         .map(|&name| ProfileSummary {
             name: name.to_owned(),
-            model: String::new(),
             valid_for_bikes: true,
             valid_for_cars: false,
             valid_for_foot: false,
             params: Vec::new(),
         })
         .collect()
+}
+
+fn handle_draw_click(state: UiState, lon: f64, lat: f64, on_waypoint: impl FnOnce()) {
+    match state.draw_mode.get_untracked() {
+        DrawMode::Ride => {}
+        DrawMode::Waypoint => on_waypoint(),
+        DrawMode::Nogo => {
+            state.push_history();
+            let radius = state.nogo_radius_m.get_untracked();
+            state.nogos.update(|v| v.push(NogoCircle { lon, lat, radius }));
+        }
+        DrawMode::NogoPolygon => state.draft_polygon.update(|v| v.push((lon, lat))),
+        DrawMode::StreetPhoto => inspect_street_photo_at(state, lon, lat),
+    }
+}
+
+fn commit_route_result(
+    state: UiState,
+    active_leg_key: Option<FreeLegKey>,
+    res: Result<(ComputedRoute, Option<LocalExports>), String>,
+) {
+    state.loading.set(false);
+    match res {
+        Ok((route, exports)) => {
+            state.error.set(None);
+            state.local_exports.set(exports);
+            if let Some(key) = active_leg_key {
+                let r_clone = route.clone();
+                state.free_legs.update(|legs| {
+                    if let Some(entry) = legs.get_mut(&key) {
+                        entry.route = Some(r_clone);
+                        entry.error = None;
+                    }
+                });
+            }
+            state.route.set(Some(route));
+        }
+        Err(err) => {
+            state.route.set(None);
+            state.local_exports.set(None);
+            if let Some(key) = active_leg_key {
+                let e_clone = err.clone();
+                state.free_legs.update(|legs| {
+                    if let Some(entry) = legs.get_mut(&key) {
+                        entry.route = None;
+                        entry.error = Some(e_clone);
+                    }
+                });
+            }
+            state.error.set(Some(err));
+        }
+    }
+}
+
+struct RoundtripResult {
+    route: ComputedRoute,
+    exports: Option<LocalExports>,
+    loop_waypoints: Option<Vec<WaypointPt>>,
+}
+
+fn commit_roundtrip_result(state: UiState, res: Result<RoundtripResult, String>) {
+    state.loading.set(false);
+    match res {
+        Ok(rt) => {
+            let coords_fit = rt.route.coords_json.clone();
+            state.error.set(None);
+            state.local_exports.set(rt.exports);
+            state.route.set(Some(rt.route));
+            if let Some(wpts) = rt.loop_waypoints
+                && wpts.len() >= 2
+            {
+                state.push_history();
+                state.skip_next_route_calc.set(true);
+                state.waypoints.set(wpts);
+            }
+            map_bridge::fit_route(&coords_fit);
+            state.roundtrip_open.set(false);
+        }
+        Err(e) => state.error.set(Some(e)),
+    }
 }
 
 #[component]
@@ -211,25 +293,7 @@ pub fn App() -> impl IntoView {
     Effect::new(move |_| {
         map_bridge::init_map(
             "brouter-map",
-            move |lon, lat| match state.draw_mode.get_untracked() {
-                DrawMode::Ride => {}
-                DrawMode::Waypoint => {
-                    state.add_waypoint_point(lon, lat);
-                }
-                DrawMode::Nogo => {
-                    state.push_history();
-                    let radius = state.nogo_radius_m.get_untracked();
-                    state
-                        .nogos
-                        .update(|v| v.push(NogoCircle { lon, lat, radius }));
-                }
-                DrawMode::NogoPolygon => {
-                    state.draft_polygon.update(|v| v.push((lon, lat)));
-                }
-                DrawMode::StreetPhoto => {
-                    inspect_street_photo_at(state, lon, lat);
-                }
-            },
+            move |lon, lat| handle_draw_click(state, lon, lat, || state.add_waypoint_point(lon, lat)),
             move |idx, lon, lat| {
                 let locked = state.active_leg.get_untracked().is_some();
                 let len = state.waypoints.get_untracked().len();
@@ -273,9 +337,8 @@ pub fn App() -> impl IntoView {
                     }
                 });
             },
-            move |lon, lat| match state.draw_mode.get_untracked() {
-                DrawMode::Ride => {}
-                DrawMode::Waypoint => {
+            move |lon, lat| {
+                handle_draw_click(state, lon, lat, || {
                     // Click on route line inserts a via-point into the matching leg
                     let wpts = state.waypoints.get_untracked();
                     let insert_at = match state.route.get_untracked() {
@@ -287,20 +350,7 @@ pub fn App() -> impl IntoView {
                         let pos = insert_at.min(v.len());
                         v.insert(pos, WaypointPt::new(lon, lat));
                     });
-                }
-                DrawMode::Nogo => {
-                    state.push_history();
-                    let radius = state.nogo_radius_m.get_untracked();
-                    state
-                        .nogos
-                        .update(|v| v.push(NogoCircle { lon, lat, radius }));
-                }
-                DrawMode::NogoPolygon => {
-                    state.draft_polygon.update(|v| v.push((lon, lat)));
-                }
-                DrawMode::StreetPhoto => {
-                    inspect_street_photo_at(state, lon, lat);
-                }
+                });
             },
             move |from_id, to_id| {
                 if let Some((start, end)) = state.select_free_leg((from_id, to_id)) {
@@ -524,155 +574,37 @@ pub fn App() -> impl IntoView {
                 state.loading.set(true);
 
                 spawn_local(async move {
-                    let res = fetch_route(&url, signal.as_ref()).await;
+                    let res = fetch_route(&url, signal.as_ref()).await.map(|r| (r, None));
                     if request_seq.get_untracked() != seq {
                         return;
                     }
                     active_abort.set_value(None);
-                    state.loading.set(false);
-                    match res {
-                        Ok(route) => {
-                            state.error.set(None);
-                            if let Some(key) = active_leg_key {
-                                let r_clone = route.clone();
-                                state.free_legs.update(|legs| {
-                                    if let Some(entry) = legs.get_mut(&key) {
-                                        entry.route = Some(r_clone);
-                                        entry.error = None;
-                                    }
-                                });
-                            }
-                            state.route.set(Some(route));
-                        }
-                        Err(err) => {
-                            state.route.set(None);
-                            if let Some(key) = active_leg_key {
-                                let e_clone = err.clone();
-                                state.free_legs.update(|legs| {
-                                    if let Some(entry) = legs.get_mut(&key) {
-                                        entry.route = None;
-                                        entry.error = Some(e_clone);
-                                    }
-                                });
-                            }
-                            state.error.set(Some(err));
-                        }
-                    }
+                    commit_route_result(state, active_leg_key, res);
                 });
             }
             EngineBackend::LocalWasm => {
                 state.loading.set(true);
                 spawn_local(async move {
-                    let source_res = if let Some(cached) =
-                        wasm_store.with_value(|s| s.resolve_profile_source(&prof))
-                    {
-                        Ok(cached)
-                    } else {
-                        match fetch_profile_source(&prof).await {
-                            Ok(src) => {
-                                wasm_store
-                                    .update_value(|s| s.cache_profile_source(prof.clone(), src.clone()));
-                                Ok(src)
-                            }
-                            Err(e) => Err(format!(
-                                "Profile `{prof}` is not embedded for offline WASM mode and could not be fetched ({e}). Switch to tretvieh/fastbike/gravel."
-                            )),
-                        }
-                    };
+                    let source_res = resolve_or_fetch_profile_source(wasm_store, &prof).await;
                     if request_seq.get_untracked() != seq {
                         return;
                     }
                     let res = source_res.and_then(|src| {
-                        wasm_store.with_value(|s| {
-                            s.route_local(&wpts, &nogos, &polys, &src, &ov, alt, None)
-                        })
+                        wasm_store
+                            .with_value(|s| s.route_local(&wpts, &nogos, &polys, &src, &ov, alt, None))
+                            .map(|b| (b.route, Some(b.exports)))
                     });
-                    state.loading.set(false);
-                    match res {
-                        Ok(bundle) => {
-                            state.error.set(None);
-                            state.local_exports.set(Some(bundle.exports));
-                            if let Some(key) = active_leg_key {
-                                let r_clone = bundle.route.clone();
-                                state.free_legs.update(|legs| {
-                                    if let Some(entry) = legs.get_mut(&key) {
-                                        entry.route = Some(r_clone);
-                                        entry.error = None;
-                                    }
-                                });
-                            }
-                            state.route.set(Some(bundle.route));
-                        }
-                        Err(err) => {
-                            state.route.set(None);
-                            state.local_exports.set(None);
-                            if let Some(key) = active_leg_key {
-                                let e_clone = err.clone();
-                                state.free_legs.update(|legs| {
-                                    if let Some(entry) = legs.get_mut(&key) {
-                                        entry.route = None;
-                                        entry.error = Some(e_clone);
-                                    }
-                                });
-                            }
-                            state.error.set(Some(err));
-                        }
-                    }
+                    commit_route_result(state, active_leg_key, res);
                 });
             }
         }
     });
 
     let load_dropped_files = move |files: web_sys::FileList| {
-        let mut rd5_files = Vec::new();
-        let mut gpx_files = Vec::new();
-        for i in 0..files.length() {
-            if let Some(file) = files.get(i) {
-                if file.name().to_ascii_lowercase().ends_with(".rd5") {
-                    rd5_files.push(file);
-                } else {
-                    gpx_files.push(file);
-                }
-            }
-        }
-
-        if !rd5_files.is_empty() {
-            let upload_gen = state.wasm_upload_gen.get_untracked();
-            let backend_gen = state.backend_user_gen.get_untracked();
-            spawn_local(async move {
-                let mut loaded_any = false;
-                for file in rd5_files {
-                    let name = file.name();
-                    let Ok(buf) = JsFuture::from(file.array_buffer()).await else {
-                        state
-                            .error
-                            .set(Some(format!("Could not read .rd5 file {name}")));
-                        continue;
-                    };
-                    if state.wasm_upload_gen.get_untracked() != upload_gen {
-                        return;
-                    }
-                    let bytes = js_sys::Uint8Array::new(&buf).to_vec();
-                    let mut res = Err(String::new());
-                    wasm_store.update_value(|s| {
-                        res = s.insert_rd5(&name, bytes);
-                    });
-                    match res {
-                        Ok(_) => loaded_any = true,
-                        Err(e) => state.error.set(Some(e)),
-                    }
-                }
-                if loaded_any && state.wasm_upload_gen.get_untracked() == upload_gen {
-                    let segs = wasm_store.with_value(|s| s.list_segments());
-                    state.local_segments.set(segs);
-                    if state.backend_user_gen.get_untracked() == backend_gen {
-                        state.engine_backend.set(EngineBackend::LocalWasm);
-                    }
-                    state.error.set(None);
-                }
-            });
-        }
-
+        let (rd5_files, gpx_files): (Vec<_>, Vec<_>) = file_list_to_vec(&files)
+            .into_iter()
+            .partition(|f| f.name().to_ascii_lowercase().ends_with(".rd5"));
+        load_rd5_files_into_wasm(rd5_files, state, wasm_store, None);
         if !gpx_files.is_empty() {
             import_gpx_files(gpx_files, state, true);
         }
@@ -721,91 +653,46 @@ pub fn App() -> impl IntoView {
                 let signal = controller.as_ref().map(|c| c.signal());
                 active_abort.set_value(controller);
                 spawn_local(async move {
-                    let mut req = gloo_net::http::Request::get(&url);
-                    if let Some(sig) = signal.as_ref() {
-                        req = req.abort_signal(Some(sig));
-                    }
-                    let res = async {
-                        let resp = req.send().await.map_err(|e| format!("network error: {e}"))?;
-                        let text = resp.text().await.map_err(|e| format!("read error: {e}"))?;
-                        if !resp.ok() {
-                            return Err(text.trim().to_owned());
-                        }
-                        parse_roundtrip_geojson(&text)
-                    }
-                    .await;
+                    let res = fetch_roundtrip(&url, signal.as_ref())
+                        .await
+                        .map(|(route, wpts)| RoundtripResult {
+                            route,
+                            exports: None,
+                            loop_waypoints: Some(wpts),
+                        });
                     if request_seq.get_untracked() != seq {
                         return;
                     }
                     active_abort.set_value(None);
-                    state.loading.set(false);
-                    match res {
-                        Ok((route, wpts)) => {
-                            state.error.set(None);
-                            let coords_fit = route.coords_json.clone();
-                            state.local_exports.set(None);
-                            state.route.set(Some(route));
-                            if wpts.len() >= 2 {
-                                state.push_history();
-                                state.skip_next_route_calc.set(true);
-                                state.waypoints.set(wpts);
-                            }
-                            map_bridge::fit_route(&coords_fit);
-                            state.roundtrip_open.set(false);
-                        }
-                        Err(e) => state.error.set(Some(e)),
-                    }
+                    commit_roundtrip_result(state, res);
                 });
             }
             EngineBackend::LocalWasm => {
                 spawn_local(async move {
-                    let source_res = if let Some(cached) =
-                        wasm_store.with_value(|s| s.resolve_profile_source(&prof))
-                    {
-                        Ok(cached)
-                    } else {
-                        match fetch_profile_source(&prof).await {
-                            Ok(src) => {
-                                wasm_store
-                                    .update_value(|s| s.cache_profile_source(prof.clone(), src.clone()));
-                                Ok(src)
-                            }
-                            Err(e) => Err(e),
-                        }
-                    };
+                    let source_res = resolve_or_fetch_profile_source(wasm_store, &prof).await;
                     if request_seq.get_untracked() != seq {
                         return;
                     }
                     let res = source_res.and_then(|src| {
-                        wasm_store.with_value(|s| {
-                            s.route_local(
-                                std::slice::from_ref(&start),
-                                &nogos,
-                                &polys,
-                                &src,
-                                &ov,
-                                alt,
-                                Some((radius_km, dir_deg, loop_pts)),
-                            )
-                        })
+                        wasm_store
+                            .with_value(|s| {
+                                s.route_local(
+                                    std::slice::from_ref(&start),
+                                    &nogos,
+                                    &polys,
+                                    &src,
+                                    &ov,
+                                    alt,
+                                    Some((radius_km, dir_deg, loop_pts)),
+                                )
+                            })
+                            .map(|b| RoundtripResult {
+                                route: b.route,
+                                exports: Some(b.exports),
+                                loop_waypoints: b.loop_waypoints,
+                            })
                     });
-                    state.loading.set(false);
-                    match res {
-                        Ok(bundle) => {
-                            let coords_fit = bundle.route.coords_json.clone();
-                            state.error.set(None);
-                            state.local_exports.set(Some(bundle.exports));
-                            state.route.set(Some(bundle.route));
-                            if let Some(loop_wpts) = bundle.loop_waypoints {
-                                state.push_history();
-                                state.skip_next_route_calc.set(true);
-                                state.waypoints.set(loop_wpts);
-                            }
-                            map_bridge::fit_route(&coords_fit);
-                            state.roundtrip_open.set(false);
-                        }
-                        Err(e) => state.error.set(Some(e)),
-                    }
+                    commit_roundtrip_result(state, res);
                 });
             }
         }
@@ -994,22 +881,13 @@ pub fn App() -> impl IntoView {
                                 hidden=move || state.waypoints.read().is_empty() && state.nogos.read().is_empty() && state.nogo_polygons.read().is_empty() && state.draft_polygon.read().is_empty()
                                 on:click=move |_| {
                                     state.push_history();
+                                    state.nogos.set(Vec::new());
+                                    state.nogo_polygons.set(Vec::new());
+                                    state.draft_polygon.set(Vec::new());
                                     if state.active_leg.get_untracked().is_some() {
-                                        state.waypoints.update(|v| {
-                                            if v.len() > 2 {
-                                                let end = v.pop().unwrap();
-                                                v.truncate(1);
-                                                v.push(end);
-                                            }
-                                        });
-                                        state.nogos.set(Vec::new());
-                                        state.nogo_polygons.set(Vec::new());
-                                        state.draft_polygon.set(Vec::new());
+                                        state.clear_intermediate_vias();
                                     } else {
                                         state.waypoints.set(Vec::new());
-                                        state.nogos.set(Vec::new());
-                                        state.nogo_polygons.set(Vec::new());
-                                        state.draft_polygon.set(Vec::new());
                                         state.route.set(None);
                                         state.local_exports.set(None);
                                         state.error.set(None);
@@ -1351,7 +1229,6 @@ mod tests {
         .into_iter()
         .map(|name| ProfileSummary {
             name: name.to_owned(),
-            model: "StdModel".into(),
             valid_for_bikes: true,
             valid_for_cars: false,
             valid_for_foot: false,

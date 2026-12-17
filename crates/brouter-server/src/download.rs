@@ -11,9 +11,10 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use brouter_mapaccess::{
-    FileSegmentSource, MapAccessError, OsmFile, PhysicalFile, SegmentBounds, SegmentReader,
+    FileSegmentReader, FileSegmentSource, OsmFile, PhysicalFile, SegmentBounds, SegmentReader,
     SegmentSource, parse_segment_name, segment_base_name,
 };
+use brouter_mcp::TempFileGuard;
 use brouter_util::crc32_update;
 use reqwest::Client;
 use thiserror::Error;
@@ -56,66 +57,6 @@ pub enum DownloadError {
 pub enum DownloadOutcome {
     Downloaded { path: PathBuf, bytes: u64 },
     AlreadyExists(PathBuf),
-}
-
-struct TempFileGuard(Option<PathBuf>);
-
-impl TempFileGuard {
-    fn disarm(&mut self) {
-        self.0 = None;
-    }
-}
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        if let Some(p) = self.0.take() {
-            let _ = fs::remove_file(p);
-        }
-    }
-}
-
-/// Streaming file-backed `SegmentReader` used to CRC32-verify downloaded `.rd5` files without
-/// buffering the whole 5°×5° file into RAM.
-#[derive(Debug)]
-struct DiskSegmentReader {
-    name: String,
-    len: u64,
-    file: Mutex<File>,
-}
-
-impl DiskSegmentReader {
-    fn open(path: &Path) -> std::io::Result<Self> {
-        let file = File::open(path)?;
-        let len = file.metadata()?.len();
-        Ok(Self {
-            name: path.display().to_string(),
-            len,
-            file: Mutex::new(file),
-        })
-    }
-}
-
-impl SegmentReader for DiskSegmentReader {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    fn len(&self) -> u64 {
-        self.len
-    }
-
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> brouter_mapaccess::Result<()> {
-        let mut guard = self
-            .file
-            .lock()
-            .map_err(|_| MapAccessError::CorruptFile {
-                file: self.name.clone(),
-                detail: "reader lock poisoned".into(),
-            })?;
-        guard.seek(SeekFrom::Start(offset))?;
-        guard.read_exact(buf)?;
-        Ok(())
-    }
 }
 
 /// Validates and canonicalizes a 5°×5° segment tile name (e.g. `"E10_N50"` or `"E10_N50.rd5"`),
@@ -287,7 +228,7 @@ pub async fn download_tile(
         .create_new(true)
         .open(&tmp_path)?;
     // Arm temp cleanup only after exclusive creation succeeds
-    let mut guard = TempFileGuard(Some(tmp_path.clone()));
+    let mut guard = TempFileGuard::new(tmp_path.clone());
 
     let mut total_bytes: u64 = 0;
     while let Some(chunk) = resp.chunk().await.map_err(|e| DownloadError::Http {
@@ -351,7 +292,10 @@ pub async fn download_tile(
 /// - Verifies every 1°×1° sub-file index header CRC and exact sub-file boundaries.
 /// - Streams every micro-tile block CRC through a fixed 64 KiB buffer (no giant allocations).
 fn verify_rd5_file_strict(path: &Path, tile: &str) -> Result<(), DownloadError> {
-    let reader = Arc::new(DiskSegmentReader::open(path)?);
+    let reader = Arc::new(FileSegmentReader::open(path).map_err(|e| DownloadError::Corrupt {
+        tile: tile.to_owned(),
+        detail: e.to_string(),
+    })?);
     let file_len = reader.len();
     let pf = PhysicalFile::open(Arc::clone(&reader) as Arc<dyn SegmentReader>, None).map_err(
         |e| DownloadError::Corrupt {

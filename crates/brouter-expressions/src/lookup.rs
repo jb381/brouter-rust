@@ -334,27 +334,6 @@ impl LookupTable {
         }
         out
     }
-
-    /// Returns alternating `[key, value, ...]` pairs matching `getKeyValueList`.
-    pub fn key_value_list(&self, inverse_direction: bool, ab: &[u8]) -> Vec<(String, String)> {
-        let mut ld = self.new_lookup_data();
-        self.decode(&mut ld, inverse_direction, ab);
-        let mut out = Vec::new();
-        for (inum, &val) in ld.iter().enumerate().take(self.values.len()) {
-            let s = if val >= 1000 {
-                format_java_float((val - 1000) as f32 / 100.0)
-            } else {
-                self.values[inum]
-                    .get(val as usize)
-                    .map(|v| v.primary.clone())
-                    .unwrap_or_default()
-            };
-            if !s.is_empty() {
-                out.push((self.names[inum].clone(), s));
-            }
-        }
-        out
-    }
 }
 
 fn format_java_float(v: f32) -> String {

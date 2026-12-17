@@ -1,47 +1,12 @@
 //! Fast cached evaluators (`WayEvaluator`, `NodeEvaluator`) and `TagValueValidator` impl.
 
 use std::collections::HashMap;
-use std::hash::{BuildHasher, Hasher};
 use std::sync::Arc;
 
 use brouter_codec::{AccessType, TagValueValidator};
-use brouter_util::ByteArrayUnifier;
+use brouter_util::{ByteArrayUnifier, FastBuildHasher};
 
 use crate::parser::CompiledProfile;
-
-#[derive(Default, Clone, Copy, Debug)]
-struct FastPtrBuildHasher;
-
-#[derive(Default)]
-struct FastPtrHasher(u64);
-
-impl Hasher for FastPtrHasher {
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517cc1b727220a95);
-        }
-    }
-
-    #[inline]
-    fn write_usize(&mut self, i: usize) {
-        self.0 = (i as u64).wrapping_mul(0x517cc1b727220a95);
-    }
-
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0 ^ (self.0 >> 32)
-    }
-}
-
-impl BuildHasher for FastPtrBuildHasher {
-    type Hasher = FastPtrHasher;
-
-    #[inline]
-    fn build_hasher(&self) -> Self::Hasher {
-        FastPtrHasher(0)
-    }
-}
 
 /// Strongly-typed view of the built-in variables emitted by `---context:way`.
 #[derive(Debug, Clone, Copy, Default)]
@@ -131,7 +96,7 @@ pub struct WayEvaluator {
     /// Fast pointer-keyed lookup (`(ab.as_ptr() as usize) -> entry index`).
     /// Safe because every `CachedEval.key` stays alive in `entries` while indexed here,
     /// so no other live allocation can share the same non-empty address.
-    ptr_cache: HashMap<usize, usize, FastPtrBuildHasher>,
+    ptr_cache: HashMap<usize, usize, FastBuildHasher>,
     bytes_cache: HashMap<Arc<[u8]>, usize>,
     /// O(1) direct array cache indexed by `GraphArena` dense interned `desc_id` for the active arena generation.
     id_cache_gen: usize,
@@ -139,7 +104,6 @@ pub struct WayEvaluator {
     unifier: ByteArrayUnifier,
     decode_forbidden: bool,
     last_entry: Option<usize>,
-    raw_outputs: Box<[f32]>,
     last_offset: usize,
     n_outputs: usize,
 }
@@ -156,14 +120,13 @@ impl WayEvaluator {
             vars,
             lookup_data,
             entries: Vec::with_capacity(512),
-            ptr_cache: HashMap::with_capacity_and_hasher(512, FastPtrBuildHasher),
+            ptr_cache: HashMap::with_capacity_and_hasher(512, FastBuildHasher),
             bytes_cache: HashMap::with_capacity(512),
             id_cache_gen: 0,
             id_cache: Vec::new(),
             unifier: ByteArrayUnifier::new(),
             decode_forbidden: true,
             last_entry: None,
-            raw_outputs: vec![0.0f32; n_outputs * 2].into_boxed_slice(),
             last_offset: 0,
             n_outputs,
         }
@@ -289,28 +252,15 @@ impl WayEvaluator {
         idx
     }
 
-    /// Evaluates directly on a pre-populated `lookup_data` slice (used by `brouter-map-creator`).
-    pub fn evaluate_raw(&mut self, ld: &[i32]) -> WayBuiltins {
-        let mut out = vec![0.0f32; self.n_outputs];
-        self.lookup_data.fill(0);
-        let n = ld.len().min(self.lookup_data.len());
-        self.lookup_data[..n].copy_from_slice(&ld[..n]);
-        self.eval_into(&mut out);
-        let builtins = WayBuiltins::from_slice(&out);
-        self.raw_outputs[..self.n_outputs].copy_from_slice(&out);
-        self.last_entry = None;
-        self.last_offset = 0;
-        builtins
-    }
-
     /// Returns the active output slice (for `NodeEvaluator` foreign variable lookups `way:<var>`).
     #[inline]
     pub fn current_outputs(&self) -> &[f32] {
-        let slice = match self.last_entry {
-            Some(idx) => &self.entries[idx].outputs[..],
-            None => &self.raw_outputs[..],
-        };
-        &slice[self.last_offset..self.last_offset + self.n_outputs]
+        match self.last_entry {
+            Some(idx) => {
+                &self.entries[idx].outputs[self.last_offset..self.last_offset + self.n_outputs]
+            }
+            None => &[],
+        }
     }
 
     /// Switches active view to inverse outputs from the last `evaluate()` call.
@@ -318,7 +268,7 @@ impl WayEvaluator {
     pub fn inverse_builtins(&self) -> WayBuiltins {
         match self.last_entry {
             Some(idx) => self.entries[idx].rev,
-            None => WayBuiltins::from_slice(&self.raw_outputs[self.n_outputs..self.n_outputs * 2]),
+            None => WayBuiltins::default(),
         }
     }
 

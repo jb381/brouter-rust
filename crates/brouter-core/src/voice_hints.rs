@@ -31,50 +31,40 @@ pub enum VoiceCmd {
 }
 
 impl VoiceCmd {
-    pub fn symbol(self) -> &'static str {
+    const fn meta(self) -> (&'static str, &'static str, &'static str, i32, i32) {
+        // (symbol, human_label, osmand_command, locus_action, orux_action)
         match self {
-            Self::Continue => "C",
-            Self::TurnLeft => "TL",
-            Self::TurnSlightlyLeft => "TSLL",
-            Self::TurnSharplyLeft => "TSHL",
-            Self::TurnRight => "TR",
-            Self::TurnSlightlyRight => "TSLR",
-            Self::TurnSharplyRight => "TSHR",
-            Self::KeepLeft => "KL",
-            Self::KeepRight => "KR",
-            Self::UTurnLeft => "TLU",
-            Self::UTurnRight => "TRU",
-            Self::OffRoute => "OFFR",
-            Self::RoundaboutRight => "RNDB",
-            Self::RoundaboutLeft => "RNLB",
-            Self::UTurn180 => "TU",
-            Self::Beeline => "BL",
-            Self::ExitLeft => "EL",
-            Self::ExitRight => "ER",
-            Self::End => "END",
+            Self::Continue => ("C", "Continue straight", "straight", 1, 1002),
+            Self::TurnLeft => ("TL", "Turn left", "left", 4, 1003),
+            Self::TurnSlightlyLeft => ("TSLL", "Turn slightly left", "slight_left", 3, 1004),
+            Self::TurnSharplyLeft => ("TSHL", "Turn sharp left", "sharp_left", 5, 1005),
+            Self::TurnRight => ("TR", "Turn right", "right", 7, 1000),
+            Self::TurnSlightlyRight => ("TSLR", "Turn slightly right", "slight_right", 6, 1001),
+            Self::TurnSharplyRight => ("TSHR", "Turn sharp right", "sharp_right", 8, 1006),
+            Self::KeepLeft => ("KL", "Keep left", "keep_left", 9, 1004),
+            Self::KeepRight => ("KR", "Keep right", "keep_right", 10, 1001),
+            Self::UTurnLeft => ("TLU", "Make a U-turn", "uturn", 13, 1007),
+            Self::UTurnRight => ("TRU", "Make a U-turn", "uturn", 14, 1007),
+            Self::OffRoute => ("OFFR", "Off route", "offroute", 0, 1002),
+            Self::RoundaboutRight => ("RNDB", "", "roundabout", 26, 1008),
+            Self::RoundaboutLeft => ("RNLB", "", "roundabout", 26, 1008),
+            Self::UTurn180 => ("TU", "Make a U-turn", "uturn", 12, 1007),
+            Self::Beeline => ("BL", "Proceed directly (beeline)", "beeline", 1, 1002),
+            Self::ExitLeft => ("EL", "Exit left", "exit_left", 15, 1004),
+            Self::ExitRight => ("ER", "Exit right", "exit_right", 16, 1001),
+            Self::End => ("END", "Arrive at destination", "arrive", 50, 1020),
         }
     }
 
+    pub fn symbol(self) -> &'static str {
+        self.meta().0
+    }
+
     pub fn human_label(self, exit: i32) -> String {
-        match self {
-            Self::Continue => "Continue straight".into(),
-            Self::TurnLeft => "Turn left".into(),
-            Self::TurnSlightlyLeft => "Turn slightly left".into(),
-            Self::TurnSharplyLeft => "Turn sharp left".into(),
-            Self::TurnRight => "Turn right".into(),
-            Self::TurnSlightlyRight => "Turn slightly right".into(),
-            Self::TurnSharplyRight => "Turn sharp right".into(),
-            Self::KeepLeft => "Keep left".into(),
-            Self::KeepRight => "Keep right".into(),
-            Self::UTurnLeft | Self::UTurnRight | Self::UTurn180 => "Make a U-turn".into(),
-            Self::RoundaboutRight | Self::RoundaboutLeft => {
-                format!("Take roundabout exit {}", exit.unsigned_abs())
-            }
-            Self::Beeline => "Proceed directly (beeline)".into(),
-            Self::ExitLeft => "Exit left".into(),
-            Self::ExitRight => "Exit right".into(),
-            Self::OffRoute => "Off route".into(),
-            Self::End => "Arrive at destination".into(),
+        if matches!(self, Self::RoundaboutRight | Self::RoundaboutLeft) {
+            format!("Take roundabout exit {}", exit.unsigned_abs())
+        } else {
+            self.meta().1.into()
         }
     }
 
@@ -84,67 +74,24 @@ impl VoiceCmd {
     }
 
     pub fn osmand_command(self) -> &'static str {
-        match self {
-            Self::Continue => "straight",
-            Self::TurnLeft => "left",
-            Self::TurnSlightlyLeft => "slight_left",
-            Self::TurnSharplyLeft => "sharp_left",
-            Self::TurnRight => "right",
-            Self::TurnSlightlyRight => "slight_right",
-            Self::TurnSharplyRight => "sharp_right",
-            Self::KeepLeft => "keep_left",
-            Self::KeepRight => "keep_right",
-            Self::UTurnLeft | Self::UTurnRight | Self::UTurn180 => "uturn",
-            Self::RoundaboutRight | Self::RoundaboutLeft => "roundabout",
-            Self::ExitLeft => "exit_left",
-            Self::ExitRight => "exit_right",
-            Self::Beeline => "beeline",
-            Self::OffRoute => "offroute",
-            Self::End => "arrive",
-        }
+        self.meta().2
     }
 
     pub fn locus_action(self, exit: i32) -> i32 {
-        match self {
-            Self::Continue => 1,
-            Self::TurnLeft => 4,
-            Self::TurnSlightlyLeft => 3,
-            Self::TurnSharplyLeft => 5,
-            Self::TurnRight => 7,
-            Self::TurnSlightlyRight => 6,
-            Self::TurnSharplyRight => 8,
-            Self::KeepLeft => 9,
-            Self::KeepRight => 10,
-            Self::UTurnLeft => 13,
-            Self::UTurnRight => 14,
-            Self::UTurn180 => 12,
-            Self::RoundaboutRight | Self::RoundaboutLeft => 26 + exit.abs().clamp(1, 8),
-            Self::ExitLeft => 15,
-            Self::ExitRight => 16,
-            Self::Beeline => 1,
-            Self::OffRoute => 0,
-            Self::End => 50,
+        let base = self.meta().3;
+        if matches!(self, Self::RoundaboutRight | Self::RoundaboutLeft) {
+            base + exit.abs().clamp(1, 8)
+        } else {
+            base
         }
     }
 
     pub fn orux_action(self, exit: i32) -> i32 {
-        match self {
-            Self::Continue => 1002,
-            Self::TurnLeft => 1003,
-            Self::TurnSlightlyLeft => 1004,
-            Self::TurnSharplyLeft => 1005,
-            Self::TurnRight => 1000,
-            Self::TurnSlightlyRight => 1001,
-            Self::TurnSharplyRight => 1006,
-            Self::KeepLeft => 1004,
-            Self::KeepRight => 1001,
-            Self::UTurnLeft | Self::UTurnRight | Self::UTurn180 => 1007,
-            Self::RoundaboutRight | Self::RoundaboutLeft => 1008 + exit.abs().clamp(1, 8),
-            Self::ExitLeft => 1004,
-            Self::ExitRight => 1001,
-            Self::Beeline => 1002,
-            Self::OffRoute => 1002,
-            Self::End => 1020,
+        let base = self.meta().4;
+        if matches!(self, Self::RoundaboutRight | Self::RoundaboutLeft) {
+            base + exit.abs().clamp(1, 8)
+        } else {
+            base
         }
     }
 }

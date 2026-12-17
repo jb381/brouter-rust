@@ -29,6 +29,9 @@
   };
   let resizeObserver = null;
 
+  const LINE_CAPS = { lineJoin: "round", lineCap: "round", interactive: false };
+  const toLatLngs = (coords) => coords.map((c) => [c[1], c[0]]);
+
   function safeHttpUrl(url) {
     if (!url || typeof url !== "string") return "";
     const trimmed = url.trim();
@@ -160,6 +163,71 @@
     };
   }
 
+  // XSS-safe DOM builder: strings always become Text nodes; never uses innerHTML.
+  function el(tag, props, ...children) {
+    const node = document.createElement(tag);
+    if (props) {
+      for (const [k, v] of Object.entries(props)) {
+        if (v == null || v === false) continue;
+        if (k === "class") node.className = v;
+        else if (k === "style" && typeof v === "object") Object.assign(node.style, v);
+        else if (k === "onClick") node.addEventListener("click", v);
+        else node.setAttribute(k, String(v));
+      }
+    }
+    for (const child of children.flat()) {
+      if (child == null || child === false) continue;
+      node.append(typeof child === "string" ? document.createTextNode(child) : child);
+    }
+    return node;
+  }
+
+  function extLink(url, label, cls) {
+    const href = safeHttpUrl(url);
+    return href
+      ? el("a", { href, target: "_blank", rel: "noopener noreferrer", class: cls }, label)
+      : null;
+  }
+
+  function waymarkedLayer(kind) {
+    return L.tileLayer(`https://tile.waymarkedtrails.org/${kind}/{z}/{x}/{y}.png`, {
+      maxZoom: 18,
+      opacity: 0.82,
+      attribution: '&copy; <a href="https://waymarkedtrails.org">Waymarked Trails</a>',
+    });
+  }
+
+  function bindRightClick(layer, cbName, idx) {
+    layer.on("contextmenu", (ev) => {
+      L.DomEvent.preventDefault(ev);
+      L.DomEvent.stopPropagation(ev);
+      if (!pinsLocked && callbacks[cbName]) callbacks[cbName](idx);
+    });
+  }
+
+  function addCasedLine(layer, latlngs, casingOpts, mainOpts) {
+    L.polyline(latlngs, { color: "#ffffff", ...LINE_CAPS, ...casingOpts }).addTo(layer);
+    if (mainOpts) {
+      return L.polyline(latlngs, { ...LINE_CAPS, ...mainOpts }).addTo(layer);
+    }
+    return null;
+  }
+
+  function addHitLine(layer, latlngs, tooltip, tooltipOpts, onClick) {
+    const hit = L.polyline(latlngs, {
+      color: "#000000",
+      weight: 14,
+      opacity: 0.001,
+      interactive: true,
+    }).addTo(layer);
+    hit.bindTooltip(tooltip, tooltipOpts);
+    hit.on("click", (ev) => {
+      L.DomEvent.stopPropagation(ev);
+      onClick(ev);
+    });
+    return hit;
+  }
+
   window.__brouterMap = {
     setGpsCallback(callback) { callbacks.gps = callback; },
     watchLocation(start) { locationControl.watch(start); },
@@ -178,21 +246,23 @@
       initialLon,
       initialZoom
     ) {
-      callbacks.onMapClick = onMapClick;
-      callbacks.onWaypointDrag = onWaypointDrag;
-      callbacks.onWaypointRightClick = onWaypointRightClick;
-      callbacks.onNogoRightClick = onNogoRightClick;
-      callbacks.onNogoPolygonRightClick = onNogoPolygonRightClick;
-      callbacks.onRouteClick = onRouteClick;
-      callbacks.onSavedLegClick = onSavedLegClick;
-      callbacks.onViewChange = onViewChange;
+      Object.assign(callbacks, {
+        onMapClick,
+        onWaypointDrag,
+        onWaypointRightClick,
+        onNogoRightClick,
+        onNogoPolygonRightClick,
+        onRouteClick,
+        onSavedLegClick,
+        onViewChange,
+      });
 
-      const el = document.getElementById(containerId);
-      if (!el) return;
+      const container = document.getElementById(containerId);
+      if (!container) return;
       if (typeof L === "undefined") {
-        el.textContent = "Map failed to load: Leaflet library unavailable.";
-        el.style.padding = "24px";
-        el.style.color = "#b91c1c";
+        container.textContent = "Map failed to load: Leaflet library unavailable.";
+        container.style.padding = "24px";
+        container.style.color = "#b91c1c";
         return;
       }
       if (resizeObserver) {
@@ -233,33 +303,7 @@
         }
       );
 
-      // Free signed-route overlays from Waymarked Trails (off by default, toggleable in Layer Control)
-      const waymarkedCycling = L.tileLayer(
-        "https://tile.waymarkedtrails.org/cycling/{z}/{x}/{y}.png",
-        {
-          maxZoom: 18,
-          opacity: 0.82,
-          attribution: '&copy; <a href="https://waymarkedtrails.org">Waymarked Trails</a>',
-        }
-      );
-      const waymarkedHiking = L.tileLayer(
-        "https://tile.waymarkedtrails.org/hiking/{z}/{x}/{y}.png",
-        {
-          maxZoom: 18,
-          opacity: 0.82,
-          attribution: '&copy; <a href="https://waymarkedtrails.org">Waymarked Trails</a>',
-        }
-      );
-      const waymarkedMtb = L.tileLayer(
-        "https://tile.waymarkedtrails.org/mtb/{z}/{x}/{y}.png",
-        {
-          maxZoom: 18,
-          opacity: 0.82,
-          attribution: '&copy; <a href="https://waymarkedtrails.org">Waymarked Trails</a>',
-        }
-      );
-
-      map = L.map(el, {
+      map = L.map(container, {
         center: [initialLat, initialLon],
         zoom: initialZoom,
         layers: [osmDe],
@@ -289,9 +333,9 @@
             Satellite: satellite,
           },
           {
-            "Waymarked Cycling": waymarkedCycling,
-            "Waymarked Hiking": waymarkedHiking,
-            "Waymarked MTB": waymarkedMtb,
+            "Waymarked Cycling": waymarkedLayer("cycling"),
+            "Waymarked Hiking": waymarkedLayer("hiking"),
+            "Waymarked MTB": waymarkedLayer("mtb"),
             "OSM Points of Interest": poiLayer,
             "Route Photos": photoLayer,
             "Weather & Wind": weatherLayer,
@@ -308,9 +352,7 @@
       L.control.scale({ imperial: false, position: "bottomleft" }).addTo(map);
 
       map.on("click", (e) => {
-        if (callbacks.onMapClick) {
-          callbacks.onMapClick(e.latlng.lng, e.latlng.lat);
-        }
+        if (callbacks.onMapClick) callbacks.onMapClick(e.latlng.lng, e.latlng.lat);
       });
 
       map.on("moveend", () => {
@@ -324,20 +366,12 @@
         resizeObserver = new ResizeObserver(() => {
           if (map) map.invalidateSize(false);
         });
-        resizeObserver.observe(el);
+        resizeObserver.observe(container);
       }
     },
 
     invalidateSize() {
-      if (map) {
-        map.invalidateSize(false);
-      }
-    },
-
-    setView(lat, lon, zoom) {
-      if (map) {
-        map.setView([lat, lon], zoom, { animate: false });
-      }
+      if (map) map.invalidateSize(false);
     },
 
     showSegmentsOverlay() {
@@ -387,17 +421,9 @@
         if (!isLockedEnd) {
           marker.on("dragend", (ev) => {
             const ll = ev.target.getLatLng();
-            if (callbacks.onWaypointDrag) {
-              callbacks.onWaypointDrag(idx, ll.lng, ll.lat);
-            }
+            if (callbacks.onWaypointDrag) callbacks.onWaypointDrag(idx, ll.lng, ll.lat);
           });
-          marker.on("contextmenu", (ev) => {
-            L.DomEvent.preventDefault(ev);
-            L.DomEvent.stopPropagation(ev);
-            if (callbacks.onWaypointRightClick) {
-              callbacks.onWaypointRightClick(idx);
-            }
-          });
+          bindRightClick(marker, "onWaypointRightClick", idx);
         }
       });
     },
@@ -405,8 +431,7 @@
     setNogos(jsonStr) {
       if (!map || !nogoLayer) return;
       nogoLayer.clearLayers();
-      const nogos = JSON.parse(jsonStr);
-      nogos.forEach((n, idx) => {
+      JSON.parse(jsonStr).forEach((n, idx) => {
         const circle = L.circle([n.lat, n.lon], {
           radius: n.radius,
           color: "#dc2626",
@@ -418,24 +443,16 @@
         circle.bindTooltip(`Nogo ${Math.round(n.radius)} m (right-click to remove)`, {
           sticky: true,
         });
-        circle.on("contextmenu", (ev) => {
-          L.DomEvent.preventDefault(ev);
-          L.DomEvent.stopPropagation(ev);
-          if (!pinsLocked && callbacks.onNogoRightClick) {
-            callbacks.onNogoRightClick(idx);
-          }
-        });
+        bindRightClick(circle, "onNogoRightClick", idx);
       });
     },
 
     setNogoPolygons(jsonStr) {
       if (!map || !nogoPolygonLayer) return;
       nogoPolygonLayer.clearLayers();
-      const polys = JSON.parse(jsonStr);
-      polys.forEach((p, idx) => {
+      JSON.parse(jsonStr).forEach((p, idx) => {
         if (!p.points || p.points.length < 3) return;
-        const latlngs = p.points.map((pt) => [pt[1], pt[0]]);
-        const poly = L.polygon(latlngs, {
+        const poly = L.polygon(toLatLngs(p.points), {
           color: "#b91c1c",
           fillColor: "#ef4444",
           fillOpacity: 0.24,
@@ -446,13 +463,7 @@
           `Nogo polygon (${p.points.length} vertices — right-click to remove)`,
           { sticky: true }
         );
-        poly.on("contextmenu", (ev) => {
-          L.DomEvent.preventDefault(ev);
-          L.DomEvent.stopPropagation(ev);
-          if (!pinsLocked && callbacks.onNogoPolygonRightClick) {
-            callbacks.onNogoPolygonRightClick(idx);
-          }
-        });
+        bindRightClick(poly, "onNogoPolygonRightClick", idx);
       });
     },
 
@@ -461,23 +472,14 @@
       draftPolygonLayer.clearLayers();
       const pts = JSON.parse(jsonStr);
       if (!pts || pts.length === 0) return;
-      const latlngs = pts.map((pt) => [pt[1], pt[0]]);
+      const latlngs = toLatLngs(pts);
+      const draftStyle = { color: "#ea580c", weight: 2, dashArray: "4 4", interactive: false };
       if (latlngs.length >= 3) {
-        L.polygon(latlngs, {
-          color: "#ea580c",
-          fillColor: "#fb923c",
-          fillOpacity: 0.18,
-          weight: 2,
-          dashArray: "4 4",
-          interactive: false,
-        }).addTo(draftPolygonLayer);
+        L.polygon(latlngs, { ...draftStyle, fillColor: "#fb923c", fillOpacity: 0.18 }).addTo(
+          draftPolygonLayer
+        );
       } else if (latlngs.length === 2) {
-        L.polyline(latlngs, {
-          color: "#ea580c",
-          weight: 2,
-          dashArray: "4 4",
-          interactive: false,
-        }).addTo(draftPolygonLayer);
+        L.polyline(latlngs, draftStyle).addTo(draftPolygonLayer);
       }
       latlngs.forEach((ll) => {
         L.circleMarker(ll, {
@@ -496,64 +498,39 @@
       routeLayer.clearLayers();
       const coords = JSON.parse(coordsJson);
       if (!coords || coords.length < 2) return;
-      const latlngs = coords.map((c) => [c[1], c[0]]);
+      const latlngs = toLatLngs(coords);
 
       // Crisp white outer casing so route stands out cleanly on OSM/CyclOSM/Topo maps
-      L.polyline(latlngs, {
-        color: "#ffffff",
-        weight: 8,
-        opacity: 0.9,
-        lineJoin: "round",
-        lineCap: "round",
-        interactive: false,
-      }).addTo(routeLayer);
-
       if (useSlope && slopeJson) {
-        const segs = JSON.parse(slopeJson);
-        if (segs && segs.length > 0) {
-          for (const seg of segs) {
-            if (!seg.pts || seg.pts.length < 2) continue;
-            L.polyline(
-              seg.pts.map((c) => [c[1], c[0]]),
-              {
-                color: seg.color,
-                weight: 4.8,
-                opacity: 0.95,
-                lineJoin: "round",
-                lineCap: "round",
-                interactive: false,
-              }
-            ).addTo(routeLayer);
-          }
+        addCasedLine(routeLayer, latlngs, { weight: 8, opacity: 0.9 }, null);
+        for (const seg of JSON.parse(slopeJson) || []) {
+          if (!seg.pts || seg.pts.length < 2) continue;
+          L.polyline(toLatLngs(seg.pts), {
+            color: seg.color,
+            weight: 4.8,
+            opacity: 0.95,
+            ...LINE_CAPS,
+          }).addTo(routeLayer);
         }
       } else {
-        L.polyline(latlngs, {
-          color: "#315bee",
-          weight: 4.8,
-          opacity: 0.95,
-          lineJoin: "round",
-          lineCap: "round",
-          interactive: false,
-        }).addTo(routeLayer);
+        addCasedLine(
+          routeLayer,
+          latlngs,
+          { weight: 8, opacity: 0.9 },
+          { color: "#315bee", weight: 4.8, opacity: 0.95 }
+        );
       }
 
       // Transparent wider hit target on top so clicking anywhere along the route inserts a via-point
-      const hitLine = L.polyline(latlngs, {
-        color: "#000000",
-        weight: 14,
-        opacity: 0.001,
-        interactive: true,
-      }).addTo(routeLayer);
-      hitLine.bindTooltip(() => pinsLocked ? "Pins locked" : "Click route to insert a via-point", {
-        sticky: true,
-        opacity: 0.9,
-      });
-      hitLine.on("click", (ev) => {
-        L.DomEvent.stopPropagation(ev);
-        if (callbacks.onRouteClick) {
-          callbacks.onRouteClick(ev.latlng.lng, ev.latlng.lat);
+      addHitLine(
+        routeLayer,
+        latlngs,
+        () => (pinsLocked ? "Pins locked" : "Click route to insert a via-point"),
+        { sticky: true, opacity: 0.9 },
+        (ev) => {
+          if (callbacks.onRouteClick) callbacks.onRouteClick(ev.latlng.lng, ev.latlng.lat);
         }
-      });
+      );
     },
 
     setParcoursSegments(jsonStr) {
@@ -564,30 +541,19 @@
 
       for (const seg of segs) {
         if (!seg.visible || !seg.coords || seg.coords.length < 2) continue;
-        const latlngs = seg.coords.map((c) => [c[1], c[0]]);
+        const latlngs = toLatLngs(seg.coords);
         const col = seg.color || "#9333ea";
         const num = seg.index + 1;
         const ascPart = seg.ascent_m > 0 ? ` · +${seg.ascent_m} m` : "";
         const statsTip = `<strong>P${num} · ${escapeHtml(seg.name)}</strong><br/>Mandatory Parcours · ${formatDistJs(seg.distance_m)}${ascPart}`;
 
         // White halo casing + rich mandatory parcours stroke
-        L.polyline(latlngs, {
-          color: "#ffffff",
-          weight: 8.5,
-          opacity: 0.92,
-          lineJoin: "round",
-          lineCap: "round",
-          interactive: false,
-        }).addTo(parcoursLayer);
-
-        const mainLine = L.polyline(latlngs, {
-          color: col,
-          weight: 4.8,
-          opacity: 0.96,
-          lineJoin: "round",
-          lineCap: "round",
-          interactive: true,
-        }).addTo(parcoursLayer);
+        const mainLine = addCasedLine(
+          parcoursLayer,
+          latlngs,
+          { weight: 8.5, opacity: 0.92 },
+          { color: col, weight: 4.8, opacity: 0.96, interactive: true }
+        );
         mainLine.bindTooltip(statsTip, { sticky: true, opacity: 0.95 });
 
         // Crisp subtle dashed highlight along mandatory parcours to visually differentiate from free legs
@@ -600,34 +566,29 @@
         }).addTo(parcoursLayer);
 
         // Start & End markers for each mandatory parcours segment
-        const startLL = latlngs[0];
-        const endLL = latlngs[latlngs.length - 1];
-
-        const startIcon = L.divIcon({
-          className: "parcours-pin parcours-pin-start",
-          html: `<span style="background:${col}">P${num}▸</span>`,
-          iconSize: [38, 22],
-          iconAnchor: [19, 11],
-        });
-        L.marker(startLL, { icon: startIcon, interactive: true })
-          .bindTooltip(`P${num} Start · ${escapeHtml(seg.name)}`, {
-            direction: "top",
-            offset: [0, -12],
-          })
-          .addTo(parcoursLayer);
-
-        const endIcon = L.divIcon({
-          className: "parcours-pin parcours-pin-end",
-          html: `<span style="border-color:${col};color:${col}">P${num}■</span>`,
-          iconSize: [38, 22],
-          iconAnchor: [19, 11],
-        });
-        L.marker(endLL, { icon: endIcon, interactive: true })
-          .bindTooltip(`P${num} End · ${escapeHtml(seg.name)}`, {
-            direction: "top",
-            offset: [0, -12],
-          })
-          .addTo(parcoursLayer);
+        const endpoints = [
+          [latlngs[0], "start", `<span style="background:${col}">P${num}▸</span>`, "Start"],
+          [
+            latlngs[latlngs.length - 1],
+            "end",
+            `<span style="border-color:${col};color:${col}">P${num}■</span>`,
+            "End",
+          ],
+        ];
+        for (const [ll, kind, html, label] of endpoints) {
+          const icon = L.divIcon({
+            className: `parcours-pin parcours-pin-${kind}`,
+            html,
+            iconSize: [38, 22],
+            iconAnchor: [19, 11],
+          });
+          L.marker(ll, { icon, interactive: true })
+            .bindTooltip(`P${num} ${label} · ${escapeHtml(seg.name)}`, {
+              direction: "top",
+              offset: [0, -12],
+            })
+            .addTo(parcoursLayer);
+        }
       }
     },
 
@@ -639,45 +600,20 @@
 
       for (const leg of legs) {
         if (!leg.coords || leg.coords.length < 2) continue;
-        const latlngs = leg.coords.map((c) => [c[1], c[0]]);
+        const latlngs = toLatLngs(leg.coords);
         const legNum = leg.index + 1;
+        const legTitle = `${escapeHtml(leg.from_name)} → ${escapeHtml(leg.to_name)}`;
 
+        let tip;
         if (leg.routed) {
           // White casing + distinct indigo-slate line for saved (inactive) free legs
-          L.polyline(latlngs, {
-            color: "#ffffff",
-            weight: 7,
-            opacity: 0.85,
-            lineJoin: "round",
-            lineCap: "round",
-            interactive: false,
-          }).addTo(savedLegsLayer);
-
-          L.polyline(latlngs, {
-            color: "#3b82f6",
-            weight: 4,
-            opacity: 0.72,
-            lineJoin: "round",
-            lineCap: "round",
-            interactive: false,
-          }).addTo(savedLegsLayer);
-
-          const hit = L.polyline(latlngs, {
-            color: "#000000",
-            weight: 14,
-            opacity: 0.001,
-            interactive: true,
-          }).addTo(savedLegsLayer);
-          hit.bindTooltip(
-            `<strong>Leg ${legNum}: ${escapeHtml(leg.from_name)} → ${escapeHtml(leg.to_name)}</strong><br/>${formatDistJs(leg.distance_m)} · +${leg.ascent_m} m · ${escapeHtml(leg.profile)} (click to edit)`,
-            { sticky: true, opacity: 0.95 }
+          addCasedLine(
+            savedLegsLayer,
+            latlngs,
+            { weight: 7, opacity: 0.85 },
+            { color: "#3b82f6", weight: 4, opacity: 0.72 }
           );
-          hit.on("click", (ev) => {
-            L.DomEvent.stopPropagation(ev);
-            if (!pinsLocked && callbacks.onSavedLegClick) {
-              callbacks.onSavedLegClick(leg.from_id, leg.to_id);
-            }
-          });
+          tip = `<strong>Leg ${legNum}: ${legTitle}</strong><br/>${formatDistJs(leg.distance_m)} · +${leg.ascent_m} m · ${escapeHtml(leg.profile)} (click to edit)`;
         } else {
           // Subtle dotted connector showing unplanned gap between consecutive mandatory segments
           L.polyline(latlngs, {
@@ -687,32 +623,21 @@
             dashArray: "5 8",
             interactive: false,
           }).addTo(savedLegsLayer);
-
-          const hit = L.polyline(latlngs, {
-            color: "#000000",
-            weight: 14,
-            opacity: 0.001,
-            interactive: true,
-          }).addTo(savedLegsLayer);
-          hit.bindTooltip(
-            `<strong>Unplanned Leg ${legNum}: ${escapeHtml(leg.from_name)} → ${escapeHtml(leg.to_name)}</strong><br/>Click to plan this free leg`,
-            { sticky: true, opacity: 0.95 }
-          );
-          hit.on("click", (ev) => {
-            L.DomEvent.stopPropagation(ev);
-            if (!pinsLocked && callbacks.onSavedLegClick) {
-              callbacks.onSavedLegClick(leg.from_id, leg.to_id);
-            }
-          });
+          tip = `<strong>Unplanned Leg ${legNum}: ${legTitle}</strong><br/>Click to plan this free leg`;
         }
+
+        addHitLine(savedLegsLayer, latlngs, tip, { sticky: true, opacity: 0.95 }, () => {
+          if (!pinsLocked && callbacks.onSavedLegClick) {
+            callbacks.onSavedLegClick(leg.from_id, leg.to_id);
+          }
+        });
       }
     },
 
     setSegments(jsonStr) {
       if (!map || !segmentLayer) return;
       segmentLayer.clearLayers();
-      const segs = JSON.parse(jsonStr);
-      segs.forEach((s) => {
+      JSON.parse(jsonStr).forEach((s) => {
         L.rectangle(
           [
             [s.min_lat, s.min_lon],
@@ -757,8 +682,7 @@
       locationControl.pauseFollow();
       const coords = JSON.parse(jsonStr);
       if (!coords || coords.length < 2) return;
-      const bounds = L.latLngBounds(coords.map((c) => [c[1], c[0]]));
-      map.fitBounds(bounds, { padding: [36, 36] });
+      map.fitBounds(L.latLngBounds(toLatLngs(coords)), { padding: [36, 36] });
     },
 
     panTo(lon, lat) {
@@ -775,9 +699,7 @@
     },
 
     setEnrichmentCallbacks(onPoiAddVia, onPoiTogglePin, onPhotoSelect) {
-      callbacks.onPoiAddVia = onPoiAddVia;
-      callbacks.onPoiTogglePin = onPoiTogglePin;
-      callbacks.onPhotoSelect = onPhotoSelect;
+      Object.assign(callbacks, { onPoiAddVia, onPoiTogglePin, onPhotoSelect });
     },
 
     getBounds() {
@@ -800,11 +722,9 @@
 
       for (const poi of pois) {
         const bg = poi.color || "#2563eb";
-        const badge = escapeHtml(poi.badge || "P");
-        const pinnedCls = poi.pinned ? " poi-pin-pinned" : "";
         const icon = L.divIcon({
-          className: `brouter-poi-icon${pinnedCls}`,
-          html: `<span style="background:${escapeHtml(bg)}">${badge}</span>`,
+          className: `brouter-poi-icon${poi.pinned ? " poi-pin-pinned" : ""}`,
+          html: `<span style="background:${escapeHtml(bg)}">${escapeHtml(poi.badge || "P")}</span>`,
           iconSize: [26, 26],
           iconAnchor: [13, 13],
         });
@@ -814,102 +734,57 @@
           { direction: "top", offset: [0, -14] }
         );
 
-        const container = document.createElement("div");
-        container.className = "poi-popup";
+        const linkEls = [
+          extLink(poi.website, "Website"),
+          extLink(poi.osm_url, "OSM"),
+        ].filter(Boolean);
 
-        const head = document.createElement("div");
-        head.className = "poi-popup-head";
-        const catPill = document.createElement("span");
-        catPill.className = "poi-popup-cat";
-        catPill.style.background = bg;
-        catPill.textContent = poi.category_label || "POI";
-        head.appendChild(catPill);
-        if (typeof poi.route_dist_m === "number") {
-          const km = document.createElement("span");
-          km.className = "poi-popup-km";
-          km.textContent = `km ${(poi.route_dist_m / 1000).toFixed(1)}`;
-          head.appendChild(km);
-        }
-        container.appendChild(head);
-
-        const title = document.createElement("div");
-        title.className = "poi-popup-title";
-        title.textContent = poi.name || "Point of interest";
-        container.appendChild(title);
-
-        if (poi.detail) {
-          const det = document.createElement("div");
-          det.className = "poi-popup-meta";
-          det.textContent = poi.detail;
-          container.appendChild(det);
-        }
-        if (poi.opening_hours) {
-          const hrs = document.createElement("div");
-          hrs.className = "poi-popup-meta";
-          hrs.textContent = `Hours: ${poi.opening_hours}`;
-          container.appendChild(hrs);
-        }
-        if (poi.phone) {
-          const ph = document.createElement("div");
-          ph.className = "poi-popup-meta";
-          ph.textContent = `Tel: ${poi.phone}`;
-          container.appendChild(ph);
-        }
-
-        const links = document.createElement("div");
-        links.className = "poi-popup-links";
-        const webHref = safeHttpUrl(poi.website);
-        if (webHref) {
-          const a = document.createElement("a");
-          a.href = webHref;
-          a.target = "_blank";
-          a.rel = "noopener noreferrer";
-          a.textContent = "Website";
-          links.appendChild(a);
-        }
-        const osmHref = safeHttpUrl(poi.osm_url);
-        if (osmHref) {
-          const a = document.createElement("a");
-          a.href = osmHref;
-          a.target = "_blank";
-          a.rel = "noopener noreferrer";
-          a.textContent = "OSM";
-          links.appendChild(a);
-        }
-        if (links.childElementCount > 0) {
-          container.appendChild(links);
-        }
-
-        const actions = document.createElement("div");
-        actions.className = "poi-popup-actions";
-
-        const viaBtn = document.createElement("button");
-        viaBtn.type = "button";
-        viaBtn.className = "poi-popup-btn poi-popup-btn-primary";
-        viaBtn.textContent = "+ Via-point";
-        viaBtn.addEventListener("click", (ev) => {
-          ev.stopPropagation();
-          if (!pinsLocked && callbacks.onPoiAddVia) {
-            callbacks.onPoiAddVia(poi.lon, poi.lat);
-          }
-          marker.closePopup();
-        });
-        actions.appendChild(viaBtn);
-
-        const pinBtn = document.createElement("button");
-        pinBtn.type = "button";
-        pinBtn.className = "poi-popup-btn";
-        pinBtn.textContent = poi.pinned ? "Unpin GPX" : "Pin to GPX";
-        pinBtn.addEventListener("click", (ev) => {
-          ev.stopPropagation();
-          if (!pinsLocked && callbacks.onPoiTogglePin) {
-            callbacks.onPoiTogglePin(poi.id);
-          }
-          marker.closePopup();
-        });
-        actions.appendChild(pinBtn);
-
-        container.appendChild(actions);
+        const container = el(
+          "div",
+          { class: "poi-popup" },
+          el(
+            "div",
+            { class: "poi-popup-head" },
+            el("span", { class: "poi-popup-cat", style: { background: bg } }, poi.category_label || "POI"),
+            typeof poi.route_dist_m === "number" &&
+              el("span", { class: "poi-popup-km" }, `km ${(poi.route_dist_m / 1000).toFixed(1)}`)
+          ),
+          el("div", { class: "poi-popup-title" }, poi.name || "Point of interest"),
+          poi.detail && el("div", { class: "poi-popup-meta" }, poi.detail),
+          poi.opening_hours && el("div", { class: "poi-popup-meta" }, `Hours: ${poi.opening_hours}`),
+          poi.phone && el("div", { class: "poi-popup-meta" }, `Tel: ${poi.phone}`),
+          linkEls.length > 0 && el("div", { class: "poi-popup-links" }, linkEls),
+          el(
+            "div",
+            { class: "poi-popup-actions" },
+            el(
+              "button",
+              {
+                type: "button",
+                class: "poi-popup-btn poi-popup-btn-primary",
+                onClick: (ev) => {
+                  ev.stopPropagation();
+                  if (!pinsLocked && callbacks.onPoiAddVia) callbacks.onPoiAddVia(poi.lon, poi.lat);
+                  marker.closePopup();
+                },
+              },
+              "+ Via-point"
+            ),
+            el(
+              "button",
+              {
+                type: "button",
+                class: "poi-popup-btn",
+                onClick: (ev) => {
+                  ev.stopPropagation();
+                  if (!pinsLocked && callbacks.onPoiTogglePin) callbacks.onPoiTogglePin(poi.id);
+                  marker.closePopup();
+                },
+              },
+              poi.pinned ? "Unpin GPX" : "Pin to GPX"
+            )
+          )
+        );
         marker.bindPopup(container, { maxWidth: 260, className: "brouter-rich-popup" });
       }
     },
@@ -934,64 +809,48 @@
           offset: [0, -14],
         });
 
-        const container = document.createElement("div");
-        container.className = "photo-popup";
         const thumbSrc = safeHttpUrl(ph.thumb_url);
-        if (thumbSrc) {
-          const img = document.createElement("img");
-          img.src = thumbSrc;
-          img.alt = ph.title || "Route photo";
-          img.loading = "lazy";
-          img.className = "photo-popup-img";
-          img.addEventListener("click", (ev) => {
-            ev.stopPropagation();
-            if (callbacks.onPhotoSelect) {
-              callbacks.onPhotoSelect(ph.id);
-            }
-          });
-          container.appendChild(img);
-        }
-        const title = document.createElement("div");
-        title.className = "poi-popup-title";
-        title.textContent = ph.title || "Photo";
-        container.appendChild(title);
-
-        const meta = document.createElement("div");
-        meta.className = "poi-popup-meta";
         const metaParts = [ph.source_label];
         if (ph.captured_at) metaParts.push(ph.captured_at);
         if (typeof ph.route_dist_m === "number") {
           metaParts.push(`km ${(ph.route_dist_m / 1000).toFixed(1)}`);
         }
-        meta.textContent = metaParts.join(" · ");
-        container.appendChild(meta);
 
-        const actions = document.createElement("div");
-        actions.className = "poi-popup-actions";
-        const openBtn = document.createElement("button");
-        openBtn.type = "button";
-        openBtn.className = "poi-popup-btn poi-popup-btn-primary";
-        openBtn.textContent = "Preview";
-        openBtn.addEventListener("click", (ev) => {
-          ev.stopPropagation();
-          if (callbacks.onPhotoSelect) {
-            callbacks.onPhotoSelect(ph.id);
-          }
-          marker.closePopup();
-        });
-        actions.appendChild(openBtn);
-
-        const extHref = safeHttpUrl(ph.page_url);
-        if (extHref) {
-          const a = document.createElement("a");
-          a.href = extHref;
-          a.target = "_blank";
-          a.rel = "noopener noreferrer";
-          a.className = "poi-popup-btn";
-          a.textContent = "Source";
-          actions.appendChild(a);
-        }
-        container.appendChild(actions);
+        const container = el(
+          "div",
+          { class: "photo-popup" },
+          thumbSrc &&
+            el("img", {
+              src: thumbSrc,
+              alt: ph.title || "Route photo",
+              loading: "lazy",
+              class: "photo-popup-img",
+              onClick: (ev) => {
+                ev.stopPropagation();
+                if (callbacks.onPhotoSelect) callbacks.onPhotoSelect(ph.id);
+              },
+            }),
+          el("div", { class: "poi-popup-title" }, ph.title || "Photo"),
+          el("div", { class: "poi-popup-meta" }, metaParts.join(" · ")),
+          el(
+            "div",
+            { class: "poi-popup-actions" },
+            el(
+              "button",
+              {
+                type: "button",
+                class: "poi-popup-btn poi-popup-btn-primary",
+                onClick: (ev) => {
+                  ev.stopPropagation();
+                  if (callbacks.onPhotoSelect) callbacks.onPhotoSelect(ph.id);
+                  marker.closePopup();
+                },
+              },
+              "Preview"
+            ),
+            extLink(ph.page_url, "Source", "poi-popup-btn")
+          )
+        );
         marker.bindPopup(container, { maxWidth: 270, className: "brouter-rich-popup" });
       }
     },

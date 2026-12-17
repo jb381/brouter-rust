@@ -65,27 +65,12 @@ pub struct ProfileChoiceOption {
 impl From<&ProfileParamMeta> for ProfileParamInfo {
     fn from(meta: &ProfileParamMeta) -> Self {
         use brouter_expressions::ParamType;
-        match &meta.param_type {
-            ParamType::Boolean => Self {
-                name: meta.name.clone(),
-                description: meta.description.clone(),
-                default_value: meta.default_value,
-                kind: "boolean".to_owned(),
-                choices: None,
-            },
-            ParamType::Number => Self {
-                name: meta.name.clone(),
-                description: meta.description.clone(),
-                default_value: meta.default_value,
-                kind: "number".to_owned(),
-                choices: None,
-            },
-            ParamType::Choice { options } => Self {
-                name: meta.name.clone(),
-                description: meta.description.clone(),
-                default_value: meta.default_value,
-                kind: "choice".to_owned(),
-                choices: Some(
+        let (kind, choices) = match &meta.param_type {
+            ParamType::Boolean => ("boolean", None),
+            ParamType::Number => ("number", None),
+            ParamType::Choice { options } => (
+                "choice",
+                Some(
                     options
                         .iter()
                         .map(|(v, l)| ProfileChoiceOption {
@@ -94,7 +79,14 @@ impl From<&ProfileParamMeta> for ProfileParamInfo {
                         })
                         .collect(),
                 ),
-            },
+            ),
+        };
+        Self {
+            name: meta.name.clone(),
+            description: meta.description.clone(),
+            default_value: meta.default_value,
+            kind: kind.to_owned(),
+            choices,
         }
     }
 }

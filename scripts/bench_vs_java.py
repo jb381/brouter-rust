@@ -24,10 +24,9 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -104,13 +103,19 @@ def fetch_json(url: str, timeout: float = 60.0) -> tuple[dict[str, Any], float]:
     return json.loads(raw.decode("utf-8")), elapsed_ms
 
 
-def haversine_m(lon1: float, lat1: float, lon2: float, lat2: float) -> float:
-    r = 6371000.0
-    phi1, phi2 = math.radians(lat1), math.radians(lat2)
-    dphi = math.radians(lat2 - lat1)
-    dlam = math.radians(lon2 - lon1)
-    a = math.sin(dphi / 2.0) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlam / 2.0) ** 2
-    return 2.0 * r * math.atan2(math.sqrt(a), math.sqrt(1.0 - a))
+def fetch_json_safe(url: str, timeout: float = 60.0) -> tuple[dict[str, Any] | None, float, str | None]:
+    try:
+        fc, ms = fetch_json(url, timeout=timeout)
+        return fc, ms, None
+    except Exception as e:
+        return None, 0.0, str(e)
+
+
+def pct(sorted_vals: list[float], p: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    k = min(len(sorted_vals) - 1, int(round((p / 100.0) * (len(sorted_vals) - 1))))
+    return round(sorted_vals[k], 2)
 
 
 def geometry_metrics(coords_a: list[list[float]], coords_b: list[list[float]]) -> dict[str, float]:
@@ -381,20 +386,14 @@ def run_concurrency(base: str, cases: list[RouteCase], workers: int, duration_s:
     elapsed = time.perf_counter() - t0
     latencies.sort()
 
-    def pct(p: float) -> float:
-        if not latencies:
-            return 0.0
-        k = min(len(latencies) - 1, int(round((p / 100.0) * (len(latencies) - 1))))
-        return round(latencies[k], 2)
-
     return {
         "workers": workers,
         "requests": len(latencies),
         "errors": errors,
         "req_per_sec": round(len(latencies) / elapsed, 2),
-        "p50_ms": pct(50),
-        "p95_ms": pct(95),
-        "p99_ms": pct(99),
+        "p50_ms": pct(latencies, 50),
+        "p95_ms": pct(latencies, 95),
+        "p99_ms": pct(latencies, 99),
     }
 
 
@@ -439,15 +438,8 @@ def main() -> int:
         print(hdr)
         print("-" * len(hdr))
         for case in CASES:
-            r_err = j_err = None
-            try:
-                r_fc, r_ms = fetch_json(build_url(harness.rust_url, case))
-            except Exception as e:
-                r_fc, r_ms, r_err = None, 0.0, str(e)
-            try:
-                j_fc, j_ms = fetch_json(build_url(harness.java_url, case))
-            except Exception as e:
-                j_fc, j_ms, j_err = None, 0.0, str(e)
+            r_fc, r_ms, r_err = fetch_json_safe(build_url(harness.rust_url, case))
+            j_fc, j_ms, j_err = fetch_json_safe(build_url(harness.java_url, case))
 
             if r_err or j_err:
                 entry = {

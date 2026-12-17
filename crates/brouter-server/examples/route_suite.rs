@@ -193,6 +193,40 @@ struct RouteResult {
     output_bytes: usize,
 }
 
+impl RouteResult {
+    fn error(
+        case: &RouteCase,
+        engine_mode: &str,
+        format: &str,
+        latency_ms: f64,
+        error: String,
+    ) -> Self {
+        Self {
+            id: case.id.clone(),
+            category: case.category.clone(),
+            region: case.region.clone(),
+            terrain: case.terrain.clone(),
+            profile: case.profile.clone(),
+            waypoints: case.waypoints,
+            beeline_m: case.beeline_m,
+            engine_mode: engine_mode.to_owned(),
+            format: format.to_owned(),
+            ok: false,
+            error: Some(error),
+            latency_ms,
+            distance_m: 0,
+            ascend_m: 0,
+            plain_ascend_m: 0,
+            cost: 0,
+            time_s: 0.0,
+            energy_j: 0,
+            track_points: 0,
+            voice_hints: 0,
+            output_bytes: 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct LatencyStats {
     count: usize,
@@ -439,29 +473,7 @@ fn execute_case(
     let parsed = match parse_route_params(&raw_params) {
         Ok(p) => p,
         Err(e) => {
-            return RouteResult {
-                id: case.id.clone(),
-                category: case.category.clone(),
-                region: case.region.clone(),
-                terrain: case.terrain.clone(),
-                profile: case.profile.clone(),
-                waypoints: case.waypoints,
-                beeline_m: case.beeline_m,
-                engine_mode: "invalid".to_owned(),
-                format: "invalid".to_owned(),
-                ok: false,
-                error: Some(format!("param parse error: {e}")),
-                latency_ms: 0.0,
-                distance_m: 0,
-                ascend_m: 0,
-                plain_ascend_m: 0,
-                cost: 0,
-                time_s: 0.0,
-                energy_j: 0,
-                track_points: 0,
-                voice_hints: 0,
-                output_bytes: 0,
-            };
+            return RouteResult::error(case, "invalid", "invalid", 0.0, format!("param parse error: {e}"));
         }
     };
 
@@ -469,33 +481,19 @@ fn execute_case(
     req.timeout_ms = Some(timeout_ms);
     let mode = req.engine_mode;
     let fmt = req.format;
+    let mode_str = engine_mode_label(mode);
+    let fmt_str = format_label(fmt);
 
     let compiled = match profiles.get_compiled(&parsed.profile, &parsed.profile_overrides) {
         Ok(p) => p,
         Err(e) => {
-            return RouteResult {
-                id: case.id.clone(),
-                category: case.category.clone(),
-                region: case.region.clone(),
-                terrain: case.terrain.clone(),
-                profile: case.profile.clone(),
-                waypoints: case.waypoints,
-                beeline_m: case.beeline_m,
-                engine_mode: engine_mode_label(mode).to_owned(),
-                format: format_label(fmt).to_owned(),
-                ok: false,
-                error: Some(format!("profile compile error: {e}")),
-                latency_ms: 0.0,
-                distance_m: 0,
-                ascend_m: 0,
-                plain_ascend_m: 0,
-                cost: 0,
-                time_s: 0.0,
-                energy_j: 0,
-                track_points: 0,
-                voice_hints: 0,
-                output_bytes: 0,
-            };
+            return RouteResult::error(
+                case,
+                mode_str,
+                fmt_str,
+                0.0,
+                format!("profile compile error: {e}"),
+            );
         }
     };
 
@@ -505,29 +503,13 @@ fn execute_case(
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     match route_res {
-        Err(e) => RouteResult {
-            id: case.id.clone(),
-            category: case.category.clone(),
-            region: case.region.clone(),
-            terrain: case.terrain.clone(),
-            profile: case.profile.clone(),
-            waypoints: case.waypoints,
-            beeline_m: case.beeline_m,
-            engine_mode: engine_mode_label(mode).to_owned(),
-            format: format_label(fmt).to_owned(),
-            ok: false,
-            error: Some(format!("routing error: {e}")),
-            latency_ms: round2(elapsed_ms),
-            distance_m: 0,
-            ascend_m: 0,
-            plain_ascend_m: 0,
-            cost: 0,
-            time_s: 0.0,
-            energy_j: 0,
-            track_points: 0,
-            voice_hints: 0,
-            output_bytes: 0,
-        },
+        Err(e) => RouteResult::error(
+            case,
+            mode_str,
+            fmt_str,
+            round2(elapsed_ms),
+            format!("routing error: {e}"),
+        ),
         Ok(out) => {
             let (mut validation_err, formatted_pts) = match validate_formatted_output(
                 mode,
@@ -1052,12 +1034,16 @@ fn main() -> ExitCode {
         eprintln!("Baseline comparison error: {e}");
     }
 
-    if let Some(json_path) = &cli.json_out {
-        if let Some(parent) = json_path.parent()
+    let ensure_parent = |path: &Path| {
+        if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             let _ = fs::create_dir_all(parent);
         }
+    };
+
+    if let Some(json_path) = &cli.json_out {
+        ensure_parent(json_path);
         match serde_json::to_string_pretty(&report) {
             Ok(data) => {
                 if let Err(e) = fs::write(json_path, data) {
@@ -1071,11 +1057,7 @@ fn main() -> ExitCode {
     }
 
     if let Some(md_path) = &cli.markdown_out {
-        if let Some(parent) = md_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            let _ = fs::create_dir_all(parent);
-        }
+        ensure_parent(md_path);
         let md = render_markdown(&report);
         if let Err(e) = fs::write(md_path, md) {
             eprintln!("Failed to write Markdown report: {e}");
@@ -1126,11 +1108,7 @@ fn main() -> ExitCode {
             required_tiles: suite.required_tiles,
             routes: calibrated_routes,
         };
-        if let Some(parent) = cal_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            let _ = fs::create_dir_all(parent);
-        }
+        ensure_parent(cal_path);
         let json = serde_json::to_string_pretty(&calibrated).unwrap();
         fs::write(cal_path, json).expect("write calibrated suite");
         println!(

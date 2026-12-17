@@ -17,9 +17,6 @@ pub enum RoutingError {
     #[error("no track found ({0})")]
     NoTrackFound(String),
 
-    #[error("routing island detected for section {0}")]
-    IslandDetected(usize),
-
     #[error("waypoint in restricted nogo area: {0}")]
     WaypointInNogo(String),
 

@@ -229,15 +229,7 @@ pub fn parse_pbf_reader<R: Read>(reader: &mut R, visitor: &mut impl PbfVisitor) 
         for group in &block.primitivegroup {
             // Standard Nodes
             for n in &group.nodes {
-                if n.keys.len() != n.vals.len() {
-                    return Err(MapCreatorError::Pbf("mismatched node keys/vals length".into()));
-                }
-                tag_buf.clear();
-                for (&k, &v) in n.keys.iter().zip(&n.vals) {
-                    let ks = get_str(&strings, k as usize)?;
-                    let vs = get_str(&strings, v as usize)?;
-                    tag_buf.push((ks.to_owned(), vs.to_owned()));
-                }
+                decode_kv_tags(&strings, &n.keys, &n.vals, "node", &mut tag_buf)?;
                 let lat_deg = scale_coord(lat_offset, granularity, n.lat)?;
                 let lon_deg = scale_coord(lon_offset, granularity, n.lon)?;
                 visitor.on_node(n.id, RawCoord::from_lon_lat(lon_deg, lat_deg), &tag_buf)?;
@@ -299,15 +291,7 @@ pub fn parse_pbf_reader<R: Read>(reader: &mut R, visitor: &mut impl PbfVisitor) 
 
             // Ways
             for w in &group.ways {
-                if w.keys.len() != w.vals.len() {
-                    return Err(MapCreatorError::Pbf("mismatched way keys/vals length".into()));
-                }
-                tag_buf.clear();
-                for (&k, &v) in w.keys.iter().zip(&w.vals) {
-                    let ks = get_str(&strings, k as usize)?;
-                    let vs = get_str(&strings, v as usize)?;
-                    tag_buf.push((ks.to_owned(), vs.to_owned()));
-                }
+                decode_kv_tags(&strings, &w.keys, &w.vals, "way", &mut tag_buf)?;
                 refs_buf.clear();
                 let mut cur_ref = 0i64;
                 for &d in &w.refs {
@@ -321,22 +305,12 @@ pub fn parse_pbf_reader<R: Read>(reader: &mut R, visitor: &mut impl PbfVisitor) 
 
             // Relations
             for r in &group.relations {
-                if r.keys.len() != r.vals.len() {
-                    return Err(MapCreatorError::Pbf(
-                        "mismatched relation keys/vals length".into(),
-                    ));
-                }
                 if r.memids.len() != r.roles_sid.len() || r.memids.len() != r.types.len() {
                     return Err(MapCreatorError::Pbf(
                         "mismatched relation member array lengths".into(),
                     ));
                 }
-                tag_buf.clear();
-                for (&k, &v) in r.keys.iter().zip(&r.vals) {
-                    let ks = get_str(&strings, k as usize)?;
-                    let vs = get_str(&strings, v as usize)?;
-                    tag_buf.push((ks.to_owned(), vs.to_owned()));
-                }
+                decode_kv_tags(&strings, &r.keys, &r.vals, "relation", &mut tag_buf)?;
                 way_ids_buf.clear();
                 from_buf.clear();
                 to_buf.clear();
@@ -435,6 +409,28 @@ fn get_str(strings: &[String], idx: usize) -> Result<&str> {
         .get(idx)
         .map(String::as_str)
         .ok_or_else(|| MapCreatorError::Pbf(format!("string table index out of bounds: {idx}")))
+}
+
+fn decode_kv_tags(
+    strings: &[String],
+    keys: &[u32],
+    vals: &[u32],
+    kind: &str,
+    out: &mut Vec<(String, String)>,
+) -> Result<()> {
+    if keys.len() != vals.len() {
+        return Err(MapCreatorError::Pbf(format!(
+            "mismatched {kind} keys/vals length"
+        )));
+    }
+    out.clear();
+    for (&k, &v) in keys.iter().zip(vals) {
+        out.push((
+            get_str(strings, k as usize)?.to_owned(),
+            get_str(strings, v as usize)?.to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 #[inline]

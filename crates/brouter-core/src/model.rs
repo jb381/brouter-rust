@@ -171,38 +171,16 @@ impl ModelState {
     }
 
     pub fn reset(&mut self) {
-        match self {
-            Self::Std {
-                ehbd,
-                ehbu,
-                total_time,
-                total_energy,
-                elevation_buffer,
-                uphill_cost_div,
-                downhill_cost_div,
-            } => {
-                *ehbd = 0;
-                *ehbu = 0;
-                *total_time = 0.0;
-                *total_energy = 0.0;
-                *elevation_buffer = 0.0;
-                *uphill_cost_div = 0;
-                *downhill_cost_div = 0;
-            }
-            Self::Kinematic {
-                ekin,
-                total_time,
-                total_energy,
-                floating_angle_left,
-                floating_angle_right,
-            } => {
-                *ekin = 0.0;
-                *total_time = 0.0;
-                *total_energy = 0.0;
-                *floating_angle_left = 0.0;
-                *floating_angle_right = 0.0;
-            }
-        }
+        *self = match self {
+            Self::Std { .. } => Self::new(&PathModel::Std),
+            Self::Kinematic { .. } => Self::Kinematic {
+                ekin: 0.0,
+                total_time: 0.0,
+                total_energy: 0.0,
+                floating_angle_left: 0.0,
+                floating_angle_right: 0.0,
+            },
+        };
     }
 
     pub fn elevation_correction(&self) -> i32 {
@@ -453,39 +431,6 @@ impl PathState {
                 break;
             }
             cur_idx = t.parent as usize;
-        }
-        nodes.reverse();
-        let mut track = OsmTrack::new("brouter");
-        track.cost = final_cost;
-        track.nodes = nodes;
-        track.build_indices();
-        track
-    }
-
-    /// Materializes a non-detail (`detail_mode == false`) track directly from `paths` via `parent_idx`
-    /// without allocating any `Arc<ChainNode>` during search.
-    pub fn compile_track_from_paths(
-        paths: &[Self],
-        end_idx: usize,
-        arena: &GraphArena,
-    ) -> OsmTrack {
-        let mut nodes = Vec::new();
-        let mut cur_idx = end_idx;
-        let final_cost = paths[end_idx].cost;
-        loop {
-            let p = &paths[cur_idx];
-            let target = arena.node(p.target_node);
-            nodes.push(PathElement::new(target.coord, target.selev, p.cost, None));
-            if p.parent_idx == NO_PARENT {
-                if let Some(src_id) = p.source_node() {
-                    let src = arena.node(src_id);
-                    if src.coord != target.coord {
-                        nodes.push(PathElement::new(src.coord, src.selev, 0, None));
-                    }
-                }
-                break;
-            }
-            cur_idx = p.parent_idx as usize;
         }
         nodes.reverse();
         let mut track = OsmTrack::new("brouter");
@@ -1103,69 +1048,52 @@ fn process_std_section(
     *ehbu = (*ehbu as f32 + delta_h_micros - (dist as f32) * uphillcutoff)
         .clamp(i32::MIN as f32, i32::MAX as f32) as i32;
 
-    let mut downweight = 0.0f32;
-    if *ehbd > cfg.elevation_penalty_buffer {
-        downweight = 1.0;
-        let mut excess = *ehbd - cfg.elevation_penalty_buffer;
-        let mut reduce = dist * cfg.elevation_buffer_reduce;
-        if reduce > excess {
-            downweight = excess as f32 / reduce as f32;
-            reduce = excess;
-        }
-        excess = *ehbd - cfg.elevation_max_buffer;
-        if reduce < excess {
-            reduce = excess;
-        }
-        *ehbd -= reduce;
-        let mut ele_cost = 0.0f32;
-        if *downhill_cost_div > 0 {
-            ele_cost += (reduce as f32).min(dist as f32 * downhillmaxslope) / *downhill_cost_div as f32;
-        }
-        if downhill_max_slope_div > 0 {
-            ele_cost += (0.0f32).max(reduce as f32 - dist as f32 * downhillmaxslope)
-                / downhill_max_slope_div as f32;
-        }
-        if ele_cost > 0.0 {
-            section_cost += f64::from(ele_cost);
-            if let Some(m) = message.as_deref_mut() {
-                m.linkelevationcost += ele_cost as i32;
+    let mut apply_hysteresis = |buf: &mut i32, cost_div: i32, max_slope: f32, max_slope_div: i32| -> f32 {
+        if *buf > cfg.elevation_penalty_buffer {
+            let mut weight = 1.0f32;
+            let excess = *buf - cfg.elevation_penalty_buffer;
+            let mut reduce = dist * cfg.elevation_buffer_reduce;
+            if reduce > excess {
+                weight = excess as f32 / reduce as f32;
+                reduce = excess;
             }
+            reduce = reduce.max(*buf - cfg.elevation_max_buffer);
+            *buf -= reduce;
+            let mut ele_cost = 0.0f32;
+            if cost_div > 0 {
+                ele_cost += (reduce as f32).min(dist as f32 * max_slope) / cost_div as f32;
+            }
+            if max_slope_div > 0 {
+                ele_cost += (0.0f32).max(reduce as f32 - dist as f32 * max_slope)
+                    / max_slope_div as f32;
+            }
+            if ele_cost > 0.0 {
+                section_cost += f64::from(ele_cost);
+                if let Some(m) = message.as_deref_mut() {
+                    m.linkelevationcost += ele_cost as i32;
+                }
+            }
+            weight
+        } else {
+            if *buf < 0 {
+                *buf = 0;
+            }
+            0.0
         }
-    } else if *ehbd < 0 {
-        *ehbd = 0;
-    }
+    };
 
-    let mut upweight = 0.0f32;
-    if *ehbu > cfg.elevation_penalty_buffer {
-        upweight = 1.0;
-        let mut excess = *ehbu - cfg.elevation_penalty_buffer;
-        let mut reduce = dist * cfg.elevation_buffer_reduce;
-        if reduce > excess {
-            upweight = excess as f32 / reduce as f32;
-            reduce = excess;
-        }
-        excess = *ehbu - cfg.elevation_max_buffer;
-        if reduce < excess {
-            reduce = excess;
-        }
-        *ehbu -= reduce;
-        let mut ele_cost = 0.0f32;
-        if *uphill_cost_div > 0 {
-            ele_cost += (reduce as f32).min(dist as f32 * uphillmaxslope) / *uphill_cost_div as f32;
-        }
-        if uphill_max_slope_div > 0 {
-            ele_cost += (0.0f32).max(reduce as f32 - dist as f32 * uphillmaxslope)
-                / uphill_max_slope_div as f32;
-        }
-        if ele_cost > 0.0 {
-            section_cost += f64::from(ele_cost);
-            if let Some(m) = message.as_deref_mut() {
-                m.linkelevationcost += ele_cost as i32;
-            }
-        }
-    } else if *ehbu < 0 {
-        *ehbu = 0;
-    }
+    let downweight = apply_hysteresis(
+        ehbd,
+        *downhill_cost_div,
+        downhillmaxslope,
+        downhill_max_slope_div,
+    );
+    let upweight = apply_hysteresis(
+        ehbu,
+        *uphill_cost_div,
+        uphillmaxslope,
+        uphill_max_slope_div,
+    );
 
     let eff_cf = cfup * upweight + cf * (1.0 - upweight - downweight) + cfdown * downweight;
     if let Some(m) = message {

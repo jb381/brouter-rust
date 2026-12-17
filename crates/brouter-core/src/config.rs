@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use brouter_expressions::CompiledProfile;
 use brouter_mapaccess::{MatchedWaypoint, WaypointType};
-use brouter_util::{LonLat, RawCoord, distance, lon_lat_to_meter_scales};
+use brouter_util::{RawCoord, SegmentGeo, lon_lat_to_meter_scales};
 
 use crate::error::{Result, RoutingError};
 use crate::nogo::NogoArea;
@@ -197,24 +197,6 @@ impl RoutingRequest {
             timeout_ms: Some(60_000),
         }
     }
-
-    pub fn from_lon_lats(points: &[LonLat]) -> Self {
-        let waypoints = points
-            .iter()
-            .enumerate()
-            .map(|(i, p)| {
-                let name = if i == 0 {
-                    "from".to_owned()
-                } else if i + 1 == points.len() {
-                    "to".to_owned()
-                } else {
-                    format!("via{i}")
-                };
-                WaypointInput::from_lon_lat(name, p.lon, p.lat)
-            })
-            .collect();
-        Self::new(waypoints)
-    }
 }
 
 /// Immutable profile-derived routing configuration matching `RoutingContext.readGlobalConfig`.
@@ -224,18 +206,13 @@ pub struct RoutingConfig {
     pub bike_mode: bool,
     pub foot_mode: bool,
     pub consider_turn_restrictions: bool,
-    pub process_unused_tags: bool,
     pub pass1_coefficient: f64,
     pub pass2_coefficient: f64,
     pub elevation_penalty_buffer: i32,
     pub elevation_max_buffer: i32,
     pub elevation_buffer_reduce: i32,
     pub waypoint_catching_range: f64,
-    pub correct_misplaced_via_points: bool,
-    pub correct_misplaced_via_points_distance: f64,
-    pub continue_straight: bool,
     pub use_dynamic_distance: bool,
-    pub build_beeline_on_range: bool,
     pub show_speed: bool,
     pub show_speed_profile: bool,
     pub inverse_routing: bool,
@@ -286,20 +263,13 @@ impl RoutingConfig {
             bike_mode,
             foot_mode,
             consider_turn_restrictions: profile.global_bool("considerTurnRestrictions", !foot_mode),
-            process_unused_tags: profile.global_bool("processUnusedTags", false),
             pass1_coefficient: f64::from(profile.global_var("pass1coefficient", 1.5)),
             pass2_coefficient: f64::from(profile.global_var("pass2coefficient", 0.0)),
             elevation_penalty_buffer: (profile.global_var("elevationpenaltybuffer", 5.0) * 1_000_000.0) as i32,
             elevation_max_buffer: (profile.global_var("elevationmaxbuffer", 10.0) * 1_000_000.0) as i32,
             elevation_buffer_reduce: (profile.global_var("elevationbufferreduce", 0.0) * 10_000.0) as i32,
             waypoint_catching_range: f64::from(profile.global_var("waypointCatchingRange", 250.0)),
-            correct_misplaced_via_points: profile.global_bool("correctMisplacedViaPoints", false),
-            correct_misplaced_via_points_distance: f64::from(
-                profile.global_var("correctMisplacedViaPointsDistance", 400.0),
-            ),
-            continue_straight: profile.global_bool("continueStraight", false),
             use_dynamic_distance: profile.global_var("use_dynamic_range", 1.0) == 1.0,
-            build_beeline_on_range: profile.global_var("add_beeline", 0.0) == 1.0,
             show_speed: profile.global_bool("showspeed", false),
             show_speed_profile: profile.global_bool("showSpeedProfile", false),
             inverse_routing: profile.global_bool("inverseRouting", false),
@@ -477,105 +447,50 @@ impl SearchContext {
         accumulated_nogo_cost: f64,
     ) -> SegmentEval {
         let [dlon2m, dlat2m] = lon_lat_to_meter_scales((lat1 + lat2) >> 1);
-        let mut dx = f64::from(lon2 - lon1) * dlon2m;
-        let mut dy = f64::from(lat2 - lat1) * dlat2m;
-        let mut d = (dy * dy + dx * dx).sqrt();
+        let mut seg = SegmentGeo::new(
+            RawCoord::new(lon1, lat1),
+            RawCoord::new(lon2, lat2),
+            dlon2m,
+            dlat2m,
+        );
 
         let mut shortest_match = false;
         let mut way_fraction = 0.0;
         let mut shortest_coord = RawCoord::new(lon1, lat1);
         let mut nogo_cost = accumulated_nogo_cost;
 
-        if d > 0.0 {
+        if seg.d > 0.0 {
             // 1. Check active start/end waypoint snap target first (matches index 0 in Java's nogopoints)
-            if let Some(target) = self.active_target.as_mut() {
-                let x1 = f64::from(lon1 - target.coord.ilon) * dlon2m;
-                let y1 = f64::from(lat1 - target.coord.ilat) * dlat2m;
-                let x2 = f64::from(lon2 - target.coord.ilon) * dlon2m;
-                let y2 = f64::from(lat2 - target.coord.ilat) * dlat2m;
-                let r12 = x1 * x1 + y1 * y1;
-                let r22 = x2 * x2 + y2 * y2;
-                let mut radius = if r12 < r22 {
-                    (y1 * dx - x1 * dy).abs() / d
-                } else {
-                    (y2 * dx - x2 * dy).abs() / d
-                };
-                if radius < target.radius {
-                    let mut s1 = x1 * dx + y1 * dy;
-                    let mut s2 = x2 * dx + y2 * dy;
-                    if s1 < 0.0 {
-                        s1 = -s1;
-                        s2 = -s2;
-                    }
-                    let within = if s2 > 0.0 {
-                        radius = (if s1 < s2 { r12 } else { r22 }).sqrt();
-                        radius <= target.radius
-                    } else {
-                        true
-                    };
-                    if within {
-                        shortest_match = true;
-                        target.radius = radius;
-                        if s2 < 0.0 {
-                            way_fraction = -s2 / (d * d);
-                            let xm = x2 - way_fraction * dx;
-                            let ym = y2 - way_fraction * dy;
-                            shortest_coord = RawCoord::new(
-                                (xm / dlon2m + f64::from(target.coord.ilon)) as i32,
-                                (ym / dlat2m + f64::from(target.coord.ilat)) as i32,
-                            );
-                        } else if s1 > s2 {
-                            way_fraction = 0.0;
-                            shortest_coord = RawCoord::new(lon2, lat2);
-                        } else {
-                            way_fraction = 1.0;
-                            shortest_coord = RawCoord::new(lon1, lat1);
-                        }
+            if let Some(target) = self.active_target.as_mut()
+                && let Some(proj) = seg.project_point(target.coord, target.radius, false)
+            {
+                shortest_match = true;
+                target.radius = proj.radius;
+                way_fraction = proj.way_fraction;
+                shortest_coord = proj.point;
 
-                        if self.is_endpoint {
-                            way_fraction = 1.0 - way_fraction;
-                            lon2 = shortest_coord.ilon;
-                            lat2 = shortest_coord.ilat;
-                        } else {
-                            nogo_cost = 0.0;
-                            lon1 = shortest_coord.ilon;
-                            lat1 = shortest_coord.ilat;
-                        }
-                        dx = f64::from(lon2 - lon1) * dlon2m;
-                        dy = f64::from(lat2 - lat1) * dlat2m;
-                        d = (dy * dy + dx * dx).sqrt();
-                    }
+                if self.is_endpoint {
+                    way_fraction = 1.0 - way_fraction;
+                    lon2 = shortest_coord.ilon;
+                    lat2 = shortest_coord.ilat;
+                } else {
+                    nogo_cost = 0.0;
+                    lon1 = shortest_coord.ilon;
+                    lat1 = shortest_coord.ilat;
                 }
+                seg = SegmentGeo::new(
+                    RawCoord::new(lon1, lat1),
+                    RawCoord::new(lon2, lat2),
+                    dlon2m,
+                    dlat2m,
+                );
             }
 
             // 2. Check nogo areas against the (possibly truncated) segment
-            if d > 0.0 {
+            if seg.d > 0.0 {
                 for nogo in &self.active_nogos {
-                    let x1 = f64::from(lon1 - nogo.center.ilon) * dlon2m;
-                    let y1 = f64::from(lat1 - nogo.center.ilat) * dlat2m;
-                    let x2 = f64::from(lon2 - nogo.center.ilon) * dlon2m;
-                    let y2 = f64::from(lat2 - nogo.center.ilat) * dlat2m;
-                    let r12 = x1 * x1 + y1 * y1;
-                    let r22 = x2 * x2 + y2 * y2;
-                    let mut radius = if r12 < r22 {
-                        (y1 * dx - x1 * dy).abs() / d
-                    } else {
-                        (y2 * dx - x2 * dy).abs() / d
-                    };
-                    if radius >= nogo.radius {
+                    if seg.project_point(nogo.center, nogo.radius, false).is_none() {
                         continue;
-                    }
-                    let mut s1 = x1 * dx + y1 * dy;
-                    let mut s2 = x2 * dx + y2 * dy;
-                    if s1 < 0.0 {
-                        s1 = -s1;
-                        s2 = -s2;
-                    }
-                    if s2 > 0.0 {
-                        radius = (if s1 < s2 { r12 } else { r22 }).sqrt();
-                        if radius > nogo.radius {
-                            continue;
-                        }
                     }
 
                     match &nogo.polygon {
@@ -584,7 +499,8 @@ impl SearchContext {
                             Some(w) => {
                                 if nogo_cost >= 0.0 {
                                     nogo_cost +=
-                                        nogo.distance_within_circle(lon1, lat1, lon2, lat2, d) * w;
+                                        nogo.distance_within_circle(lon1, lat1, lon2, lat2, seg.d)
+                                            * w;
                                 }
                             }
                         },
@@ -615,9 +531,8 @@ impl SearchContext {
             }
         }
 
-        let _ = distance; // keep import clean
         SegmentEval {
-            dist_m: d.round().max(1.0) as i32,
+            dist_m: seg.d.round().max(1.0) as i32,
             nogo_cost,
             shortest_match,
             way_fraction,

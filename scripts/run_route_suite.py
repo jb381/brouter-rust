@@ -22,7 +22,6 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import json
-import os
 import random
 import shutil
 import statistics
@@ -46,25 +45,48 @@ def build_url(base: str, case: dict[str, Any]) -> str:
     return f"{base.rstrip('/')}/brouter?{urllib.parse.urlencode(params)}"
 
 
+EMPTY_METRICS: dict[str, Any] = {
+    "distance_m": 0,
+    "ascend_m": 0,
+    "cost": 0,
+    "time_s": 0.0,
+    "track_points": 0,
+    "voice_hints": 0,
+    "output_bytes": 0,
+}
+
+
+def make_result(
+    case: dict[str, Any],
+    ok: bool,
+    error: str | None,
+    latency_ms: float,
+    metrics: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return {
+        "id": case["id"],
+        "category": case["category"],
+        "profile": case["profile"],
+        "waypoints": case["waypoints"],
+        "beeline_m": case["beeline_m"],
+        "ok": ok,
+        "error": error,
+        "latency_ms": round(latency_ms, 2),
+        **(metrics if metrics is not None else EMPTY_METRICS),
+    }
+
+
 def validate_and_extract(case: dict[str, Any], raw: bytes) -> tuple[bool, str | None, dict[str, Any]]:
     text = raw.decode("utf-8", errors="replace")
     if not text.strip():
-        return False, "empty response body", {}
+        return False, "empty response body", dict(EMPTY_METRICS)
 
     params = case.get("params", {})
     mode = str(params.get("engineMode", "0"))
     fmt = str(params.get("format", "geojson")).lower()
     expected = case.get("expected") or {}
 
-    metrics: dict[str, Any] = {
-        "distance_m": 0,
-        "ascend_m": 0,
-        "cost": 0,
-        "time_s": 0.0,
-        "track_points": 0,
-        "voice_hints": 0,
-        "output_bytes": len(raw),
-    }
+    metrics: dict[str, Any] = {**EMPTY_METRICS, "output_bytes": len(raw)}
 
     if mode in ("2", "3"):
         try:
@@ -156,55 +178,13 @@ def run_one(base: str, case: dict[str, Any], timeout_s: float) -> dict[str, Any]
     except urllib.error.HTTPError as e:
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         body = e.read().decode("utf-8", errors="replace")[:300]
-        return {
-            "id": case["id"],
-            "category": case["category"],
-            "profile": case["profile"],
-            "waypoints": case["waypoints"],
-            "beeline_m": case["beeline_m"],
-            "ok": False,
-            "error": f"HTTP {e.code}: {body}",
-            "latency_ms": round(elapsed_ms, 2),
-            "distance_m": 0,
-            "ascend_m": 0,
-            "cost": 0,
-            "time_s": 0.0,
-            "track_points": 0,
-            "voice_hints": 0,
-            "output_bytes": 0,
-        }
+        return make_result(case, False, f"HTTP {e.code}: {body}", elapsed_ms)
     except Exception as e:
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        return {
-            "id": case["id"],
-            "category": case["category"],
-            "profile": case["profile"],
-            "waypoints": case["waypoints"],
-            "beeline_m": case["beeline_m"],
-            "ok": False,
-            "error": f"request error: {e}",
-            "latency_ms": round(elapsed_ms, 2),
-            "distance_m": 0,
-            "ascend_m": 0,
-            "cost": 0,
-            "time_s": 0.0,
-            "track_points": 0,
-            "voice_hints": 0,
-            "output_bytes": 0,
-        }
+        return make_result(case, False, f"request error: {e}", elapsed_ms)
 
     ok, err, metrics = validate_and_extract(case, raw)
-    return {
-        "id": case["id"],
-        "category": case["category"],
-        "profile": case["profile"],
-        "waypoints": case["waypoints"],
-        "beeline_m": case["beeline_m"],
-        "ok": ok,
-        "error": err,
-        "latency_ms": round(elapsed_ms, 2),
-        **metrics,
-    }
+    return make_result(case, ok, err, elapsed_ms, metrics)
 
 
 def pct(sorted_vals: list[float], p: float) -> float:
@@ -380,26 +360,26 @@ def main() -> int:
 
         t0 = time.perf_counter()
         results: list[dict[str, Any]] = []
+        fails = 0
+
+        def record(i: int, r: dict[str, Any]) -> None:
+            nonlocal fails
+            results.append(r)
+            if not r["ok"]:
+                fails += 1
+                if not args.quiet:
+                    print(f"FAIL [{r['id']}] ({r['category']}, {r['profile']}): {r['error']}", file=sys.stderr)
+            if not args.quiet and (i % 100 == 0 or i == len(work)):
+                print(f"Progress: {i}/{len(work)} ({fails} failed) [{time.perf_counter() - t0:.1f}s]")
+
         if args.workers <= 1:
             for i, c in enumerate(work, 1):
-                r = run_one(base_url, c, args.timeout_secs)
-                results.append(r)
-                if not r["ok"] and not args.quiet:
-                    print(f"FAIL [{r['id']}] ({r['category']}, {r['profile']}): {r['error']}", file=sys.stderr)
-                if not args.quiet and (i % 100 == 0 or i == len(work)):
-                    fails = sum(1 for x in results if not x["ok"])
-                    print(f"Progress: {i}/{len(work)} ({fails} failed) [{time.perf_counter() - t0:.1f}s]")
+                record(i, run_one(base_url, c, args.timeout_secs))
         else:
             with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as ex:
                 futs = [ex.submit(run_one, base_url, c, args.timeout_secs) for c in work]
                 for i, fut in enumerate(concurrent.futures.as_completed(futs), 1):
-                    r = fut.result()
-                    results.append(r)
-                    if not r["ok"] and not args.quiet:
-                        print(f"FAIL [{r['id']}] ({r['category']}, {r['profile']}): {r['error']}", file=sys.stderr)
-                    if not args.quiet and (i % 100 == 0 or i == len(work)):
-                        fails = sum(1 for x in results if not x["ok"])
-                        print(f"Progress: {i}/{len(work)} ({fails} failed) [{time.perf_counter() - t0:.1f}s]")
+                    record(i, fut.result())
         wall_s = time.perf_counter() - t0
 
         by_cat_map: dict[str, list[dict[str, Any]]] = defaultdict(list)
