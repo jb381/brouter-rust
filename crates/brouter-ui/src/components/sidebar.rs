@@ -2,6 +2,7 @@
 
 use brouter_core::OutputFormat;
 use leptos::prelude::*;
+use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::api::{
@@ -10,9 +11,9 @@ use crate::api::{
 };
 use crate::components::explore_panel::ExplorePanel;
 use crate::components::icons::{
-    BrandLogo, IconArrow, IconBan, IconBike, IconCamera, IconCar, IconClose, IconCompass,
-    IconDatabase, IconDownload, IconFlag, IconFoot, IconLock, IconLoop, IconPanelLeft, IconPolygon,
-    IconReverse, IconRoute, IconSettings,
+    BrandLogo, IconArrow, IconBan, IconBike, IconCamera, IconCar, IconChevronDown, IconChevronUp,
+    IconClose, IconCompass, IconDatabase, IconDownload, IconFlag, IconFoot, IconLock, IconLoop,
+    IconPanelLeft, IconPolygon, IconReverse, IconRoute, IconSettings,
 };
 use crate::components::instructions::{DataTab, TurnsTab};
 use crate::components::parcours_panel::ParcoursPanel;
@@ -220,6 +221,49 @@ pub fn ProfilePicker(state: UiState) -> impl IntoView {
             </select>
         </div>
     }
+}
+
+#[component]
+pub fn WaypointMoveButtons(state: UiState, index: usize) -> impl IntoView {
+    let movable = state.movable_waypoints();
+    let (start, end) = (movable.start, movable.end);
+    let move_stop = move |delta, event: web_sys::MouseEvent| {
+        let Some(target) = state.move_waypoint(index, delta) else {
+            return;
+        };
+        // The list is rebuilt after a move. Keep keyboard focus on the same stop.
+        if event.detail() == 0 {
+            request_animation_frame(move || {
+                let button = if target == start || target + 1 == end {
+                    "button:enabled"
+                } else if delta < 0 {
+                    ".move-up"
+                } else {
+                    ".move-down"
+                };
+                let selector = format!("[data-waypoint='{target}'] {button}");
+                if let Ok(Some(button)) = document().query_selector(&selector)
+                    && let Ok(button) = button.dyn_into::<web_sys::HtmlElement>()
+                {
+                    let _ = button.focus();
+                }
+            });
+        }
+    };
+    (movable.len() > 1 && movable.contains(&index)).then(|| {
+        view! {
+            <span class="wpt-move" data-waypoint=index>
+                <button class="move-up" title="Move waypoint up" disabled=index == start
+                    on:click=move |ev| move_stop(-1, ev)>
+                    <IconChevronUp />
+                </button>
+                <button class="move-down" title="Move waypoint down" disabled=index + 1 == end
+                    on:click=move |ev| move_stop(1, ev)>
+                    <IconChevronDown />
+                </button>
+            </span>
+        }
+    })
 }
 
 #[component]
@@ -595,6 +639,7 @@ pub fn Sidebar(
                                                                 }
                                                             >{if is_direct { "Direct" } else { "Route" }}</button>
                                                         })}
+                                                        <WaypointMoveButtons state=state index=i />
                                                         {if is_locked_end {
                                                             view! {
                                                                 <span class="wpt-lock-icon" title="Anchored to mandatory parcours">

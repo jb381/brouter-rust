@@ -10,7 +10,8 @@ use crate::components::icons::{
     IconLock, IconPlus, IconReverse, IconUpload,
 };
 use crate::components::sidebar::{
-    AlternativesSelector, ProfilePicker, format_distance, format_duration, format_thousands,
+    AlternativesSelector, ProfilePicker, WaypointMoveButtons, format_distance, format_duration,
+    format_thousands,
 };
 use crate::map_bridge;
 use crate::parcours::{
@@ -638,6 +639,7 @@ pub fn ParcoursPanel(
                                                                                 }
                                                                             >{if is_direct { "Direct" } else { "Route" }}</button>
                                                                         })}
+                                                                        <WaypointMoveButtons state=state index=wi />
                                                                         {(!is_start && !is_end).then(|| view! {
                                                                             <button
                                                                                 class="icon-del"
