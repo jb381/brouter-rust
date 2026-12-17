@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - Explore Data Enrichment, 50% Lower Routing Peak RAM & Cloud Run GCSFuse Cache
+
+### Added
+- **Explore Sidebar Tab & Data Enrichment** (`brouter-ui`):
+  - **OpenStreetMap POIs (Overpass API)**: 7 cycling/touring categories (*Bike & repair*, *Drinking water*, *Shops & bakeries*, *Hotels & camp*, *Cafés & food*, *Train stations*, *Toilets & shelter*) with **Along route** corridor (`250 m`–`2 km`) and **This area** viewport searches, regional Overpass fallback, one-click **+ Via-point** insertion, and **Pin to GPX** export in both server and offline WASM modes.
+  - **Street-Level & Scenic Photos**: **Panoramax** street-level surface previews (including **Pick on map** mode) and **Wikimedia Commons** geotagged photo galleries with map markers and a keyboard-navigable lightbox modal.
+  - **Route Weather, Wind & Offline Daylight**: pure-Rust offline NOAA sunrise/sunset calculation with ETA vs. sunset margin and pre-sunrise warnings, plus batched **Open-Meteo** hourly route forecasts with headwind/tailwind/crosswind analysis, map wind arrows, and an elevation-header weather badge.
+  - **Satellite Basemap & Trail Overlays**: Esri World Imagery satellite layer and toggleable Waymarked Trails (*Cycling*, *Hiking*, *MTB*), POI, photo, and weather layers in Leaflet's layer control.
+- **Configurable Micro-Tile Cache & Memory Benchmarking** (`brouter-server`, `scripts/run_route_suite.py`): added `--tile-cache-mb` to `brouter serve` and `brouter mcp`, and added `/proc/<pid>/status` `VmRSS`/`VmHWM` peak memory sampling and detailed parity diff reporting to the route benchmark runner.
+
+### Changed
+- **Halved Routing Peak RAM & Faster Profile Evaluation** (`brouter-core`, `brouter-mapaccess`, `brouter-expressions`): reduced server peak RSS by ~50.8% under 4-worker load with byte-for-byte route parity across the 1,305-route DACH suite via recycled A\* open-frontier slots, compact 12-byte closed `TraceNode` backtracking, packed 4-byte `BlobRef` / smaller `OsmNode` (`20 B`) and `OsmLink` (`24 B`) arena layouts, global way-description interning with `O(1)` flat-array `WayEvaluator::evaluate_by_id`, and arena buffer release after large routes.
+- **Cloud Run Capacity & GCSFuse In-Memory Cache** (`.github/workflows/deploy.yml`): upgraded Cloud Run `brouter-api` to `4Gi` RAM (`--concurrency=4`, `--threads=2`) with a `1536Mi` mounted `gcs-cache` in-memory volume for GCSFuse parallel range-read caching.
+
 ## [0.4.0] - Ultra-Cycling Planner, Tretvieh Profile, Full-Screen Map & Tag-Driven Deploys
 
 ### Added
