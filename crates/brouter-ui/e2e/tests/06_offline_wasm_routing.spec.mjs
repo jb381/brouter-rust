@@ -27,6 +27,8 @@ test.describe("06 · Offline In-Browser WASM Routing Mode", () => {
     page,
   }) => {
     const tracker = await setupPage(page);
+    // Exercise the embedded profile catalog and its controls without server metadata.
+    await page.route("**/api/profiles", (route) => route.fulfill({ json: [] }));
     await openApp(page);
     await openPlanner(page);
 
@@ -54,6 +56,7 @@ test.describe("06 · Offline In-Browser WASM Routing Mode", () => {
 
     // Switch back to Planner tab and route across Dreieich tile border (E5_N50 -> E5_N45)
     await nav.getByRole("button", { name: "Plan", exact: true }).click();
+    await page.getByLabel("Routing Profile").selectOption("vibepacking");
     await addWaypointByCoords(page, 50.002515, 8.720897, "A");
     await addWaypointByCoords(page, 49.99751, 8.723658, "B");
 
@@ -69,10 +72,17 @@ test.describe("06 · Offline In-Browser WASM Routing Mode", () => {
 
     // Verify offline custom .brf validation in Profile editor
     await page.getByRole("button", { name: "Advanced profile" }).click();
+    const intensity = page.locator(".param-item", { hasText: "gravel_intensity" }).locator("select");
+    await expect(intensity).toHaveValue("1");
+    await intensity.selectOption("2");
+    await page.locator(".param-item", { hasText: "bikepacking_loaded" }).locator("input").check();
+    await expect(page).toHaveURL(/profile:bikepacking_loaded=1/);
+    await waitForRouteSummary(page);
     await page.getByRole("button", { name: "Edit .brf" }).click();
     const dialog = page.getByRole("dialog", { name: "Profile editor" });
     await expect(dialog).toBeVisible();
     const src = await dialog.getByLabel("Profile source").inputValue();
+    expect(src).toContain("gravel_intensity");
     await dialog.getByLabel("Profile source").fill(`# offline wasm edit\n${src}`);
     await dialog.getByRole("button", { name: "Compile and apply" }).click();
     await expect(dialog).toHaveCount(0);

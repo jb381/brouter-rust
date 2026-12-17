@@ -55,7 +55,7 @@ test.describe("02 · Routing, Profiles, Alternatives, Direct Legs & Undo/Redo", 
     const picker = page.locator(".nav-profile-select");
     const observedSignatures = new Map();
 
-    for (const prof of ["fastbike", "gravel", "tretvieh"]) {
+    for (const prof of ["fastbike", "gravel", "vibepacking", "tretvieh"]) {
       const respPromise = page.waitForResponse(
         (r) => r.url().includes("/brouter?") && r.url().includes(`profile=${prof}`)
       );
