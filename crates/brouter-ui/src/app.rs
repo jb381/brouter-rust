@@ -17,7 +17,7 @@ use crate::components::elevation_chart::ElevationChart;
 use crate::components::explore_panel::{PhotoLightboxModal, inspect_street_photo_at};
 use crate::components::icons::{
     IconBan, IconCamera, IconCheck, IconFit, IconLayers, IconLoop, IconMapPin, IconPolygon,
-    IconRedo, IconRoute, IconSettings, IconShare, IconTrash, IconUndo, IconUpload,
+    IconRedo, IconSettings, IconShare, IconTrash, IconUndo, IconUpload,
 };
 use crate::components::parcours_panel::import_gpx_files;
 use crate::components::profile_editor::ProfileEditorModal;
@@ -792,7 +792,6 @@ pub fn App() -> impl IntoView {
                             >
                                 <img src="assets/mark.svg" width="38" height="31" alt="BRouter.rs" />
                                 "Planner"
-                                <IconRoute />
                             </button>
                             <SearchBox state=state />
                         </div>

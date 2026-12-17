@@ -33,6 +33,9 @@ test.describe("02 · Routing, Profiles, Alternatives, Direct Legs & Undo/Redo", 
     expect(distM).toBeGreaterThan(TEST_ROUTE.minDistM);
     expect(distM).toBeLessThan(TEST_ROUTE.maxDistM);
 
+    await expect(page.locator("#planner").getByRole("button", { name: "Create round trip" })).toBeHidden();
+    await expect(page.getByRole("button", { name: "Main route" })).toHaveAttribute("aria-pressed", "true");
+
     // Compact route stats & route summary breakdowns rendered
     await expect(page.locator(".nav-stats")).toBeVisible();
     await expect(page.locator(".breakdown-block")).toHaveCount(2);
@@ -91,6 +94,7 @@ test.describe("02 · Routing, Profiles, Alternatives, Direct Legs & Undo/Redo", 
     expect((await alt1Promise).status()).toBe(200);
     const alt1Dist = parseDistanceMeters(await waitForRouteSummary(page));
     expect(alt1Dist).toBeGreaterThan(TEST_ROUTE.minDistM);
+    await expect(page.getByRole("button", { name: "Alt 1" })).toHaveAttribute("aria-pressed", "true");
 
     // Switch back to Main route
     const mainPromise = page.waitForResponse(

@@ -3,6 +3,25 @@ import { TEST_ROUTE, openApp, setupPage } from "./helpers.mjs";
 
 test.use({ hasTouch: true, isMobile: true });
 
+test("the small-screen planner keeps round trips in reach without scrolling", async ({ page }) => {
+  const tracker = await setupPage(page);
+  await page.setViewportSize({ width: 320, height: 568 });
+  await openApp(page);
+  await page.getByRole("button", { name: "Open planner" }).tap();
+
+  const planner = page.locator("#planner");
+  const loop = planner.getByRole("button", { name: "Create round trip" });
+  await expect(page.locator(".roundtrip-popover")).toBeHidden();
+  await expect(planner.getByRole("button", { name: "Reverse" })).toBeHidden();
+  await expect(planner.getByRole("group", { name: "Alternative Route" })).toBeHidden();
+  await expect(loop).toBeInViewport({ ratio: 1 });
+  await expect(planner.locator("details.avoid summary")).toBeInViewport({ ratio: 1 });
+  await loop.tap();
+  await expect(planner).toBeHidden();
+  await expect(page.locator(".roundtrip-popover")).toBeVisible();
+  tracker.assertNoErrors();
+});
+
 test("tap the map, undo and reopen tools without dropping extra pins", async ({ page }) => {
   const tracker = await setupPage(page);
   await page.setViewportSize({ width: 320, height: 568 });
