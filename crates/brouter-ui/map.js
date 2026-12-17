@@ -249,6 +249,7 @@
         });
         const marker = L.marker([pt.lat, pt.lon], {
           draggable: !isLockedEnd,
+          zIndexOffset: 1000,
           icon,
         }).addTo(waypointLayer);
         const tip = isLockedEnd
@@ -888,11 +889,12 @@
           className: "brouter-weather-icon",
           html,
           iconSize: [52, 24],
-          iconAnchor: [26, 12],
+          // Keep the 32px draggable waypoint below the forecast badge clear.
+          iconAnchor: [26, 44],
         });
         const tip = `<strong>${escapeHtml(wp.eta_local)} · km ${(wp.dist_m / 1000).toFixed(1)}</strong><br/>${escapeHtml(wp.condition)} · ${wp.temp_c.toFixed(1)}°C · ${wp.precip_prob_pct}% rain<br/>${escapeHtml(wp.wind_label)} (${Math.round(wp.wind_speed_kmh)} km/h)`;
         L.marker([wp.lat, wp.lon], { icon, interactive: true })
-          .bindTooltip(tip, { direction: "top", offset: [0, -14] })
+          .bindTooltip(tip, { direction: "top", offset: [0, -46] })
           .addTo(weatherLayer);
       }
     },

@@ -14,7 +14,7 @@ use crate::enrichment::{
     PoiCategory, build_overpass_bbox_query, build_overpass_corridor_query, count_pois_by_category,
     evaluate_daylight, fetch_overpass_pois, fetch_panoramax_photos, fetch_route_weather,
     fetch_wikimedia_photos, format_datetime_local_input, format_hhmm_local,
-    parse_datetime_local_input, sample_route_coords, wmo_weather_label,
+    in_europe_mirror_region, parse_datetime_local_input, sample_route_coords, wmo_weather_label,
 };
 use crate::map_bridge;
 use crate::state::{DrawMode, UiState};
@@ -43,7 +43,7 @@ pub fn inspect_street_photo_at(state: UiState, lon: f64, lat: f64) {
             }
             Ok(items) => {
                 let first_id = items.first().map(|p| p.id.clone());
-                state.photos.set(items);
+                state.replace_photos(items);
                 state.selected_photo_id.set(first_id);
             }
             Err(e) => {
@@ -83,7 +83,8 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
         state.poi_status.set(None);
 
         spawn_local(async move {
-            let res = fetch_overpass_pois(&query, &cats, Some(&route.points)).await;
+            let regional = route.points.iter().all(|p| in_europe_mirror_region(p.lat, p.lon));
+            let res = fetch_overpass_pois(&query, &cats, Some(&route.points), regional).await;
             if state.poi_seq.get_untracked() != seq {
                 return;
             }
@@ -140,7 +141,9 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
         state.poi_status.set(None);
 
         spawn_local(async move {
-            let res = fetch_overpass_pois(&query, &cats, route_pts.as_deref()).await;
+            let regional = in_europe_mirror_region(bounds.south, bounds.west)
+                && in_europe_mirror_region(bounds.north, bounds.east);
+            let res = fetch_overpass_pois(&query, &cats, route_pts.as_deref(), regional).await;
             if state.poi_seq.get_untracked() != seq {
                 return;
             }
@@ -224,13 +227,13 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
             state.photo_loading.set(false);
             match res {
                 Ok(items) if items.is_empty() => {
-                    state.photos.set(Vec::new());
+                    state.replace_photos(Vec::new());
                     state
                         .photo_error
                         .set(Some("No geotagged Wikimedia Commons photos found nearby.".to_owned()));
                 }
                 Ok(items) => {
-                    state.photos.set(items);
+                    state.replace_photos(items);
                 }
                 Err(e) => {
                     state.photo_error.set(Some(e));
@@ -271,14 +274,14 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
             state.photo_loading.set(false);
             match res {
                 Ok(items) if items.is_empty() => {
-                    state.photos.set(Vec::new());
+                    state.replace_photos(Vec::new());
                     state.photo_error.set(Some(
                         "No Panoramax street-level imagery found here yet. Try Wikimedia scenic photos."
                             .to_owned(),
                     ));
                 }
                 Ok(items) => {
-                    state.photos.set(items);
+                    state.replace_photos(items);
                 }
                 Err(e) => {
                     state.photo_error.set(Some(e));
@@ -301,11 +304,7 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
                     {move || (!state.pois.read().is_empty()).then(|| view! {
                         <button
                             class="btn-compact"
-                            on:click=move |_| {
-                                state.pois.set(Vec::new());
-                                state.poi_status.set(None);
-                                state.poi_error.set(None);
-                            }
+                            on:click=move |_| state.clear_pois()
                         >"Clear"</button>
                     })}
                 </div>
@@ -339,7 +338,7 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
                 <div class="explore-action-row">
                     <button
                         class="primary explore-btn"
-                        disabled=move || state.poi_loading.get() || state.route.read().is_none()
+                        disabled=move || state.poi_loading.get() || state.loading.get() || state.route.read().is_none()
                         title="Find selected POIs along the computed route corridor"
                         on:click=search_pois_along_route
                     >
@@ -348,17 +347,18 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
                     <select
                         class="explore-radius-select"
                         aria-label="Corridor radius"
-                        prop:value=move || state.poi_corridor_m.get().to_string()
                         on:change=move |ev| {
                             if let Ok(r) = event_target_value(&ev).parse::<u32>() {
                                 state.poi_corridor_m.set(r);
                             }
                         }
                     >
-                        <option value="250">"250 m"</option>
-                        <option value="500">"500 m"</option>
-                        <option value="1000">"1 km"</option>
-                        <option value="2000">"2 km"</option>
+                        {[(250, "250 m"), (500, "500 m"), (1000, "1 km"), (2000, "2 km")]
+                            .into_iter().map(|(radius, label)| view! {
+                                <option value=radius.to_string()
+                                    selected=move || state.poi_corridor_m.get() == radius
+                                >{label}</option>
+                            }).collect_view()}
                     </select>
                     <button
                         class="explore-btn"
@@ -497,10 +497,7 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
                     {move || state.weather_report.read().is_some().then(|| view! {
                         <button
                             class="btn-compact"
-                            on:click=move |_| {
-                                state.weather_report.set(None);
-                                state.weather_error.set(None);
-                            }
+                            on:click=move |_| state.clear_weather()
                         >"Clear"</button>
                     })}
                 </div>
@@ -521,15 +518,18 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
                             on:change=move |ev| {
                                 let raw = event_target_value(&ev);
                                 let tz = state.tz_offset_east_min.get_untracked();
+                                state.clear_weather();
                                 if let Some(ts) = parse_datetime_local_input(&raw, tz) {
                                     state.departure_utc_secs.set(ts);
+                                } else {
+                                    state.departure_utc_secs.notify();
                                 }
                             }
                         />
                     </label>
                     <button
                         class="primary explore-btn"
-                        disabled=move || state.weather_loading.get() || state.route.read().is_none()
+                        disabled=move || state.weather_loading.get() || state.loading.get() || state.route.read().is_none()
                         on:click=load_weather
                     >
                         {move || if state.weather_loading.get() { "Loading…" } else { "Check forecast" }}
@@ -542,16 +542,21 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
                     let last = route.points.last()?;
                     let dep = state.departure_utc_secs.get();
                     let tz = state.tz_offset_east_min.get();
-                    let dl = evaluate_daylight(dep, route.total_time_s, last.lat, last.lon);
+                    let dl = evaluate_daylight(dep, route.total_time_s, route.points.first()?, last);
                     let start_str = format_hhmm_local(dl.departure_utc_secs, tz);
                     let eta_str = format_hhmm_local(dl.eta_utc_secs, tz);
                     let sunset_str = dl.sunset_utc_secs.map(|s| format_hhmm_local(s, tz));
                     let sunrise_str = dl.sunrise_utc_secs.map(|s| format_hhmm_local(s, tz));
-                    let warn = dl.finishes_after_sunset;
+                    let warn = dl.polar_night || dl.starts_before_sunrise || dl.finishes_after_sunset
+                        || dl.sunset_margin_min.is_some_and(|m| m < 45);
                     let badge = if dl.polar_night {
                         "Polar night — lights required".to_owned()
                     } else if dl.polar_day {
                         "Midnight sun — full daylight".to_owned()
+                    } else if dl.starts_before_sunrise && dl.finishes_after_sunset {
+                        "Starts before sunrise and ends after sunset — bring lights".to_owned()
+                    } else if dl.starts_before_sunrise {
+                        "Starts before sunrise — bring lights".to_owned()
                     } else if let Some(margin) = dl.sunset_margin_min {
                         if margin < 0 {
                             format!("{} min after sunset — bring lights", margin.abs())
@@ -678,11 +683,7 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
                     {move || (!state.photos.read().is_empty()).then(|| view! {
                         <button
                             class="btn-compact"
-                            on:click=move |_| {
-                                state.photos.set(Vec::new());
-                                state.selected_photo_id.set(None);
-                                state.photo_error.set(None);
-                            }
+                            on:click=move |_| state.clear_photos()
                         >"Clear"</button>
                     })}
                 </div>

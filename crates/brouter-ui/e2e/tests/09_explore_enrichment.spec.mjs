@@ -13,6 +13,8 @@ const SAMPLE_PNG = Buffer.from(
   "base64"
 );
 
+test.use({ timezoneId: "Europe/Berlin" });
+
 test.describe("09 · Explore Enrichment (OSM POIs, Weather, Photos & Overlays)", () => {
   test("discovers OSM POIs, pins to GPX export, adds via-point, loads weather & photos, and exposes overlays", async ({
     page,
@@ -21,7 +23,7 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather, Photos & Overlays)",
 
     // Deterministic Overpass mock returning Bike shop, Supermarket & Drinking water near TEST_ROUTE
     let overpassBody = "";
-    await page.route("https://overpass-api.de/api/interpreter", async (route) => {
+    await page.route("https://overpass.private.coffee/api/interpreter", async (route) => {
       overpassBody = route.request().postData() || "";
       await route.fulfill({
         status: 200,
@@ -123,7 +125,10 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather, Photos & Overlays)",
       });
     });
 
+    let releasePhotos;
+    const photoGate = new Promise((resolve) => { releasePhotos = resolve; });
     await page.route(/https:\/\/api\.panoramax\.xyz\/api\/search.*/, async (route) => {
+      await photoGate;
       await route.fulfill({
         status: 200,
         contentType: "application/json",
@@ -184,6 +189,7 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather, Photos & Overlays)",
     // 3) Search OSM POIs along route
     await page.getByRole("button", { name: "Along route" }).click();
     await expect(page.locator(".poi-item")).toHaveCount(3);
+    await expect(page.getByLabel("Corridor radius")).toHaveValue("500");
     expect(decodeURIComponent(overpassBody)).toContain("around:500,");
     await expect(page.locator(".brouter-poi-icon")).toHaveCount(3);
 
@@ -201,6 +207,8 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather, Photos & Overlays)",
     const reweRow = page.locator(".poi-item").filter({ hasText: "Rewe City" });
     await reweRow.getByRole("button", { name: "+ Via" }).click();
     await expect(page.locator(".brouter-wpt-icon")).toHaveCount(3);
+    await expect(page.locator(".poi-item")).toHaveCount(0);
+    await expect(page.locator(".pinned-pois-box")).toContainText("Radhaus Mitte");
 
     // 4) Fetch Open-Meteo route forecast & wind analysis
     await page.getByRole("button", { name: "Check forecast" }).click();
@@ -209,6 +217,17 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather, Photos & Overlays)",
     await expect(page.locator(".ele-weather-badge")).toBeVisible();
     await expect(page.locator(".brouter-weather-icon")).toHaveCount(2);
 
+    // The weather layer must leave both waypoint centers draggable.
+    for (const selector of [".wpt-start", ".wpt-end"]) {
+      await page.locator(selector).click({ trial: true, position: { x: 16, y: 16 } });
+    }
+    await nav.getByRole("button", { name: "Planner" }).click();
+    await page.getByTitle("Reverse route").click();
+    await waitForRouteSummary(page);
+    await expect(page.locator(".brouter-weather-icon, .ele-weather-badge")).toHaveCount(0);
+    await nav.getByRole("button", { name: "Explore" }).click();
+    await expect(page.locator(".weather-report-wrap")).toHaveCount(0);
+
     // 5) Fetch Wikimedia Commons & Panoramax photos, inspect lightbox & map pick mode
     await page.getByRole("button", { name: "Wikimedia", exact: true }).click();
     await expect(page.locator(".photo-card")).toHaveCount(1);
@@ -216,6 +235,12 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather, Photos & Overlays)",
     await expect(page.locator(".brouter-photo-icon")).toHaveCount(1);
 
     await page.getByRole("button", { name: "Panoramax", exact: true }).click();
+    // Open the previous gallery while its replacement is still loading.
+    await page.locator(".photo-card").first().click();
+    await expect(page.locator(".photo-lightbox-card")).toBeVisible();
+    releasePhotos();
+    await expect(page.locator(".photo-lightbox-card")).toHaveCount(0);
+    await expect(page.locator(".workspace")).toHaveJSProperty("inert", false);
     await expect(page.locator(".photo-card")).toHaveCount(1);
     await expect(page.locator(".photo-card")).toContainText("Panoramax");
 
@@ -235,6 +260,92 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather, Photos & Overlays)",
     await expect(page.locator(".photo-lightbox-card")).toHaveCount(0);
     await page.getByRole("button", { name: "Done", exact: true }).click();
 
+    tracker.assertNoErrors();
+  });
+
+  test("keeps the radius in sync and recovers from malformed Overpass replies", async ({ page }) => {
+    const tracker = await setupPage(page);
+    const queries = [];
+    let unavailable = false;
+    await page.route("https://overpass.private.coffee/api/interpreter", (route) =>
+      route.fulfill({ contentType: "text/html", body: "<html>Server error</html>" })
+    );
+    await page.route("https://ovp.dresel.systems/api/interpreter", (route) => {
+      queries.push(new URLSearchParams(route.request().postData()).get("data"));
+      return route.fulfill({ json: unavailable ? { remark: "timeout", elements: [] } : {
+        elements: [
+          { type: "node", id: 1, ...TEST_ROUTE.mid, tags: { man_made: "water_tap" } },
+          { type: "node", id: 2, ...TEST_ROUTE.mid, tags: { amenity: "drinking_water" } },
+        ],
+      } });
+    });
+    await openApp(page, TEST_ROUTE.hash);
+    await openPlanner(page);
+    await waitForRouteSummary(page);
+    const nav = page.getByRole("navigation", { name: "Planner" });
+    await nav.getByRole("button", { name: "Explore" }).click();
+    const radius = page.getByLabel("Corridor radius");
+    await expect(radius).toHaveValue("500");
+    await radius.selectOption("2000");
+    await nav.getByRole("button", { name: "Planner" }).click();
+    await nav.getByRole("button", { name: "Explore" }).click();
+    await expect(radius).toHaveValue("2000");
+    await page.getByRole("button", { name: "Along route" }).click();
+    await expect(page.locator(".poi-item")).toHaveCount(1);
+    expect(queries[0]).toContain("around:2000,");
+    unavailable = true;
+    await page.getByRole("button", { name: "This area" }).click();
+    await expect(page.locator(".explore-notice-err")).toContainText("retry later");
+    await expect(page.locator(".explore-notice-err")).not.toContainText("JSON");
+    tracker.assertNoErrors();
+  });
+
+  test("rejects stale forecasts and warns for departures before sunrise", async ({ page }) => {
+    const tracker = await setupPage(page);
+    await page.clock.setFixedTime(new Date("2026-12-17T01:00:00Z"));
+    await page.setViewportSize({ width: 320, height: 640 });
+    await openApp(page, TEST_ROUTE.hash);
+    await openPlanner(page);
+    await waitForRouteSummary(page);
+    await page.getByRole("button", { name: "Explore", exact: true }).click();
+    const departure = page.getByLabel("Departure time");
+    const button = page.getByRole("button", { name: "Check forecast" });
+    const setTime = async (value) => {
+      await departure.fill(value);
+      await departure.blur();
+    };
+    expect((await departure.boundingBox()).width).toBeGreaterThan(210);
+    const start = await page.evaluate(() => new Date("2026-12-17T03:00").getTime() / 1000);
+    let releaseWeather;
+    let requests = 0;
+    const weatherGate = new Promise((resolve) => { releaseWeather = resolve; });
+    await page.route("https://api.open-meteo.com/**", async (route) => {
+      requests += 1;
+      if (requests === 2) await weatherGate;
+      const hourly = {
+        time: [start], temperature_2m: [2], precipitation: [0], precipitation_probability: [0],
+        weather_code: [2], wind_speed_10m: [10], wind_direction_10m: [45],
+      };
+      await route.fulfill({ json: [{ hourly }, { hourly }] });
+    });
+    await setTime("2026-12-17T03:00");
+    await expect(page.locator(".daylight-warn")).toContainText("before sunrise");
+    await button.click();
+    await expect(page.locator(".weather-report-wrap")).toBeVisible();
+    await setTime("2026-12-17T03:15");
+    await expect(page.locator(".weather-report-wrap")).toHaveCount(0);
+    const request = page.waitForRequest("https://api.open-meteo.com/**");
+    await button.click();
+    await request;
+    await setTime("2027-01-17T12:00");
+    await expect(button).toBeEnabled();
+    const finished = page.waitForResponse("https://api.open-meteo.com/**");
+    releaseWeather();
+    await (await finished).finished();
+    await button.click();
+    await expect(page.locator(".explore-notice-err")).toContainText("7-day forecast");
+    expect(requests).toBe(2);
+    await expect(page.locator(".weather-report-wrap, .brouter-weather-icon")).toHaveCount(0);
     tracker.assertNoErrors();
   });
 });

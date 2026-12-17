@@ -436,6 +436,36 @@ impl UiState {
         });
     }
 
+    // Invalidate pending responses as well as visible data. Pins are user
+    // selections and deliberately survive a new search or a route edit.
+    pub fn clear_pois(&self) {
+        self.poi_seq.update(|seq| *seq += 1);
+        self.poi_loading.set(false);
+        self.pois.set(Vec::new());
+        self.poi_status.set(None);
+        self.poi_error.set(None);
+    }
+
+    pub fn clear_weather(&self) {
+        self.weather_seq.update(|seq| *seq += 1);
+        self.weather_loading.set(false);
+        self.weather_report.set(None);
+        self.weather_error.set(None);
+    }
+
+    pub fn replace_photos(&self, photos: Vec<PhotoItem>) {
+        // A preview of the previous gallery may have opened during the fetch.
+        self.selected_photo_id.set(None);
+        self.photos.set(photos);
+    }
+
+    pub fn clear_photos(&self) {
+        self.photo_seq.update(|seq| *seq += 1);
+        self.photo_loading.set(false);
+        self.photo_error.set(None);
+        self.replace_photos(Vec::new());
+    }
+
     /// Inserts a POI coordinate as a via-point along the closest leg of the active route
     /// (or appends cleanly when fewer than two waypoints exist).
     pub fn insert_via_point_smart(&self, lon: f64, lat: f64) {

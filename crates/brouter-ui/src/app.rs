@@ -381,11 +381,13 @@ pub fn App() -> impl IntoView {
         let tz = state.tz_offset_east_min.get();
         map_bridge::sync_weather(report.as_ref(), tz);
     });
-    // Clear stale weather checkpoints whenever the active route is cleared
+    // A successful reroute replaces Some(route) directly. All projected
+    // distances and wind bearings belong to the previous geometry.
     Effect::new(move |_| {
-        if state.route.get().is_none() && state.weather_report.get_untracked().is_some() {
-            state.weather_report.set(None);
-        }
+        state.route.track();
+        state.clear_pois();
+        state.clear_photos();
+        state.clear_weather();
     });
 
     // Sync URL hash permalink cleanly via history.replaceState (serializing active custom profile ID too)

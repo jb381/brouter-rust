@@ -105,7 +105,7 @@ impl PoiCategory {
             ],
             Self::Water => &[
                 r#"["amenity"="drinking_water"]"#,
-                r#"["man_made"="water_tap"]["drinking_water"!="no"]"#,
+                r#"["man_made"="water_tap"]["drinking_water"="yes"]"#,
                 r#"["natural"="spring"]["drinking_water"="yes"]"#,
             ],
             Self::FoodShop => &[r#"["shop"~"^(supermarket|convenience|bakery)$"]"#],
@@ -584,33 +584,30 @@ pub fn compute_sun_times_utc(lat_deg: f64, lon_deg: f64, year: i32, month: u32, 
 pub fn evaluate_daylight(
     departure_utc_secs: i64,
     duration_s: i32,
-    end_lat: f64,
-    end_lon: f64,
+    start: &RoutePoint,
+    end: &RoutePoint,
 ) -> DaylightAssessment {
     let dur = i64::from(duration_s.max(0));
     let eta_utc_secs = departure_utc_secs + dur;
-    let (year, month, day, _) = unix_secs_to_utc_date(departure_utc_secs);
-    let day_start_utc = departure_utc_secs - departure_utc_secs.rem_euclid(86_400);
-    let sun = compute_sun_times_utc(end_lat, end_lon, year, month, day);
-
-    let sunrise_utc_secs = sun
-        .sunrise_min_utc
-        .map(|m| day_start_utc + (m * 60.0).round() as i64);
-    let mut sunset_utc_secs = sun
-        .sunset_min_utc
-        .map(|m| day_start_utc + (m * 60.0).round() as i64);
-
-    // Handle longitudes where UTC sunset falls on the next UTC day (e.g., Americas)
-    if let (Some(sr), Some(ss)) = (sunrise_utc_secs, sunset_utc_secs)
-        && ss < sr
-    {
-        sunset_utc_secs = Some(ss + 86_400);
-    }
-
+    // Solar dates can differ from UTC dates, especially near midnight.
+    // Compare against the sunset on the departure day so overnight rides warn too.
+    let sun_at = |point: &RoutePoint| {
+        let solar_time = departure_utc_secs + (point.lon * 240.0).round() as i64;
+        let (year, month, day, _) = unix_secs_to_utc_date(solar_time);
+        let midnight = solar_time.div_euclid(86_400) * 86_400;
+        (midnight, compute_sun_times_utc(point.lat, point.lon, year, month, day))
+    };
+    let (start_day, start_sun) = sun_at(start);
+    let (end_day, end_sun) = sun_at(end);
+    let sunrise_utc_secs = start_sun.sunrise_min_utc
+        .map(|m| start_day + (m * 60.0).round() as i64);
+    let sunset_utc_secs = end_sun.sunset_min_utc
+        .map(|m| end_day + (m * 60.0).round() as i64);
+    let polar_night = start_sun.polar_night || end_sun.polar_night;
     let starts_before_sunrise =
-        sun.polar_night || sunrise_utc_secs.is_some_and(|sr| departure_utc_secs < sr);
+        start_sun.polar_night || sunrise_utc_secs.is_some_and(|sr| departure_utc_secs < sr);
     let finishes_after_sunset =
-        sun.polar_night || sunset_utc_secs.is_some_and(|ss| eta_utc_secs > ss);
+        end_sun.polar_night || sunset_utc_secs.is_some_and(|ss| eta_utc_secs > ss);
     let sunset_margin_min = sunset_utc_secs.map(|ss| (ss - eta_utc_secs) / 60);
 
     DaylightAssessment {
@@ -618,8 +615,8 @@ pub fn evaluate_daylight(
         eta_utc_secs,
         sunrise_utc_secs,
         sunset_utc_secs,
-        polar_day: sun.polar_day,
-        polar_night: sun.polar_night,
+        polar_day: start_sun.polar_day && end_sun.polar_day,
+        polar_night,
         starts_before_sunrise,
         finishes_after_sunset,
         sunset_margin_min,
@@ -681,10 +678,14 @@ fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
 // Overpass API (OpenStreetMap POIs)
 // ---------------------------------------------------------------------------
 
-const OVERPASS_ENDPOINTS: &[&str] = &[
-    "https://overpass-api.de/api/interpreter",
-    "https://overpass.private.coffee/api/interpreter",
-];
+const OVERPASS_GLOBAL: &str = "https://overpass.private.coffee/api/interpreter";
+const OVERPASS_EUROPE: &str = "https://ovp.dresel.systems/api/interpreter";
+
+// The regional mirror only carries the Geofabrik Europe extract. Keep the
+// fallback inside its coverage to avoid reporting empty results elsewhere.
+pub fn in_europe_mirror_region(lat: f64, lon: f64) -> bool {
+    (36.0..=71.0).contains(&lat) && (-11.0..=30.0).contains(&lon)
+}
 
 /// Builds an Overpass QL query for selected categories inside a map viewport bounding box.
 pub fn build_overpass_bbox_query(categories: &[PoiCategory], bounds: MapBounds) -> Option<String> {
@@ -751,9 +752,8 @@ fn classify_osm_tags(tags: &serde_json::Map<String, serde_json::Value>, allowed:
         || amenity == "compressed_air"
     {
         Some(PoiCategory::Bike)
-    } else if amenity == "drinking_water"
-        || (man_made == "water_tap" && get("drinking_water") != "no")
-        || (natural == "spring" && get("drinking_water") == "yes")
+    } else if (amenity == "drinking_water" && matches!(get("drinking_water"), "" | "yes"))
+        || ((man_made == "water_tap" || natural == "spring") && get("drinking_water") == "yes")
     {
         Some(PoiCategory::Water)
     } else if matches!(shop, "supermarket" | "convenience" | "bakery") {
@@ -829,6 +829,14 @@ pub fn parse_overpass_response(
 ) -> Result<Vec<OsmPoi>, String> {
     let val: serde_json::Value =
         serde_json::from_str(raw).map_err(|e| format!("Overpass JSON parse error: {e}"))?;
+    // Overpass can return HTTP 200 and a partial or empty result on timeout.
+    if val
+        .get("remark")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.is_empty())
+    {
+        return Err("Incomplete Overpass response".to_owned());
+    }
     let elements = val
         .get("elements")
         .and_then(|v| v.as_array())
@@ -945,44 +953,44 @@ pub fn parse_overpass_response(
     Ok(pois)
 }
 
-/// Fetches POIs from Overpass API (trying primary + fallback mirror) for a query string.
+/// Only a complete, parseable response counts as a successful search.
 pub async fn fetch_overpass_pois(
     query: &str,
     requested_categories: &[PoiCategory],
     route_points: Option<&[RoutePoint]>,
+    use_europe_mirror: bool,
 ) -> Result<Vec<OsmPoi>, String> {
-    let mut last_err = String::from("Overpass API unavailable");
-    for endpoint in OVERPASS_ENDPOINTS {
-        let req = Request::post(endpoint)
+    let endpoints = [
+        Some(OVERPASS_GLOBAL),
+        use_europe_mirror.then_some(OVERPASS_EUROPE),
+    ];
+    let body = format!("data={}", encode_uri_component(query));
+    let mut rate_limited = false;
+    for endpoint in endpoints.into_iter().flatten() {
+        let signal = web_sys::AbortSignal::timeout_with_u32(22_000);
+        let Ok(req) = Request::post(endpoint)
+            .abort_signal(Some(&signal))
             .header("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
-            .body(format!("data={}", encode_uri_component(query)));
-        let Ok(req) = req else {
+            .body(body.clone())
+        else {
             continue;
         };
-        match req.send().await {
-            Ok(resp) if resp.ok() => {
-                let text = resp
-                    .text()
-                    .await
-                    .map_err(|e| format!("Overpass read error: {e}"))?;
-                return parse_overpass_response(&text, requested_categories, route_points);
-            }
-            Ok(resp) => {
-                let code = resp.status();
-                last_err = if code == 429 {
-                    "Overpass rate limit reached — wait a few seconds or zoom in closer.".to_owned()
-                } else if code == 504 {
-                    "Overpass timed out — try fewer categories or a smaller area.".to_owned()
-                } else {
-                    format!("Overpass HTTP {code}")
-                };
-            }
-            Err(e) => {
-                last_err = format!("Overpass network error: {e}");
-            }
+        let Ok(resp) = req.send().await else {
+            continue;
+        };
+        rate_limited |= resp.status() == 429;
+        if resp.ok()
+            && let Ok(text) = resp.text().await
+            && let Ok(pois) = parse_overpass_response(&text, requested_categories, route_points)
+        {
+            return Ok(pois);
         }
     }
-    Err(last_err)
+    if rate_limited {
+        Err("POI searches are temporarily rate limited. Wait a minute and try again.".to_owned())
+    } else {
+        Err("Couldn’t load OpenStreetMap places. Try a smaller area, fewer categories or retry later.".to_owned())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1395,6 +1403,9 @@ pub fn build_weather_samples(
     out
 }
 
+const FORECAST_RANGE_ERROR: &str =
+    "The entire ride must fit within the available 7-day forecast. Choose another departure.";
+
 /// Builds the batched Open-Meteo Forecast URL for multiple coordinates in a single HTTP request.
 pub fn build_open_meteo_url(samples: &[WeatherSampleSpec]) -> Option<String> {
     if samples.is_empty() {
@@ -1433,43 +1444,43 @@ pub fn parse_open_meteo_response(
         return Err("unexpected Open-Meteo response structure".to_owned());
     };
 
+    const INCOMPLETE: &str = "Incomplete forecast for this ride. Try again later.";
+    if items.len() != samples.len() {
+        return Err(INCOMPLETE.to_owned());
+    }
     let mut checkpoints = Vec::with_capacity(samples.len());
     for (spec, loc) in samples.iter().zip(items.iter()) {
-        let Some(hourly) = loc.get("hourly") else {
-            continue;
+        let hourly = loc.get("hourly").ok_or(INCOMPLETE)?;
+        let times = hourly.get("time").and_then(|v| v.as_array()).ok_or(INCOMPLETE)?;
+        // An hourly forecast covers the final hour, but never a different day
+        // or a gap in the provider's data. Check every ETA, including arrival.
+        let eta = spec.eta_utc_secs;
+        let (slot, hour) = times
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| v.as_i64().map(|t| (i, t)))
+            .find(|&(_, t)| t <= eta && eta - t < 3600)
+            .ok_or(FORECAST_RANGE_ERROR)?;
+        let next = times.get(slot + 1).and_then(|v| v.as_i64());
+        let best_slot = if eta - hour > 1800 && next == Some(hour + 3600) {
+            slot + 1
+        } else {
+            slot
         };
-        let Some(times) = hourly.get("time").and_then(|v| v.as_array()) else {
-            continue;
-        };
-        if times.is_empty() {
-            continue;
-        }
-        // Pick the hourly slot closest to this checkpoint's ETA
-        let mut best_slot = 0usize;
-        let mut best_diff = i64::MAX;
-        for (i, tv) in times.iter().enumerate() {
-            if let Some(t) = tv.as_i64() {
-                let diff = (t - spec.eta_utc_secs).abs();
-                if diff < best_diff {
-                    best_diff = diff;
-                    best_slot = i;
-                }
-            }
-        }
         let get_f64 = |key: &str| {
             hourly
                 .get(key)
                 .and_then(|v| v.as_array())
                 .and_then(|a| a.get(best_slot))
                 .and_then(|v| v.as_f64())
-                .unwrap_or(0.0)
+                .ok_or(INCOMPLETE)
         };
-        let temp_c = get_f64("temperature_2m");
-        let precip_prob_pct = get_f64("precipitation_probability").clamp(0.0, 100.0).round() as u8;
-        let precip_mm = get_f64("precipitation").max(0.0);
-        let wind_speed_kmh = get_f64("wind_speed_10m").max(0.0);
-        let wind_from_deg = get_f64("wind_direction_10m").rem_euclid(360.0);
-        let weather_code = get_f64("weather_code").clamp(0.0, 999.0).round() as u16;
+        let temp_c = get_f64("temperature_2m")?;
+        let precip_prob_pct = get_f64("precipitation_probability")?.clamp(0.0, 100.0).round() as u8;
+        let precip_mm = get_f64("precipitation")?.max(0.0);
+        let wind_speed_kmh = get_f64("wind_speed_10m")?.max(0.0);
+        let wind_from_deg = get_f64("wind_direction_10m")?.rem_euclid(360.0);
+        let weather_code = get_f64("weather_code")?.clamp(0.0, 999.0).round() as u16;
         let wind_effect = compute_wind_effect(spec.travel_bearing_deg, wind_from_deg, wind_speed_kmh);
 
         checkpoints.push(WeatherCheckpoint {
@@ -1486,10 +1497,6 @@ pub fn parse_open_meteo_response(
             weather_code,
             wind_effect,
         });
-    }
-
-    if checkpoints.is_empty() {
-        return Err("Open-Meteo returned no hourly forecast slots".to_owned());
     }
 
     let min_temp_c = checkpoints
@@ -1530,6 +1537,14 @@ pub async fn fetch_route_weather(
     departure_utc_secs: i64,
 ) -> Result<RouteWeatherReport, String> {
     let samples = build_weather_samples(route, departure_utc_secs, 6);
+    // The request specifies UTC and forecast_days=7. Avoid sending coordinates
+    // for a ride we already know is outside that window.
+    let now = (js_sys::Date::now() / 1000.0) as i64;
+    let today = now.div_euclid(86_400) * 86_400;
+    let window = today..today + 7 * 86_400;
+    if samples.iter().any(|s| !window.contains(&s.eta_utc_secs)) {
+        return Err(FORECAST_RANGE_ERROR.to_owned());
+    }
     let Some(url) = build_open_meteo_url(&samples) else {
         return Err("Plan a route with at least two waypoints first.".to_owned());
     };
@@ -1675,6 +1690,39 @@ mod tests {
     }
 
     #[test]
+    fn drinking_water_excludes_unknown_conditional_and_contradictory_tags() {
+        use serde_json::json;
+        for (tags, potable) in [
+            (json!({"man_made":"water_tap"}), false),
+            (json!({"man_made":"water_tap","drinking_water":"conditional"}), false),
+            (json!({"amenity":"drinking_water","drinking_water":"no"}), false),
+            (json!({"natural":"spring","drinking_water":"boil"}), false),
+            (json!({"man_made":"water_tap","drinking_water":"yes"}), true),
+            (json!({"amenity":"drinking_water"}), true),
+            (json!({"natural":"spring","drinking_water":"yes"}), true),
+        ] {
+            let category = classify_osm_tags(tags.as_object().unwrap(), &[PoiCategory::Water]);
+            assert_eq!(category.is_some(), potable, "{tags}");
+        }
+        let query = build_overpass_corridor_query(&[PoiCategory::Water], &sample_route().points, 250).unwrap();
+        assert!(query.contains(r#"["man_made"="water_tap"]["drinking_water"="yes"]"#));
+    }
+
+    #[test]
+    fn overpass_distinguishes_empty_results_from_provider_failures() {
+        for raw in [
+            "<html>Service unavailable</html>",
+            r#"{"remark":"runtime error: timeout","elements":[]}"#,
+            r#"{"error":"unavailable"}"#,
+        ] {
+            assert!(parse_overpass_response(raw, &[], None).is_err());
+        }
+        assert!(parse_overpass_response(r#"{"elements":[]}"#, &[], None).unwrap().is_empty());
+        assert!(in_europe_mirror_region(50.1, 8.6));
+        assert!(!in_europe_mirror_region(40.7, -74.0));
+    }
+
+    #[test]
     fn pinned_poi_sanitizes_wire_separators() {
         let p = PinnedPoi {
             id: "node/1".into(),
@@ -1757,6 +1805,47 @@ mod tests {
     }
 
     #[test]
+    fn forecast_requires_complete_data_for_every_eta() {
+        let route = sample_route();
+        let dep = 1_750_000_000;
+        let samples = build_weather_samples(&route, dep, 2);
+        let mut hourly = serde_json::json!({
+            "time": [dep], "temperature_2m": [15.0], "precipitation_probability": [30],
+            "precipitation": [0.1], "weather_code": [2], "wind_speed_10m": [10.0],
+            "wind_direction_10m": [180.0]
+        });
+        let parse = |hourly: &serde_json::Value| {
+            let loc = serde_json::json!({"hourly":hourly});
+            let raw = serde_json::json!([loc,loc]).to_string();
+            parse_open_meteo_response(&raw, &samples, dep)
+        };
+        // Departure fits, arrival is just outside the last available hour.
+        assert!(parse(&hourly).unwrap_err().contains("7-day"));
+        hourly["time"] = serde_json::json!([dep + 3600]);
+        assert!(parse(&hourly).unwrap_err().contains("7-day"));
+        hourly["time"] = serde_json::json!([dep, dep + 3600]);
+        hourly["temperature_2m"] = serde_json::json!([null, 15.0]);
+        assert!(parse(&hourly).unwrap_err().contains("Incomplete"));
+    }
+
+    #[test]
+    fn sunrise_check_uses_start_location_and_local_solar_day() {
+        let route = sample_route();
+        let start = &route.points[0];
+        let mut end = route.points[2].clone();
+        end.lon = 40.0; // Sunrise at the destination precedes sunrise at the start.
+        let dep = parse_datetime_local_input("2026-12-17T07:00", 60).unwrap();
+        let assessment = evaluate_daylight(dep, 3600, start, &end);
+        assert!(assessment.starts_before_sunrise);
+        assert!(!assessment.finishes_after_sunset);
+        end.lon = -122.0;
+        let evening = parse_datetime_local_input("2026-12-17T18:00", -480).unwrap();
+        let assessment = evaluate_daylight(evening, 3600, &end, &end);
+        assert!(!assessment.starts_before_sunrise);
+        assert!(assessment.finishes_after_sunset);
+    }
+
+    #[test]
     fn solar_calculator_matches_frankfurt_summer_and_winter_solstice() {
         // Frankfurt (50.11°N, 8.68°E) on June 21: sunrise ~03:15 UTC, sunset ~19:38 UTC
         let summer = compute_sun_times_utc(50.11, 8.68, 2026, 6, 21);
@@ -1775,7 +1864,8 @@ mod tests {
 
         // Daylight assessment flags finishing after sunset
         let winter_start = parse_datetime_local_input("2026-12-21T14:30", 60).unwrap();
-        let assess = evaluate_daylight(winter_start, 3 * 3600, 50.11, 8.68);
+        let route = sample_route();
+        let assess = evaluate_daylight(winter_start, 3 * 3600, &route.points[0], &route.points[2]);
         assert!(assess.finishes_after_sunset);
         assert!(assess.sunset_margin_min.unwrap() < 0);
     }
