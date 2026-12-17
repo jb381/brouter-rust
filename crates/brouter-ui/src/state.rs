@@ -276,13 +276,38 @@ impl UiState {
             .unwrap_or_else(|| self.selected_profile.get())
     }
 
-    /// Saves the current waypoints & nogos onto the undo stack before a mutation.
-    pub fn push_history(&self) {
-        let snap = HistorySnapshot {
+    fn current_snapshot(&self) -> HistorySnapshot {
+        HistorySnapshot {
             waypoints: self.waypoints.get_untracked(),
             nogos: self.nogos.get_untracked(),
             nogo_polygons: self.nogo_polygons.get_untracked(),
-        };
+        }
+    }
+
+    fn apply_history(
+        &self,
+        from: RwSignal<Vec<HistorySnapshot>>,
+        to: RwSignal<Vec<HistorySnapshot>>,
+    ) {
+        let mut popped = None;
+        from.update(|stack| popped = stack.pop());
+        if let Some(target) = popped {
+            let current = self.current_snapshot();
+            to.update(|stack| {
+                stack.push(current);
+                if stack.len() > MAX_HISTORY {
+                    stack.remove(0);
+                }
+            });
+            self.waypoints.set(target.waypoints);
+            self.nogos.set(target.nogos);
+            self.nogo_polygons.set(target.nogo_polygons);
+        }
+    }
+
+    /// Saves the current waypoints & nogos onto the undo stack before a mutation.
+    pub fn push_history(&self) {
+        let snap = self.current_snapshot();
         self.undo_stack.update(|stack| {
             if stack.last() == Some(&snap) {
                 return;
@@ -296,49 +321,28 @@ impl UiState {
     }
 
     pub fn undo(&self) {
-        let mut popped = None;
-        self.undo_stack.update(|stack| {
-            popped = stack.pop();
-        });
-        if let Some(prev) = popped {
-            let current = HistorySnapshot {
-                waypoints: self.waypoints.get_untracked(),
-                nogos: self.nogos.get_untracked(),
-                nogo_polygons: self.nogo_polygons.get_untracked(),
-            };
-            self.redo_stack.update(|stack| {
-                stack.push(current);
-                if stack.len() > MAX_HISTORY {
-                    stack.remove(0);
-                }
-            });
-            self.waypoints.set(prev.waypoints);
-            self.nogos.set(prev.nogos);
-            self.nogo_polygons.set(prev.nogo_polygons);
-        }
+        self.apply_history(self.undo_stack, self.redo_stack);
     }
 
     pub fn redo(&self) {
-        let mut popped = None;
-        self.redo_stack.update(|stack| {
-            popped = stack.pop();
+        self.apply_history(self.redo_stack, self.undo_stack);
+    }
+
+    /// Cancels any in-flight batch free-leg routing job.
+    pub fn cancel_batch_routing(&self) {
+        self.batch_route_gen.update(|g| *g += 1);
+        self.batch_routing_legs.set(false);
+    }
+
+    /// Removes intermediate via-points while preserving start and end anchors.
+    pub fn clear_intermediate_vias(&self) {
+        self.waypoints.update(|v| {
+            if v.len() > 2 {
+                let end = v.pop().unwrap();
+                v.truncate(1);
+                v.push(end);
+            }
         });
-        if let Some(next) = popped {
-            let current = HistorySnapshot {
-                waypoints: self.waypoints.get_untracked(),
-                nogos: self.nogos.get_untracked(),
-                nogo_polygons: self.nogo_polygons.get_untracked(),
-            };
-            self.undo_stack.update(|stack| {
-                stack.push(current);
-                if stack.len() > MAX_HISTORY {
-                    stack.remove(0);
-                }
-            });
-            self.waypoints.set(next.waypoints);
-            self.nogos.set(next.nogos);
-            self.nogo_polygons.set(next.nogo_polygons);
-        }
     }
 
     /// Appends a parsed GPX track as a new mandatory parcours segment with a distinct color.
@@ -412,8 +416,7 @@ impl UiState {
         let (start, end) = self.leg_anchor_coords(key)?;
 
         // Cancel any running batch route operation and persist the outgoing active leg
-        self.batch_route_gen.update(|g| *g += 1);
-        self.batch_routing_legs.set(false);
+        self.cancel_batch_routing();
         self.snapshot_active_leg();
 
         let existing = self.free_legs.get_untracked().get(&key).cloned();
@@ -579,8 +582,7 @@ impl UiState {
         if idx >= len || target < 0 || (target as usize) >= len {
             return;
         }
-        self.batch_route_gen.update(|g| *g += 1);
-        self.batch_routing_legs.set(false);
+        self.cancel_batch_routing();
         self.snapshot_active_leg();
 
         self.parcours_segments.update(|list| {
@@ -596,8 +598,7 @@ impl UiState {
 
     /// Reverses the direction of the parcours segment at `idx` and refreshes any affected legs.
     pub fn reverse_parcours_segment(&self, idx: usize) {
-        self.batch_route_gen.update(|g| *g += 1);
-        self.batch_routing_legs.set(false);
+        self.cancel_batch_routing();
 
         let mut seg_id = None;
         self.parcours_segments.update(|list| {
@@ -639,8 +640,7 @@ impl UiState {
 
     /// Removes the parcours segment at `idx` and cleans up legs referencing it.
     pub fn remove_parcours_segment(&self, idx: usize) {
-        self.batch_route_gen.update(|g| *g += 1);
-        self.batch_routing_legs.set(false);
+        self.cancel_batch_routing();
 
         let mut removed_id = None;
         self.parcours_segments.update(|list| {
@@ -665,8 +665,7 @@ impl UiState {
 
     /// Clears all imported parcours segments and planned free legs.
     pub fn clear_parcours(&self) {
-        self.batch_route_gen.update(|g| *g += 1);
-        self.batch_routing_legs.set(false);
+        self.cancel_batch_routing();
         if self.active_leg.get_untracked().is_some() {
             self.exit_free_leg(false);
         }
@@ -841,7 +840,6 @@ mod tests {
                 opening_hours: None,
                 website: None,
                 phone: None,
-                wikimedia_commons: None,
                 osm_url: "https://www.openstreetmap.org/node/42".into(),
                 route_dist_m: Some(1500.0),
                 off_route_m: Some(40.0),

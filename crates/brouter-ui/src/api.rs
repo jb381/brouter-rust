@@ -24,7 +24,6 @@ pub struct ProfileParamMeta {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct ProfileSummary {
     pub name: String,
-    pub model: String,
     pub valid_for_bikes: bool,
     pub valid_for_cars: bool,
     pub valid_for_foot: bool,
@@ -171,7 +170,6 @@ pub fn slope_color(grade_pct: f64) -> &'static str {
 pub struct ComputedRoute {
     pub distance_m: i32,
     pub filtered_ascend_m: i32,
-    pub plain_ascend_m: i32,
     pub total_time_s: i32,
     pub total_energy_j: i32,
     pub cost: i32,
@@ -179,13 +177,45 @@ pub struct ComputedRoute {
     pub slope_segments_json: String,
     pub points: Vec<RoutePoint>,
     pub voice_hints: Vec<VoiceHintItem>,
-    pub message_headers: Vec<String>,
     pub message_rows: Vec<Vec<String>>,
     pub highway_breakdown: Vec<TagShare>,
     pub surface_breakdown: Vec<TagShare>,
 }
 
-fn encode_uri_component(s: &str) -> String {
+pub(crate) fn is_valid_lon_lat(lon: f64, lat: f64) -> bool {
+    lon.is_finite()
+        && lat.is_finite()
+        && (-180.0..=180.0).contains(&lon)
+        && (-90.0..=90.0).contains(&lat)
+}
+
+/// Returns evenly strided indices covering `0..len` (at most `~max_samples` points),
+/// always including `len - 1` when `len > 0`.
+pub(crate) fn strided_indices(len: usize, max_samples: usize) -> Vec<usize> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let step = (len / max_samples.max(1)).max(1);
+    let mut out: Vec<usize> = (0..len).step_by(step).collect();
+    if *out.last().unwrap() != len - 1 {
+        out.push(len - 1);
+    }
+    out
+}
+
+/// Downsamples a slice into `[lon, lat]` pairs via [`strided_indices`].
+pub(crate) fn downsample_lon_lat<T>(
+    items: &[T],
+    max_samples: usize,
+    mut coord: impl FnMut(&T) -> [f64; 2],
+) -> Vec<[f64; 2]> {
+    strided_indices(items.len(), max_samples)
+        .into_iter()
+        .map(|i| coord(&items[i]))
+        .collect()
+}
+
+pub(crate) fn encode_uri_component(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
@@ -195,6 +225,38 @@ fn encode_uri_component(s: &str) -> String {
         }
     }
     out
+}
+
+fn join_nogos(nogos: &[NogoCircle], sep: &str) -> Option<String> {
+    if nogos.is_empty() {
+        return None;
+    }
+    Some(
+        nogos
+            .iter()
+            .map(|n| format!("{:.6},{:.6},{:.0}", n.lon, n.lat, n.radius))
+            .collect::<Vec<_>>()
+            .join(sep),
+    )
+}
+
+fn join_polygons(polygons: &[NogoPolygon], sep: &str) -> Option<String> {
+    let valid: Vec<String> = polygons
+        .iter()
+        .filter(|p| p.points.len() >= 3)
+        .map(|p| {
+            p.points
+                .iter()
+                .map(|&(lon, lat)| format!("{lon:.6},{lat:.6}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .collect();
+    if valid.is_empty() {
+        None
+    } else {
+        Some(valid.join(sep))
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -240,28 +302,13 @@ pub fn build_route_url(
         url.push_str("&straight=");
         url.push_str(&straight_indices.join(","));
     }
-    if !nogos.is_empty() {
-        let n_str: Vec<String> = nogos
-            .iter()
-            .map(|n| format!("{:.6},{:.6},{:.0}", n.lon, n.lat, n.radius))
-            .collect();
+    if let Some(nogos_str) = join_nogos(nogos, "|") {
         url.push_str("&nogos=");
-        url.push_str(&n_str.join("|"));
+        url.push_str(&nogos_str);
     }
-    let valid_polys: Vec<String> = nogo_polygons
-        .iter()
-        .filter(|p| p.points.len() >= 3)
-        .map(|p| {
-            p.points
-                .iter()
-                .map(|&(lon, lat)| format!("{lon:.6},{lat:.6}"))
-                .collect::<Vec<_>>()
-                .join(",")
-        })
-        .collect();
-    if !valid_polys.is_empty() {
+    if let Some(polys_str) = join_polygons(nogo_polygons, "|") {
         url.push_str("&polygons=");
-        url.push_str(&valid_polys.join("|"));
+        url.push_str(&polys_str);
     }
     let mut sorted_keys: Vec<&String> = overrides.keys().collect();
     sorted_keys.sort();
@@ -373,11 +420,7 @@ pub fn parse_lat_lon_query(input: &str) -> Option<(f64, f64)> {
     }
     let lat: f64 = parts[0].parse().ok()?;
     let lon: f64 = parts[1].parse().ok()?;
-    if lat.is_finite() && lon.is_finite() && (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon) {
-        Some((lon, lat))
-    } else {
-        None
-    }
+    is_valid_lon_lat(lon, lat).then_some((lon, lat))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -512,17 +555,21 @@ pub async fn search_places(query: &str) -> Result<Vec<SearchResult>, String> {
     Ok(out)
 }
 
-pub async fn fetch_profiles() -> Result<Vec<ProfileSummary>, String> {
-    let resp = Request::get("/api/profiles")
+async fn fetch_json<T: serde::de::DeserializeOwned>(url: &str) -> Result<T, String> {
+    let resp = Request::get(url)
         .send()
         .await
         .map_err(|e| format!("network error: {e}"))?;
     if !resp.ok() {
         return Err(format!("HTTP {}", resp.status()));
     }
-    resp.json::<Vec<ProfileSummary>>()
+    resp.json::<T>()
         .await
         .map_err(|e| format!("JSON decode error: {e}"))
+}
+
+pub async fn fetch_profiles() -> Result<Vec<ProfileSummary>, String> {
+    fetch_json("/api/profiles").await
 }
 
 pub async fn fetch_profile_source(name: &str) -> Result<String, String> {
@@ -560,35 +607,17 @@ pub async fn upload_custom_profile(body: &str) -> Result<String, String> {
 }
 
 pub async fn fetch_segments() -> Result<Vec<SegmentInfo>, String> {
-    let resp = Request::get("/api/segments")
-        .send()
-        .await
-        .map_err(|e| format!("network error: {e}"))?;
-    if !resp.ok() {
-        return Err(format!("HTTP {}", resp.status()));
-    }
-    resp.json::<Vec<SegmentInfo>>()
-        .await
-        .map_err(|e| format!("JSON decode error: {e}"))
+    fetch_json("/api/segments").await
 }
 
 pub async fn fetch_version() -> Result<ServerVersionInfo, String> {
-    let resp = Request::get("/api/version")
-        .send()
-        .await
-        .map_err(|e| format!("network error: {e}"))?;
-    if !resp.ok() {
-        return Err(format!("HTTP {}", resp.status()));
-    }
-    resp.json::<ServerVersionInfo>()
-        .await
-        .map_err(|e| format!("JSON decode error: {e}"))
+    fetch_json("/api/version").await
 }
 
-pub async fn fetch_route(
+async fn fetch_route_text(
     url: &str,
     abort_signal: Option<&web_sys::AbortSignal>,
-) -> Result<ComputedRoute, String> {
+) -> Result<String, String> {
     let mut req = Request::get(url);
     if let Some(sig) = abort_signal {
         req = req.abort_signal(Some(sig));
@@ -604,7 +633,23 @@ pub async fn fetch_route(
     if !resp.ok() {
         return Err(text.trim().to_owned());
     }
+    Ok(text)
+}
+
+pub async fn fetch_route(
+    url: &str,
+    abort_signal: Option<&web_sys::AbortSignal>,
+) -> Result<ComputedRoute, String> {
+    let text = fetch_route_text(url, abort_signal).await?;
     parse_route_geojson(&text)
+}
+
+pub async fn fetch_roundtrip(
+    url: &str,
+    abort_signal: Option<&web_sys::AbortSignal>,
+) -> Result<(ComputedRoute, Vec<WaypointPt>), String> {
+    let text = fetch_route_text(url, abort_signal).await?;
+    parse_roundtrip_geojson(&text)
 }
 
 fn parse_i32_prop(props: &serde_json::Value, key: &str) -> i32 {
@@ -630,6 +675,10 @@ pub(crate) fn haversine_m(lon1: f64, lat1: f64, lon2: f64, lat2: f64) -> f64 {
 pub fn parse_route_geojson(raw: &str) -> Result<ComputedRoute, String> {
     let val: serde_json::Value =
         serde_json::from_str(raw).map_err(|e| format!("GeoJSON parse error: {e}"))?;
+    parse_route_value(&val)
+}
+
+fn parse_route_value(val: &serde_json::Value) -> Result<ComputedRoute, String> {
     let feat = val
         .get("features")
         .and_then(|f| f.as_array())
@@ -735,11 +784,7 @@ pub fn parse_route_geojson(raw: &str) -> Result<ComputedRoute, String> {
         pts: Vec<[f64; 2]>,
     }
     let mut slope_runs: Vec<SlopeRun> = Vec::new();
-    let step = (n_pts / 2500).max(1);
-    let mut sampled_indices: Vec<usize> = (0..n_pts).step_by(step).collect();
-    if n_pts > 0 && *sampled_indices.last().unwrap() != n_pts - 1 {
-        sampled_indices.push(n_pts - 1);
-    }
+    let sampled_indices = strided_indices(n_pts, 2500);
     for pair in sampled_indices.windows(2) {
         let a = &points[pair[0]];
         let b = &points[pair[1]];
@@ -776,20 +821,15 @@ pub fn parse_route_geojson(raw: &str) -> Result<ComputedRoute, String> {
         }
     }
 
-    let mut message_headers = Vec::new();
     let mut message_rows = Vec::new();
     if let Some(msgs) = props.get("messages").and_then(|v| v.as_array()) {
-        for (idx, row) in msgs.iter().enumerate() {
+        for row in msgs.iter().skip(1) {
             if let Some(cols) = row.as_array() {
-                let strs: Vec<String> = cols
-                    .iter()
-                    .map(|c| c.as_str().unwrap_or("").to_owned())
-                    .collect();
-                if idx == 0 {
-                    message_headers = strs;
-                } else {
-                    message_rows.push(strs);
-                }
+                message_rows.push(
+                    cols.iter()
+                        .map(|c| c.as_str().unwrap_or("").to_owned())
+                        .collect(),
+                );
             }
         }
     }
@@ -803,7 +843,6 @@ pub fn parse_route_geojson(raw: &str) -> Result<ComputedRoute, String> {
     Ok(ComputedRoute {
         distance_m,
         filtered_ascend_m: parse_i32_prop(props, "filtered ascend"),
-        plain_ascend_m: parse_i32_prop(props, "plain-ascend"),
         total_time_s: parse_i32_prop(props, "total-time"),
         total_energy_j: parse_i32_prop(props, "total-energy"),
         cost: parse_i32_prop(props, "cost"),
@@ -811,7 +850,6 @@ pub fn parse_route_geojson(raw: &str) -> Result<ComputedRoute, String> {
         slope_segments_json,
         points,
         voice_hints,
-        message_headers,
         message_rows,
         highway_breakdown,
         surface_breakdown,
@@ -820,9 +858,9 @@ pub fn parse_route_geojson(raw: &str) -> Result<ComputedRoute, String> {
 
 /// Extracts exported waypoint Point features from a roundtrip GeoJSON FeatureCollection.
 pub fn parse_roundtrip_geojson(raw: &str) -> Result<(ComputedRoute, Vec<WaypointPt>), String> {
-    let route = parse_route_geojson(raw)?;
     let val: serde_json::Value =
         serde_json::from_str(raw).map_err(|e| format!("GeoJSON parse error: {e}"))?;
+    let route = parse_route_value(&val)?;
     let mut wpts = Vec::new();
     if let Some(feats) = val.get("features").and_then(|v| v.as_array()) {
         for f in feats.iter().skip(1) {
@@ -838,10 +876,7 @@ pub fn parse_roundtrip_geojson(raw: &str) -> Result<(ComputedRoute, Vec<Waypoint
                     coords.first().and_then(|v| v.as_f64()),
                     coords.get(1).and_then(|v| v.as_f64()),
                 )
-                && lon.is_finite()
-                && lat.is_finite()
-                && (-180.0..=180.0).contains(&lon)
-                && (-90.0..=90.0).contains(&lat)
+                && is_valid_lon_lat(lon, lat)
             {
                 wpts.push(WaypointPt::new(lon, lat));
             }
@@ -851,44 +886,41 @@ pub fn parse_roundtrip_geojson(raw: &str) -> Result<(ComputedRoute, Vec<Waypoint
 }
 
 fn tag_palette_color(key: &str, value: &str, rank: usize) -> &'static str {
+    const FALLBACK: [&str; 6] = [
+        "#2563eb", "#10b981", "#f59e0b", "#8b5cf6", "#ec4899", "#64748b",
+    ];
     if value == "unspecified" {
         return "#94a3b8";
     }
-    if key == "surface" {
-        return match value {
-            "asphalt" | "paved" => "#2563eb",
-            "concrete" | "concrete:plates" | "paving_stones" => "#0284c7",
-            "compacted" | "fine_gravel" => "#f59e0b",
-            "gravel" | "pebblestone" => "#d97706",
-            "unpaved" | "dirt" | "earth" | "ground" | "grass" | "mud" | "sand" => "#16a34a",
-            "cobblestone" | "sett" => "#7c3aed",
-            _ => match rank % 6 {
-                0 => "#0ea5e9",
-                1 => "#10b981",
-                2 => "#f59e0b",
-                3 => "#8b5cf6",
-                4 => "#ec4899",
-                _ => "#64748b",
-            },
-        };
-    }
-    match value {
-        "cycleway" => "#059669",
-        "path" | "footway" | "bridleway" => "#16a34a",
-        "track" => "#ca8a04",
-        "residential" | "living_street" | "service" => "#3b82f6",
-        "unclassified" | "tertiary" | "tertiary_link" => "#6366f1",
-        "secondary" | "secondary_link" => "#f97316",
-        "primary" | "primary_link" | "trunk" | "motorway" => "#dc2626",
-        _ => match rank % 6 {
-            0 => "#2563eb",
-            1 => "#10b981",
-            2 => "#f59e0b",
-            3 => "#8b5cf6",
-            4 => "#ec4899",
-            _ => "#64748b",
-        },
-    }
+    let mapped = if key == "surface" {
+        match value {
+            "asphalt" | "paved" => Some("#2563eb"),
+            "concrete" | "concrete:plates" | "paving_stones" => Some("#0284c7"),
+            "compacted" | "fine_gravel" => Some("#f59e0b"),
+            "gravel" | "pebblestone" => Some("#d97706"),
+            "unpaved" | "dirt" | "earth" | "ground" | "grass" | "mud" | "sand" => Some("#16a34a"),
+            "cobblestone" | "sett" => Some("#7c3aed"),
+            _ => None,
+        }
+    } else {
+        match value {
+            "cycleway" => Some("#059669"),
+            "path" | "footway" | "bridleway" => Some("#16a34a"),
+            "track" => Some("#ca8a04"),
+            "residential" | "living_street" | "service" => Some("#3b82f6"),
+            "unclassified" | "tertiary" | "tertiary_link" => Some("#6366f1"),
+            "secondary" | "secondary_link" => Some("#f97316"),
+            "primary" | "primary_link" | "trunk" | "motorway" => Some("#dc2626"),
+            _ => None,
+        }
+    };
+    mapped.unwrap_or_else(|| {
+        if key == "surface" && rank.is_multiple_of(6) {
+            "#0ea5e9"
+        } else {
+            FALLBACK[rank % FALLBACK.len()]
+        }
+    })
 }
 
 /// Aggregates distance shares by `key=value` from GeoJSON `messages` rows (col 3 = Distance, col 9 = WayTags).
@@ -1001,10 +1033,7 @@ pub fn parse_permalink_hash(hash: &str) -> PermalinkState {
                         segs[1].parse::<f64>(),
                         segs[2].parse::<f64>(),
                     )
-                    && lat.is_finite()
-                    && lon.is_finite()
-                    && (-90.0..=90.0).contains(&lat)
-                    && (-180.0..=180.0).contains(&lon)
+                    && is_valid_lon_lat(lon, lat)
                 {
                     out.map_view = Some((z.clamp(1, 20), lat, lon));
                 }
@@ -1015,10 +1044,7 @@ pub fn parse_permalink_hash(hash: &str) -> PermalinkState {
                     if parts.len() >= 2
                         && let (Ok(lon), Ok(lat)) =
                             (parts[0].parse::<f64>(), parts[1].parse::<f64>())
-                        && lon.is_finite()
-                        && lat.is_finite()
-                        && (-180.0..=180.0).contains(&lon)
-                        && (-90.0..=90.0).contains(&lat)
+                        && is_valid_lon_lat(lon, lat)
                     {
                         let direct = parts
                             .get(2)
@@ -1036,8 +1062,7 @@ pub fn parse_permalink_hash(hash: &str) -> PermalinkState {
                             parts[1].parse::<f64>(),
                             parts[2].parse::<f64>(),
                         )
-                        && lon.is_finite()
-                        && lat.is_finite()
+                        && is_valid_lon_lat(lon, lat)
                         && r.is_finite()
                         && r > 0.0
                     {
@@ -1051,27 +1076,23 @@ pub fn parse_permalink_hash(hash: &str) -> PermalinkState {
             }
             "polygons" => {
                 for poly_str in v.split([';', '|']) {
-                    let parsed_nums: Result<Vec<f64>, _> =
-                        poly_str.split(',').map(|s| s.parse::<f64>()).collect();
-                    let Ok(nums) = parsed_nums else {
+                    let Ok(nums) = poly_str
+                        .split(',')
+                        .map(str::parse::<f64>)
+                        .collect::<Result<Vec<_>, _>>()
+                    else {
                         continue;
                     };
                     if nums.len() >= 6 && nums.len().is_multiple_of(2) {
-                        let mut pts = Vec::with_capacity(nums.len() / 2);
-                        let mut valid = true;
-                        for &[lon, lat] in nums.as_chunks::<2>().0 {
-                            if lon.is_finite()
-                                && lat.is_finite()
-                                && (-180.0..=180.0).contains(&lon)
-                                && (-90.0..=90.0).contains(&lat)
-                            {
-                                pts.push((lon, lat));
-                            } else {
-                                valid = false;
-                                break;
-                            }
-                        }
-                        if valid && pts.len() >= 3 {
+                        let pts: Vec<(f64, f64)> = nums
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .copied()
+                            .filter(|&[lon, lat]| is_valid_lon_lat(lon, lat))
+                            .map(|[lon, lat]| (lon, lat))
+                            .collect();
+                        if pts.len() * 2 == nums.len() && pts.len() >= 3 {
                             out.nogo_polygons.push(NogoPolygon { points: pts });
                         }
                     }
@@ -1116,28 +1137,11 @@ pub fn format_permalink_hash(state: &PermalinkState) -> String {
             .collect();
         parts.push(format!("lonlats={}", w.join(";")));
     }
-    if !state.nogos.is_empty() {
-        let n: Vec<String> = state
-            .nogos
-            .iter()
-            .map(|g| format!("{:.6},{:.6},{:.0}", g.lon, g.lat, g.radius))
-            .collect();
-        parts.push(format!("nogos={}", n.join(";")));
+    if let Some(nogos_str) = join_nogos(&state.nogos, ";") {
+        parts.push(format!("nogos={nogos_str}"));
     }
-    let valid_polys: Vec<String> = state
-        .nogo_polygons
-        .iter()
-        .filter(|p| p.points.len() >= 3)
-        .map(|p| {
-            p.points
-                .iter()
-                .map(|&(lon, lat)| format!("{lon:.6},{lat:.6}"))
-                .collect::<Vec<_>>()
-                .join(",")
-        })
-        .collect();
-    if !valid_polys.is_empty() {
-        parts.push(format!("polygons={}", valid_polys.join(";")));
+    if let Some(polys_str) = join_polygons(&state.nogo_polygons, ";") {
+        parts.push(format!("polygons={polys_str}"));
     }
     if let Some(prof) = &state.profile
         && !prof.is_empty()

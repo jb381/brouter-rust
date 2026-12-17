@@ -6,14 +6,15 @@
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
+use crate::api::RoutePoint;
 use crate::components::icons::{
     IconCamera, IconClose, IconCompass, IconMapPin, IconPin, IconSun, IconWind,
 };
 use crate::components::sidebar::format_distance;
 use crate::enrichment::{
-    PoiCategory, build_overpass_bbox_query, build_overpass_corridor_query, count_pois_by_category,
-    evaluate_daylight, fetch_overpass_pois, fetch_panoramax_photos, fetch_route_weather,
-    fetch_wikimedia_photos, format_datetime_local_input, format_hhmm_local,
+    PhotoItem, PoiCategory, build_overpass_bbox_query, build_overpass_corridor_query,
+    count_pois_by_category, evaluate_daylight, fetch_overpass_pois, fetch_panoramax_photos,
+    fetch_route_weather, fetch_wikimedia_photos, format_datetime_local_input, format_hhmm_local,
     in_europe_mirror_region, parse_datetime_local_input, sample_route_coords, wmo_weather_label,
 };
 use crate::map_bridge;
@@ -55,6 +56,90 @@ pub fn inspect_street_photo_at(state: UiState, lon: f64, lat: f64) {
     });
 }
 
+fn run_poi_search(
+    state: UiState,
+    query: String,
+    cats: Vec<PoiCategory>,
+    route_pts: Option<Vec<RoutePoint>>,
+    regional: bool,
+    empty_msg: String,
+    found_msg: impl FnOnce(usize) -> String + 'static,
+) {
+    let seq = state.poi_seq.get_untracked() + 1;
+    state.poi_seq.set(seq);
+    state.poi_loading.set(true);
+    state.poi_error.set(None);
+    state.poi_status.set(None);
+
+    spawn_local(async move {
+        let res = fetch_overpass_pois(&query, &cats, route_pts.as_deref(), regional).await;
+        if state.poi_seq.get_untracked() != seq {
+            return;
+        }
+        state.poi_loading.set(false);
+        match res {
+            Ok(found) => {
+                let count = found.len();
+                state.pois.set(found);
+                state.poi_status.set(Some(if count == 0 {
+                    empty_msg
+                } else {
+                    found_msg(count)
+                }));
+            }
+            Err(e) => state.poi_error.set(Some(e)),
+        }
+    });
+}
+
+fn load_gallery_photos(
+    state: UiState,
+    empty_msg: &'static str,
+    fetch: impl FnOnce(Vec<(f64, f64)>, bool, Option<Vec<RoutePoint>>) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Vec<PhotoItem>, String>>>,
+    > + 'static,
+) {
+    let route = state.route.get_untracked();
+    let has_route = route.is_some();
+    let anchors: Vec<(f64, f64)> = if let Some(ref r) = route {
+        sample_route_coords(&r.points, 4)
+    } else if let Some(b) = map_bridge::get_map_bounds() {
+        let (lon, lat) = b.center();
+        vec![(lat, lon)]
+    } else if let Some((_, lat, lon)) = state.map_view.get_untracked() {
+        vec![(lat, lon)]
+    } else {
+        Vec::new()
+    };
+    if anchors.is_empty() {
+        state
+            .photo_error
+            .set(Some("Move the map or plan a route first.".to_owned()));
+        return;
+    }
+    let seq = state.photo_seq.get_untracked() + 1;
+    state.photo_seq.set(seq);
+    state.photo_loading.set(true);
+    state.photo_error.set(None);
+    let route_pts = route.map(|r| r.points);
+
+    spawn_local(async move {
+        let res = fetch(anchors, has_route, route_pts).await;
+        if state.photo_seq.get_untracked() != seq {
+            return;
+        }
+        state.photo_loading.set(false);
+        match res {
+            Ok(items) if items.is_empty() => {
+                state.replace_photos(Vec::new());
+                state.photo_error.set(Some(empty_msg.to_owned()));
+            }
+            Ok(items) => state.replace_photos(items),
+            Err(e) => state.photo_error.set(Some(e)),
+        }
+    });
+}
+
 #[component]
 pub fn ExplorePanel(state: UiState, photos_only: bool) -> impl IntoView {
     let search_pois_along_route = move |_| {
@@ -78,34 +163,16 @@ pub fn ExplorePanel(state: UiState, photos_only: bool) -> impl IntoView {
                 .set(Some("Route is too short to build a POI corridor query.".to_owned()));
             return;
         };
-        let seq = state.poi_seq.get_untracked() + 1;
-        state.poi_seq.set(seq);
-        state.poi_loading.set(true);
-        state.poi_error.set(None);
-        state.poi_status.set(None);
-
-        spawn_local(async move {
-            let regional = route.points.iter().all(|p| in_europe_mirror_region(p.lat, p.lon));
-            let res = fetch_overpass_pois(&query, &cats, Some(&route.points), regional).await;
-            if state.poi_seq.get_untracked() != seq {
-                return;
-            }
-            state.poi_loading.set(false);
-            match res {
-                Ok(found) => {
-                    let count = found.len();
-                    state.pois.set(found);
-                    state.poi_status.set(Some(if count == 0 {
-                        format!("No matching OSM POIs found within {radius} m of this route.")
-                    } else {
-                        format!("Found {count} OSM POIs within {radius} m of route.")
-                    }));
-                }
-                Err(e) => {
-                    state.poi_error.set(Some(e));
-                }
-            }
-        });
+        let regional = route.points.iter().all(|p| in_europe_mirror_region(p.lat, p.lon));
+        run_poi_search(
+            state,
+            query,
+            cats,
+            Some(route.points),
+            regional,
+            format!("No matching OSM POIs found within {radius} m of this route."),
+            move |count| format!("Found {count} OSM POIs within {radius} m of route."),
+        );
     };
 
     let search_pois_in_area = move |_| {
@@ -135,36 +202,17 @@ pub fn ExplorePanel(state: UiState, photos_only: bool) -> impl IntoView {
                 .set(Some("Invalid map viewport bounds.".to_owned()));
             return;
         };
-        let route_pts = state.route.get_untracked().map(|r| r.points);
-        let seq = state.poi_seq.get_untracked() + 1;
-        state.poi_seq.set(seq);
-        state.poi_loading.set(true);
-        state.poi_error.set(None);
-        state.poi_status.set(None);
-
-        spawn_local(async move {
-            let regional = in_europe_mirror_region(bounds.south, bounds.west)
-                && in_europe_mirror_region(bounds.north, bounds.east);
-            let res = fetch_overpass_pois(&query, &cats, route_pts.as_deref(), regional).await;
-            if state.poi_seq.get_untracked() != seq {
-                return;
-            }
-            state.poi_loading.set(false);
-            match res {
-                Ok(found) => {
-                    let count = found.len();
-                    state.pois.set(found);
-                    state.poi_status.set(Some(if count == 0 {
-                        "No matching OSM POIs found in this map view.".to_owned()
-                    } else {
-                        format!("Found {count} OSM POIs in current map area.")
-                    }));
-                }
-                Err(e) => {
-                    state.poi_error.set(Some(e));
-                }
-            }
-        });
+        let regional = in_europe_mirror_region(bounds.south, bounds.west)
+            && in_europe_mirror_region(bounds.north, bounds.east);
+        run_poi_search(
+            state,
+            query,
+            cats,
+            state.route.get_untracked().map(|r| r.points),
+            regional,
+            "No matching OSM POIs found in this map view.".to_owned(),
+            |count| format!("Found {count} OSM POIs in current map area."),
+        );
     };
 
     let load_weather = move |_| {
@@ -187,109 +235,35 @@ pub fn ExplorePanel(state: UiState, photos_only: bool) -> impl IntoView {
             }
             state.weather_loading.set(false);
             match res {
-                Ok(report) => {
-                    state.weather_report.set(Some(report));
-                }
-                Err(e) => {
-                    state.weather_error.set(Some(e));
-                }
+                Ok(report) => state.weather_report.set(Some(report)),
+                Err(e) => state.weather_error.set(Some(e)),
             }
         });
     };
 
     let load_wikimedia = move |_| {
-        let route = state.route.get_untracked();
-        let anchors: Vec<(f64, f64)> = if let Some(ref r) = route {
-            sample_route_coords(&r.points, 4)
-        } else if let Some(b) = map_bridge::get_map_bounds() {
-            let (lon, lat) = b.center();
-            vec![(lat, lon)]
-        } else if let Some((_, lat, lon)) = state.map_view.get_untracked() {
-            vec![(lat, lon)]
-        } else {
-            Vec::new()
-        };
-        if anchors.is_empty() {
-            state
-                .photo_error
-                .set(Some("Move the map or plan a route first.".to_owned()));
-            return;
-        }
-        let seq = state.photo_seq.get_untracked() + 1;
-        state.photo_seq.set(seq);
-        state.photo_loading.set(true);
-        state.photo_error.set(None);
-        let route_pts = route.map(|r| r.points);
-
-        spawn_local(async move {
-            let res = fetch_wikimedia_photos(&anchors, 2_500, route_pts.as_deref()).await;
-            if state.photo_seq.get_untracked() != seq {
-                return;
-            }
-            state.photo_loading.set(false);
-            match res {
-                Ok(items) if items.is_empty() => {
-                    state.replace_photos(Vec::new());
-                    state
-                        .photo_error
-                        .set(Some("No geotagged Wikimedia Commons photos found nearby.".to_owned()));
-                }
-                Ok(items) => {
-                    state.replace_photos(items);
-                }
-                Err(e) => {
-                    state.photo_error.set(Some(e));
-                }
-            }
-        });
+        load_gallery_photos(
+            state,
+            "No geotagged Wikimedia Commons photos found nearby.",
+            |anchors, _, route_pts| {
+                Box::pin(async move {
+                    fetch_wikimedia_photos(&anchors, 2_500, route_pts.as_deref()).await
+                })
+            },
+        );
     };
 
     let load_panoramax = move |_| {
-        let route = state.route.get_untracked();
-        let (anchors, half_deg): (Vec<(f64, f64)>, f64) = if let Some(ref r) = route {
-            (sample_route_coords(&r.points, 4), 0.008)
-        } else if let Some(b) = map_bridge::get_map_bounds() {
-            let (lon, lat) = b.center();
-            (vec![(lat, lon)], 0.012)
-        } else if let Some((_, lat, lon)) = state.map_view.get_untracked() {
-            (vec![(lat, lon)], 0.012)
-        } else {
-            (Vec::new(), 0.01)
-        };
-        if anchors.is_empty() {
-            state
-                .photo_error
-                .set(Some("Move the map or plan a route first.".to_owned()));
-            return;
-        }
-        let seq = state.photo_seq.get_untracked() + 1;
-        state.photo_seq.set(seq);
-        state.photo_loading.set(true);
-        state.photo_error.set(None);
-        let route_pts = route.map(|r| r.points);
-
-        spawn_local(async move {
-            let res = fetch_panoramax_photos(&anchors, half_deg, 8, route_pts.as_deref()).await;
-            if state.photo_seq.get_untracked() != seq {
-                return;
-            }
-            state.photo_loading.set(false);
-            match res {
-                Ok(items) if items.is_empty() => {
-                    state.replace_photos(Vec::new());
-                    state.photo_error.set(Some(
-                        "No Panoramax street-level imagery found here yet. Try Wikimedia scenic photos."
-                            .to_owned(),
-                    ));
-                }
-                Ok(items) => {
-                    state.replace_photos(items);
-                }
-                Err(e) => {
-                    state.photo_error.set(Some(e));
-                }
-            }
-        });
+        load_gallery_photos(
+            state,
+            "No Panoramax street-level imagery found here yet. Try Wikimedia scenic photos.",
+            |anchors, has_route, route_pts| {
+                Box::pin(async move {
+                    let half_deg = if has_route { 0.008 } else { 0.012 };
+                    fetch_panoramax_photos(&anchors, half_deg, 8, route_pts.as_deref()).await
+                })
+            },
+        );
     };
 
     view! {

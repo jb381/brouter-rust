@@ -118,6 +118,10 @@ export async function openPlanner(page) {
   await expect(page.locator("aside.sidebar")).toBeVisible();
 }
 
+export function navTab(page, name) {
+  return page.getByRole("navigation", { name: "Planner" }).getByRole("button", { name });
+}
+
 /**
  * Adds a waypoint by typing "lat, lon" into the Planner stop search box ("A" or "B")
  * and clicking the coordinate search result.

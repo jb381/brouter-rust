@@ -4,15 +4,13 @@ use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 
-use crate::api::{
-    build_route_url, fetch_profile_source, fetch_route, trigger_blob_download,
-};
+use crate::api::{build_route_url, fetch_route, trigger_blob_download};
 use crate::components::icons::{
     IconChevronDown, IconChevronUp, IconDownload, IconEye, IconEyeOff, IconFit, IconFlag,
     IconLock, IconPlus, IconReverse, IconUpload,
 };
 use crate::components::sidebar::{
-    ProfilePicker, format_distance, format_duration, format_thousands,
+    AlternativesSelector, ProfilePicker, format_distance, format_duration, format_thousands,
 };
 use crate::map_bridge;
 use crate::parcours::{
@@ -21,7 +19,7 @@ use crate::parcours::{
     sanitize_filename,
 };
 use crate::state::{EngineBackend, SidebarTab, UiState};
-use crate::wasm_engine::WasmRouterStore;
+use crate::wasm_engine::{WasmRouterStore, file_list_to_vec, resolve_or_fetch_profile_source};
 
 /// Imports one or more `.gpx` files in deterministic natural-filename order as mandatory parcours segments.
 pub fn import_gpx_files(mut gpx_files: Vec<web_sys::File>, state: UiState, open_tab_when_multi: bool) {
@@ -156,37 +154,22 @@ pub fn ParcoursPanel(
                         fetch_route(&url, None).await
                     }
                     EngineBackend::LocalWasm => {
-                        let source_res = if let Some(cached) =
-                            wasm_store.with_value(|s| s.resolve_profile_source(&prof))
-                        {
-                            Ok(cached)
-                        } else {
-                            match fetch_profile_source(&prof).await {
-                                Ok(src) => {
-                                    wasm_store.update_value(|s| {
-                                        s.cache_profile_source(prof.clone(), src.clone())
-                                    });
-                                    Ok(src)
-                                }
-                                Err(e) => Err(format!(
-                                    "Profile `{prof}` unavailable offline ({e})"
-                                )),
-                            }
-                        };
-                        source_res.and_then(|src| {
-                            wasm_store.with_value(|s| {
-                                s.route_local(
-                                    &wpts,
-                                    &nogos,
-                                    &polys,
-                                    &src,
-                                    &leg.param_overrides,
-                                    leg.alternative_idx,
-                                    None,
-                                )
-                                .map(|b| b.route)
+                        resolve_or_fetch_profile_source(wasm_store, &prof)
+                            .await
+                            .and_then(|src| {
+                                wasm_store.with_value(|s| {
+                                    s.route_local(
+                                        &wpts,
+                                        &nogos,
+                                        &polys,
+                                        &src,
+                                        &leg.param_overrides,
+                                        leg.alternative_idx,
+                                        None,
+                                    )
+                                    .map(|b| b.route)
+                                })
                             })
-                        })
                     }
                 };
 
@@ -249,13 +232,7 @@ pub fn ParcoursPanel(
                         && let Some(input) = target.dyn_ref::<web_sys::HtmlInputElement>()
                         && let Some(files) = input.files()
                     {
-                        let mut vec = Vec::with_capacity(files.length() as usize);
-                        for i in 0..files.length() {
-                            if let Some(f) = files.get(i) {
-                                vec.push(f);
-                            }
-                        }
-                        import_gpx_files(vec, state, false);
+                        import_gpx_files(file_list_to_vec(&files), state, false);
                         input.set_value("");
                     }
                 }
@@ -342,8 +319,7 @@ pub fn ParcoursPanel(
                                     <button
                                         class="btn-compact"
                                         on:click=move |_| {
-                                            state.batch_route_gen.update(|g| *g += 1);
-                                            state.batch_routing_legs.set(false);
+                                            state.cancel_batch_routing();
                                             batch_status.set(None);
                                         }
                                     >"Cancel"</button>
@@ -608,19 +584,7 @@ pub fn ParcoursPanel(
                                                 view! {
                                                     <div class="active-leg-editor">
                                                         <ProfilePicker state=state />
-
-                                                        <div class="nav-alt-group" role="group" aria-label="Leg Route Alternatives">
-                                                            {(0u8..=3).map(|alt_i| {
-                                                                let label = if alt_i == 0 { "Main".to_owned() } else { format!("Alt {alt_i}") };
-                                                                view! {
-                                                                    <button
-                                                                        class="nav-alt-btn"
-                                                                        class:active=move || state.alternative_idx.get() == alt_i
-                                                                        on:click=move |_| state.alternative_idx.set(alt_i)
-                                                                    >{label}</button>
-                                                                }
-                                                            }).collect_view()}
-                                                        </div>
+                                                        <AlternativesSelector state=state aria_label="Leg Route Alternatives" main_label="Main" />
 
                                                         <div class="leg-wpt-list">
                                                             {wpts_now.into_iter().enumerate().map(|(wi, wp)| {

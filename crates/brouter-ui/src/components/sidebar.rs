@@ -1,5 +1,6 @@
 //! Planner navigation, advanced tools and focused panels for use on the road.
 
+use brouter_core::OutputFormat;
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -91,6 +92,68 @@ fn BreakdownBar(title: &'static str, items: Vec<TagShare>) -> impl IntoView {
         </div>
     }
     .into_any()
+}
+
+pub fn route_export_url(
+    state: UiState,
+    format: &str,
+    timode: i32,
+    include_pois: bool,
+) -> String {
+    let url = build_route_url(
+        &state.waypoints.get(),
+        &state.nogos.get(),
+        &state.nogo_polygons.get(),
+        &state.active_profile_name(),
+        &state.param_overrides.get(),
+        state.alternative_idx.get(),
+        format,
+        timode,
+    );
+    if include_pois {
+        append_pois_to_url(url, &state.pinned_pois.get())
+    } else {
+        url
+    }
+}
+
+pub fn download_local_route(
+    state: UiState,
+    filename: &str,
+    mime: &str,
+    fmt: OutputFormat,
+    include_pois: bool,
+) {
+    if let Some(exp) = state.local_exports.get_untracked() {
+        let pois = if include_pois {
+            state.pinned_pois.get_untracked()
+        } else {
+            Vec::new()
+        };
+        trigger_blob_download(filename, mime, &exp.export(fmt, &pois));
+    }
+}
+
+#[component]
+pub fn AlternativesSelector(
+    state: UiState,
+    aria_label: &'static str,
+    main_label: &'static str,
+) -> impl IntoView {
+    view! {
+        <div class="nav-alt-group" role="group" aria-label=aria_label>
+            {(0u8..=3).map(|idx| {
+                let label = if idx == 0 { main_label.to_owned() } else { format!("Alt {idx}") };
+                view! {
+                    <button
+                        class="nav-alt-btn"
+                        class:active=move || state.alternative_idx.get() == idx
+                        on:click=move |_| state.alternative_idx.set(idx)
+                    >{label}</button>
+                }
+            }).collect_view()}
+        </div>
+    }
 }
 
 #[component]
@@ -343,110 +406,88 @@ pub fn Sidebar(
                                         </div>
                                         <div class="params-list">
                                             {meta.params.into_iter().map(|pm| {
-                                                let pname = pm.name.clone();
-                                                let pdesc = if pm.description.is_empty() { pm.name.clone() } else { pm.description.clone() };
+                                                let pname = pm.name;
+                                                let pdesc = if pm.description.is_empty() { pname.clone() } else { pm.description };
                                                 let default_val = pm.default_value;
-                                                match pm.param_type {
-                                                    ParamType::Boolean => {
-                                                        let p_check = pname.clone();
-                                                        let p_change = pname.clone();
-                                                        view! {
-                                                            <div class="param-item">
-                                                                <label title=pdesc.clone()>{pm.name.clone()}</label>
-                                                                <input
-                                                                    type="checkbox"
-                                                                    prop:checked=move || {
-                                                                        state.param_overrides.get()
-                                                                            .get(&p_check)
-                                                                            .and_then(|s| s.parse::<f32>().ok())
-                                                                            .unwrap_or(default_val) != 0.0
-                                                                    }
-                                                                    on:change=move |ev| {
-                                                                        let checked = event_target_checked(&ev);
-                                                                        let val = if checked { "1" } else { "0" }.to_owned();
-                                                                        state.param_overrides.update(|m| {
-                                                                            m.insert(p_change.clone(), val);
-                                                                        });
-                                                                    }
-                                                                />
-                                                            </div>
-                                                        }.into_any()
-                                                    }
-                                                    ParamType::Number => {
-                                                        let p_val = pname.clone();
-                                                        let p_change = pname.clone();
-                                                        view! {
-                                                            <div class="param-item">
-                                                                <label title=pdesc.clone()>{pm.name.clone()}</label>
-                                                                <input
-                                                                    type="number"
-                                                                    step="any"
-                                                                    prop:value=move || {
-                                                                        state.param_overrides.get()
-                                                                            .get(&p_val)
-                                                                            .cloned()
-                                                                            .unwrap_or_else(|| format!("{default_val}"))
-                                                                    }
-                                                                    on:change=move |ev| {
-                                                                        let v = event_target_value(&ev);
-                                                                        state.param_overrides.update(|m| {
-                                                                            m.insert(p_change.clone(), v);
-                                                                        });
-                                                                    }
-                                                                />
-                                                            </div>
-                                                        }.into_any()
-                                                    }
+                                                let p_read = pname.clone();
+                                                let p_write = pname.clone();
+                                                let set_val = move |val: String| {
+                                                    state.param_overrides.update(|m| {
+                                                        m.insert(p_write.clone(), val);
+                                                    });
+                                                };
+                                                let control = match pm.param_type {
+                                                    ParamType::Boolean => view! {
+                                                        <input
+                                                            type="checkbox"
+                                                            prop:checked=move || {
+                                                                state.param_overrides.get()
+                                                                    .get(&p_read)
+                                                                    .and_then(|s| s.parse::<f32>().ok())
+                                                                    .unwrap_or(default_val) != 0.0
+                                                            }
+                                                            on:change=move |ev| {
+                                                                set_val(if event_target_checked(&ev) { "1" } else { "0" }.to_owned());
+                                                            }
+                                                        />
+                                                    }.into_any(),
+                                                    ParamType::Number => view! {
+                                                        <input
+                                                            type="number"
+                                                            step="any"
+                                                            prop:value=move || {
+                                                                state.param_overrides.get()
+                                                                    .get(&p_read)
+                                                                    .cloned()
+                                                                    .unwrap_or_else(|| format!("{default_val}"))
+                                                            }
+                                                            on:change=move |ev| set_val(event_target_value(&ev))
+                                                        />
+                                                    }.into_any(),
                                                     ParamType::Choice { options } => {
-                                                        let p_val = pname.clone();
-                                                        let p_change = pname.clone();
                                                         let ui_default = if pname == "turnInstructionMode" {
                                                             "3".to_owned()
                                                         } else {
                                                             format!("{}", default_val as i32)
                                                         };
+                                                        let ui_def_sel = ui_default.clone();
+                                                        let p_opt_base = pname.clone();
                                                         view! {
-                                                            <div class="param-item">
-                                                                <label title=pdesc.clone()>{pm.name.clone()}</label>
-                                                                <select
-                                                                    prop:value=move || {
-                                                                        state.param_overrides.get()
-                                                                            .get(&p_val)
-                                                                            .cloned()
-                                                                            .unwrap_or_else(|| ui_default.clone())
+                                                            <select
+                                                                prop:value=move || {
+                                                                    state.param_overrides.get()
+                                                                        .get(&p_read)
+                                                                        .cloned()
+                                                                        .unwrap_or_else(|| ui_def_sel.clone())
+                                                                }
+                                                                on:change=move |ev| set_val(event_target_value(&ev))
+                                                            >
+                                                                {options.into_iter().map(|(val, desc)| {
+                                                                    let val_sel = val.clone();
+                                                                    let p_opt = p_opt_base.clone();
+                                                                    let opt_default = ui_default.clone();
+                                                                    view! {
+                                                                        <option
+                                                                            value=val
+                                                                            selected=move || {
+                                                                                state.param_overrides.get()
+                                                                                    .get(&p_opt)
+                                                                                    .cloned()
+                                                                                    .unwrap_or_else(|| opt_default.clone())
+                                                                                    == val_sel
+                                                                            }
+                                                                        >{desc}</option>
                                                                     }
-                                                                    on:change=move |ev| {
-                                                                        let v = event_target_value(&ev);
-                                                                        state.param_overrides.update(|m| {
-                                                                            m.insert(p_change.clone(), v);
-                                                                        });
-                                                                    }
-                                                                >
-                                                                    {options.into_iter().map(|(val, desc)| {
-                                                                        let val_sel = val.clone();
-                                                                        let p_opt = pname.clone();
-                                                                        let opt_default = if pname == "turnInstructionMode" {
-                                                                            "3".to_owned()
-                                                                        } else {
-                                                                            format!("{}", default_val as i32)
-                                                                        };
-                                                                        view! {
-                                                                            <option
-                                                                                value=val
-                                                                                selected=move || {
-                                                                                    state.param_overrides.get()
-                                                                                        .get(&p_opt)
-                                                                                        .cloned()
-                                                                                        .unwrap_or_else(|| opt_default.clone())
-                                                                                        == val_sel
-                                                                                }
-                                                                            >{desc}</option>
-                                                                        }
-                                                                    }).collect_view()}
-                                                                </select>
-                                                            </div>
+                                                                }).collect_view()}
+                                                            </select>
                                                         }.into_any()
                                                     }
+                                                };
+                                                view! {
+                                                    <div class="param-item">
+                                                        <label title=pdesc>{pname}</label>
+                                                        {control}
+                                                    </div>
                                                 }
                                             }).collect_view()}
                                         </div>
@@ -499,13 +540,7 @@ pub fn Sidebar(
                                                 (len > 2).then(|| view! {
                                                     <button class="clear-stops" on:click=move |_| {
                                                         state.push_history();
-                                                        state.waypoints.update(|v| {
-                                                            if v.len() > 2 {
-                                                                let end = v.pop().unwrap();
-                                                                v.truncate(1);
-                                                                v.push(end);
-                                                            }
-                                                        });
+                                                        state.clear_intermediate_vias();
                                                     }>"Clear vias"</button>
                                                 }).into_any()
                                             } else {
@@ -614,18 +649,7 @@ pub fn Sidebar(
                             </div>
                             <div class="subcard">
                                 <span class="field-title">"Route alternatives"</span>
-                                <div class="nav-alt-group" role="group" aria-label="Alternative Route">
-                                    {(0u8..=3).map(|idx| {
-                                        let label = if idx == 0 { "Main route".to_owned() } else { format!("Alt {idx}") };
-                                        view! {
-                                            <button
-                                                class="nav-alt-btn"
-                                                class:active=move || state.alternative_idx.get() == idx
-                                                on:click=move |_| state.alternative_idx.set(idx)
-                                            >{label}</button>
-                                        }
-                                    }).collect_view()}
-                                </div>
+                                <AlternativesSelector state=state aria_label="Alternative Route" main_label="Main route" />
                             </div>
                             <details class="avoid">
                                 <summary><IconBan />{move || {
@@ -806,68 +830,32 @@ pub fn Sidebar(
                                 </button>
                             </div>
                             {move || state.route.read().as_ref().map(|_| {
-                                let wpts = state.waypoints.get();
-                                let nogos = state.nogos.get();
-                                let polys = state.nogo_polygons.get();
-                                let prof = state.active_profile_name();
-                                let ov = state.param_overrides.get();
-                                let alt = state.alternative_idx.get();
+                                const EXPORTS: &[(&str, &str, &str, &str, OutputFormat, i32, bool)] = &[
+                                    ("GPX", "gpx", "route.gpx", "application/gpx+xml", OutputFormat::Gpx, 3, true),
+                                    ("GeoJSON", "geojson", "route.geojson", "application/geo+json", OutputFormat::GeoJson, 3, true),
+                                    ("KML", "kml", "route.kml", "application/vnd.google-earth.kml+xml", OutputFormat::Kml, 0, true),
+                                    ("CSV", "csv", "route.csv", "text/tab-separated-values", OutputFormat::Csv, 0, false),
+                                ];
                                 let is_local = state.engine_backend.get() == EngineBackend::LocalWasm;
-                                let pinned = state.pinned_pois.get();
-                                let gpx_url = append_pois_to_url(
-                                    build_route_url(&wpts, &nogos, &polys, &prof, &ov, alt, "gpx", 3),
-                                    &pinned,
-                                );
-                                let json_url = append_pois_to_url(
-                                    build_route_url(&wpts, &nogos, &polys, &prof, &ov, alt, "geojson", 3),
-                                    &pinned,
-                                );
-                                let kml_url = append_pois_to_url(
-                                    build_route_url(&wpts, &nogos, &polys, &prof, &ov, alt, "kml", 0),
-                                    &pinned,
-                                );
-                                let csv_url = build_route_url(&wpts, &nogos, &polys, &prof, &ov, alt, "csv", 0);
                                 view! {
                                     <div class="subcard">
                                         <span class="subcard-title">"Export route"</span>
-                                        {if is_local {
-                                            view! {
-                                                <div class="download-grid">
-                                                    <button class="btn-link" on:click=move |_| {
-                                                        if let Some(exp) = state.local_exports.get_untracked() {
-                                                            let pois = state.pinned_pois.get_untracked();
-                                                            trigger_blob_download("route.gpx", "application/gpx+xml", &exp.gpx_with_pois(&pois));
-                                                        }
-                                                    }><IconDownload />"GPX"</button>
-                                                    <button class="btn-link" on:click=move |_| {
-                                                        if let Some(exp) = state.local_exports.get_untracked() {
-                                                            let pois = state.pinned_pois.get_untracked();
-                                                            trigger_blob_download("route.geojson", "application/geo+json", &exp.geojson_with_pois(&pois));
-                                                        }
-                                                    }><IconDownload />"GeoJSON"</button>
-                                                    <button class="btn-link" on:click=move |_| {
-                                                        if let Some(exp) = state.local_exports.get_untracked() {
-                                                            let pois = state.pinned_pois.get_untracked();
-                                                            trigger_blob_download("route.kml", "application/vnd.google-earth.kml+xml", &exp.kml_with_pois(&pois));
-                                                        }
-                                                    }><IconDownload />"KML"</button>
-                                                    <button class="btn-link" on:click=move |_| {
-                                                        if let Some(exp) = state.local_exports.get_untracked() {
-                                                            trigger_blob_download("route.csv", "text/tab-separated-values", &exp.csv());
-                                                        }
-                                                    }><IconDownload />"CSV"</button>
-                                                </div>
-                                            }.into_any()
-                                        } else {
-                                            view! {
-                                                <div class="download-grid">
-                                                    <a class="btn-link" href=gpx_url download="route.gpx"><IconDownload />"GPX"</a>
-                                                    <a class="btn-link" href=json_url download="route.geojson"><IconDownload />"GeoJSON"</a>
-                                                    <a class="btn-link" href=kml_url download="route.kml"><IconDownload />"KML"</a>
-                                                    <a class="btn-link" href=csv_url download="route.csv"><IconDownload />"CSV"</a>
-                                                </div>
-                                            }.into_any()
-                                        }}
+                                        <div class="download-grid">
+                                            {EXPORTS.iter().map(|&(label, query_fmt, fname, mime, out_fmt, timode, include_pois)| {
+                                                if is_local {
+                                                    view! {
+                                                        <button class="btn-link" on:click=move |_| {
+                                                            download_local_route(state, fname, mime, out_fmt, include_pois);
+                                                        }><IconDownload />{label}</button>
+                                                    }.into_any()
+                                                } else {
+                                                    let href = route_export_url(state, query_fmt, timode, include_pois);
+                                                    view! {
+                                                        <a class="btn-link" href=href download=fname><IconDownload />{label}</a>
+                                                    }.into_any()
+                                                }
+                                            }).collect_view()}
+                                        </div>
                                     </div>
                                 }
                             })}

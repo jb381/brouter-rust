@@ -2,6 +2,7 @@ import { test, expect } from "@playwright/test";
 import {
   TEST_ROUTE,
   clickMapFraction,
+  navTab,
   openApp,
   openPlanner,
   setupPage,
@@ -12,6 +13,54 @@ const SAMPLE_PNG = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
   "base64"
 );
+
+const MOCK_POIS = [
+  {
+    type: "node",
+    id: 1001,
+    lat: TEST_ROUTE.mid.lat + 0.0004,
+    lon: TEST_ROUTE.mid.lon + 0.0004,
+    tags: {
+      name: "Radhaus Mitte",
+      shop: "bicycle",
+      opening_hours: "Mo-Sa 09:00-18:00",
+      "service:bicycle:pump": "yes",
+      website: "https://radhaus.example.org",
+    },
+  },
+  {
+    type: "way",
+    id: 2002,
+    center: { lat: TEST_ROUTE.mid.lat - 0.0003, lon: TEST_ROUTE.mid.lon - 0.0002 },
+    tags: { name: "Rewe City", shop: "supermarket" },
+  },
+  {
+    type: "node",
+    id: 3003,
+    lat: TEST_ROUTE.b.lat,
+    lon: TEST_ROUTE.b.lon,
+    tags: { amenity: "drinking_water", fee: "no" },
+  },
+];
+
+function buildHourly(times, tempC, precipProb, precipMm, windKmh, windDir) {
+  return {
+    time: times,
+    temperature_2m: times.map(() => tempC),
+    precipitation_probability: times.map(() => precipProb),
+    precipitation: times.map(() => precipMm),
+    weather_code: times.map(() => 2),
+    wind_speed_10m: times.map(() => windKmh),
+    wind_direction_10m: times.map(() => windDir),
+  };
+}
+
+async function openExploreOnTestRoute(page) {
+  await openApp(page, TEST_ROUTE.hash);
+  await openPlanner(page);
+  await waitForRouteSummary(page);
+  await navTab(page, "Explore").click();
+}
 
 test.use({ timezoneId: "Europe/Berlin" });
 
@@ -25,82 +74,25 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather, Photos & Overlays)",
     let overpassBody = "";
     await page.route("https://overpass.private.coffee/api/interpreter", async (route) => {
       overpassBody = route.request().postData() || "";
-      await route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify({
-          elements: [
-            {
-              type: "node",
-              id: 1001,
-              lat: TEST_ROUTE.mid.lat + 0.0004,
-              lon: TEST_ROUTE.mid.lon + 0.0004,
-              tags: {
-                name: "Radhaus Mitte",
-                shop: "bicycle",
-                opening_hours: "Mo-Sa 09:00-18:00",
-                "service:bicycle:pump": "yes",
-                website: "https://radhaus.example.org",
-              },
-            },
-            {
-              type: "way",
-              id: 2002,
-              center: {
-                lat: TEST_ROUTE.mid.lat - 0.0003,
-                lon: TEST_ROUTE.mid.lon - 0.0002,
-              },
-              tags: {
-                name: "Rewe City",
-                shop: "supermarket",
-              },
-            },
-            {
-              type: "node",
-              id: 3003,
-              lat: TEST_ROUTE.b.lat,
-              lon: TEST_ROUTE.b.lon,
-              tags: {
-                amenity: "drinking_water",
-                fee: "no",
-              },
-            },
-          ],
-        }),
-      });
+      await route.fulfill({ json: { elements: MOCK_POIS } });
     });
 
     // Deterministic Open-Meteo Forecast mock (handles multi-location array)
     await page.route(/https:\/\/api\.open-meteo\.com\/v1\/forecast.*/, async (route) => {
       const url = new URL(route.request().url());
       const lats = (url.searchParams.get("latitude") || "").split(",").filter(Boolean);
-      const nowSec = Math.floor(Date.now() / 1000);
-      const baseHour = Math.floor(nowSec / 3600) * 3600;
+      const baseHour = Math.floor(Date.now() / 3_600_000) * 3600;
       const times = Array.from({ length: 12 }, (_, i) => baseHour + i * 3600);
       const payload = lats.map((_, idx) => ({
-        hourly: {
-          time: times,
-          temperature_2m: times.map(() => 17 + idx),
-          precipitation_probability: times.map(() => 15 + idx * 5),
-          precipitation: times.map(() => 0.1),
-          weather_code: times.map(() => 2),
-          wind_speed_10m: times.map(() => 14),
-          wind_direction_10m: times.map(() => 180),
-        },
+        hourly: buildHourly(times, 17 + idx, 15 + idx * 5, 0.1, 14, 180),
       }));
-      await route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify(lats.length === 1 ? payload[0] : payload),
-      });
+      await route.fulfill({ json: lats.length === 1 ? payload[0] : payload });
     });
 
     // Deterministic Wikimedia Commons + Panoramax mocks
-    await page.route(/https:\/\/commons\.wikimedia\.org\/w\/api\.php.*/, async (route) => {
-      await route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify({
+    await page.route(/https:\/\/commons\.wikimedia\.org\/w\/api\.php.*/, (route) =>
+      route.fulfill({
+        json: {
           query: {
             pages: {
               555: {
@@ -121,65 +113,51 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather, Photos & Overlays)",
               },
             },
           },
-        }),
-      });
-    });
+        },
+      })
+    );
 
     let releasePhotos;
     const photoGate = new Promise((resolve) => { releasePhotos = resolve; });
     await page.route(/https:\/\/api\.panoramax\.xyz\/api\/search.*/, async (route) => {
       await photoGate;
       await route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify({
+        json: {
           type: "FeatureCollection",
           features: [
             {
               id: "px-sample-01",
-              geometry: {
-                type: "Point",
-                coordinates: [TEST_ROUTE.mid.lon, TEST_ROUTE.mid.lat],
-              },
-              properties: {
-                datetime: "2026-06-10T10:15:00Z",
-                "geovisio:producer": "Cycling Mapper",
-              },
+              geometry: { type: "Point", coordinates: [TEST_ROUTE.mid.lon, TEST_ROUTE.mid.lat] },
+              properties: { datetime: "2026-06-10T10:15:00Z", "geovisio:producer": "Cycling Mapper" },
               assets: {
                 thumb: { href: "https://mock-photos.example/px-thumb.png" },
                 sd: { href: "https://mock-photos.example/px-full.png" },
               },
             },
           ],
-        }),
+        },
       });
     });
 
-    await page.route("https://mock-photos.example/*", async (route) => {
-      await route.fulfill({
-        status: 200,
-        contentType: "image/png",
-        body: SAMPLE_PNG,
-      });
-    });
+    await page.route("https://mock-photos.example/*", (route) =>
+      route.fulfill({ status: 200, contentType: "image/png", body: SAMPLE_PNG })
+    );
 
     await openApp(page, TEST_ROUTE.hash);
 
     // 1) Verify Satellite basemap & Waymarked Trails overlays are registered in Leaflet layer control
     await page.locator(".leaflet-control-layers").hover();
     const layersText = await page.locator(".leaflet-control-layers-list").textContent();
-    expect(layersText).toContain("Satellite");
-    expect(layersText).toContain("Waymarked Cycling");
-    expect(layersText).toContain("Waymarked Hiking");
-    expect(layersText).toContain("Waymarked MTB");
-    expect(layersText).toContain("OSM Points of Interest");
+    for (const label of ["Satellite", "Waymarked Cycling", "Waymarked Hiking", "Waymarked MTB", "OSM Points of Interest"]) {
+      expect(layersText).toContain(label);
+    }
 
     // 2) Open Planner & verify route computed, then switch to Explore tab
     await openPlanner(page);
     await waitForRouteSummary(page);
 
     const nav = page.getByRole("navigation", { name: "Planner" });
-    await nav.getByRole("button", { name: "Explore" }).click();
+    await navTab(page, "Explore").click();
     await expect(page.locator(".sidebar .planner-heading h1")).toHaveText("Explore");
 
     const sections = page.getByRole("group", { name: "Explore" });
@@ -227,11 +205,11 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather, Photos & Overlays)",
     for (const selector of [".wpt-start", ".wpt-end"]) {
       await page.locator(selector).click({ trial: true, position: { x: 16, y: 16 } });
     }
-    await nav.getByRole("button", { name: "Plan", exact: true }).click();
+    await navTab(page, "Plan").click();
     await page.getByTitle("Reverse route").click();
     await waitForRouteSummary(page);
     await expect(page.locator(".brouter-weather-icon, .ele-weather-badge")).toHaveCount(0);
-    await nav.getByRole("button", { name: "Explore" }).click();
+    await navTab(page, "Explore").click();
     await expect(page.locator(".weather-report-wrap")).toHaveCount(0);
 
     await nav.getByRole("button", { name: "More" }).click();
@@ -287,17 +265,13 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather, Photos & Overlays)",
         ],
       } });
     });
-    await openApp(page, TEST_ROUTE.hash);
-    await openPlanner(page);
-    await waitForRouteSummary(page);
-    const nav = page.getByRole("navigation", { name: "Planner" });
-    await nav.getByRole("button", { name: "Explore" }).click();
+    await openExploreOnTestRoute(page);
     const radius = page.getByRole("group", { name: "Distance from route" });
     const narrowRadius = radius.getByRole("radio", { name: "100 m", exact: true });
     await expect(radius.getByRole("radio", { name: "500 m", exact: true })).toBeChecked();
     await narrowRadius.check();
-    await nav.getByRole("button", { name: "Plan", exact: true }).click();
-    await nav.getByRole("button", { name: "Explore" }).click();
+    await navTab(page, "Plan").click();
+    await navTab(page, "Explore").click();
     await expect(narrowRadius).toBeChecked();
     await page.getByRole("button", { name: "Along route" }).click();
     await expect(page.locator(".poi-item")).toHaveCount(1);
@@ -313,10 +287,7 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather, Photos & Overlays)",
     const tracker = await setupPage(page);
     await page.clock.setFixedTime(new Date("2026-12-17T01:00:00Z"));
     await page.setViewportSize({ width: 320, height: 640 });
-    await openApp(page, TEST_ROUTE.hash);
-    await openPlanner(page);
-    await waitForRouteSummary(page);
-    await page.getByRole("button", { name: "Explore", exact: true }).click();
+    await openExploreOnTestRoute(page);
     await page.getByRole("group", { name: "Explore" }).getByRole("button", { name: "Weather" }).click();
     const departure = page.getByLabel("Departure time");
     const button = page.getByRole("button", { name: "Check forecast" });
@@ -332,10 +303,7 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather, Photos & Overlays)",
     await page.route("https://api.open-meteo.com/**", async (route) => {
       requests += 1;
       if (requests === 2) await weatherGate;
-      const hourly = {
-        time: [start], temperature_2m: [2], precipitation: [0], precipitation_probability: [0],
-        weather_code: [2], wind_speed_10m: [10], wind_direction_10m: [45],
-      };
+      const hourly = buildHourly([start], 2, 0, 0, 10, 45);
       await route.fulfill({ json: [{ hourly }, { hourly }] });
     });
     await setTime("2026-12-17T03:00");
