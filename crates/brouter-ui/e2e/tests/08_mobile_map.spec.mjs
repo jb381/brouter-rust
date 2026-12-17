@@ -97,8 +97,7 @@ test("route totals and ride shortcuts stay accessible on a small phone", async (
   await dock.getByText("Weather").tap();
   await expect(panel.getByLabel("Departure time")).toBeInViewport();
   await expect(panel.locator(".daylight-card")).toBeVisible();
-  await panel.getByRole("button", { name: "Photos", exact: true }).tap();
-  await expect(panel.getByText("Pick on map")).toBeVisible();
+  await expect(panel.getByRole("button", { name: "Photos" })).toHaveCount(0);
   await panel.getByRole("button", { name: "Places", exact: true }).tap();
   await expect(distances.getByRole("radio", { name: "100 m" })).toBeChecked();
   await panel.getByText("Back to map").tap();
@@ -113,20 +112,24 @@ test("route totals and ride shortcuts stay accessible on a small phone", async (
   tracker.assertNoErrors();
 });
 
-test("lock pins prevents accidental map edits until unlocked", async ({ page }) => {
+test("ride mode prevents accidental map edits until the ride ends", async ({ page }) => {
   const tracker = await setupPage(page);
   await page.setViewportSize({ width: 390, height: 844 });
   await openApp(page, TEST_ROUTE.hash);
   const pins = page.locator(".brouter-wpt-icon");
-  await page.getByRole("button", { name: "Lock pins" }).tap();
+  await page.locator(".ride-toggle").tap();
   await expect(page.locator(".map-history")).toBeHidden();
-  await page.getByRole("button", { name: "Open planner" }).tap();
-  await expect(page.getByText("Pins are locked.", { exact: false })).toBeVisible();
+  await expect(page.locator(".map-search")).toBeHidden();
+  await expect(page.locator(".tools-toggle")).toBeHidden();
+  await expect(page.locator(".ride-cue")).toContainText("Preview");
+  await page.locator(".ride-cue").tap();
+  await expect(page.locator(".tabs")).toBeHidden();
+  await expect(page.locator(".turns-table")).toBeVisible();
   await page.getByText("Back to map").tap();
   await expect(page.locator(".brouter-wpt-icon.leaflet-marker-draggable")).toHaveCount(0);
   await page.touchscreen.tap(88, 210);
   await expect(pins).toHaveCount(2);
-  await page.getByRole("button", { name: "Unlock" }).tap();
+  await page.getByRole("button", { name: "End ride" }).tap();
   await page.touchscreen.tap(88, 210);
   await expect(pins).toHaveCount(3);
   tracker.assertNoErrors();
@@ -161,9 +164,91 @@ test("denied location access leaves the route usable", async ({ page, context })
   await locate.tap();
   await expect(page.locator(".locate-status")).toContainText("Allow location access");
   await expect(locate).toBeEnabled();
+  await page.locator(".ride-toggle").tap();
+  await page.getByText("Start GPS").tap();
+  await expect(page.locator(".ride-cue")).toContainText("Location blocked");
+  await expect(page.getByText("Start GPS")).toBeEnabled();
+  await page.getByText("End ride").tap();
   await expect(page.locator(".location-fix")).toHaveCount(0);
   await expect(page.locator(".brouter-wpt-icon")).toHaveCount(2);
   await page.getByRole("button", { name: "Tools", exact: true }).tap();
   await expect(page.getByRole("button", { name: "Zoom to fit route" })).toBeVisible();
+  tracker.assertNoErrors();
+});
+
+test("GPS progress, stops and recentering work without sharing or editing the route", async ({ page }) => {
+  const tracker = await setupPage(page);
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.addInitScript(() => {
+    window.watches = [];
+    window.cleared = [];
+    navigator.geolocation.watchPosition = (fix, fail) => window.watches.push({ fix, fail }) - 1;
+    navigator.geolocation.clearWatch = (id) => window.cleared.push(id);
+  });
+  const response = page.waitForResponse(r => r.url().includes("/brouter?"));
+  await openApp(page, TEST_ROUTE.hash);
+  const coords = (await (await response).json()).features[0].geometry.coordinates;
+  const [lon, lat] = coords.at(-1);
+  await page.route("https://overpass.private.coffee/api/interpreter", route => route.fulfill({
+    json: { elements: [{ type: "node", id: 1, lat, lon, tags: { amenity: "drinking_water", name: "Fountain" } }] },
+  }));
+  await page.locator(".ride-toggle").tap();
+  const url = page.url();
+  const cue = page.locator(".ride-cue");
+  const stats = page.locator(".nav-stats");
+  const fix = ([longitude, latitude], accuracy = 8) => page.evaluate(
+    coords => window.watches.at(-1).fix({ coords }), { latitude, longitude, accuracy }
+  );
+  await expect(cue).toContainText("Preview");
+  expect(await page.evaluate(() => window.watches.length)).toBe(0);
+  await page.getByText("Start GPS").tap();
+  await expect(cue).toContainText("Finding location");
+  await fix(coords[0]);
+  await expect(stats).toContainText("Remaining");
+  await expect(page.locator(".location-fix")).toBeVisible();
+  await expect(cue).toContainText("In ");
+  await page.getByText("Places", { exact: true }).tap();
+  await page.getByText("Along route", { exact: true }).tap();
+  await expect(page.locator(".poi-item")).toContainText("Fountain");
+  await expect(page.locator(".poi-item-actions")).toBeHidden();
+  await page.getByText("Back to map").tap();
+  await expect(page.locator(".next-stop")).toContainText("Fountain");
+  await page.setViewportSize({ width: 568, height: 320 });
+  await page.getByText("Elevation", { exact: true }).tap();
+  for (const selector of [".fit-locked", ".next-stop", ".gps-toggle", ".locate-button", ".leaflet-control-layers-toggle"]) {
+    await page.locator(selector).tap({ trial: true, timeout: 3000 });
+  }
+  await page.getByText("Elevation", { exact: true }).tap();
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.locator(".next-stop").tap();
+  const centerLon = () => page.evaluate(() => {
+    const { west, east } = JSON.parse(window.__brouterMap.getBounds());
+    return (west + east) / 2;
+  });
+  await expect.poll(centerLon).toBeCloseTo(lon, 4);
+  await fix(coords[0]);
+  expect(await centerLon()).toBeCloseTo(lon, 4);
+  await page.getByRole("button", { name: "Show my location" }).tap();
+  await expect.poll(centerLon).toBeCloseTo(coords[0][0], 4);
+  await fix(coords[0], 150);
+  await expect(cue).toContainText("Weak GPS signal");
+  await expect(page.locator(".location-fix, .next-stop")).toHaveCount(0);
+  await fix([lon + 0.1, lat]);
+  await expect(cue).toContainText("Off route");
+  await expect(stats).not.toContainText("Remaining");
+  await fix(coords.at(-1));
+  await expect(cue).toContainText("Arrived");
+  await expect(stats).toContainText("100%");
+  await expect(page.locator(".next-stop")).toHaveCount(0);
+  await page.getByText("Stop GPS").tap();
+  await expect(cue).toContainText("Preview");
+  await page.getByText("Start GPS").tap();
+  await fix(coords[0]);
+  await page.getByText("End ride").tap();
+  await fix(coords.at(-1)); // A late callback must not restore tracking.
+  expect(await page.evaluate(() => window.cleared)).toEqual([0, 1]);
+  await expect(page.locator(".location-fix, .ride-cue")).toHaveCount(0);
+  await expect(page.locator(".brouter-wpt-icon.leaflet-marker-draggable")).toHaveCount(2);
+  await expect(page).toHaveURL(url);
   tracker.assertNoErrors();
 });

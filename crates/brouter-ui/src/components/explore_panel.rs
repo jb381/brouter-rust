@@ -44,7 +44,9 @@ pub fn inspect_street_photo_at(state: UiState, lon: f64, lat: f64) {
             Ok(items) => {
                 let first_id = items.first().map(|p| p.id.clone());
                 state.replace_photos(items);
-                state.selected_photo_id.set(first_id);
+                if state.draw_mode.get_untracked() == DrawMode::StreetPhoto {
+                    state.selected_photo_id.set(first_id);
+                }
             }
             Err(e) => {
                 state.photo_error.set(Some(e));
@@ -54,7 +56,7 @@ pub fn inspect_street_photo_at(state: UiState, lon: f64, lat: f64) {
 }
 
 #[component]
-pub fn ExplorePanel(state: UiState) -> impl IntoView {
+pub fn ExplorePanel(state: UiState, photos_only: bool) -> impl IntoView {
     let search_pois_along_route = move |_| {
         let cats = state.poi_categories.get_untracked();
         if cats.is_empty() {
@@ -292,11 +294,10 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
 
     view! {
         <div class="tab-section explore-tab">
-            <div class="explore-switch" role="group" aria-label="Explore">
+            <div hidden=photos_only class="explore-switch" role="group" aria-label="Explore">
                 {[
                     (ExploreSection::Places, "Places"),
                     (ExploreSection::Weather, "Weather"),
-                    (ExploreSection::Photos, "Photos"),
                 ].into_iter().map(|(section, label)| view! {
                     <button aria-pressed=move || (state.explore_section.get() == section).to_string()
                         on:click=move |_| state.explore_section.set(section)
@@ -306,7 +307,7 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
             // ----------------------------------------------------------------
             // 1. OpenStreetMap POIs (Overpass API)
             // ----------------------------------------------------------------
-            <div class="subcard explore-card" class:section-active=move || state.explore_section.get() == ExploreSection::Places>
+            <div class="subcard explore-card" hidden=move || photos_only || state.explore_section.get() != ExploreSection::Places>
                 <div class="subcard-header">
                     <span class="subcard-title explore-section-head">
                         <IconMapPin />
@@ -391,7 +392,7 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
                 {move || {
                     let pinned = state.pinned_pois.get();
                     (!pinned.is_empty()).then(|| view! {
-                        <div class="pinned-pois-box">
+                        <div class="pinned-pois-box" hidden=move || state.riding()>
                             <div class="pinned-pois-head">
                                 <span class="field-title">
                                     <IconPin />
@@ -476,7 +477,7 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
                                                 })}
                                             </span>
                                         </button>
-                                        <div class="poi-item-actions">
+                                        <div class="poi-item-actions" hidden=move || state.riding()>
                                             <button
                                                 class="btn-compact"
                                                 title="Insert this POI as a via-point along the route"
@@ -500,7 +501,7 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
             // ----------------------------------------------------------------
             // 2. Weather, Headwind/Tailwind & Offline Daylight (Open-Meteo)
             // ----------------------------------------------------------------
-            <div class="subcard explore-card" class:section-active=move || state.explore_section.get() == ExploreSection::Weather>
+            <div class="subcard explore-card" hidden=move || photos_only || state.explore_section.get() != ExploreSection::Weather>
                 <div class="subcard-header">
                     <span class="subcard-title explore-section-head">
                         <IconWind />
@@ -686,7 +687,7 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
             // ----------------------------------------------------------------
             // 3. Geotagged Photos & Street Previews (Wikimedia + Panoramax)
             // ----------------------------------------------------------------
-            <div class="subcard explore-card" class:section-active=move || state.explore_section.get() == ExploreSection::Photos>
+            <div class="subcard explore-card" hidden=!photos_only>
                 <div class="subcard-header">
                     <span class="subcard-title explore-section-head">
                         <IconCamera />
@@ -700,7 +701,7 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
                     })}
                 </div>
                 <p class="hint-sub">
-                    "Preview road surfaces with Panoramax street-level imagery or browse scenic Wikimedia Commons landmarks."
+                    "Check road surfaces or browse nearby landmarks."
                 </p>
 
                 <div class="explore-action-row photo-action-row">
@@ -718,7 +719,7 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
                     >"Wikimedia"</button>
                     <button
                         class="explore-btn"
-                        disabled=move || state.draw_mode.get() == DrawMode::Locked
+                        disabled=move || state.draw_mode.get() == DrawMode::Ride
                         class:primary=move || state.draw_mode.get() == DrawMode::StreetPhoto
                         title="Click any spot on the map to inspect the nearest Panoramax street-level photo"
                         on:click=move |_| {

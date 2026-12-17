@@ -12,16 +12,16 @@ test.describe("01 · Bootstrap, Assets & Responsive Layout", () => {
     expect(await map.boundingBox()).toEqual({ x: 0, y: 0, ...page.viewportSize() });
     await expect(page.locator("aside.sidebar")).toBeHidden();
     await expect(page.locator(".map-history")).toBeHidden();
+    const tools = page.getByRole("button", { name: "Tools", exact: true });
+    await expect(page.locator(".map-toolbar")).toBeHidden();
+    await tools.click();
     await expect(page.locator(".map-toolbar .tool-btn:visible")).toHaveCount(4);
+    await tools.click();
     await expect(page.getByLabel("Search places or coordinates")).toBeVisible();
 
     await openPlanner(page);
     const nav = page.getByRole("navigation", { name: "Planner" });
-    await expect(nav.getByRole("button", { name: "Planner" })).toBeVisible();
-    await expect(nav.getByRole("button", { name: "Parcours" })).toBeVisible();
-    await expect(nav.getByRole("button", { name: "Profile" })).toBeVisible();
-    await expect(nav.getByRole("button", { name: "Directions" })).toBeVisible();
-    await expect(nav.getByRole("button", { name: "Data" })).toBeVisible();
+    await expect(nav.getByRole("button")).toHaveText(["Plan", "Explore", "Ride", "More"]);
 
     // Leaflet map initialized and sized
     const mapBox = await page.locator("#brouter-map").boundingBox();
@@ -38,13 +38,15 @@ test.describe("01 · Bootstrap, Assets & Responsive Layout", () => {
     expect(profileOptions[1].toLowerCase()).toContain("fastbike");
     expect(profileOptions[2].toLowerCase()).toContain("gravel");
 
-    // Sidebar footer exposes compiled version & API docs link
+    await nav.getByRole("button", { name: "More" }).click();
+    await page.getByRole("button", { name: "About" }).click();
     const footer = page.locator("footer.sidebar-footer");
     await expect(footer).toBeVisible();
     await expect(footer.locator(".version-link")).toContainText(/^v\d+\.\d+\.\d+/);
 
     // Data tab lists installed .rd5 segments from /api/segments
-    await nav.getByRole("button", { name: "Data" }).click();
+    await nav.getByRole("button", { name: "More" }).click();
+    await page.getByRole("button", { name: "Offline maps & data" }).click();
     await expect(page.locator(".sidebar .planner-heading h1")).toHaveText("Routing data");
     await expect(page.locator(".sidebar")).toContainText(".rd5");
     await page.keyboard.press("Escape");
@@ -67,18 +69,19 @@ test.describe("01 · Bootstrap, Assets & Responsive Layout", () => {
     await expect(page.locator("#brouter-map")).toHaveCSS("height", "844px");
     await openPlanner(page);
     expect(await sidebar.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
-    await nav.getByRole("button", { name: "Profile" }).click();
+    await nav.getByRole("button", { name: "More" }).click();
+    await page.getByRole("button", { name: "Advanced profile" }).click();
     await expect(sidebar).toHaveClass(/sidebar-open/);
     await expect(page.locator(".sidebar .planner-heading h1")).toHaveText(
-      "Routing profile"
+      "Advanced profile"
     );
 
     await page.locator(".sidebar-close-btn").click();
     await expect(sidebar).not.toHaveClass(/sidebar-open/);
 
     await openPlanner(page);
-    await expect(nav.getByRole("button", { name: "Profile" })).toHaveAttribute("aria-pressed", "true");
-    await nav.getByRole("button", { name: "Planner" }).click();
+    await expect(nav.getByRole("button", { name: "More" })).toHaveAttribute("aria-pressed", "true");
+    await nav.getByRole("button", { name: "Plan", exact: true }).click();
     await expect(page.locator(".planner-heading h1")).toHaveText("Route planner");
 
     tracker.assertNoErrors();
@@ -89,7 +92,7 @@ test.describe("01 · Bootstrap, Assets & Responsive Layout", () => {
     await page.setViewportSize({ width: 360, height: 740 });
     await openApp(page, TEST_ROUTE.hash);
     await expect(page.locator(".nav-stat-strong")).toContainText(/km|m/);
-    await expect(page.locator(".nav-export-btn")).toBeVisible();
+    await expect(page.locator(".ride-toggle")).toBeVisible();
     await expect(page.locator("aside.sidebar")).toBeHidden();
     await expect(page.locator(".elevation-svg")).toHaveCount(0);
     await page.getByRole("button", { name: "Elevation", exact: true }).click();

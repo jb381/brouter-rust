@@ -45,7 +45,7 @@ test.describe("03 · Elevation Chart, Slope Toggle, Directions & Data Tabs", () 
     tracker.assertNoErrors();
   });
 
-  test("populates Directions (turn-by-turn) and Data (segments + road table) tabs", async ({
+  test("opens directions from Ride and road segments from More", async ({
     page,
   }) => {
     const tracker = await setupPage(page);
@@ -55,15 +55,24 @@ test.describe("03 · Elevation Chart, Slope Toggle, Directions & Data Tabs", () 
 
     const nav = page.getByRole("navigation", { name: "Planner" });
 
-    // Directions tab has voice hints and clickable rows
-    await nav.getByRole("button", { name: "Directions" }).click();
+    // The preview and the first turn should agree on the distance from the start.
+    await nav.getByRole("button", { name: "Ride" }).click();
     await expect(page.locator(".sidebar .planner-heading h1")).toHaveText("Directions");
     const turnRows = page.locator(".sidebar table.data-table tbody tr.clickable-row");
     expect(await turnRows.count()).toBeGreaterThanOrEqual(1);
+    const firstDistance = await turnRows.first().locator("td").last().innerText();
+    await expect(page.locator(".turns-table thead")).toContainText("From start");
     await turnRows.first().click();
+    await page.getByRole("button", { name: "Start ride" }).click();
+    await expect(page.locator(".ride-cue")).toContainText(firstDistance);
+    await expect(page.locator(".sidebar")).toBeHidden();
+    await expect(page.getByRole("group", { name: "Route tools" }).getByRole("button")).toHaveCount(4);
+    await page.getByText("End ride").click();
+    await openPlanner(page);
 
     // Data tab shows engine toggle, installed segments, and route message rows
-    await nav.getByRole("button", { name: "Data" }).click();
+    await nav.getByRole("button", { name: "More" }).click();
+    await page.getByRole("button", { name: "Offline maps & data" }).click();
     await expect(page.locator(".sidebar .planner-heading h1")).toHaveText("Routing data");
     await expect(page.getByRole("button", { name: "Server API" })).toHaveClass(/active/);
     await expect(page.getByRole("button", { name: "Local (WASM)" })).toBeVisible();

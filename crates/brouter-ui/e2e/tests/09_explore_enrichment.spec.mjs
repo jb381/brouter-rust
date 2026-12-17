@@ -180,12 +180,15 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather, Photos & Overlays)",
 
     const nav = page.getByRole("navigation", { name: "Planner" });
     await nav.getByRole("button", { name: "Explore" }).click();
-    await expect(page.locator(".sidebar .planner-heading h1")).toHaveText("Explore & enrich");
+    await expect(page.locator(".sidebar .planner-heading h1")).toHaveText("Explore");
 
+    const sections = page.getByRole("group", { name: "Explore" });
+    await sections.getByText("Weather").click();
     // Offline daylight card renders immediately without external API calls
     await expect(page.locator(".daylight-card")).toBeVisible();
     await expect(page.locator(".daylight-card")).toContainText("ETA");
 
+    await sections.getByText("Places").click();
     // 3) Search OSM POIs along route
     await page.getByRole("button", { name: "Along route" }).click();
     await expect(page.locator(".poi-item")).toHaveCount(3);
@@ -199,10 +202,12 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather, Photos & Overlays)",
     await expect(page.locator(".pinned-pois-box")).toContainText("Pinned for GPX (1)");
     await expect(page.locator(".pinned-pois-box")).toContainText("Radhaus Mitte");
 
-    const gpxHref = await page.locator(".nav-export-btn").getAttribute("href");
+    await nav.getByRole("button", { name: "More" }).click();
+    const gpxHref = await page.locator('.download-grid a[download="route.gpx"]').getAttribute("href");
     expect(gpxHref).toContain("&pois=");
     expect(gpxHref).toContain("Radhaus%20Mitte");
 
+    await nav.getByRole("button", { name: "Explore" }).click();
     // Insert Rewe City as a via-point -> route waypoint count rises from 2 to 3
     const reweRow = page.locator(".poi-item").filter({ hasText: "Rewe City" });
     await reweRow.getByRole("button", { name: "+ Via" }).click();
@@ -210,6 +215,7 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather, Photos & Overlays)",
     await expect(page.locator(".poi-item")).toHaveCount(0);
     await expect(page.locator(".pinned-pois-box")).toContainText("Radhaus Mitte");
 
+    await sections.getByText("Weather").click();
     // 4) Fetch Open-Meteo route forecast & wind analysis
     await page.getByRole("button", { name: "Check forecast" }).click();
     await expect(page.locator(".weather-report-wrap")).toBeVisible();
@@ -221,13 +227,15 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather, Photos & Overlays)",
     for (const selector of [".wpt-start", ".wpt-end"]) {
       await page.locator(selector).click({ trial: true, position: { x: 16, y: 16 } });
     }
-    await nav.getByRole("button", { name: "Planner" }).click();
+    await nav.getByRole("button", { name: "Plan", exact: true }).click();
     await page.getByTitle("Reverse route").click();
     await waitForRouteSummary(page);
     await expect(page.locator(".brouter-weather-icon, .ele-weather-badge")).toHaveCount(0);
     await nav.getByRole("button", { name: "Explore" }).click();
     await expect(page.locator(".weather-report-wrap")).toHaveCount(0);
 
+    await nav.getByRole("button", { name: "More" }).click();
+    await page.getByRole("button", { name: "Photos & street preview" }).click();
     // 5) Fetch Wikimedia Commons & Panoramax photos, inspect lightbox & map pick mode
     await page.getByRole("button", { name: "Wikimedia", exact: true }).click();
     await expect(page.locator(".photo-card")).toHaveCount(1);
@@ -288,7 +296,7 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather, Photos & Overlays)",
     const narrowRadius = radius.getByRole("radio", { name: "100 m", exact: true });
     await expect(radius.getByRole("radio", { name: "500 m", exact: true })).toBeChecked();
     await narrowRadius.check();
-    await nav.getByRole("button", { name: "Planner" }).click();
+    await nav.getByRole("button", { name: "Plan", exact: true }).click();
     await nav.getByRole("button", { name: "Explore" }).click();
     await expect(narrowRadius).toBeChecked();
     await page.getByRole("button", { name: "Along route" }).click();

@@ -124,8 +124,6 @@ pub struct VoiceHintItem {
     pub index_in_track: usize,
     pub cmd_idx: u8,
     pub exit: i32,
-    pub dist_m: f64,
-    pub angle: i32,
 }
 
 impl VoiceHintItem {
@@ -773,8 +771,6 @@ pub fn parse_route_geojson(raw: &str) -> Result<ComputedRoute, String> {
                     index_in_track: a[0].as_u64().unwrap_or(0) as usize,
                     cmd_idx: a[1].as_u64().unwrap_or(0) as u8,
                     exit: a[2].as_i64().unwrap_or(0) as i32,
-                    dist_m: a[3].as_f64().unwrap_or(0.0),
-                    angle: a[4].as_i64().unwrap_or(0) as i32,
                 });
             }
         }
@@ -1383,8 +1379,6 @@ mod tests {
             index_in_track: 0,
             cmd_idx,
             exit,
-            dist_m: 100.0,
-            angle: 90,
         };
         assert_eq!(mk(2, 0).label(), "Turn left");
         assert_eq!(mk(3, 0).label(), "Turn slightly left");

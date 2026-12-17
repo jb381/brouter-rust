@@ -6,9 +6,9 @@ use wasm_bindgen::JsCast;
 use web_sys::{Element, MouseEvent};
 
 use crate::api::slope_color;
-use crate::components::icons::{IconDirections, IconElevation, IconLock, IconMapPin, IconSun};
+use crate::components::icons::{IconBike, IconDirections, IconElevation, IconMapPin, IconSun};
 use crate::map_bridge;
-use crate::state::{DrawMode, ExploreSection, RouteColorMode, SidebarTab, UiState};
+use crate::state::{ExploreSection, RouteColorMode, SidebarTab, UiState};
 
 #[component]
 pub fn ElevationChart(
@@ -21,7 +21,6 @@ pub fn ElevationChart(
     const PAD_T: f64 = 8.0;
     const PAD_B: f64 = 4.0;
 
-    let locked = move || state.draw_mode.get() == DrawMode::Locked;
     let open_explore = move |section| {
         tools_open.set(false);
         state.explore_section.set(section);
@@ -34,7 +33,7 @@ pub fn ElevationChart(
                 <div class="elevation-header-left" role="group" aria-label="Route tools">
                     <button class="ride-shortcut" aria-controls="planner" on:click=move |_| {
                         tools_open.set(false);
-                        state.open_ride_panel(SidebarTab::Turns);
+                        crate::ride::open_directions(state);
                     }><IconDirections />"Turns"</button>
                     <button class="ride-shortcut" aria-controls="planner"
                         on:click=move |_| open_explore(ExploreSection::Places)
@@ -55,15 +54,6 @@ pub fn ElevationChart(
                         <IconElevation />
                         "Elevation"
                     </button>
-                    <button class="pin-lock"
-                        aria-pressed=move || locked().to_string()
-                        title="Prevent taps and drags from changing waypoints"
-                        on:click=move |_| {
-                            tools_open.set(false);
-                            state.roundtrip_open.set(false);
-                            state.draw_mode.set(if locked() { DrawMode::Waypoint } else { DrawMode::Locked });
-                        }
-                    ><IconLock />{move || if locked() { "Unlock" } else { "Lock pins" }}</button>
                     {move || state.route.read().as_ref().and_then(|r| {
                         let mut min_e = f64::INFINITY;
                         let mut max_e = f64::NEG_INFINITY;
@@ -116,7 +106,16 @@ pub fn ElevationChart(
                         >"Blue"</button>
                     </div>
                 </div>
-                <div class="route-actions">{children()}</div>
+                <div class="route-actions">
+                    {children()}
+                    <button class="ride-toggle" class:exit-ride=move || state.riding()
+                        disabled=move || state.loading.get() && !state.riding()
+                        on:click=move |_| {
+                            tools_open.set(false);
+                            if state.riding() { state.end_ride(); } else { state.start_ride(); }
+                        }
+                    ><IconBike />{move || if state.riding() { "End ride" } else { "Ride" }}</button>
+                </div>
             </div>
 
             {move || state.elevation_open.get().then(|| {

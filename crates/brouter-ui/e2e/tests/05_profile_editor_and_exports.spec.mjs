@@ -15,8 +15,9 @@ test.describe("05 · Profile Editor, Parameter Overrides, Exports & GPX Import",
     // Open Profile tab -> Edit .brf
     await page
       .getByRole("navigation", { name: "Planner" })
-      .getByRole("button", { name: "Profile" })
+      .getByRole("button", { name: "More" })
       .click();
+    await page.getByRole("button", { name: "Advanced profile" }).click();
     await page.getByRole("button", { name: "Edit .brf" }).click();
 
     const dialog = page.getByRole("dialog", { name: "Profile editor" });
@@ -59,8 +60,9 @@ test.describe("05 · Profile Editor, Parameter Overrides, Exports & GPX Import",
 
     await page
       .getByRole("navigation", { name: "Planner" })
-      .getByRole("button", { name: "Profile" })
+      .getByRole("button", { name: "More" })
       .click();
+    await page.getByRole("button", { name: "Advanced profile" }).click();
 
     const gravelBikeRow = page.locator(".param-item", { hasText: "gravel_bike" });
     await expect(gravelBikeRow).toBeVisible();
@@ -91,6 +93,7 @@ test.describe("05 · Profile Editor, Parameter Overrides, Exports & GPX Import",
     await openPlanner(page);
     await waitForRouteSummary(page);
 
+    await page.getByRole("button", { name: "More", exact: true }).click();
     const links = page.locator(".download-grid a.btn-link");
     await expect(links).toHaveCount(4);
 

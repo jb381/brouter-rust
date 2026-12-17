@@ -17,7 +17,7 @@ use crate::wasm_engine::LocalExports;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrawMode {
-    Locked,
+    Ride,
     Waypoint,
     Nogo,
     NogoPolygon,
@@ -34,7 +34,6 @@ pub enum EngineBackend {
 pub enum ExploreSection {
     Places,
     Weather,
-    Photos,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +43,9 @@ pub enum SidebarTab {
     Explore,
     Parcours,
     Turns,
+    More,
+    Photos,
+    About,
     Data,
 }
 
@@ -87,6 +89,7 @@ pub struct UiState {
     pub roundtrip_dir_deg: RwSignal<f64>,
     pub roundtrip_points: RwSignal<usize>,
     pub explore_section: RwSignal<ExploreSection>,
+    pub gps: RwSignal<crate::ride::Gps>,
     pub ride_tab: RwSignal<Option<SidebarTab>>,
     pub sidebar_tab: RwSignal<SidebarTab>,
     pub sidebar_open: RwSignal<bool>,
@@ -176,6 +179,7 @@ impl UiState {
             roundtrip_dir_deg: RwSignal::new(45.0),
             roundtrip_points: RwSignal::new(5),
             explore_section: RwSignal::new(ExploreSection::Places),
+            gps: RwSignal::new(crate::ride::Gps::Off),
             ride_tab: RwSignal::new(None),
             sidebar_tab: RwSignal::new(SidebarTab::Waypoints),
             sidebar_open: RwSignal::new(false),
@@ -226,6 +230,28 @@ impl UiState {
             weather_error: RwSignal::new(None),
             weather_seq: RwSignal::new(0),
         }
+    }
+
+    pub fn riding(&self) -> bool {
+        self.draw_mode.get() == DrawMode::Ride
+    }
+
+    pub fn start_ride(&self) {
+        if self.route.read_untracked().is_none() || self.loading.get_untracked() {
+            return;
+        }
+        self.roundtrip_open.set(false);
+        self.sidebar_open.set(false);
+        self.hovered_point_idx.set(None);
+        self.draw_mode.set(DrawMode::Ride);
+    }
+
+    pub fn end_ride(&self) {
+        crate::map_bridge::watch_location(false);
+        self.gps.set(crate::ride::Gps::Off);
+        self.draw_mode.set(DrawMode::Waypoint);
+        self.hovered_point_idx.set(None);
+        self.sidebar_tab.set(SidebarTab::Waypoints);
     }
 
     pub fn open_ride_panel(&self, tab: SidebarTab) {

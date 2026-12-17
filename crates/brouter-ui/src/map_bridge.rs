@@ -519,3 +519,13 @@ pub fn sync_weather(report: Option<&RouteWeatherReport>, tz_offset_east_min: i32
         call_bridge("setWeatherPoints", &args);
     }
 }
+
+pub fn register_gps(on_fix: impl Fn(String, f64, f64, f64) + 'static) {
+    let callback = Closure::<dyn Fn(String, f64, f64, f64)>::new(on_fix);
+    call_bridge("setGpsCallback", &Array::of1(callback.as_ref()));
+    callback.forget();
+}
+
+pub fn watch_location(start: bool) {
+    call_bridge("watchLocation", &Array::of1(&JsValue::from_bool(start)));
+}

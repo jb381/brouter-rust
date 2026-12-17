@@ -6,6 +6,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 
 use crate::components::icons::{IconCpu, IconDirections, TurnArrow};
+use crate::components::sidebar::format_distance;
 use crate::map_bridge;
 use crate::state::{EngineBackend, UiState};
 use crate::wasm_engine::WasmRouterStore;
@@ -43,7 +44,7 @@ pub fn TurnsTab(state: UiState) -> impl IntoView {
             if total == 0 {
                 return view! {
                     <div class="empty-hint">
-                        "No turn instructions generated (check turnInstructionMode in Profile parameters)."
+                        "No turns are available for this route."
                     </div>
                 }.into_any();
             }
@@ -53,26 +54,25 @@ pub fn TurnsTab(state: UiState) -> impl IntoView {
                 <div class="tab-section">
                     <div class="section-meta">
                         <span>{format!("{limit} of {total} turns")}</span>
-                        <span class="hint-sub">"Select a turn to locate it"</span>
                     </div>
                     <table class="data-table turns-table">
                         <thead>
                             <tr>
                                 <th style="width:28px;">""</th>
                                 <th>"Instruction"</th>
-                                <th style="text-align:right;">"Dist"</th>
-                                <th style="text-align:right;">"Angle"</th>
+                                <th style="text-align:right; white-space:nowrap;">"From start"</th>
                             </tr>
                         </thead>
                         <tbody>
                             {hints.into_iter().enumerate().map(|(turn, h)| {
                                 let idx = h.index_in_track;
                                 let pt_pos = pts.get(idx).map(|p| (p.lon, p.lat));
-                                let dist_str = if h.dist_m >= 1000.0 {
-                                    format!("{:.1} km", h.dist_m / 1000.0)
-                                } else {
-                                    format!("{:.0} m", h.dist_m)
-                                };
+                                // The API hint distance runs from this turn to the next.
+                                // Show the location of this turn along the planned route.
+                                let dist_str = pts.get(idx).map_or_else(
+                                    || "—".to_owned(),
+                                    |p| format_distance(p.cum_dist_m.round() as i32),
+                                );
                                 view! {
                                     <tr
                                         class="clickable-row"
@@ -92,7 +92,6 @@ pub fn TurnsTab(state: UiState) -> impl IntoView {
                                             }>{h.label()}</button>
                                         </td>
                                         <td style="text-align:right; white-space:nowrap;">{dist_str}</td>
-                                        <td style="text-align:right; color:var(--muted);">{format!("{}°", h.angle)}</td>
                                     </tr>
                                 }
                             }).collect_view()}
@@ -327,7 +326,7 @@ pub fn DataTab(
                 let Some(route) = state.route.get() else {
                     return view! {
                         <div class="empty-hint" style="margin-top:10px;">
-                            "Road tags and segment costs appear here after you plan a route."
+                            "Plan a route to see road segments and tags."
                         </div>
                     }.into_any();
                 };
@@ -344,19 +343,16 @@ pub fn DataTab(
                             <thead>
                                 <tr>
                                     <th style="text-align:right;">"Dist"</th>
-                                    <th style="text-align:right;">"Cost/km"</th>
                                     <th>"OSM Way Tags"</th>
                                 </tr>
                             </thead>
                             <tbody>
                                 {rows.into_iter().map(|cols| {
                                     let dist = cols.get(3).cloned().unwrap_or_default();
-                                    let cpk = cols.get(4).cloned().unwrap_or_default();
                                     let tags = cols.get(9).cloned().unwrap_or_default();
                                     view! {
                                         <tr>
                                             <td style="text-align:right; white-space:nowrap;">{format!("{dist} m")}</td>
-                                            <td style="text-align:right; white-space:nowrap;">{cpk}</td>
                                             <td class="mono way-tags-cell">{tags}</td>
                                         </tr>
                                     }
