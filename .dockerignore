@@ -6,6 +6,9 @@
 target/
 crates/brouter-ui/target/
 crates/brouter-ui/dist/
+crates/brouter-ui/e2e/node_modules/
+crates/brouter-ui/e2e/playwright-report/
+crates/brouter-ui/e2e/test-results/
 segments/
 segments-full/
 custom-profiles/

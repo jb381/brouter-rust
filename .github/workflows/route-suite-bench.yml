@@ -21,6 +21,13 @@ on:
         type: boolean
         default: false
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -36,9 +43,11 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: server-release
 
       - name: Build brouter CLI and native route_suite runner
-        run: cargo build --release -p brouter-server --bin brouter --example route_suite
+        run: cargo build --release --locked -p brouter-server --bin brouter --example route_suite
 
       - name: Download Central Europe .rd5 tiles
         run: |
@@ -46,22 +55,27 @@ jobs:
             E5_N45 E5_N50 E10_N45 E10_N50
 
       - name: Run 1,305-route functional & performance benchmark suite
+        env:
+          BENCH_THREADS: ${{ inputs.threads }}
+          BENCH_CATEGORY: ${{ inputs.category }}
+          BENCH_PROFILE: ${{ inputs.profile }}
+          BENCH_COLD_CACHE: ${{ inputs.cold_cache }}
         run: |
           args=(
             --suite fixtures/route-suite/routes.json
             --segments segments-full
             --profiles fixtures/profiles2
-            --threads "${{ inputs.threads }}"
+            --threads "${BENCH_THREADS}"
             --json-out route-suite-report.json
             --markdown-out route-suite-report.md
           )
-          if [ -n "${{ inputs.category }}" ]; then
-            args+=(--category "${{ inputs.category }}")
+          if [[ -n "$BENCH_CATEGORY" ]]; then
+            args+=(--category "$BENCH_CATEGORY")
           fi
-          if [ -n "${{ inputs.profile }}" ]; then
-            args+=(--profile "${{ inputs.profile }}")
+          if [[ -n "$BENCH_PROFILE" ]]; then
+            args+=(--profile "$BENCH_PROFILE")
           fi
-          if [ "${{ inputs.cold_cache }}" = "true" ]; then
+          if [[ "$BENCH_COLD_CACHE" == "true" ]]; then
             args+=(--cold-cache)
           fi
           ./target/release/examples/route_suite "${args[@]}"

@@ -7,7 +7,7 @@
   "scripts": {
     "test": "playwright test",
     "test:headed": "playwright test --headed",
-    "test:perf": "playwright test tests/07_frontend_performance.spec.mjs",
+    "test:perf": "playwright test --project=chromium-perf --no-deps",
     "report": "playwright show-report"
   },
   "devDependencies": {

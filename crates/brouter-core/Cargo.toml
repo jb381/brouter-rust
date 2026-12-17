@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
 description = "BRouter 2-pass guided A* routing engine, cost models, voice hints, and track formatters"
 
 [lints]

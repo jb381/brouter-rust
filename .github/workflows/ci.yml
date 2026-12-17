@@ -5,13 +5,89 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  rust:
-    name: Test, Clippy & WASM Check
+  static-checks:
+    name: Scripts, OpenAPI & Manifest Sync
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check Python scripts syntax
+        run: python3 -m py_compile scripts/*.py
+
+      - name: Check shell scripts syntax & ShellCheck
+        run: |
+          bash -n scripts/release.sh deploy/sync-europe-segments.sh
+          shellcheck -S warning scripts/release.sh deploy/sync-europe-segments.sh
+
+      - name: Validate OpenAPI 3.1 YAML, local $refs & manifest versions
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import re
+          import yaml
+
+          doc = yaml.safe_load(pathlib.Path("docs/openapi.yaml").read_text(encoding="utf-8"))
+          assert doc["openapi"] == "3.1.0", f"unexpected openapi version: {doc.get('openapi')}"
+
+          def check_refs(obj):
+              if isinstance(obj, dict):
+                  ref = obj.get("$ref")
+                  if isinstance(ref, str) and ref.startswith("#/"):
+                      cur = doc
+                      for part in ref[2:].split("/"):
+                          cur = cur[part]
+                  for value in obj.values():
+                      check_refs(value)
+              elif isinstance(obj, list):
+                  for value in obj:
+                      check_refs(value)
+
+          check_refs(doc)
+
+          ws_ver = re.search(
+              r'\[workspace\.package\][^\[]*?^version\s*=\s*"([^"]+)"',
+              pathlib.Path("Cargo.toml").read_text(encoding="utf-8"),
+              re.M,
+          ).group(1)
+          ui_ver = re.search(
+              r'\[package\][^\[]*?^version\s*=\s*"([^"]+)"',
+              pathlib.Path("crates/brouter-ui/Cargo.toml").read_text(encoding="utf-8"),
+              re.M,
+          ).group(1)
+          oa_ver = str(doc["info"]["version"])
+          dc_ver = re.search(
+              r'^\s*image:\s*brouter-rust:(\S+)',
+              pathlib.Path("docker-compose.yml").read_text(encoding="utf-8"),
+              re.M,
+          ).group(1)
+          assert ws_ver == ui_ver == oa_ver == dc_ver, (
+              f"Version drift detected: Cargo.toml={ws_ver}, "
+              f"crates/brouter-ui/Cargo.toml={ui_ver}, "
+              f"docs/openapi.yaml={oa_ver}, docker-compose.yml={dc_ver}"
+          )
+          print(
+              f"OpenAPI {doc['openapi']} valid "
+              f"({len(doc['paths'])} paths, {len(doc['components']['schemas'])} schemas); "
+              f"all manifests synced at v{ws_ver}"
+          )
+          PY
+
+  rust-workspace:
+    name: Workspace Tests, Clippy, Docs & WASM Core
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -22,49 +98,60 @@ jobs:
           targets: wasm32-unknown-unknown
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: workspace-check
 
       - name: Run workspace tests (incl. 1,300+ route suite schema & parser checks)
-        run: cargo test --workspace
-
-      - name: Run UI unit tests
-        run: cargo test --manifest-path crates/brouter-ui/Cargo.toml
+        run: cargo test --workspace --locked
 
       - name: Clippy (native workspace)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Clippy (WASM UI)
-        run: cargo clippy --manifest-path crates/brouter-ui/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+      - name: Check core routing crates on wasm32
+        run: >-
+          cargo check --target wasm32-unknown-unknown --locked
+          -p brouter-util
+          -p brouter-codec
+          -p brouter-expressions
+          -p brouter-mapaccess
+          -p brouter-core
 
-      - name: Check brouter-core on wasm32
-        run: cargo check --target wasm32-unknown-unknown -p brouter-core
+      - name: Check rustdoc (zero warnings)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps --locked
 
-      - name: Check route suite scripts syntax
-        run: python3 -m py_compile scripts/generate_route_suite.py scripts/run_route_suite.py
+  ui-check:
+    name: UI Unit Tests & Clippy (Native + WASM)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
 
-      - name: Validate OpenAPI 3.1 YAML & local $refs
-        run: |
-          python3 - <<'PY'
-          import yaml
-          doc = yaml.safe_load(open("docs/openapi.yaml"))
-          assert doc["openapi"] == "3.1.0"
-          def check_refs(obj):
-              if isinstance(obj, dict):
-                  if "$ref" in obj:
-                      cur = doc
-                      for p in obj["$ref"].lstrip("#/").split("/"):
-                          cur = cur[p]
-                  for v in obj.values():
-                      check_refs(v)
-              elif isinstance(obj, list):
-                  for v in obj:
-                      check_refs(v)
-          check_refs(doc)
-          print(f"OpenAPI {doc['openapi']} valid ({len(doc['paths'])} paths, {len(doc['components']['schemas'])} schemas)")
-          PY
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/brouter-ui
+          shared-key: ui-check
+
+      - name: Run UI unit tests
+        run: cargo test --manifest-path crates/brouter-ui/Cargo.toml --locked
+
+      - name: Clippy (UI native tests)
+        run: cargo clippy --manifest-path crates/brouter-ui/Cargo.toml --all-targets --locked -- -D warnings
+
+      - name: Clippy (UI wasm32)
+        run: cargo clippy --manifest-path crates/brouter-ui/Cargo.toml --target wasm32-unknown-unknown --locked -- -D warnings
 
   ui-bundle:
     name: Build Leptos WASM Bundle
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -76,13 +163,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: crates/brouter-ui
+          shared-key: ui-release-wasm
 
       - name: Install Trunk
         uses: taiki-e/install-action@trunk
 
       - name: Build release Web UI
         working-directory: crates/brouter-ui
-        run: trunk build --release
+        run: trunk build --release --locked
 
       - name: Upload Web UI bundle for E2E tests
         uses: actions/upload-artifact@v4
@@ -90,27 +178,24 @@ jobs:
           name: brouter-ui-dist
           path: crates/brouter-ui/dist
           retention-days: 1
+          if-no-files-found: error
 
-  ui-e2e:
-    name: Frontend E2E & Performance (Playwright)
-    needs: ui-bundle
+  server-build:
+    name: Build E2E Server & Fixture Segments
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-
-      - name: Download built Web UI bundle
-        uses: actions/download-artifact@v4
-        with:
-          name: brouter-ui-dist
-          path: crates/brouter-ui/dist
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: server-release
 
       - name: Build release brouter server binary
-        run: cargo build --release -p brouter-server --bin brouter
+        run: cargo build --release --locked -p brouter-server --bin brouter
 
       - name: Compile Dreieich .rd5 test segments from fixture PBF
         run: |
@@ -123,6 +208,39 @@ jobs:
             --elevation-dir fixtures/map-creator \
             --output segments
 
+      - name: Upload server binary and segments for E2E tests
+        uses: actions/upload-artifact@v4
+        with:
+          name: brouter-e2e-server
+          path: |
+            target/release/brouter
+            segments
+          retention-days: 1
+          if-no-files-found: error
+
+  ui-e2e:
+    name: Frontend E2E & Performance (Playwright)
+    needs: [ui-bundle, server-build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download built Web UI bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: brouter-ui-dist
+          path: crates/brouter-ui/dist
+
+      - name: Download built server binary & fixture segments
+        uses: actions/download-artifact@v4
+        with:
+          name: brouter-e2e-server
+          path: .
+
+      - name: Restore execute permission on brouter binary
+        run: chmod +x target/release/brouter
+
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
@@ -130,11 +248,23 @@ jobs:
           cache: npm
           cache-dependency-path: crates/brouter-ui/e2e/package-lock.json
 
-      - name: Install Playwright dependencies & Chromium
+      - name: Cache Playwright headless shell
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-shell-${{ runner.os }}-${{ hashFiles('crates/brouter-ui/e2e/package-lock.json') }}
+
+      - name: Install Playwright dependencies & Chromium headless shell
         working-directory: crates/brouter-ui/e2e
+        env:
+          PLAYWRIGHT_CACHE_HIT: ${{ steps.playwright-cache.outputs.cache-hit }}
         run: |
           npm ci
-          npx playwright install --with-deps chromium
+          if [[ "$PLAYWRIGHT_CACHE_HIT" != "true" ]]; then
+            npx playwright install chromium --only-shell
+          fi
+          npx playwright install-deps chromium
 
       - name: Run Playwright E2E, Offline WASM & Frontend Performance suite
         working-directory: crates/brouter-ui/e2e

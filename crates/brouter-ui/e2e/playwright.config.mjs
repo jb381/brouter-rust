@@ -47,14 +47,20 @@ function findCachedChromium() {
 
 const executablePath = findCachedChromium();
 
+const workers = process.env.PLAYWRIGHT_WORKERS
+  ? Number(process.env.PLAYWRIGHT_WORKERS)
+  : process.env.CI
+    ? 3
+    : 2;
+
 export default defineConfig({
   testDir: "./tests",
   timeout: 45_000,
   expect: {
     timeout: 12_000,
   },
-  fullyParallel: false,
-  workers: 1,
+  fullyParallel: true,
+  workers,
   retries: process.env.CI ? 1 : 0,
   reporter: [["list"], ["html", { open: "never" }]],
   use: {
@@ -66,6 +72,17 @@ export default defineConfig({
   projects: [
     {
       name: "chromium-desktop",
+      testIgnore: /07_frontend_performance\.spec\.mjs$/,
+      use: {
+        ...devices["Desktop Chrome"],
+        viewport: { width: 1440, height: 900 },
+      },
+    },
+    {
+      name: "chromium-perf",
+      testMatch: /07_frontend_performance\.spec\.mjs$/,
+      dependencies: ["chromium-desktop"],
+      fullyParallel: false,
       use: {
         ...devices["Desktop Chrome"],
         viewport: { width: 1440, height: 900 },
