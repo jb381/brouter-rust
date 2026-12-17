@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hasher};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use brouter_codec::{
     AccessType, NoisyDiffDecoder, StatBitReader, TagValueDecoder, TagValueValidator,
@@ -23,10 +24,20 @@ const MAX_DYNAMIC_CATCHES: i32 = 20;
 
 /// Sentinel for absent `LinkId` stored in compact `u32` slots.
 pub const NO_LINK: u32 = u32::MAX;
-/// Sentinel for absent byte-blob offset in `GraphArena::blobs`.
+/// Sentinel for absent byte-blob handle.
 const NO_BLOB: u32 = u32::MAX;
-/// Length sentinel indicating the blob lives in `GraphArena::overflow_blobs[off]`.
-const OVERFLOW_BLOB_LEN: u16 = u16::MAX;
+/// High-bit tag in `BlobRef`: handle encodes a dense interned description index into `interned_descs`.
+const INTERNED_BLOB_BIT: u32 = 0x8000_0000;
+/// Bit 30 tag in `BlobRef`: handle encodes an index into `overflow_blobs` (for blobs >= 16 KiB or > 1 GiB offset).
+const OVERFLOW_BLOB_BIT: u32 = 0x4000_0000;
+/// Payload mask for inline/overflow/interned `BlobRef` indices (up to 1 GiB inline blob arena).
+const BLOB_PAYLOAD_MASK: u32 = 0x3fff_ffff;
+/// Maximum byte length encoded inline with a 1- or 2-byte LEB128 length prefix inside `blobs`.
+const MAX_INLINE_BLOB_LEN: usize = 16_383;
+/// Threshold above which `NodesCache::reset_graph` releases arena backing allocations instead of reusing.
+const ARENA_RELEASE_THRESHOLD_BYTES: usize = 4 * 1024 * 1024;
+
+static NEXT_ARENA_GEN: AtomicUsize = AtomicUsize::new(1);
 
 const NODE_HOLLOW_BIT: u8 = 1;
 const NODE_HAS_RESTRICTIONS_BIT: u8 = 2;
@@ -97,27 +108,37 @@ impl BuildHasher for FastIntBuildHasher {
     }
 }
 
-/// Compact handle to an immutable byte slice stored in `GraphArena::blobs`.
+/// Compact 4-byte handle to an immutable byte slice stored in `GraphArena`.
+///
+/// Encoding:
+/// - `u32::MAX` (`NONE`): absent
+/// - bit 31 set (`INTERNED_BLOB_BIT`): dense interned description ID into `GraphArena::interned_descs`
+/// - bit 30 set (`OVERFLOW_BLOB_BIT`): index into `GraphArena::overflow_blobs`
+/// - otherwise: byte offset into `GraphArena::blobs` where a 1–2 byte varint length precedes the slice
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BlobRef {
-    off: u32,
-    len: u16,
-}
+pub struct BlobRef(u32);
 
 impl BlobRef {
-    pub const NONE: Self = Self {
-        off: NO_BLOB,
-        len: 0,
-    };
+    pub const NONE: Self = Self(NO_BLOB);
 
     #[inline]
     pub const fn is_some(self) -> bool {
-        self.off != NO_BLOB
+        self.0 != NO_BLOB
     }
 
     #[inline]
     pub const fn is_none(self) -> bool {
-        self.off == NO_BLOB
+        self.0 == NO_BLOB
+    }
+
+    /// Returns the dense interned description ID if this handle was created by `push_interned_blob`.
+    #[inline]
+    pub const fn interned_id(self) -> Option<u32> {
+        if self.0 != NO_BLOB && (self.0 & INTERNED_BLOB_BIT) != 0 {
+            Some(self.0 & !INTERNED_BLOB_BIT)
+        } else {
+            None
+        }
     }
 }
 
@@ -129,15 +150,14 @@ pub struct NodeId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LinkId(pub u32);
 
-/// One node in the routing graph arena (24 bytes, `Copy`, zero per-node heap allocations).
+/// One node in the routing graph arena (20 bytes, `Copy`, zero per-node heap allocations).
 #[derive(Debug, Clone, Copy)]
 pub struct OsmNode {
     pub coord: RawCoord,
     pub first_link: u32,
-    desc_off: u32,
+    desc: BlobRef,
     pub selev: i16,
-    desc_len: u16,
-    pub visit_id: u16,
+    pub visit_id: u8,
     flags: u8,
 }
 
@@ -146,9 +166,8 @@ impl OsmNode {
         Self {
             coord,
             first_link: NO_LINK,
-            desc_off: NO_BLOB,
+            desc: BlobRef::NONE,
             selev: i16::MIN,
-            desc_len: 0,
             visit_id: 0,
             flags: 0,
         }
@@ -158,9 +177,8 @@ impl OsmNode {
         Self {
             coord,
             first_link: NO_LINK,
-            desc_off: NO_BLOB,
+            desc: BlobRef::NONE,
             selev: -12345,
-            desc_len: 0,
             visit_id: 0,
             flags: NODE_HOLLOW_BIT,
         }
@@ -202,17 +220,15 @@ impl OsmNode {
 }
 
 /// Shared undirected/bidirectional link connecting `n1` (forward source) to `n2` (forward target).
-/// Compact 28-byte `Copy` layout with zero per-link heap allocations.
+/// Compact 24-byte `Copy` layout with zero per-link heap allocations.
 #[derive(Debug, Clone, Copy)]
 pub struct OsmLink {
     pub n1: NodeId,
     pub n2: NodeId,
     pub next_n1: u32,
     pub next_n2: u32,
-    desc_off: u32,
-    geom_off: u32,
-    desc_len: u16,
-    geom_len: u16,
+    desc: BlobRef,
+    geom: BlobRef,
 }
 
 impl OsmLink {
@@ -238,33 +254,111 @@ impl OsmLink {
 
     #[inline]
     pub fn has_description(&self) -> bool {
-        self.desc_off != NO_BLOB
+        self.desc.is_some()
+    }
+
+    /// Returns the dense interned description ID for O(1) evaluator cache lookup, if interned.
+    #[inline]
+    pub fn desc_id(&self) -> Option<u32> {
+        self.desc.interned_id()
+    }
+}
+
+#[inline]
+fn hash_bytes_64(data: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in data {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Snapshot of heap memory held by a [`GraphArena`], useful for diagnostics and regression tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GraphMemoryStats {
+    pub nodes_bytes: usize,
+    pub links_bytes: usize,
+    pub blobs_bytes: usize,
+    pub by_pos_bytes: usize,
+    pub intern_bytes: usize,
+}
+
+impl GraphMemoryStats {
+    #[inline]
+    pub const fn total_bytes(&self) -> usize {
+        self.nodes_bytes + self.links_bytes + self.blobs_bytes + self.by_pos_bytes + self.intern_bytes
     }
 }
 
 /// Contiguous arena storing all woven OSM nodes, links, and byte blobs with O(1) coordinate lookup.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct GraphArena {
+    generation: usize,
     nodes: Vec<OsmNode>,
     links: Vec<OsmLink>,
     blobs: Vec<u8>,
     overflow_blobs: Vec<Box<[u8]>>,
+    interned_descs: Vec<BlobRef>,
     by_pos: HashMap<u64, NodeId, FastIntBuildHasher>,
     restrictions: HashMap<NodeId, Vec<TurnRestriction>, FastIntBuildHasher>,
+    desc_intern: HashMap<u64, u32, FastIntBuildHasher>,
+}
+
+impl Default for GraphArena {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl GraphArena {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            generation: NEXT_ARENA_GEN.fetch_add(1, Ordering::Relaxed),
+            nodes: Vec::new(),
+            links: Vec::new(),
+            blobs: Vec::new(),
+            overflow_blobs: Vec::new(),
+            interned_descs: Vec::new(),
+            by_pos: HashMap::default(),
+            restrictions: HashMap::default(),
+            desc_intern: HashMap::default(),
+        }
+    }
+
+    /// Monotonic generation ID identifying this arena's interned description table.
+    /// Increments on every `new()` and `clear()`, allowing evaluators to key fast O(1) ID caches safely.
+    #[inline]
+    pub const fn generation(&self) -> usize {
+        self.generation
     }
 
     pub fn clear(&mut self) {
+        self.generation = NEXT_ARENA_GEN.fetch_add(1, Ordering::Relaxed);
         self.nodes.clear();
         self.links.clear();
         self.blobs.clear();
         self.overflow_blobs.clear();
+        self.interned_descs.clear();
         self.by_pos.clear();
         self.restrictions.clear();
+        self.desc_intern.clear();
+    }
+
+    /// Returns approximate allocated heap bytes across the arena's primary buffers.
+    pub fn memory_stats(&self) -> GraphMemoryStats {
+        let overflow_bytes: usize = self.overflow_blobs.iter().map(|b| b.len()).sum();
+        GraphMemoryStats {
+            nodes_bytes: self.nodes.capacity() * std::mem::size_of::<OsmNode>(),
+            links_bytes: self.links.capacity() * std::mem::size_of::<OsmLink>(),
+            blobs_bytes: self.blobs.capacity()
+                + overflow_bytes
+                + self.interned_descs.capacity() * std::mem::size_of::<BlobRef>(),
+            by_pos_bytes: self.by_pos.capacity()
+                * (std::mem::size_of::<u64>() + std::mem::size_of::<NodeId>() + 1),
+            intern_bytes: self.desc_intern.capacity()
+                * (std::mem::size_of::<u64>() + std::mem::size_of::<u32>() + 1),
+        }
     }
 
     #[inline]
@@ -299,57 +393,100 @@ impl GraphArena {
 
     /// Appends an immutable byte slice into the contiguous blob arena (with overflow fallback).
     pub fn push_blob(&mut self, data: &[u8]) -> BlobRef {
-        if data.len() < usize::from(OVERFLOW_BLOB_LEN)
+        if data.len() <= MAX_INLINE_BLOB_LEN
             && let Ok(off) = u32::try_from(self.blobs.len())
-            && off != NO_BLOB
+            && off <= BLOB_PAYLOAD_MASK
         {
+            let len = data.len();
+            if len < 128 {
+                self.blobs.push(len as u8);
+            } else {
+                self.blobs.push(((len & 0x7f) as u8) | 0x80);
+                self.blobs.push((len >> 7) as u8);
+            }
             self.blobs.extend_from_slice(data);
-            return BlobRef {
-                off,
-                len: data.len() as u16,
-            };
+            return BlobRef(off);
         }
         let idx = self.overflow_blobs.len() as u32;
         self.overflow_blobs.push(data.to_vec().into_boxed_slice());
-        BlobRef {
-            off: idx,
-            len: OVERFLOW_BLOB_LEN,
+        BlobRef(OVERFLOW_BLOB_BIT | idx)
+    }
+
+    /// Deduplicates an immutable tag-description byte slice across the entire `GraphArena` and
+    /// assigns a dense `desc_id` so evaluators can use O(1) flat array lookup during A\*.
+    pub fn push_interned_blob(&mut self, data: &[u8]) -> BlobRef {
+        let h = hash_bytes_64(data);
+        if let Some(&id) = self.desc_intern.get(&h)
+            && let Some(&raw_ref) = self.interned_descs.get(id as usize)
+            && self.resolve_raw_blob(raw_ref) == Some(data)
+        {
+            return BlobRef(INTERNED_BLOB_BIT | id);
+        }
+        let raw_ref = self.push_blob(data);
+        let id = self.interned_descs.len() as u32;
+        if id <= BLOB_PAYLOAD_MASK {
+            self.interned_descs.push(raw_ref);
+            self.desc_intern.entry(h).or_insert(id);
+            BlobRef(INTERNED_BLOB_BIT | id)
+        } else {
+            raw_ref
         }
     }
 
     #[inline]
-    fn blob_slice(&self, off: u32, len: u16) -> Option<&[u8]> {
-        if off == NO_BLOB {
+    fn resolve_raw_blob(&self, handle: BlobRef) -> Option<&[u8]> {
+        let raw = handle.0;
+        if raw == NO_BLOB {
             return None;
         }
-        if len == OVERFLOW_BLOB_LEN {
-            return self.overflow_blobs.get(off as usize).map(AsRef::as_ref);
+        if (raw & OVERFLOW_BLOB_BIT) != 0 {
+            return self
+                .overflow_blobs
+                .get((raw & BLOB_PAYLOAD_MASK) as usize)
+                .map(AsRef::as_ref);
         }
-        let start = off as usize;
-        let end = start + usize::from(len);
-        self.blobs.get(start..end)
+        let off = raw as usize;
+        let b0 = *self.blobs.get(off)?;
+        let (start, len) = if b0 < 128 {
+            (off + 1, usize::from(b0))
+        } else {
+            let b1 = *self.blobs.get(off + 1)?;
+            (off + 2, usize::from(b0 & 0x7f) | (usize::from(b1) << 7))
+        };
+        self.blobs.get(start..start + len)
+    }
+
+    #[inline]
+    fn blob_slice(&self, handle: BlobRef) -> Option<&[u8]> {
+        let raw = handle.0;
+        if raw == NO_BLOB {
+            return None;
+        }
+        if (raw & INTERNED_BLOB_BIT) != 0 {
+            let raw_ref = *self.interned_descs.get((raw & !INTERNED_BLOB_BIT) as usize)?;
+            return self.resolve_raw_blob(raw_ref);
+        }
+        self.resolve_raw_blob(handle)
     }
 
     #[inline]
     pub fn link_description(&self, link: &OsmLink) -> Option<&[u8]> {
-        self.blob_slice(link.desc_off, link.desc_len)
+        self.blob_slice(link.desc)
     }
 
     #[inline]
     pub fn link_geometry(&self, link: &OsmLink) -> Option<&[u8]> {
-        self.blob_slice(link.geom_off, link.geom_len)
+        self.blob_slice(link.geom)
     }
 
     #[inline]
     pub fn node_description(&self, node: &OsmNode) -> Option<&[u8]> {
-        self.blob_slice(node.desc_off, node.desc_len)
+        self.blob_slice(node.desc)
     }
 
     #[inline]
     pub fn set_node_description(&mut self, id: NodeId, blob: BlobRef) {
-        let node = &mut self.nodes[id.0 as usize];
-        node.desc_off = blob.off;
-        node.desc_len = blob.len;
+        self.nodes[id.0 as usize].desc = blob;
     }
 
     pub fn add_restriction(&mut self, id: NodeId, tr: TurnRestriction) {
@@ -410,10 +547,8 @@ impl GraphArena {
             n2,
             next_n1,
             next_n2,
-            desc_off: description.off,
-            geom_off: geometry.off,
-            desc_len: description.len,
-            geom_len: geometry.len,
+            desc: description,
+            geom: geometry,
         });
         self.nodes[n1.0 as usize].first_link = link_id.0;
         self.nodes[n2.0 as usize].first_link = link_id.0;
@@ -469,10 +604,8 @@ impl GraphArena {
         if let Some(lid) = existing_link {
             if !is_reverse {
                 let link = &mut self.links[lid.0 as usize];
-                link.desc_off = description.off;
-                link.desc_len = description.len;
-                link.geom_off = geometry.off;
-                link.geom_len = geometry.len;
+                link.desc = description;
+                link.geom = geometry;
             }
             return;
         }
@@ -612,7 +745,7 @@ pub fn direct_weave(
                 let ptr_key = w.data.as_ptr() as usize;
                 *node_desc_blobs
                     .entry(ptr_key)
-                    .or_insert_with(|| arena.push_blob(&w.data))
+                    .or_insert_with(|| arena.push_interned_blob(&w.data))
             }
             None => BlobRef::NONE,
         };
@@ -727,7 +860,7 @@ pub fn direct_weave(
                 let ptr_key = wt.data.as_ptr() as usize;
                 let desc = *way_desc_blobs
                     .entry(ptr_key)
-                    .or_insert_with(|| arena.push_blob(&wt.data));
+                    .or_insert_with(|| arena.push_interned_blob(&wt.data));
 
                 if target_idx != n {
                     let target_nid = node_ids[target_idx];
@@ -793,9 +926,17 @@ impl NodesCache {
     }
 
     /// Resets woven graph state while keeping open `OsmFile` indices.
+    ///
+    /// Small arenas (`<= 4 MiB`) clear in place to avoid allocator churn on short/medium routes;
+    /// larger arenas release backing buffers immediately so peak multi-leg RAM stays bounded.
     pub fn reset_graph(&mut self) {
-        self.arena.clear();
-        self.woven_tiles.clear();
+        if self.arena.memory_stats().total_bytes() > ARENA_RELEASE_THRESHOLD_BYTES {
+            self.arena = GraphArena::new();
+            self.woven_tiles = HashSet::new();
+        } else {
+            self.arena.clear();
+            self.woven_tiles.clear();
+        }
         self.first_file_access_failed = false;
         self.first_file_access_name = None;
     }

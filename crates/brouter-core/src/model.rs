@@ -250,6 +250,17 @@ pub const NO_NODE: u32 = u32::MAX;
 /// Sentinel for absent `LinkId` in compact `PathState` slots.
 pub const NO_LINK: u32 = u32::MAX;
 
+/// Compact 12-byte parent-pointer record for closed A\* states.
+///
+/// Storing closed search states here instead of retaining full ~104-byte `PathState`
+/// structs lets `run_astar` recycle open-frontier slots and cut A\* state RAM by ~5–8×.
+#[derive(Debug, Clone, Copy)]
+pub struct TraceNode {
+    pub parent: u32,
+    pub target: NodeId,
+    pub cost: i32,
+}
+
 /// Detail-mode-only fields boxed off `PathState` so Pass 1 / Pass 2 states stay compact.
 #[derive(Debug, Clone, Default)]
 pub struct PathDetail {
@@ -424,6 +435,33 @@ impl PathState {
         track
     }
 
+    /// Materializes a non-detail (`detail_mode == false`) track directly from compact 12-byte
+    /// `TraceNode` records without retaining full `PathState` structs or allocating `Arc<ChainNode>`.
+    pub fn compile_track_from_trace(
+        trace: &[TraceNode],
+        end_idx: usize,
+        arena: &GraphArena,
+    ) -> OsmTrack {
+        let mut nodes = Vec::new();
+        let mut cur_idx = end_idx;
+        let final_cost = trace[end_idx].cost;
+        loop {
+            let t = trace[cur_idx];
+            let target = arena.node(t.target);
+            nodes.push(PathElement::new(target.coord, target.selev, t.cost, None));
+            if t.parent == NO_PARENT {
+                break;
+            }
+            cur_idx = t.parent as usize;
+        }
+        nodes.reverse();
+        let mut track = OsmTrack::new("brouter");
+        track.cost = final_cost;
+        track.nodes = nodes;
+        track.build_indices();
+        track
+    }
+
     /// Materializes a non-detail (`detail_mode == false`) track directly from `paths` via `parent_idx`
     /// without allocating any `Arc<ChainNode>` during search.
     pub fn compile_track_from_paths(
@@ -537,7 +575,12 @@ pub fn advance_link(
         },
     };
 
-    let wb = way_eval.evaluate(ctx.inverse_direction ^ is_reverse, desc);
+    let wb = way_eval.evaluate_by_id(
+        ctx.inverse_direction ^ is_reverse,
+        arena.generation(),
+        link.desc_id(),
+        desc,
+    );
     let cost_factor = wb.cost_factor;
     let is_traffic_backbone = path.cost == 0 && wb.is_traffic_backbone > 0.0;
     let last_prio = path.priority_classifier;

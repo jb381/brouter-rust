@@ -246,6 +246,23 @@ def print_table(title: str, groups: dict[str, dict[str, Any]]) -> None:
         )
 
 
+def read_proc_rss_mb(pid: int) -> dict[str, float]:
+    """Read current RSS and peak RSS (VmHWM) in MiB from /proc/<pid>/status on Linux."""
+    out = {"rss_mb": 0.0, "hwm_mb": 0.0}
+    status_path = Path(f"/proc/{pid}/status")
+    if not status_path.is_file():
+        return out
+    try:
+        for line in status_path.read_text(encoding="utf-8").splitlines():
+            if line.startswith("VmRSS:"):
+                out["rss_mb"] = round(int(line.split()[1]) / 1024.0, 1)
+            elif line.startswith("VmHWM:"):
+                out["hwm_mb"] = round(int(line.split()[1]) / 1024.0, 1)
+    except OSError:
+        pass
+    return out
+
+
 def start_local_server(
     bin_path: Path, segments: Path, profiles: Path, port: int, threads: int, timeout_s: int
 ) -> tuple[subprocess.Popen[bytes], Path]:
@@ -395,12 +412,18 @@ def main() -> int:
         by_category = {k: summarize(v) for k, v in sorted(by_cat_map.items())}
         by_profile = {k: summarize(v) for k, v in sorted(by_prof_map.items())}
         rps = round(len(results) / wall_s, 2) if wall_s > 0 else 0.0
+        server_mem = read_proc_rss_mb(proc.pid) if proc is not None else None
 
         print("\n==================== HTTP SUITE SUMMARY ====================")
         print(
             f"Passed: {overall['passed']}/{overall['count']} | Failed: {overall['failed']} | "
             f"Wall: {wall_s:.2f}s | Throughput: {rps:.2f} req/s"
         )
+        if server_mem is not None and server_mem["hwm_mb"] > 0:
+            print(
+                f"Server Memory: current RSS={server_mem['rss_mb']:.1f} MiB | "
+                f"Peak RSS (VmHWM)={server_mem['hwm_mb']:.1f} MiB"
+            )
         print(
             f"Latency: min={overall['min_ms']:.2f}ms mean={overall['mean_ms']:.2f}ms "
             f"p50={overall['p50_ms']:.2f}ms p90={overall['p90_ms']:.2f}ms "
@@ -415,6 +438,7 @@ def main() -> int:
             "workers": args.workers,
             "wall_time_secs": round(wall_s, 2),
             "routes_per_sec": rps,
+            "server_memory_mb": server_mem,
             "overall": overall,
             "by_category": by_category,
             "by_profile": by_profile,
@@ -427,19 +451,43 @@ def main() -> int:
             print(f"\n=== Comparison vs {args.compare} ===")
             print(
                 f"Throughput: {base['routes_per_sec']:.2f} -> {rps:.2f} req/s | "
+                f"Wall: {base['wall_time_secs']:.2f}s -> {wall_s:.2f}s | "
                 f"p50: {b_ov['p50_ms']:.2f}ms -> {overall['p50_ms']:.2f}ms | "
-                f"p95: {b_ov['p95_ms']:.2f}ms -> {overall['p95_ms']:.2f}ms"
+                f"p95: {b_ov['p95_ms']:.2f}ms -> {overall['p95_ms']:.2f}ms | "
+                f"p99: {b_ov['p99_ms']:.2f}ms -> {overall['p99_ms']:.2f}ms"
             )
+            b_mem = base.get("server_memory_mb")
+            if b_mem and server_mem and b_mem.get("hwm_mb", 0) > 0 and server_mem["hwm_mb"] > 0:
+                delta_pct = (server_mem["hwm_mb"] - b_mem["hwm_mb"]) / b_mem["hwm_mb"] * 100.0
+                print(
+                    f"Server Peak RSS (VmHWM): {b_mem['hwm_mb']:.1f} -> {server_mem['hwm_mb']:.1f} MiB ({delta_pct:+.1f}%)"
+                )
             base_by_id = {r["id"]: r for r in base.get("results", [])}
-            dist_diffs = sum(
-                1
-                for r in results
-                if r["id"] in base_by_id
-                and r["ok"]
-                and base_by_id[r["id"]]["ok"]
-                and r["distance_m"] != base_by_id[r["id"]]["distance_m"]
+            dist_diffs = []
+            cost_diffs = []
+            asc_diffs = []
+            vh_diffs = []
+            for r in results:
+                b = base_by_id.get(r["id"])
+                if not b or not r["ok"] or not b["ok"]:
+                    continue
+                if r["distance_m"] != b["distance_m"]:
+                    dist_diffs.append((r["id"], r["profile"], b["distance_m"], r["distance_m"], b["cost"], r["cost"]))
+                if r["cost"] != b["cost"]:
+                    cost_diffs.append((r["id"], r["profile"], b["cost"], r["cost"], b["distance_m"], r["distance_m"]))
+                if r["ascend_m"] != b["ascend_m"]:
+                    asc_diffs.append((r["id"], r["profile"], b["ascend_m"], r["ascend_m"]))
+                if r["voice_hints"] != b["voice_hints"]:
+                    vh_diffs.append((r["id"], r["profile"], b["voice_hints"], r["voice_hints"]))
+            print(
+                f"Parity diffs vs baseline: distance={len(dist_diffs)}, cost={len(cost_diffs)}, "
+                f"ascend={len(asc_diffs)}, voice_hints={len(vh_diffs)}"
             )
-            print(f"Distance diffs vs baseline: {dist_diffs}")
+            for rid, prof, bc, rc, bd, rd in cost_diffs[:20]:
+                print(f"  COST DIFF [{rid}] ({prof}): cost {bc} -> {rc} ({rc - bc:+d}), dist {bd} -> {rd} ({rd - bd:+d}m)")
+            for rid, prof, bd, rd, bc, rc in dist_diffs[:20]:
+                if bc == rc:
+                    print(f"  DIST DIFF (equal cost={rc}) [{rid}] ({prof}): dist {bd} -> {rd} ({rd - bd:+d}m)")
 
         if args.out is not None:
             args.out.parent.mkdir(parents=True, exist_ok=True)

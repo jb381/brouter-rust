@@ -68,6 +68,9 @@ pub enum Commands {
         /// Max routing time per request in seconds
         #[arg(long, default_value_t = 60)]
         timeout_secs: u64,
+        /// Cross-request verified 1/32° micro-tile LRU cache budget in MiB (0 disables)
+        #[arg(long, default_value_t = 64)]
+        tile_cache_mb: usize,
         /// Use RFC 7946 `application/geo+json` instead of legacy `application/vnd.geo+json`
         #[arg(long, default_value_t = false)]
         rfc_mime_type: bool,
@@ -232,6 +235,9 @@ pub enum Commands {
         /// Max routing time per tool call in seconds
         #[arg(long, default_value_t = 60)]
         timeout_secs: u64,
+        /// Cross-request verified 1/32° micro-tile LRU cache budget in MiB (0 disables)
+        #[arg(long, default_value_t = 64)]
+        tile_cache_mb: usize,
         /// Optional directory where `export_route_gpx` is allowed to write `.gpx` files
         #[arg(long)]
         export_dir: Option<PathBuf>,
@@ -305,6 +311,7 @@ pub async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             bind,
             threads,
             timeout_secs,
+            tile_cache_mb,
             rfc_mime_type,
             no_mcp,
             mcp_stateless,
@@ -328,7 +335,10 @@ pub async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 custom_profiles,
                 shared_profiles,
             )?);
-            let file_source = Arc::new(FileSegmentSource::new(&segments));
+            let file_source = Arc::new(
+                FileSegmentSource::new(&segments)
+                    .with_tile_cache_bytes(tile_cache_mb.saturating_mul(1024 * 1024)),
+            );
             let seg_source: Arc<dyn SegmentSource> = if auto_download {
                 Arc::new(DownloadOnDemandSegmentSource::new(
                     file_source,
@@ -624,6 +634,7 @@ pub async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             ui_url,
             threads,
             timeout_secs,
+            tile_cache_mb,
             export_dir,
             offline,
             allow_nominatim_fallback,
@@ -640,7 +651,10 @@ pub async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 custom_profiles,
                 shared_profiles,
             )?) as Arc<dyn ProfileRepository>;
-            let file_source = Arc::new(FileSegmentSource::new(&segments));
+            let file_source = Arc::new(
+                FileSegmentSource::new(&segments)
+                    .with_tile_cache_bytes(tile_cache_mb.saturating_mul(1024 * 1024)),
+            );
             let seg_source: Arc<dyn SegmentSource> = if auto_download {
                 Arc::new(DownloadOnDemandSegmentSource::new(
                     file_source,

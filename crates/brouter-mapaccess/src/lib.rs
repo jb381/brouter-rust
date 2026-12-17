@@ -13,7 +13,7 @@ pub mod waypoint;
 
 pub use error::{MapAccessError, Result};
 pub use geometry::{TransferNode, decode_geometry};
-pub use graph::{GraphArena, LinkId, NodeId, NodesCache, OsmLink, OsmNode};
+pub use graph::{GraphArena, GraphMemoryStats, LinkId, NodeId, NodesCache, OsmLink, OsmNode};
 pub use osm_file::OsmFile;
 pub use physical_file::PhysicalFile;
 pub use source::{

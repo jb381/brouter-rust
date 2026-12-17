@@ -22,7 +22,7 @@ use crate::error::{Result, RoutingError};
 use crate::format::{
     format_track, format_waypoints_geojson, format_waypoints_gpx,
 };
-use crate::model::{PathModel, PathState, PrePath, advance_link};
+use crate::model::{NO_PARENT, PathModel, PathState, PrePath, TraceNode, advance_link};
 use crate::track::{MessageData, OsmTrack, PathElement};
 use crate::voice_hints::process_voice_hints;
 
@@ -32,6 +32,7 @@ const MAX_DYNAMIC_RANGE: f64 = 60_000.0;
 #[derive(Debug, Clone, Copy)]
 struct OpenEntry {
     f_cost: i32,
+    seq: u32,
     path_idx: u32,
 }
 
@@ -74,13 +75,43 @@ impl ClosedBitset {
 #[inline]
 fn ensure_head_capacity(vec: &mut Vec<u32>, idx: usize) {
     if idx >= vec.len() {
-        vec.resize((idx + 1).next_power_of_two().max(1024), NO_HOLDER);
+        let grown = vec.len().saturating_add(vec.len() / 2);
+        vec.resize((idx + 1).max(grown).max(4096), NO_HOLDER);
     }
+}
+
+#[inline]
+fn alloc_open_slot(
+    open_slab: &mut Vec<PathState>,
+    next_holder: &mut Vec<u32>,
+    free_slots: &mut Vec<u32>,
+    state: PathState,
+    next_h: u32,
+) -> u32 {
+    if let Some(slot) = free_slots.pop() {
+        let idx = slot as usize;
+        open_slab[idx] = state;
+        next_holder[idx] = next_h;
+        slot
+    } else {
+        let slot = open_slab.len() as u32;
+        open_slab.push(state);
+        next_holder.push(next_h);
+        slot
+    }
+}
+
+#[inline]
+fn recycle_open_slot(open_slab: &mut [PathState], free_slots: &mut Vec<u32>, slot: u32) {
+    let p = &mut open_slab[slot as usize];
+    p.airdistance = -1;
+    p.detail = None;
+    free_slots.push(slot);
 }
 
 impl PartialEq for OpenEntry {
     fn eq(&self, other: &Self) -> bool {
-        self.f_cost == other.f_cost && self.path_idx == other.path_idx
+        self.f_cost == other.f_cost && self.seq == other.seq
     }
 }
 impl Eq for OpenEntry {}
@@ -93,11 +124,11 @@ impl PartialOrd for OpenEntry {
 
 impl Ord for OpenEntry {
     fn cmp(&self, other: &Self) -> Ordering {
-        // Min-heap by f_cost, tie-break FIFO via monotonically assigned path_idx
+        // Min-heap by f_cost, preserving exact FIFO tie-breaking via monotonic `seq`
         other
             .f_cost
             .cmp(&self.f_cost)
-            .then_with(|| other.path_idx.cmp(&self.path_idx))
+            .then_with(|| other.seq.cmp(&self.seq))
     }
 }
 
@@ -899,8 +930,10 @@ impl RoutingEngine {
             &mut transfer_buf,
         );
 
-        let mut paths: Vec<PathState> = Vec::with_capacity(4096);
+        let mut open_slab: Vec<PathState> = Vec::with_capacity(4096);
         let mut next_holder: Vec<u32> = Vec::with_capacity(4096);
+        let mut free_slots: Vec<u32> = Vec::with_capacity(1024);
+        let mut closed_trace: Vec<TraceNode> = Vec::with_capacity(if detail_mode { 64 } else { 4096 });
         let mut open_set: BinaryHeap<OpenEntry> = BinaryHeap::with_capacity(4096);
         // Flat O(1) per-directed-link arrays indexed by `directed_link_idx(arena, lid, target)`
         let initial_dirs = (cache.arena.link_count() * 2).max(4096);
@@ -908,9 +941,26 @@ impl RoutingEngine {
         let mut closed_links = ClosedBitset::with_bits(initial_dirs);
         let mut detours: HashMap<u64, Vec<MessageData>> = HashMap::new();
         let mut outgoing: Vec<(LinkId, NodeId)> = Vec::with_capacity(16);
-        let mut holder_buf: Vec<u32> = Vec::with_capacity(8);
+        let mut holder_buf: Vec<(u32, u32)> = Vec::with_capacity(8);
 
-        for sp in [start_path1, start_path2].into_iter().flatten() {
+        let mut next_seq = 0u32;
+
+        for mut sp in [start_path1, start_path2].into_iter().flatten() {
+            if !detail_mode {
+                sp.parent_idx = if let Some(src_id) = sp.source_node()
+                    && cache.arena.node(src_id).coord != cache.arena.node(sp.target_node).coord
+                {
+                    let root_idx = closed_trace.len() as u32;
+                    closed_trace.push(TraceNode {
+                        parent: NO_PARENT,
+                        target: src_id,
+                        cost: 0,
+                    });
+                    root_idx
+                } else {
+                    NO_PARENT
+                };
+            }
             let f_cost = sp
                 .cost
                 .saturating_add((f64::from(sp.airdistance) * air_distance_cost_factor) as i32);
@@ -918,12 +968,19 @@ impl RoutingEngine {
             let target = sp.target_node;
             let d_idx = directed_link_idx(&cache.arena, lid, target);
             ensure_head_capacity(&mut link_head, d_idx);
-            let idx = paths.len() as u32;
-            paths.push(sp);
-            next_holder.push(link_head[d_idx]);
+            let idx = alloc_open_slot(
+                &mut open_slab,
+                &mut next_holder,
+                &mut free_slots,
+                sp,
+                link_head[d_idx],
+            );
             link_head[d_idx] = idx;
+            let seq = next_seq;
+            next_seq = next_seq.wrapping_add(1);
             open_set.push(OpenEntry {
                 f_cost,
+                seq,
                 path_idx: idx,
             });
         }
@@ -960,11 +1017,13 @@ impl RoutingEngine {
 
             let entry_idx = entry.path_idx as usize;
             let (cur_link, source_node, current_node, path_cost, path_airdist, path_depth, path_snapped, path_entered_dest) = {
-                let p = &paths[entry_idx];
+                let p = &open_slab[entry_idx];
                 if p.airdistance == -1 {
+                    recycle_open_slot(&mut open_slab, &mut free_slots, entry.path_idx);
                     continue;
                 }
                 let (Some(cl), Some(sn)) = (p.link_id(), p.source_node()) else {
+                    recycle_open_slot(&mut open_slab, &mut free_slots, entry.path_idx);
                     continue;
                 };
                 (
@@ -981,6 +1040,7 @@ impl RoutingEngine {
 
             let d_idx = directed_link_idx(&cache.arena, cur_link, current_node);
             if closed_links.get(d_idx) {
+                recycle_open_slot(&mut open_slab, &mut free_slots, entry.path_idx);
                 continue;
             }
 
@@ -993,46 +1053,65 @@ impl RoutingEngine {
             }
 
             // Check goal arrival (skipping tree_depth == 1 unless same_segment marked depth == 0)
-            if path_depth != 1 {
-                if ((source_id64 == end_id1 && current_id64 == end_id2)
+            if path_depth != 1
+                && ((source_id64 == end_id1 && current_id64 == end_id2)
                     || (source_id64 == end_id2 && current_id64 == end_id1))
-                    && path_snapped
-                {
-                    let mut track = if detail_mode {
-                        paths[entry_idx].compile_track(&cache.arena, true)
-                    } else {
-                        PathState::compile_track_from_paths(&paths, entry_idx, &cache.arena)
-                    };
-                    track.detour_map = detours;
-                    return Ok(AstarOutcome::Found(Box::new(track)));
-                }
-
-                if let Some(cct) = cost_cutting_track
-                    && let Some(pe_cost) = cct.link_cost(source_id64, current_id64) {
-                        let est = path_cost
-                            + paths[entry_idx].model_state.elevation_correction()
-                            + (cct.cost - pe_cost);
-                        if est <= max_total_cost {
-                            match_path = Some((entry_idx as u32, source_id64, current_id64));
-                        }
-                        if est < max_total_cost {
-                            max_total_cost = est;
-                        }
-                    }
+                && path_snapped
+            {
+                let mut track = if detail_mode {
+                    open_slab[entry_idx].compile_track(&cache.arena, true)
+                } else {
+                    let end_trace_idx = closed_trace.len();
+                    closed_trace.push(TraceNode {
+                        parent: open_slab[entry_idx].parent_idx,
+                        target: current_node,
+                        cost: path_cost,
+                    });
+                    PathState::compile_track_from_trace(&closed_trace, end_trace_idx, &cache.arena)
+                };
+                track.detour_map = detours;
+                return Ok(AstarOutcome::Found(Box::new(track)));
             }
 
-            // Collect all undominated paths on this directed link and mark it closed
+            // Collect all undominated paths on this directed link and mark it closed.
+            // Defer recording compact 12-byte `TraceNode` entries until after the cost cutoff
+            // so pruned states never consume `closed_trace` RAM.
             holder_buf.clear();
             if d_idx < link_head.len() {
                 let mut h = link_head[d_idx];
                 link_head[d_idx] = NO_HOLDER;
                 while h != NO_HOLDER {
-                    paths[h as usize].airdistance = -1;
-                    holder_buf.push(h);
+                    open_slab[h as usize].airdistance = -1;
+                    holder_buf.push((h, NO_PARENT));
                     h = next_holder[h as usize];
                 }
             }
             closed_links.set(d_idx);
+
+            let mut entry_trace_idx = NO_PARENT;
+            if path_depth != 1
+                && let Some(cct) = cost_cutting_track
+                && let Some(pe_cost) = cct.link_cost(source_id64, current_id64)
+            {
+                let est = path_cost
+                    + open_slab[entry_idx].model_state.elevation_correction()
+                    + (cct.cost - pe_cost);
+                if est <= max_total_cost {
+                    if !detail_mode {
+                        let p = &open_slab[entry_idx];
+                        entry_trace_idx = closed_trace.len() as u32;
+                        closed_trace.push(TraceNode {
+                            parent: p.parent_idx,
+                            target: p.target_node,
+                            cost: p.cost,
+                        });
+                    }
+                    match_path = Some((entry_trace_idx, source_id64, current_id64));
+                }
+                if est < max_total_cost {
+                    max_total_cost = est;
+                }
+            }
 
             if path_depth > 1 && !ctx.config.consider_turn_restrictions {
                 let rev_idx = d_idx ^ 1;
@@ -1045,7 +1124,28 @@ impl RoutingEngine {
             if i64::from(path_cost) + i64::from(path_airdist)
                 > i64::from(max_total_cost) + 100
             {
+                for &(hi, _) in &holder_buf {
+                    open_slab[hi as usize].detail = None;
+                }
+                recycle_open_slot(&mut open_slab, &mut free_slots, entry.path_idx);
                 continue;
+            }
+
+            if !detail_mode {
+                for (hi, trace_slot) in &mut holder_buf {
+                    if *hi == entry.path_idx && entry_trace_idx != NO_PARENT {
+                        *trace_slot = entry_trace_idx;
+                    } else {
+                        let p = &open_slab[*hi as usize];
+                        let ti = closed_trace.len() as u32;
+                        closed_trace.push(TraceNode {
+                            parent: p.parent_idx,
+                            target: p.target_node,
+                            cost: p.cost,
+                        });
+                        *trace_slot = ti;
+                    }
+                }
             }
 
             // Ensure all neighbors of `current_node` are non-hollow
@@ -1057,8 +1157,8 @@ impl RoutingEngine {
 
             // Pre-compute PrePaths for kinematic crossing slowdown using the FIRST section's point
             pre_paths.clear();
-            let path_origin_lon = paths[entry_idx].origin_lon;
-            let path_origin_lat = paths[entry_idx].origin_lat;
+            let path_origin_lon = open_slab[entry_idx].origin_lon;
+            let path_origin_lat = open_slab[entry_idx].origin_lat;
             if model.is_kinematic() && path_origin_lon != -1 {
                 let cur_node_ref = cache.arena.node(current_node);
                 let cur_coord = cur_node_ref.coord;
@@ -1073,7 +1173,12 @@ impl RoutingEngine {
                     let link = cache.arena.link(lid);
                     if let Some(desc) = cache.arena.link_description(link) {
                         let is_rev = link.is_reverse(current_node);
-                        let wb = way_eval.evaluate(ctx.inverse_direction ^ is_rev, desc);
+                        let wb = way_eval.evaluate_by_id(
+                            ctx.inverse_direction ^ is_rev,
+                            cache.arena.generation(),
+                            link.desc_id(),
+                            desc,
+                        );
                         let first_coord = if let Some(geom) = cache.arena.link_geometry(link) {
                             pre_transfer_buf.clear();
                             if brouter_mapaccess::decode_geometry(
@@ -1144,7 +1249,7 @@ impl RoutingEngine {
                             && next_id64 != start_id1
                             && next_id64 != start_id2
                             && let Some(mut detour) = advance_link(
-                                &paths[entry_idx],
+                                &open_slab[entry_idx],
                                 lid,
                                 &cache.arena,
                                 model,
@@ -1170,7 +1275,7 @@ impl RoutingEngine {
 
                 let mut best_candidate: Option<PathState> = None;
 
-                for &hi in &holder_buf {
+                for &(hi, hi_trace_idx) in &holder_buf {
                     if is_final_link {
                         ctx.set_waypoint(
                             SegmentTarget {
@@ -1182,7 +1287,7 @@ impl RoutingEngine {
                         );
                     }
                     let cand = advance_link(
-                        &paths[hi as usize],
+                        &open_slab[hi as usize],
                         lid,
                         &cache.arena,
                         model,
@@ -1206,7 +1311,7 @@ impl RoutingEngine {
                                 .as_ref()
                                 .is_none_or(|b| c.cost < b.cost)
                         {
-                            c.parent_idx = hi;
+                            c.parent_idx = hi_trace_idx;
                             best_candidate = Some(c);
                         }
                     }
@@ -1233,7 +1338,7 @@ impl RoutingEngine {
                     let mut dominated = false;
                     let mut dom_idx = link_head[next_d_idx];
                     while dom_idx != NO_HOLDER {
-                        let dp = &paths[dom_idx as usize];
+                        let dp = &open_slab[dom_idx as usize];
                         if dp.airdistance != -1 && best.definitely_worse_than(dp) {
                             dominated = true;
                             break;
@@ -1247,22 +1352,37 @@ impl RoutingEngine {
                     let f_cost = best
                         .cost
                         .saturating_add((f64::from(best.airdistance) * air_distance_cost_factor) as i32);
-                    let idx = paths.len() as u32;
-                    paths.push(best);
-                    next_holder.push(link_head[next_d_idx]);
+                    let idx = alloc_open_slot(
+                        &mut open_slab,
+                        &mut next_holder,
+                        &mut free_slots,
+                        best,
+                        link_head[next_d_idx],
+                    );
                     link_head[next_d_idx] = idx;
+                    let seq = next_seq;
+                    next_seq = next_seq.wrapping_add(1);
                     open_set.push(OpenEntry {
                         f_cost,
+                        seq,
                         path_idx: idx,
                     });
                 }
             }
+
+            // Release detail chains on all closed holders and recycle the popped slot.
+            // Other holders on `d_idx` stay marked `airdistance == -1` and are recycled
+            // once their stale `OpenEntry` pops from `open_set` (preventing ABA reuse).
+            for &(hi, _) in &holder_buf {
+                open_slab[hi as usize].detail = None;
+            }
+            recycle_open_slot(&mut open_slab, &mut free_slots, entry.path_idx);
         }
 
         // If cost-cutting pruned the suffix, splice best matching prefix onto `cost_cutting_track`
         if let (Some(cct), Some((mp_idx, src_id, cur_id))) = (cost_cutting_track, match_path)
             && let Some(spliced) =
-                splice_with_cost_cutting(&paths, mp_idx as usize, src_id, cur_id, cct, &cache.arena)
+                splice_with_cost_cutting(&closed_trace, mp_idx as usize, src_id, cur_id, cct, &cache.arena)
             {
                 return Ok(AstarOutcome::Found(Box::new(spliced)));
             }
@@ -1283,7 +1403,7 @@ enum AstarOutcome {
 }
 
 fn splice_with_cost_cutting(
-    paths: &[PathState],
+    trace: &[TraceNode],
     match_idx: usize,
     src_id: u64,
     cur_id: u64,
@@ -1294,7 +1414,7 @@ fn splice_with_cost_cutting(
         w[0].coord.pack_id() == src_id && w[1].coord.pack_id() == cur_id
     })?;
     let pe_cost = cct.nodes[split_idx + 1].cost;
-    let mut track = PathState::compile_track_from_paths(paths, match_idx, arena);
+    let mut track = PathState::compile_track_from_trace(trace, match_idx, arena);
     let prefix_cost = track.cost;
     for elem in &cct.nodes[split_idx + 2..] {
         let mut e = elem.clone();
