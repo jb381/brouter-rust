@@ -137,14 +137,14 @@ export async function addWaypointByCoords(page, lat, lon, stop = "A") {
 }
 
 /**
- * Waits until a route is rendered on both the sidebar summary and the Leaflet SVG overlay.
+ * Waits until a route is rendered in the persistent route summary.
  */
 export async function waitForRouteSummary(page) {
-  const summary = page.locator(".route-summary");
+  const summary = page.locator(".nav-stat-strong");
   await expect(summary).toBeVisible({ timeout: 20_000 });
   await expect(page.locator(".map-loading-pill")).toHaveCount(0, { timeout: 20_000 });
   const distText = (
-    await summary.locator(".stat-box").first().locator(".val").textContent()
+    await summary.textContent()
   )?.trim();
   return distText || "";
 }

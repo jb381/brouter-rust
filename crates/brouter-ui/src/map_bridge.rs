@@ -60,7 +60,7 @@ pub fn init_map<F1, F2, F3, F4, F5, F6, F7, F8>(
     F5: Fn(usize) + 'static,
     F6: Fn(f64, f64) + 'static,
     F7: Fn(u64, u64) + 'static,
-    F8: Fn(u8, f64, f64) + 'static,
+    F8: Fn(u8, f64, f64, bool) + 'static,
 {
     let cb_click = Closure::<dyn Fn(f64, f64)>::new(on_click);
     let cb_drag = Closure::<dyn Fn(u32, f64, f64)>::new(move |idx, lon, lat| {
@@ -81,10 +81,12 @@ pub fn init_map<F1, F2, F3, F4, F5, F6, F7, F8>(
             on_saved_leg_click(from_id as u64, to_id as u64);
         }
     });
-    let cb_view = Closure::<dyn Fn(f64, f64, f64)>::new(move |zoom: f64, lat: f64, lon: f64| {
-        let z = zoom.round().clamp(1.0, 20.0) as u8;
-        on_view_change(z, lat, lon);
-    });
+    let cb_view = Closure::<dyn Fn(f64, f64, f64, bool)>::new(
+        move |zoom: f64, lat: f64, lon: f64, private: bool| {
+            let z = zoom.round().clamp(1.0, 20.0) as u8;
+            on_view_change(z, lat, lon, private);
+        },
+    );
 
     let args = Array::new();
     args.push(&JsValue::from_str(container_id));
@@ -121,11 +123,12 @@ pub fn show_segments_overlay() {
     call_bridge("showSegmentsOverlay", &Array::new());
 }
 
-pub fn sync_waypoints(waypoints: &[WaypointPt], lock_endpoints: bool) {
+pub fn sync_waypoints(waypoints: &[WaypointPt], lock_endpoints: bool, locked: bool) {
     if let Ok(json) = serde_json::to_string(waypoints) {
-        let args = Array::of2(
+        let args = Array::of3(
             &JsValue::from_str(&json),
             &JsValue::from_bool(lock_endpoints),
+            &JsValue::from_bool(locked),
         );
         call_bridge("setWaypoints", &args);
     }
@@ -515,4 +518,14 @@ pub fn sync_weather(report: Option<&RouteWeatherReport>, tz_offset_east_min: i32
         let args = Array::of1(&JsValue::from_str(&json));
         call_bridge("setWeatherPoints", &args);
     }
+}
+
+pub fn register_gps(on_fix: impl Fn(String, f64, f64, f64) + 'static) {
+    let callback = Closure::<dyn Fn(String, f64, f64, f64)>::new(on_fix);
+    call_bridge("setGpsCallback", &Array::of1(callback.as_ref()));
+    callback.forget();
+}
+
+pub fn watch_location(start: bool) {
+    call_bridge("watchLocation", &Array::of1(&JsValue::from_bool(start)));
 }

@@ -6,26 +6,47 @@ use wasm_bindgen::JsCast;
 use web_sys::{Element, MouseEvent};
 
 use crate::api::slope_color;
-use crate::components::icons::IconElevation;
+use crate::components::icons::{IconBike, IconDirections, IconElevation, IconMapPin, IconSun};
 use crate::map_bridge;
-use crate::state::{RouteColorMode, UiState};
+use crate::state::{ExploreSection, RouteColorMode, SidebarTab, UiState};
 
 #[component]
-pub fn ElevationChart(state: UiState, children: Children) -> impl IntoView {
+pub fn ElevationChart(
+    state: UiState,
+    tools_open: RwSignal<bool>,
+    children: Children,
+) -> impl IntoView {
     const W: f64 = 1000.0;
     const H: f64 = 120.0;
     const PAD_T: f64 = 8.0;
     const PAD_B: f64 = 4.0;
 
+    let open_explore = move |section| {
+        tools_open.set(false);
+        state.explore_section.set(section);
+        state.open_ride_panel(SidebarTab::Explore);
+    };
+
     view! {
         <section hidden=move || state.route.read().is_none() class="elevation-drawer" class:elevation-collapsed=move || !state.elevation_open.get()>
             <div class="elevation-header">
-                <div class="elevation-header-left">
+                <div class="elevation-header-left" role="group" aria-label="Route tools">
+                    <button class="ride-shortcut" aria-controls="planner" on:click=move |_| {
+                        tools_open.set(false);
+                        crate::ride::open_directions(state);
+                    }><IconDirections />"Turns"</button>
+                    <button class="ride-shortcut" aria-controls="planner"
+                        on:click=move |_| open_explore(ExploreSection::Places)
+                    ><IconMapPin />"Places"</button>
+                    <button class="ride-shortcut" aria-controls="planner"
+                        on:click=move |_| open_explore(ExploreSection::Weather)
+                    ><IconSun />"Weather"</button>
                     <button
                         class="ele-collapse-btn"
                         title="Toggle elevation profile"
                         aria-expanded=move || state.elevation_open.get().to_string()
                         on:click=move |_| {
+                            tools_open.set(false);
                             state.elevation_open.update(|o| *o = !*o);
                             map_bridge::invalidate_size();
                         }
@@ -85,7 +106,16 @@ pub fn ElevationChart(state: UiState, children: Children) -> impl IntoView {
                         >"Blue"</button>
                     </div>
                 </div>
-                <div class="route-actions">{children()}</div>
+                <div class="route-actions">
+                    {children()}
+                    <button class="ride-toggle" class:exit-ride=move || state.riding()
+                        disabled=move || state.loading.get() && !state.riding()
+                        on:click=move |_| {
+                            tools_open.set(false);
+                            if state.riding() { state.end_ride(); } else { state.start_ride(); }
+                        }
+                    ><IconBike />{move || if state.riding() { "End ride" } else { "Ride" }}</button>
+                </div>
             </div>
 
             {move || state.elevation_open.get().then(|| {

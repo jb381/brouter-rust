@@ -32,7 +32,8 @@ test.describe("06 · Offline In-Browser WASM Routing Mode", () => {
 
     // Open Data tab and load both Dreieich .rd5 tiles into WASM memory
     const nav = page.getByRole("navigation", { name: "Planner" });
-    await nav.getByRole("button", { name: "Data" }).click();
+    await nav.getByRole("button", { name: "More" }).click();
+    await page.getByRole("button", { name: "Offline maps & data" }).click();
 
     const rd5Input = page.locator('input[type="file"][accept=".rd5"]');
     await rd5Input.setInputFiles([tileN50, tileN45]);
@@ -52,7 +53,7 @@ test.describe("06 · Offline In-Browser WASM Routing Mode", () => {
     });
 
     // Switch back to Planner tab and route across Dreieich tile border (E5_N50 -> E5_N45)
-    await nav.getByRole("button", { name: "Planner" }).click();
+    await nav.getByRole("button", { name: "Plan", exact: true }).click();
     await addWaypointByCoords(page, 50.002515, 8.720897, "A");
     await addWaypointByCoords(page, 49.99751, 8.723658, "B");
 
@@ -63,10 +64,11 @@ test.describe("06 · Offline In-Browser WASM Routing Mode", () => {
     expect(serverRouteCalls).toBe(0);
 
     // Verify offline Blob download buttons exist instead of server anchor links
+    await nav.getByRole("button", { name: "More" }).click();
     await expect(page.locator(".download-grid button.btn-link")).toHaveCount(4);
 
     // Verify offline custom .brf validation in Profile editor
-    await nav.getByRole("button", { name: "Profile" }).click();
+    await page.getByRole("button", { name: "Advanced profile" }).click();
     await page.getByRole("button", { name: "Edit .brf" }).click();
     const dialog = page.getByRole("dialog", { name: "Profile editor" });
     await expect(dialog).toBeVisible();

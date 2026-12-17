@@ -1,4 +1,4 @@
-//! Collapsible tabbed sidebar matching BRouter-web's Profile / Waypoints / Turns / Data panels.
+//! Planner navigation, advanced tools and focused panels for use on the road.
 
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -9,8 +9,8 @@ use crate::api::{
 };
 use crate::components::explore_panel::ExplorePanel;
 use crate::components::icons::{
-    BrandLogo, IconArrow, IconBan, IconBike, IconCar, IconClose, IconCompass, IconDatabase,
-    IconDirections, IconDownload, IconFlag, IconFoot, IconLock, IconPanelLeft, IconPolygon,
+    BrandLogo, IconArrow, IconBan, IconBike, IconCamera, IconCar, IconClose, IconCompass,
+    IconDatabase, IconDownload, IconFlag, IconFoot, IconLock, IconPanelLeft, IconPolygon,
     IconReverse, IconRoute, IconSettings,
 };
 use crate::components::instructions::{DataTab, TurnsTab};
@@ -196,8 +196,55 @@ pub fn Sidebar(
         state.profiles.get().into_iter().find(|p| p.name == sel)
     };
 
+    // A ride shortcut temporarily replaces the panel without changing the planner tab.
+    let active_tab = move || {
+        state
+            .ride_tab
+            .get()
+            .unwrap_or_else(|| state.sidebar_tab.get())
+    };
+    // A More link disappears when its panel replaces the menu. Move focus
+    // inside that panel so Escape and keyboard navigation keep working.
+    let heading = NodeRef::<leptos::html::H1>::new();
+    Effect::watch(
+        move || state.sidebar_tab.get(),
+        move |tab, _, _| {
+            if state.sidebar_open.get_untracked()
+                && !matches!(
+                    tab,
+                    SidebarTab::Waypoints
+                        | SidebarTab::Explore
+                        | SidebarTab::Turns
+                        | SidebarTab::More
+                )
+                && let Some(title) = heading.get_untracked()
+            {
+                let _ = title.focus();
+            }
+        },
+        false,
+    );
+    let scroll = NodeRef::<leptos::html::Div>::new();
+    Effect::new(move |_| {
+        let tab = active_tab();
+        state.explore_section.track();
+        if state.sidebar_open.get()
+            && let Some(panel) = scroll.get()
+        {
+            if tab == SidebarTab::Turns
+                && let Ok(Some(row)) = panel.query_selector(".selected-turn")
+            {
+                row.scroll_into_view();
+            } else {
+                panel.set_scroll_top(0);
+            }
+        }
+    });
+
     view! {
-        <aside id="planner" class="sidebar" class:sidebar-open=move || state.sidebar_open.get()
+        <aside id="planner" class="sidebar"
+            class:ride-panel=move || state.ride_tab.get().is_some()
+            class:sidebar-open=move || state.sidebar_open.get()
             on:keydown=move |ev| {
                 if ev.key() == "Escape"
                     && !ev.default_prevented()
@@ -217,64 +264,51 @@ pub fn Sidebar(
             </header>
             <nav class="tabs" aria-label="Planner">
                 {[
-                    (SidebarTab::Waypoints, "Planner"),
+                    (SidebarTab::Waypoints, "Plan"),
                     (SidebarTab::Explore, "Explore"),
-                    (SidebarTab::Parcours, "Parcours"),
-                    (SidebarTab::Profile, "Profile"),
-                    (SidebarTab::Turns, "Directions"),
-                    (SidebarTab::Data, "Data"),
-                ].into_iter().map(|(tab, name)| view! {
-                    <button
-                        class:current=move || state.sidebar_tab.get() == tab
-                        aria-pressed=move || (state.sidebar_tab.get() == tab).to_string()
-                        on:click=move |_| {
-                            if state.sidebar_tab.get_untracked() != tab {
-                                state.sidebar_tab.set(tab);
-                            }
-                        }
-                    >
-                        {match tab {
-                            SidebarTab::Waypoints => view! { <IconRoute /> }.into_any(),
-                            SidebarTab::Explore => view! { <IconCompass /> }.into_any(),
-                            SidebarTab::Parcours => view! { <IconFlag /> }.into_any(),
-                            SidebarTab::Profile => view! { <IconSettings /> }.into_any(),
-                            SidebarTab::Turns => view! { <IconDirections /> }.into_any(),
-                            SidebarTab::Data => view! { <IconDatabase /> }.into_any(),
-                        }}
-                        {name}
-                        {(tab == SidebarTab::Parcours).then_some(move || {
-                            let count = state.parcours_segments.read().len();
-                            (count > 0).then(|| view! {
-                                <span class="tab-count-badge">{count}</span>
-                            })
-                        })}
-                        {(tab == SidebarTab::Explore).then_some(move || {
-                            let count = state.pinned_pois.read().len();
-                            (count > 0).then(|| view! {
-                                <span class="tab-count-badge">{count}</span>
-                            })
-                        })}
-                    </button>
+                    (SidebarTab::Turns, "Ride"),
+                    (SidebarTab::More, "More"),
+                ].into_iter().map(|(tab, name)| {
+                    let current = move || match state.sidebar_tab.get() {
+                        SidebarTab::Waypoints | SidebarTab::Explore | SidebarTab::Turns => state.sidebar_tab.get() == tab,
+                        _ => tab == SidebarTab::More,
+                    };
+                    view! {
+                        <button class:current=current aria-pressed=move || current().to_string()
+                            on:click=move |_| state.sidebar_tab.set(tab)>
+                            {match tab {
+                                SidebarTab::Waypoints => view! { <IconRoute /> }.into_any(),
+                                SidebarTab::Explore => view! { <IconCompass /> }.into_any(),
+                                SidebarTab::Turns => view! { <IconBike /> }.into_any(),
+                                _ => view! { <IconSettings /> }.into_any(),
+                            }}
+                            {name}
+                        </button>
+                    }
                 }).collect_view()}
             </nav>
 
             <div class="planner-heading">
-                <h1>{move || match state.sidebar_tab.get() {
+                <h1 node_ref=heading tabindex="-1">{move || match active_tab() {
                     SidebarTab::Waypoints => "Route planner",
-                    SidebarTab::Explore => "Explore & enrich",
+                    SidebarTab::Explore if state.ride_tab.get().is_some() => "Along the route",
+                    SidebarTab::Explore => "Explore",
                     SidebarTab::Parcours => "Parcours & race",
-                    SidebarTab::Profile => "Routing profile",
+                    SidebarTab::Profile => "Advanced profile",
                     SidebarTab::Turns => "Directions",
                     SidebarTab::Data => "Routing data",
+                    SidebarTab::More => "More",
+                    SidebarTab::Photos => "Photos",
+                    SidebarTab::About => "About",
                 }}</h1>
             </div>
 
-            <div class="sidebar-scroll">
+            <div class="sidebar-scroll" node_ref=scroll>
                 {move || state.error.get().map(|err| view! {
                     <div class="error-banner">{err}</div>
                 })}
 
-                {move || match state.sidebar_tab.get() {
+                {move || match active_tab() {
                     SidebarTab::Profile => view! {
                         <div class="tab-section">
                             <ProfilePicker state=state />
@@ -568,12 +602,12 @@ pub fn Sidebar(
                                 }}
                                 <p class="hint-sub">{move || {
                                     if state.active_leg.get().is_some() {
-                                        "Endpoints are anchored to the mandatory parcours. Click the map or route to insert via-points."
+                                        "Endpoints are fixed to the parcours."
                                     } else {
                                         match state.waypoints.read().len() {
-                                            0 => "Search or click the map to set your start.",
+                                            0 => "Search or tap the map to start.",
                                             1 => "Choose your destination to calculate a route.",
-                                            _ => "Click the route to add a stop. Drag a pin to move it.",
+                                            _ => "Tap the route to add a stop.",
                                         }
                                     }
                                 }}</p>
@@ -733,7 +767,45 @@ pub fn Sidebar(
                                     }}
                                 </div>
                             </details>
-                            {move || state.route.get().map(|r| {
+                            {move || state.route.read().as_ref().map(|r| view! {
+                                <div class="subcard route-summary">
+                                    <BreakdownBar title="Road types" items=r.highway_breakdown.clone() />
+                                    <BreakdownBar title="Surfaces" items=r.surface_breakdown.clone() />
+                                </div>
+                            })}
+                            <button class="loop-card" hidden=move || state.route.read().is_some()
+                                on:click=move |_| {
+                                    state.draw_mode.set(DrawMode::Waypoint);
+                                    state.roundtrip_open.set(true);
+                                    state.reveal_map();
+                                }
+                            >
+                                <strong>"Plan a round trip"</strong>
+                                <span>"Generate a loop" <IconArrow /></span>
+                            </button>
+                        </div>
+                    }.into_any(),
+
+                    SidebarTab::More => view! {
+                        <div class="tab-section more-tab">
+                            <div class="more-links">
+                                <button on:click=move |_| state.sidebar_tab.set(SidebarTab::Parcours)>
+                                    <IconFlag />"Parcours & race"<IconArrow />
+                                </button>
+                                <button on:click=move |_| state.sidebar_tab.set(SidebarTab::Data)>
+                                    <IconDatabase />"Offline maps & data"<IconArrow />
+                                </button>
+                                <button on:click=move |_| state.sidebar_tab.set(SidebarTab::Profile)>
+                                    <IconSettings />"Advanced profile"<IconArrow />
+                                </button>
+                                <button on:click=move |_| state.sidebar_tab.set(SidebarTab::Photos)>
+                                    <IconCamera />"Photos & street preview"<IconArrow />
+                                </button>
+                                <button on:click=move |_| state.sidebar_tab.set(SidebarTab::About)>
+                                    <IconCompass />"About"<IconArrow />
+                                </button>
+                            </div>
+                            {move || state.route.read().as_ref().map(|_| {
                                 let wpts = state.waypoints.get();
                                 let nogos = state.nogos.get();
                                 let polys = state.nogo_polygons.get();
@@ -755,39 +827,9 @@ pub fn Sidebar(
                                     &pinned,
                                 );
                                 let csv_url = build_route_url(&wpts, &nogos, &polys, &prof, &ov, alt, "csv", 0);
-                                let coords_fit = r.coords_json.clone();
-                                let hw_shares = r.highway_breakdown.clone();
-                                let sf_shares = r.surface_breakdown.clone();
-
                                 view! {
-                                    <div class="subcard route-summary">
-                                        <div class="subcard-header">
-                                            <span class="subcard-title">"Route summary"</span>
-                                            <button on:click=move |_| {
-                                                state.reveal_map();
-                                                map_bridge::fit_route(&coords_fit);
-                                            }>"Fit to map"</button>
-                                        </div>
-                                        <div class="stats-grid">
-                                            <div class="stat-box">
-                                                <div class="label">"Distance"</div>
-                                                <div class="val">{format_distance(r.distance_m)}</div>
-                                            </div>
-                                            <div class="stat-box">
-                                                <div class="label">"Travel time"</div>
-                                                <div class="val">{format_duration(r.total_time_s)}</div>
-                                            </div>
-                                            <div class="stat-box">
-                                                <div class="label">"Ascent"</div>
-                                                <div class="val">{format!("+{} m", format_thousands(r.filtered_ascend_m))}</div>
-                                            </div>
-                                            <div class="stat-box">
-                                                <div class="label">"Cost / energy"</div>
-                                                <div class="val">{format!("{} · {:.2} kWh", format_thousands(r.cost), f64::from(r.total_energy_j) / 3_600_000.0)}</div>
-                                            </div>
-                                        </div>
-                                        <BreakdownBar title="Road types" items=hw_shares />
-                                        <BreakdownBar title="Surfaces" items=sf_shares />
+                                    <div class="subcard">
+                                        <span class="subcard-title">"Export route"</span>
                                         {if is_local {
                                             view! {
                                                 <div class="download-grid">
@@ -829,26 +871,29 @@ pub fn Sidebar(
                                     </div>
                                 }
                             })}
-                            <button class="loop-card" hidden=move || state.route.read().is_some()
-                                on:click=move |_| {
-                                    state.draw_mode.set(DrawMode::Waypoint);
-                                    state.roundtrip_open.set(true);
-                                    state.reveal_map();
-                                }
-                            >
-                                <strong>"Plan a round trip"</strong>
-                                <span>"Generate a loop" <IconArrow /></span>
-                            </button>
                         </div>
                     }.into_any(),
-
-                    SidebarTab::Explore => view! { <ExplorePanel state=state /> }.into_any(),
+                    SidebarTab::About => view! {
+                        <div class="tab-section about-tab">
+                            <BrandLogo />
+                            <VersionFooter />
+                        </div>
+                    }.into_any(),
+                    SidebarTab::Photos => view! { <ExplorePanel state=state photos_only=true /> }.into_any(),
+                    SidebarTab::Explore => view! { <ExplorePanel state=state photos_only=false /> }.into_any(),
                     SidebarTab::Parcours => view! { <ParcoursPanel state=state wasm_store=wasm_store /> }.into_any(),
-                    SidebarTab::Turns => view! { <TurnsTab state=state /> }.into_any(),
+                    SidebarTab::Turns => view! {
+                        <button class="primary start-ride" hidden=move || state.route.read().is_none() || state.ride_tab.get().is_some()
+                            disabled=move || state.loading.get()
+                            on:click=move |_| state.start_ride()><IconBike />"Start ride"</button>
+                        <TurnsTab state=state />
+                    }.into_any(),
                     SidebarTab::Data => view! { <DataTab state=state wasm_store=wasm_store /> }.into_any(),
                 }}
             </div>
-            <VersionFooter />
+            <button class="back-to-map" on:click=move |_| state.sidebar_open.set(false)>
+                <IconRoute />"Back to map"
+            </button>
         </aside>
     }
 }

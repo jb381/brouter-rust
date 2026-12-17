@@ -21,6 +21,7 @@ test.describe("04 · No-Go Zones, Roundtrip Generator & Permalink Persistence", 
     await waitForRouteSummary(page);
 
     // Switch to circular no-go mode and place a circle near map center
+    await page.getByRole("button", { name: "Tools", exact: true }).click();
     await page.getByRole("button", { name: "Avoid a circle" }).click();
     await expect(page.locator(".nogo-floating-pill")).toBeVisible();
 
@@ -37,6 +38,7 @@ test.describe("04 · No-Go Zones, Roundtrip Generator & Permalink Persistence", 
     await expect(avoidDetails).toContainText("Circles (1)");
 
     // Switch to polygon no-go mode, click 3 vertices, and finish polygon
+    await page.getByRole("button", { name: "Tools", exact: true }).click();
     await page.getByRole("button", { name: "Avoid a polygon" }).click();
     await clickMapFraction(page, 0.44, 0.42);
     await clickMapFraction(page, 0.54, 0.42);
@@ -68,6 +70,7 @@ test.describe("04 · No-Go Zones, Roundtrip Generator & Permalink Persistence", 
     await openPlanner(page);
     await expect(page.locator(".stops .wpt-row")).toHaveCount(1);
 
+    await page.getByRole("button", { name: "Tools", exact: true }).click();
     await page.getByRole("button", { name: "Plan a round trip", exact: true }).click();
     const popover = page.locator(".roundtrip-popover");
     await expect(popover).toBeVisible();

@@ -8,23 +8,24 @@ use wasm_bindgen::closure::Closure;
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 
 use crate::api::{
-    NogoCircle, NogoPolygon, PermalinkState, ProfileSummary, WaypointPt, append_pois_to_url,
-    build_roundtrip_url, build_route_url, extract_missing_segment, fetch_profile_source,
-    fetch_profiles, fetch_route, fetch_segments, find_via_insert_index, format_permalink_hash,
-    parse_permalink_hash, parse_roundtrip_geojson, trigger_blob_download,
+    NogoCircle, NogoPolygon, PermalinkState, ProfileSummary, WaypointPt, build_roundtrip_url,
+    build_route_url, extract_missing_segment, fetch_profile_source, fetch_profiles, fetch_route,
+    fetch_segments, find_via_insert_index, format_permalink_hash, parse_permalink_hash,
+    parse_roundtrip_geojson,
 };
 use crate::components::elevation_chart::ElevationChart;
 use crate::components::explore_panel::{PhotoLightboxModal, inspect_street_photo_at};
 use crate::components::icons::{
-    IconBan, IconCamera, IconCheck, IconDownload, IconFit, IconLayers, IconLoop, IconMapPin,
-    IconPolygon, IconRedo, IconRoute, IconSettings, IconShare, IconTrash, IconUndo, IconUpload,
+    IconBan, IconCamera, IconCheck, IconFit, IconLayers, IconLoop, IconMapPin, IconPolygon,
+    IconRedo, IconRoute, IconSettings, IconShare, IconTrash, IconUndo, IconUpload,
 };
 use crate::components::parcours_panel::import_gpx_files;
 use crate::components::profile_editor::ProfileEditorModal;
 use crate::components::search_box::SearchBox;
-use crate::components::sidebar::{Sidebar, format_distance, format_duration, format_thousands};
+use crate::components::sidebar::{Sidebar, format_distance};
 use crate::map_bridge;
 use crate::parcours::{SavedFreeLeg, compute_race_totals};
+use crate::ride::{NextStop, RideBanner, RouteStats};
 use crate::state::{DrawMode, EngineBackend, RouteColorMode, SidebarTab, UiState};
 use crate::wasm_engine::WasmRouterStore;
 
@@ -114,6 +115,8 @@ pub fn App() -> impl IntoView {
     }
     let (zoom, lat, lon) = initial_permalink.map_view.unwrap_or(DEFAULT_VIEW);
     state.map_view.set(Some((zoom, lat, lon)));
+    // Keep the last public viewport in copied links while viewing a GPS fix.
+    let permalink_view = RwSignal::new(Some((zoom, lat, lon)));
 
     // Global keyboard shortcuts: Ctrl/Cmd+Z for Undo, Ctrl/Cmd+Shift+Z or Ctrl+Y for Redo
     Effect::new(move |_| {
@@ -150,7 +153,7 @@ pub fn App() -> impl IntoView {
                 }
             }
             let mod_key = ev.ctrl_key() || ev.meta_key();
-            if !mod_key {
+            if !mod_key || state.draw_mode.get_untracked() == DrawMode::Ride {
                 return;
             }
             let key = ev.key();
@@ -209,6 +212,7 @@ pub fn App() -> impl IntoView {
         map_bridge::init_map(
             "brouter-map",
             move |lon, lat| match state.draw_mode.get_untracked() {
+                DrawMode::Ride => {}
                 DrawMode::Waypoint => {
                     state.add_waypoint_point(lon, lat);
                 }
@@ -270,6 +274,7 @@ pub fn App() -> impl IntoView {
                 });
             },
             move |lon, lat| match state.draw_mode.get_untracked() {
+                DrawMode::Ride => {}
                 DrawMode::Waypoint => {
                     // Click on route line inserts a via-point into the matching leg
                     let wpts = state.waypoints.get_untracked();
@@ -306,14 +311,20 @@ pub fn App() -> impl IntoView {
                     map_bridge::fit_route(&bounds_json);
                 }
             },
-            move |zoom, lat, lon| {
+            move |zoom, lat, lon, private| {
                 state.map_view.set(Some((zoom, lat, lon)));
+                if !private {
+                    permalink_view.set(Some((zoom, lat, lon)));
+                }
             },
             (lat, lon, zoom),
         );
+        crate::ride::register(state);
         map_bridge::register_enrichment_callbacks(
             move |lon, lat| {
-                state.insert_via_point_smart(lon, lat);
+                if state.draw_mode.get_untracked() != DrawMode::Ride {
+                    state.insert_via_point_smart(lon, lat);
+                }
             },
             move |poi_id| {
                 state.toggle_pin_poi_by_id(&poi_id);
@@ -328,7 +339,11 @@ pub fn App() -> impl IntoView {
     Effect::new(move |_| {
         let wpts = state.waypoints.get();
         let lock_endpoints = state.active_leg.get().is_some();
-        map_bridge::sync_waypoints(&wpts, lock_endpoints);
+        map_bridge::sync_waypoints(
+            &wpts,
+            lock_endpoints,
+            state.draw_mode.get() == DrawMode::Ride,
+        );
     });
     Effect::new(move |_| {
         let nogos = state.nogos.get();
@@ -373,8 +388,12 @@ pub fn App() -> impl IntoView {
         map_bridge::sync_pois(&pois, &pinned);
     });
     Effect::new(move |_| {
-        let photos = state.photos.get();
-        map_bridge::sync_photos(&photos);
+        if state.riding() {
+            tools_open.set(false);
+            map_bridge::sync_photos(&[]);
+        } else {
+            map_bridge::sync_photos(&state.photos.read());
+        }
     });
     Effect::new(move |_| {
         let report = state.weather_report.get();
@@ -385,6 +404,10 @@ pub fn App() -> impl IntoView {
     // distances and wind bearings belong to the previous geometry.
     Effect::new(move |_| {
         state.route.track();
+        if state.draw_mode.get_untracked() == DrawMode::Ride {
+            state.end_ride();
+        }
+        state.selected_turn.set(None);
         state.clear_pois();
         state.clear_photos();
         state.clear_weather();
@@ -393,7 +416,7 @@ pub fn App() -> impl IntoView {
     // Sync URL hash permalink cleanly via history.replaceState (serializing active custom profile ID too)
     Effect::new(move |_| {
         let hash = format_permalink_hash(&PermalinkState {
-            map_view: state.map_view.get(),
+            map_view: permalink_view.get(),
             waypoints: state.waypoints.get(),
             nogos: state.nogos.get(),
             nogo_polygons: state.nogo_polygons.get(),
@@ -788,6 +811,11 @@ pub fn App() -> impl IntoView {
         }
     };
 
+    let fit_route = move |_| {
+        if let Some(route) = state.route.read_untracked().as_ref() {
+            map_bridge::fit_route(&route.coords_json);
+        }
+    };
     let gpx_input_ref = NodeRef::<leptos::html::Input>::new();
     let planner_launch = NodeRef::<leptos::html::Button>::new();
     let planner_close = NodeRef::<leptos::html::Button>::new();
@@ -795,6 +823,9 @@ pub fn App() -> impl IntoView {
     Effect::watch(
         move || state.sidebar_open.get(),
         move |open, _, _| {
+            if !open && state.ride_tab.get_untracked().is_some() {
+                state.ride_tab.set(None);
+            }
             let target = if *open { planner_close } else { planner_launch };
             if let Some(button) = target.get_untracked() {
                 let _ = button.focus();
@@ -815,14 +846,14 @@ pub fn App() -> impl IntoView {
                             }
                         }
                     ><IconUpload /><span>"Import"</span></button>
-                    {move || state.route.read().is_none().then(|| view! { <ShareButton state=state /> })}
+                    <ShareButton state=state />
                 </Sidebar>
-                <main class="main-pane">
+                <main class="main-pane" class:riding=move || state.riding() inert=move || state.ride_tab.get().is_some()>
                     <div
                         class="map-wrap"
                         on:dragover=move |ev: web_sys::DragEvent| {
                             ev.prevent_default();
-                            if !state.gpx_dragging.get_untracked() {
+                            if state.draw_mode.get_untracked() != DrawMode::Ride && !state.gpx_dragging.get_untracked() {
                                 state.gpx_dragging.set(true);
                             }
                         }
@@ -832,7 +863,8 @@ pub fn App() -> impl IntoView {
                         on:drop=move |ev: web_sys::DragEvent| {
                             ev.prevent_default();
                             state.gpx_dragging.set(false);
-                            if let Some(dt) = ev.data_transfer()
+                            if state.draw_mode.get_untracked() != DrawMode::Ride
+                                && let Some(dt) = ev.data_transfer()
                                 && let Some(files) = dt.files()
                             {
                                 load_dropped_files(files);
@@ -859,8 +891,13 @@ pub fn App() -> impl IntoView {
                             }
                         />
 
-                        // Floating address & coordinate search control (Photon + Nominatim + offline lat,lon)
-                        <div class="map-search">
+                        {move || state.riding().then(|| view! {
+                            <div class="ride-guidance">
+                                <RideBanner state=state />
+                                <NextStop state=state />
+                            </div>
+                        })}
+                        <div class="map-search" hidden=move || state.riding()>
                             <button class="planner-launch" node_ref=planner_launch aria-label="Open planner"
                                 aria-controls="planner" aria-expanded=move || state.sidebar_open.get().to_string()
                                 hidden=move || state.sidebar_open.get()
@@ -874,7 +911,7 @@ pub fn App() -> impl IntoView {
                         </div>
 
                         <div class="map-history" role="group" aria-label="History"
-                            hidden=move || state.undo_stack.read().is_empty() && state.redo_stack.read().is_empty()
+                            hidden=move || state.draw_mode.get() == DrawMode::Ride || (state.undo_stack.read().is_empty() && state.redo_stack.read().is_empty())
                         >
                             <button
                                 class="tool-btn"
@@ -890,16 +927,20 @@ pub fn App() -> impl IntoView {
                             ><IconRedo /></button>
                         </div>
 
-                        // On phones, keep the same tools in a labelled list. Dismissing it
-                        // by tapping outside must not drop a waypoint on the map.
-                        <div class="tools-backdrop" hidden=move || !tools_open.get()
+                        <button class="fit-locked" title="Zoom to fit route"
+                            hidden=move || state.draw_mode.get() != DrawMode::Ride
+                            on:click=fit_route
+                        ><IconFit />"Fit route"</button>
+
+                        // Dismissing the tools must not drop a waypoint on the map.
+                        <div class="tools-backdrop" hidden=move || !tools_open.get() || state.riding()
                             on:click=move |_| tools_open.set(false)
                         ></div>
-                        <button class="tools-toggle" aria-controls="map-tools"
+                        <button hidden=move || state.draw_mode.get() == DrawMode::Ride class="tools-toggle" aria-controls="map-tools"
                             aria-expanded=move || tools_open.get().to_string()
                             on:click=move |_| tools_open.update(|open| *open = !*open)
                         ><IconSettings />"Tools"</button>
-                        <div class="map-toolbar" id="map-tools" role="group" aria-label="Map tools"
+                        <div hidden=move || state.draw_mode.get() == DrawMode::Ride class="map-toolbar" id="map-tools" role="group" aria-label="Map tools"
                             class:tools-open=move || tools_open.get()
                             on:click=move |_| tools_open.set(false)
                         >
@@ -945,11 +986,7 @@ pub fn App() -> impl IntoView {
                                 class="tool-btn"
                                 title="Zoom to fit route" aria-label="Zoom to fit route"
                                 hidden=move || state.route.read().is_none()
-                                on:click=move |_| {
-                                    if let Some(r) = state.route.get_untracked() {
-                                        map_bridge::fit_route(&r.coords_json);
-                                    }
-                                }
+                                on:click=fit_route
                             ><IconFit /></button>
                             <button
                                 class="tool-btn tool-danger"
@@ -1107,7 +1144,7 @@ pub fn App() -> impl IntoView {
                         // Imported GPX / multi-parcours status pill
                         {move || {
                             let segs = state.parcours_segments.get();
-                            if segs.is_empty() {
+                            if state.riding() || segs.is_empty() {
                                 return None;
                             }
                             if segs.len() == 1 {
@@ -1218,8 +1255,8 @@ pub fn App() -> impl IntoView {
                         })}
                     </div>
 
-                    <ElevationChart state=state>
-                        <RouteActions state=state />
+                    <ElevationChart state=state tools_open=tools_open>
+                        <RouteStats state=state />
                     </ElevationChart>
                 </main>
 
@@ -1284,58 +1321,6 @@ fn ShareButton(state: UiState) -> impl IntoView {
                 view! { <IconShare /> <span>"Share"</span> }.into_any()
             }}
         </button>
-    }
-}
-
-#[component]
-fn RouteActions(state: UiState) -> impl IntoView {
-    view! {
-        {move || state.route.with(|route| route.as_ref().map(|r| {
-            let wpts = state.waypoints.get();
-            let nogos = state.nogos.get();
-            let polys = state.nogo_polygons.get();
-            let prof = state.active_profile_name();
-            let ov = state.param_overrides.get();
-            let alt = state.alternative_idx.get();
-            let is_local = state.engine_backend.get() == EngineBackend::LocalWasm;
-            let pinned = state.pinned_pois.get();
-            let gpx_url = append_pois_to_url(
-                build_route_url(&wpts, &nogos, &polys, &prof, &ov, alt, "gpx", 3),
-                &pinned,
-            );
-            view! {
-                <div class="nav-stats">
-                    <span class="nav-stat-strong">{format_distance(r.distance_m)}</span>
-                    <span class="nav-duration">{format_duration(r.total_time_s)}</span>
-                    <span class="nav-ascent">{format!("↗ +{} m", format_thousands(r.filtered_ascend_m))}</span>
-                    {if is_local {
-                        view! {
-                            <button
-                                class="nav-export-btn"
-                                title="Download GPX track (Offline WASM)"
-                                on:click=move |_| {
-                                    if let Some(exp) = state.local_exports.get_untracked() {
-                                        let pois = state.pinned_pois.get_untracked();
-                                        trigger_blob_download("route.gpx", "application/gpx+xml", &exp.gpx_with_pois(&pois));
-                                    }
-                                }
-                            >
-                                <IconDownload />
-                                <span>"GPX"</span>
-                            </button>
-                        }.into_any()
-                    } else {
-                        view! {
-                            <a class="nav-export-btn" href=gpx_url download="route.gpx" title="Download GPX track">
-                                <IconDownload />
-                                <span>"GPX"</span>
-                            </a>
-                        }.into_any()
-                    }}
-                </div>
-            }
-        }))}
-        <ShareButton state=state />
     }
 }
 

@@ -73,7 +73,7 @@ test.describe("07 · Frontend Performance Benchmarks", () => {
       const tTurns0 = performance.now();
       await page
         .getByRole("navigation", { name: "Planner" })
-        .getByRole("button", { name: "Directions" })
+        .getByRole("button", { name: "Ride" })
         .click();
       await expect(
         page.locator(".sidebar table.data-table tbody tr").first()

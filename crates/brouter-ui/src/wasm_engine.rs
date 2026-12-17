@@ -1,5 +1,5 @@
 //! Zero-server, in-browser WebAssembly routing engine powered by `brouter-core`
-//! and `MemorySegmentSource`. Users can drop local `.rd5` tiles in the Data tab
+//! and `MemorySegmentSource`. Users can load local `.rd5` tiles from More → Offline maps & data
 //! and route 100% offline inside the browser.
 
 use std::collections::HashMap;
@@ -243,7 +243,7 @@ impl WasmRouterStore {
     ) -> Result<LocalRouteBundle, String> {
         if self.source.list_segments().is_empty() {
             return Err(
-                "No local .rd5 tiles loaded. Open the Data tab to load a .rd5 file into browser WASM."
+                "No local .rd5 tiles loaded. Open More → Offline maps & data to load a tile."
                     .to_owned(),
             );
         }
