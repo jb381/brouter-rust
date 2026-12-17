@@ -1,0 +1,351 @@
+import { test, expect } from "@playwright/test";
+import {
+  TEST_ROUTE,
+  clickMapFraction,
+  openApp,
+  openPlanner,
+  setupPage,
+  waitForRouteSummary,
+} from "./helpers.mjs";
+
+const SAMPLE_PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+  "base64"
+);
+
+test.use({ timezoneId: "Europe/Berlin" });
+
+test.describe("09 · Explore Enrichment (OSM POIs, Weather, Photos & Overlays)", () => {
+  test("discovers OSM POIs, pins to GPX export, adds via-point, loads weather & photos, and exposes overlays", async ({
+    page,
+  }) => {
+    const tracker = await setupPage(page);
+
+    // Deterministic Overpass mock returning Bike shop, Supermarket & Drinking water near TEST_ROUTE
+    let overpassBody = "";
+    await page.route("https://overpass.private.coffee/api/interpreter", async (route) => {
+      overpassBody = route.request().postData() || "";
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          elements: [
+            {
+              type: "node",
+              id: 1001,
+              lat: TEST_ROUTE.mid.lat + 0.0004,
+              lon: TEST_ROUTE.mid.lon + 0.0004,
+              tags: {
+                name: "Radhaus Mitte",
+                shop: "bicycle",
+                opening_hours: "Mo-Sa 09:00-18:00",
+                "service:bicycle:pump": "yes",
+                website: "https://radhaus.example.org",
+              },
+            },
+            {
+              type: "way",
+              id: 2002,
+              center: {
+                lat: TEST_ROUTE.mid.lat - 0.0003,
+                lon: TEST_ROUTE.mid.lon - 0.0002,
+              },
+              tags: {
+                name: "Rewe City",
+                shop: "supermarket",
+              },
+            },
+            {
+              type: "node",
+              id: 3003,
+              lat: TEST_ROUTE.b.lat,
+              lon: TEST_ROUTE.b.lon,
+              tags: {
+                amenity: "drinking_water",
+                fee: "no",
+              },
+            },
+          ],
+        }),
+      });
+    });
+
+    // Deterministic Open-Meteo Forecast mock (handles multi-location array)
+    await page.route(/https:\/\/api\.open-meteo\.com\/v1\/forecast.*/, async (route) => {
+      const url = new URL(route.request().url());
+      const lats = (url.searchParams.get("latitude") || "").split(",").filter(Boolean);
+      const nowSec = Math.floor(Date.now() / 1000);
+      const baseHour = Math.floor(nowSec / 3600) * 3600;
+      const times = Array.from({ length: 12 }, (_, i) => baseHour + i * 3600);
+      const payload = lats.map((_, idx) => ({
+        hourly: {
+          time: times,
+          temperature_2m: times.map(() => 17 + idx),
+          precipitation_probability: times.map(() => 15 + idx * 5),
+          precipitation: times.map(() => 0.1),
+          weather_code: times.map(() => 2),
+          wind_speed_10m: times.map(() => 14),
+          wind_direction_10m: times.map(() => 180),
+        },
+      }));
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify(lats.length === 1 ? payload[0] : payload),
+      });
+    });
+
+    // Deterministic Wikimedia Commons + Panoramax mocks
+    await page.route(/https:\/\/commons\.wikimedia\.org\/w\/api\.php.*/, async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          query: {
+            pages: {
+              555: {
+                pageid: 555,
+                title: "File:Scenic_Bridge_View.jpg",
+                coordinates: [{ lat: TEST_ROUTE.mid.lat, lon: TEST_ROUTE.mid.lon }],
+                imageinfo: [
+                  {
+                    url: "https://mock-photos.example/wm-full.png",
+                    thumburl: "https://mock-photos.example/wm-thumb.png",
+                    descriptionurl: "https://commons.wikimedia.org/wiki/File:Scenic_Bridge_View.jpg",
+                    extmetadata: {
+                      Artist: { value: "OSM Photographer" },
+                      LicenseShortName: { value: "CC BY-SA 4.0" },
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        }),
+      });
+    });
+
+    let releasePhotos;
+    const photoGate = new Promise((resolve) => { releasePhotos = resolve; });
+    await page.route(/https:\/\/api\.panoramax\.xyz\/api\/search.*/, async (route) => {
+      await photoGate;
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          type: "FeatureCollection",
+          features: [
+            {
+              id: "px-sample-01",
+              geometry: {
+                type: "Point",
+                coordinates: [TEST_ROUTE.mid.lon, TEST_ROUTE.mid.lat],
+              },
+              properties: {
+                datetime: "2026-06-10T10:15:00Z",
+                "geovisio:producer": "Cycling Mapper",
+              },
+              assets: {
+                thumb: { href: "https://mock-photos.example/px-thumb.png" },
+                sd: { href: "https://mock-photos.example/px-full.png" },
+              },
+            },
+          ],
+        }),
+      });
+    });
+
+    await page.route("https://mock-photos.example/*", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "image/png",
+        body: SAMPLE_PNG,
+      });
+    });
+
+    await openApp(page, TEST_ROUTE.hash);
+
+    // 1) Verify Satellite basemap & Waymarked Trails overlays are registered in Leaflet layer control
+    await page.locator(".leaflet-control-layers").hover();
+    const layersText = await page.locator(".leaflet-control-layers-list").textContent();
+    expect(layersText).toContain("Satellite");
+    expect(layersText).toContain("Waymarked Cycling");
+    expect(layersText).toContain("Waymarked Hiking");
+    expect(layersText).toContain("Waymarked MTB");
+    expect(layersText).toContain("OSM Points of Interest");
+
+    // 2) Open Planner & verify route computed, then switch to Explore tab
+    await openPlanner(page);
+    await waitForRouteSummary(page);
+
+    const nav = page.getByRole("navigation", { name: "Planner" });
+    await nav.getByRole("button", { name: "Explore" }).click();
+    await expect(page.locator(".sidebar .planner-heading h1")).toHaveText("Explore & enrich");
+
+    // Offline daylight card renders immediately without external API calls
+    await expect(page.locator(".daylight-card")).toBeVisible();
+    await expect(page.locator(".daylight-card")).toContainText("ETA");
+
+    // 3) Search OSM POIs along route
+    await page.getByRole("button", { name: "Along route" }).click();
+    await expect(page.locator(".poi-item")).toHaveCount(3);
+    await expect(page.getByLabel("Corridor radius")).toHaveValue("500");
+    expect(decodeURIComponent(overpassBody)).toContain("around:500,");
+    await expect(page.locator(".brouter-poi-icon")).toHaveCount(3);
+
+    // Pin Radhaus Mitte -> included in Pinned card and GPX export URL (&pois=...)
+    const radhausRow = page.locator(".poi-item").filter({ hasText: "Radhaus Mitte" });
+    await radhausRow.getByRole("button", { name: "Pin", exact: true }).click();
+    await expect(page.locator(".pinned-pois-box")).toContainText("Pinned for GPX (1)");
+    await expect(page.locator(".pinned-pois-box")).toContainText("Radhaus Mitte");
+
+    const gpxHref = await page.locator(".nav-export-btn").getAttribute("href");
+    expect(gpxHref).toContain("&pois=");
+    expect(gpxHref).toContain("Radhaus%20Mitte");
+
+    // Insert Rewe City as a via-point -> route waypoint count rises from 2 to 3
+    const reweRow = page.locator(".poi-item").filter({ hasText: "Rewe City" });
+    await reweRow.getByRole("button", { name: "+ Via" }).click();
+    await expect(page.locator(".brouter-wpt-icon")).toHaveCount(3);
+    await expect(page.locator(".poi-item")).toHaveCount(0);
+    await expect(page.locator(".pinned-pois-box")).toContainText("Radhaus Mitte");
+
+    // 4) Fetch Open-Meteo route forecast & wind analysis
+    await page.getByRole("button", { name: "Check forecast" }).click();
+    await expect(page.locator(".weather-report-wrap")).toBeVisible();
+    await expect(page.locator(".weather-cp-row")).toHaveCount(2);
+    await expect(page.locator(".ele-weather-badge")).toBeVisible();
+    await expect(page.locator(".brouter-weather-icon")).toHaveCount(2);
+
+    // The weather layer must leave both waypoint centers draggable.
+    for (const selector of [".wpt-start", ".wpt-end"]) {
+      await page.locator(selector).click({ trial: true, position: { x: 16, y: 16 } });
+    }
+    await nav.getByRole("button", { name: "Planner" }).click();
+    await page.getByTitle("Reverse route").click();
+    await waitForRouteSummary(page);
+    await expect(page.locator(".brouter-weather-icon, .ele-weather-badge")).toHaveCount(0);
+    await nav.getByRole("button", { name: "Explore" }).click();
+    await expect(page.locator(".weather-report-wrap")).toHaveCount(0);
+
+    // 5) Fetch Wikimedia Commons & Panoramax photos, inspect lightbox & map pick mode
+    await page.getByRole("button", { name: "Wikimedia", exact: true }).click();
+    await expect(page.locator(".photo-card")).toHaveCount(1);
+    await expect(page.locator(".photo-card")).toContainText("Scenic Bridge View");
+    await expect(page.locator(".brouter-photo-icon")).toHaveCount(1);
+
+    await page.getByRole("button", { name: "Panoramax", exact: true }).click();
+    // Open the previous gallery while its replacement is still loading.
+    await page.locator(".photo-card").first().click();
+    await expect(page.locator(".photo-lightbox-card")).toBeVisible();
+    releasePhotos();
+    await expect(page.locator(".photo-lightbox-card")).toHaveCount(0);
+    await expect(page.locator(".workspace")).toHaveJSProperty("inert", false);
+    await expect(page.locator(".photo-card")).toHaveCount(1);
+    await expect(page.locator(".photo-card")).toContainText("Panoramax");
+
+    // Open & close photo lightbox modal
+    await page.locator(".photo-card").first().click();
+    await expect(page.locator(".photo-lightbox-card")).toBeVisible();
+    await expect(page.locator(".photo-lightbox-card")).toContainText("Cycling Mapper");
+    await page.keyboard.press("Escape");
+    await expect(page.locator(".photo-lightbox-card")).toHaveCount(0);
+
+    // Pick-on-map street photo mode
+    await page.getByRole("button", { name: "Pick on map" }).click();
+    await expect(page.locator(".nogo-floating-pill")).toContainText("Panoramax");
+    await clickMapFraction(page, 0.65, 0.5);
+    await expect(page.locator(".photo-lightbox-card")).toBeVisible();
+    await page.getByRole("button", { name: "Close photo preview" }).click();
+    await expect(page.locator(".photo-lightbox-card")).toHaveCount(0);
+    await page.getByRole("button", { name: "Done", exact: true }).click();
+
+    tracker.assertNoErrors();
+  });
+
+  test("keeps the radius in sync and recovers from malformed Overpass replies", async ({ page }) => {
+    const tracker = await setupPage(page);
+    const queries = [];
+    let unavailable = false;
+    await page.route("https://overpass.private.coffee/api/interpreter", (route) =>
+      route.fulfill({ contentType: "text/html", body: "<html>Server error</html>" })
+    );
+    await page.route("https://ovp.dresel.systems/api/interpreter", (route) => {
+      queries.push(new URLSearchParams(route.request().postData()).get("data"));
+      return route.fulfill({ json: unavailable ? { remark: "timeout", elements: [] } : {
+        elements: [
+          { type: "node", id: 1, ...TEST_ROUTE.mid, tags: { man_made: "water_tap" } },
+          { type: "node", id: 2, ...TEST_ROUTE.mid, tags: { amenity: "drinking_water" } },
+        ],
+      } });
+    });
+    await openApp(page, TEST_ROUTE.hash);
+    await openPlanner(page);
+    await waitForRouteSummary(page);
+    const nav = page.getByRole("navigation", { name: "Planner" });
+    await nav.getByRole("button", { name: "Explore" }).click();
+    const radius = page.getByLabel("Corridor radius");
+    await expect(radius).toHaveValue("500");
+    await radius.selectOption("2000");
+    await nav.getByRole("button", { name: "Planner" }).click();
+    await nav.getByRole("button", { name: "Explore" }).click();
+    await expect(radius).toHaveValue("2000");
+    await page.getByRole("button", { name: "Along route" }).click();
+    await expect(page.locator(".poi-item")).toHaveCount(1);
+    expect(queries[0]).toContain("around:2000,");
+    unavailable = true;
+    await page.getByRole("button", { name: "This area" }).click();
+    await expect(page.locator(".explore-notice-err")).toContainText("retry later");
+    await expect(page.locator(".explore-notice-err")).not.toContainText("JSON");
+    tracker.assertNoErrors();
+  });
+
+  test("rejects stale forecasts and warns for departures before sunrise", async ({ page }) => {
+    const tracker = await setupPage(page);
+    await page.clock.setFixedTime(new Date("2026-12-17T01:00:00Z"));
+    await page.setViewportSize({ width: 320, height: 640 });
+    await openApp(page, TEST_ROUTE.hash);
+    await openPlanner(page);
+    await waitForRouteSummary(page);
+    await page.getByRole("button", { name: "Explore", exact: true }).click();
+    const departure = page.getByLabel("Departure time");
+    const button = page.getByRole("button", { name: "Check forecast" });
+    const setTime = async (value) => {
+      await departure.fill(value);
+      await departure.blur();
+    };
+    expect((await departure.boundingBox()).width).toBeGreaterThan(210);
+    const start = await page.evaluate(() => new Date("2026-12-17T03:00").getTime() / 1000);
+    let releaseWeather;
+    let requests = 0;
+    const weatherGate = new Promise((resolve) => { releaseWeather = resolve; });
+    await page.route("https://api.open-meteo.com/**", async (route) => {
+      requests += 1;
+      if (requests === 2) await weatherGate;
+      const hourly = {
+        time: [start], temperature_2m: [2], precipitation: [0], precipitation_probability: [0],
+        weather_code: [2], wind_speed_10m: [10], wind_direction_10m: [45],
+      };
+      await route.fulfill({ json: [{ hourly }, { hourly }] });
+    });
+    await setTime("2026-12-17T03:00");
+    await expect(page.locator(".daylight-warn")).toContainText("before sunrise");
+    await button.click();
+    await expect(page.locator(".weather-report-wrap")).toBeVisible();
+    await setTime("2026-12-17T03:15");
+    await expect(page.locator(".weather-report-wrap")).toHaveCount(0);
+    const request = page.waitForRequest("https://api.open-meteo.com/**");
+    await button.click();
+    await request;
+    await setTime("2027-01-17T12:00");
+    await expect(button).toBeEnabled();
+    const finished = page.waitForResponse("https://api.open-meteo.com/**");
+    releaseWeather();
+    await (await finished).finished();
+    await button.click();
+    await expect(page.locator(".explore-notice-err")).toContainText("7-day forecast");
+    expect(requests).toBe(2);
+    await expect(page.locator(".weather-report-wrap, .brouter-weather-icon")).toHaveCount(0);
+    tracker.assertNoErrors();
+  });
+});

@@ -3,6 +3,7 @@
 mod api;
 mod app;
 mod components;
+mod enrichment;
 mod map_bridge;
 mod parcours;
 mod state;

@@ -8,15 +8,16 @@ use wasm_bindgen::closure::Closure;
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 
 use crate::api::{
-    NogoCircle, NogoPolygon, PermalinkState, ProfileSummary, WaypointPt, build_roundtrip_url,
-    build_route_url, extract_missing_segment, fetch_profile_source, fetch_profiles, fetch_route,
-    fetch_segments, find_via_insert_index, format_permalink_hash, parse_permalink_hash,
-    parse_roundtrip_geojson, trigger_blob_download,
+    NogoCircle, NogoPolygon, PermalinkState, ProfileSummary, WaypointPt, append_pois_to_url,
+    build_roundtrip_url, build_route_url, extract_missing_segment, fetch_profile_source,
+    fetch_profiles, fetch_route, fetch_segments, find_via_insert_index, format_permalink_hash,
+    parse_permalink_hash, parse_roundtrip_geojson, trigger_blob_download,
 };
 use crate::components::elevation_chart::ElevationChart;
+use crate::components::explore_panel::{PhotoLightboxModal, inspect_street_photo_at};
 use crate::components::icons::{
-    IconBan, IconCheck, IconDownload, IconFit, IconLayers, IconLoop, IconMapPin, IconPolygon,
-    IconRedo, IconRoute, IconSettings, IconShare, IconTrash, IconUndo, IconUpload,
+    IconBan, IconCamera, IconCheck, IconDownload, IconFit, IconLayers, IconLoop, IconMapPin,
+    IconPolygon, IconRedo, IconRoute, IconSettings, IconShare, IconTrash, IconUndo, IconUpload,
 };
 use crate::components::parcours_panel::import_gpx_files;
 use crate::components::profile_editor::ProfileEditorModal;
@@ -120,9 +121,21 @@ pub fn App() -> impl IntoView {
             return;
         };
         let cb = Closure::<dyn Fn(web_sys::KeyboardEvent)>::new(move |ev: web_sys::KeyboardEvent| {
-            if ev.key() == "Escape" && tools_open.get_untracked() {
-                tools_open.set(false);
-                return;
+            if ev.key() == "Escape" {
+                if state.selected_photo_id.get_untracked().is_some() {
+                    ev.prevent_default();
+                    state.selected_photo_id.set(None);
+                    return;
+                }
+                if state.draw_mode.get_untracked() == DrawMode::StreetPhoto {
+                    ev.prevent_default();
+                    state.draw_mode.set(DrawMode::Waypoint);
+                    return;
+                }
+                if tools_open.get_untracked() {
+                    tools_open.set(false);
+                    return;
+                }
             }
             // Do not hijack native undo/redo while typing in inputs or textareas
             if let Some(target) = ev.target()
@@ -209,6 +222,9 @@ pub fn App() -> impl IntoView {
                 DrawMode::NogoPolygon => {
                     state.draft_polygon.update(|v| v.push((lon, lat)));
                 }
+                DrawMode::StreetPhoto => {
+                    inspect_street_photo_at(state, lon, lat);
+                }
             },
             move |idx, lon, lat| {
                 let locked = state.active_leg.get_untracked().is_some();
@@ -277,6 +293,9 @@ pub fn App() -> impl IntoView {
                 DrawMode::NogoPolygon => {
                     state.draft_polygon.update(|v| v.push((lon, lat)));
                 }
+                DrawMode::StreetPhoto => {
+                    inspect_street_photo_at(state, lon, lat);
+                }
             },
             move |from_id, to_id| {
                 if let Some((start, end)) = state.select_free_leg((from_id, to_id)) {
@@ -291,6 +310,17 @@ pub fn App() -> impl IntoView {
                 state.map_view.set(Some((zoom, lat, lon)));
             },
             (lat, lon, zoom),
+        );
+        map_bridge::register_enrichment_callbacks(
+            move |lon, lat| {
+                state.insert_via_point_smart(lon, lat);
+            },
+            move |poi_id| {
+                state.toggle_pin_poi_by_id(&poi_id);
+            },
+            move |photo_id| {
+                state.selected_photo_id.set(Some(photo_id));
+            },
         );
     });
 
@@ -336,6 +366,28 @@ pub fn App() -> impl IntoView {
         let legs = state.free_legs.get();
         let active = state.active_leg.get();
         map_bridge::sync_saved_free_legs(&segs, &legs, active);
+    });
+    Effect::new(move |_| {
+        let pois = state.pois.get();
+        let pinned = state.pinned_pois.get();
+        map_bridge::sync_pois(&pois, &pinned);
+    });
+    Effect::new(move |_| {
+        let photos = state.photos.get();
+        map_bridge::sync_photos(&photos);
+    });
+    Effect::new(move |_| {
+        let report = state.weather_report.get();
+        let tz = state.tz_offset_east_min.get();
+        map_bridge::sync_weather(report.as_ref(), tz);
+    });
+    // A successful reroute replaces Some(route) directly. All projected
+    // distances and wind bearings belong to the previous geometry.
+    Effect::new(move |_| {
+        state.route.track();
+        state.clear_pois();
+        state.clear_photos();
+        state.clear_weather();
     });
 
     // Sync URL hash permalink cleanly via history.replaceState (serializing active custom profile ID too)
@@ -754,7 +806,7 @@ pub fn App() -> impl IntoView {
     view! {
         <div class="app-shell">
             // Main workspace: full-bleed map + bottom elevation drawer + collapsible planner
-            <div class="workspace" inert=move || state.editor_open.get()>
+            <div class="workspace" inert=move || state.editor_open.get() || state.selected_photo_id.read().is_some()>
                 <Sidebar state=state wasm_store=wasm_store close_ref=planner_close>
                     <button class="nav-import" aria-label="Import" title="Import one or more GPX parcours files or .rd5 routing tiles"
                         on:click=move |_| {
@@ -978,6 +1030,15 @@ pub fn App() -> impl IntoView {
                             }
                         })}
 
+                        // Floating street-photo inspection pill when StreetPhoto draw mode is active
+                        {move || (state.draw_mode.get() == DrawMode::StreetPhoto).then(|| view! {
+                            <div class="nogo-floating-pill">
+                                <span class="nogo-pill-icon"><IconCamera /></span>
+                                <span>"Click map or route to inspect Panoramax street photo"</span>
+                                <button on:click=move |_| state.draw_mode.set(DrawMode::Waypoint)>"Done"</button>
+                            </div>
+                        })}
+
                         // Floating Round trip Generator popover
                         {move || state.roundtrip_open.get().then(|| view! {
                             <div class="roundtrip-popover">
@@ -1174,6 +1235,7 @@ pub fn App() -> impl IntoView {
             </div>
 
             <ProfileEditorModal state=state wasm_store=wasm_store />
+            <PhotoLightboxModal state=state />
         </div>
     }
 }
@@ -1236,7 +1298,11 @@ fn RouteActions(state: UiState) -> impl IntoView {
             let ov = state.param_overrides.get();
             let alt = state.alternative_idx.get();
             let is_local = state.engine_backend.get() == EngineBackend::LocalWasm;
-            let gpx_url = build_route_url(&wpts, &nogos, &polys, &prof, &ov, alt, "gpx", 3);
+            let pinned = state.pinned_pois.get();
+            let gpx_url = append_pois_to_url(
+                build_route_url(&wpts, &nogos, &polys, &prof, &ov, alt, "gpx", 3),
+                &pinned,
+            );
             view! {
                 <div class="nav-stats">
                     <span class="nav-stat-strong">{format_distance(r.distance_m)}</span>
@@ -1249,7 +1315,8 @@ fn RouteActions(state: UiState) -> impl IntoView {
                                 title="Download GPX track (Offline WASM)"
                                 on:click=move |_| {
                                     if let Some(exp) = state.local_exports.get_untracked() {
-                                        trigger_blob_download("route.gpx", "application/gpx+xml", &exp.gpx());
+                                        let pois = state.pinned_pois.get_untracked();
+                                        trigger_blob_download("route.gpx", "application/gpx+xml", &exp.gpx_with_pois(&pois));
                                     }
                                 }
                             >

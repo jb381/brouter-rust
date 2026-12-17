@@ -48,6 +48,21 @@ pub fn ElevationChart(state: UiState, children: Children) -> impl IntoView {
                             </span>
                         })
                     })}
+                    {move || state.weather_report.get().map(|rep| {
+                        let kind = rep.overall_wind_kind();
+                        let style = format!("color:{}; border-color:{}33;", kind.color(), kind.color());
+                        view! {
+                            <span class="ele-weather-badge" style=style title="Route weather & average wind effect">
+                                {format!(
+                                    "{:.0}–{:.0}°C · {}% rain · {}",
+                                    rep.min_temp_c,
+                                    rep.max_temp_c,
+                                    rep.max_precip_prob_pct,
+                                    kind.label(),
+                                )}
+                            </span>
+                        }
+                    })}
                 </div>
 
                 <div class="elevation-header-right">

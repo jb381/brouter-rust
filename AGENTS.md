@@ -25,6 +25,10 @@ cargo check --target wasm32-unknown-unknown -p brouter-core
 
 If you modified `crates/brouter-ui`, also run `cd crates/brouter-ui && trunk build --release`.
 
+## UI Screenshots in Pull Requests
+
+Every pull request that changes the UI must include screenshots of the updated interface embedded in the pull request description. Capture the affected views in the running app, include desktop and mobile screenshots when both layouts are affected, and refresh the screenshots if the UI changes during review.
+
 ## Releasing & Deploying a New Version
 
 **Tag to deploy:** Production deployments (`brouter.courses`) and GitHub Releases are strictly **tag-driven** — merging or pushing to `main` runs CI only and **never** deploys to production. To ship changes to the live website, you must cut and push a `v*` release tag (or trigger the deploy workflow manually).

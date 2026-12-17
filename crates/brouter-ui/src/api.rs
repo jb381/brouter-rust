@@ -281,6 +281,28 @@ pub fn build_route_url(
     url
 }
 
+/// Appends user-pinned POIs in BRouter's `pois=lon,lat,name|...` wire format so GPX/GeoJSON/KML
+/// exports include them as named waypoints.
+pub fn append_pois_to_url(mut url: String, pois: &[crate::enrichment::PinnedPoi]) -> String {
+    if pois.is_empty() {
+        return url;
+    }
+    let encoded_parts: Vec<String> = pois
+        .iter()
+        .map(|p| {
+            format!(
+                "{:.6},{:.6},{}",
+                p.lon,
+                p.lat,
+                encode_uri_component(&p.sanitized_wire_name())
+            )
+        })
+        .collect();
+    url.push_str("&pois=");
+    url.push_str(&encoded_parts.join("|"));
+    url
+}
+
 /// Builds a server-side roundtrip (`engineMode=4`) request URL.
 #[allow(clippy::too_many_arguments)]
 pub fn build_roundtrip_url(
@@ -1738,5 +1760,32 @@ mod tests {
         let flags: Vec<bool> = five.iter().map(|w| w.direct).collect();
         assert_eq!(lons, vec![5.0, 4.0, 3.0, 2.0, 1.0]);
         assert_eq!(flags, vec![false, true, false, true, false]);
+    }
+
+    #[test]
+    fn append_pois_to_url_encodes_and_sanitizes_pinned_pois() {
+        use crate::enrichment::{PinnedPoi, PoiCategory};
+
+        let base = "/brouter?lonlats=8.6,50.1|8.7,50.2&profile=tretvieh&format=gpx".to_owned();
+        assert_eq!(append_pois_to_url(base.clone(), &[]), base);
+
+        let pois = vec![
+            PinnedPoi {
+                id: "node/1".into(),
+                name: "Bike | Repair, Hub".into(),
+                lon: 8.65,
+                lat: 50.12,
+                category: PoiCategory::Bike,
+            },
+            PinnedPoi {
+                id: "node/2".into(),
+                name: "Fountain".into(),
+                lon: 8.68,
+                lat: 50.15,
+                category: PoiCategory::Water,
+            },
+        ];
+        let with_pois = append_pois_to_url(base, &pois);
+        assert!(with_pois.ends_with("&pois=8.650000,50.120000,Bike%20Repair%20Hub|8.680000,50.150000,Fountain"));
     }
 }
