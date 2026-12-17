@@ -1,0 +1,563 @@
+# Vibepacking — gravel day rides and loaded bikepacking
+#
+# Seek compacted paths, fine gravel and firm forest tracks. Use quiet paved
+# roads to connect them when the alternatives are soft, rough or technical.
+# The default allows easy singletrack. Loaded bags increase the cost of
+# climbing, rough trails and tight barriers. Wet mode favours firm surfaces.
+#
+# Inspired by the surface and track grading in CXBerlin and m11n-gravel
+# and by the traffic and elevation controls in gravel.brf and tretvieh.brf.
+
+---context:global   # following code refers to global config
+
+# Bike profile
+assign validForBikes = true
+assign pass1coefficient = 2.0
+
+# Riding conditions
+assign gravel_intensity      = 1     # %gravel_intensity% | How far to detour for gravel over quiet asphalt | [0=All-road, 1=Balanced, 2=Max gravel]
+assign bikepacking_loaded    = false # %bikepacking_loaded% | Add 7 kg of bags and prefer gentler climbs and smoother tracks | boolean
+assign assume_wet_conditions = false # %assume_wet_conditions% | Avoid soft ground, loose tracks and slippery surfaces in the wet | boolean
+
+# Scenery and traffic
+assign prefer_forests        = true  # %prefer_forests% | Prefer forest and park paths | boolean
+assign avoid_noise           = true  # %avoid_noise% | Avoid noisy roads and nearby paths | boolean
+assign prefer_rivers         = false # %prefer_rivers% | Prefer routes along rivers and lakes | boolean
+assign avoid_towns           = false # %avoid_towns% | Bypass towns and cities | boolean
+assign consider_traffic      = 2     # %consider_traffic% | Extra penalty for speed limits and estimated traffic | [0=Off, 1=Light, 2=Strong, 3=Very strong]
+
+# Elevation
+assign consider_elevation    = true  # %consider_elevation% | Consider elevation in routing | boolean
+assign avoid_steep_climbs    = true  # %avoid_steep_climbs% | Increase the cost of steep climbs and loose descents | boolean
+assign base_uphillcost       = 20    # %base_uphillcost% | Cost per metre climbed above the cutoff (at least 48 when loaded) | number
+assign base_uphillcutoff     = 1.5   # %base_uphillcutoff% | Uphill cutoff in percent (at most 1 when loaded) | number
+assign base_downhillcost     = 0     # %base_downhillcost% | Cost per metre descended on firm surfaces | number
+assign base_downhillcutoff   = 1.5   # %base_downhillcutoff% | Downhill cutoff in percent | number
+
+assign steep_penalty = and consider_elevation avoid_steep_climbs
+assign climb_cost = if bikepacking_loaded then max 48 base_uphillcost else base_uphillcost
+assign climb_cutoff = if bikepacking_loaded then min 1.0 base_uphillcutoff else base_uphillcutoff
+
+# Access & infrastructure switches
+assign allow_steps           = true  # %allow_steps% | Set false to strictly forbid steps | boolean
+assign allow_ferries         = true  # %allow_ferries% | Set false to disallow ferries | boolean
+assign use_proposed_cycleroutes = false # %use_proposed_cycleroutes% | Treat proposed cycle routes as active | boolean
+
+# Travel time and energy estimates for a gravel bike
+assign totalMass  = 118    # %totalMass% | Mass in kg of rider and bike before adding bags | number
+assign totalMass  = if bikepacking_loaded then add totalMass 7 else totalMass
+assign maxSpeed   = 40     # %maxSpeed% | Maximum speed in km/h (capped at 34 on gravel and 22 on rough trails) | number
+assign S_C_x      = 0.27   # %S_C_x% | Aerodynamic drag coefficient for the speed model | number
+assign C_r        = 0.0085 # %C_r% | Rolling resistance on a mix of compacted paths and tarmac | number
+assign bikerPower = 175    # %bikerPower% | Sustained power in watts | number
+
+# Turn instructions & routing engine settings
+assign turnInstructionMode               = 1     # %turnInstructionMode% | Mode for generated turn instructions | [0=none, 1=auto-choose, 2=locus-style, 3=osmand-style, 4=comment-style, 5=gpsies-style, 6=orux-style, 7=locus-old-style]
+assign turnInstructionCatchingRange      = 25    # %turnInstructionCatchingRange% | Distance (m) within which turns are combined | number
+assign turnInstructionRoundabouts        = true  # %turnInstructionRoundabouts% | Special turn instructions for roundabouts | boolean
+assign considerTurnRestrictions          = true  # %considerTurnRestrictions% | Respect OSM turn restrictions | boolean
+assign correctMisplacedViaPoints         = false # %correctMisplacedViaPoints% | Remove short back-and-forth detours to via points | boolean
+assign correctMisplacedViaPointsDistance = 400   # %correctMisplacedViaPointsDistance% | Max one-way distance (m) for misplaced via point correction | number
+assign processUnusedTags                 = false # %processUnusedTags% | Output unused tags in data tab | boolean
+
+
+---context:way   # following code refers to way-tags
+
+assign any_cycleroute
+  switch not use_proposed_cycleroutes
+    or route_bicycle_icn=yes or route_bicycle_ncn=yes or route_bicycle_rcn=yes route_bicycle_lcn=yes
+    or route_bicycle_icn=yes|proposed or route_bicycle_ncn=yes|proposed or route_bicycle_rcn=yes|proposed route_bicycle_lcn=yes|proposed
+
+# Cycle tracks on the road geometry only count in the direction of travel.
+# Assume right-hand traffic when no explicit direction is given.
+assign forward_only = or oneway=yes|true|1|reversible ( and oneway= junction=roundabout )
+assign against_traffic = if reversedirection=yes then forward_only else oneway=-1
+assign right_ok =
+  if cycleway:right:oneway= then ( if reversedirection=yes then oneway=-1 else not oneway=-1 )
+  else if reversedirection=yes then cycleway:right:oneway=no|-1
+  else cycleway:right:oneway=no|yes
+assign left_ok =
+  if cycleway:left:oneway= then ( if reversedirection=yes then not forward_only else forward_only )
+  else if reversedirection=yes then cycleway:left:oneway=no|-1
+  else cycleway:left:oneway=no|yes
+
+assign has_cycletrack =
+  or ( and cycleway=track not against_traffic )
+  or ( and right_ok ( or cycleway:right=track cycleway:both=track ) )
+  or ( and left_ok ( or cycleway:left=track cycleway:both=track ) )
+     ( and against_traffic ( or cycleway=opposite_track or cycleway:left=opposite_track cycleway:right=opposite_track ) )
+assign has_lane =
+  or ( and cycleway=lane not against_traffic )
+  or ( and right_ok ( or cycleway:right=lane cycleway:both=lane ) )
+  or ( and left_ok ( or cycleway:left=lane cycleway:both=lane ) )
+     ( and against_traffic ( or cycleway=opposite_lane or cycleway:left=opposite_lane cycleway:right=opposite_lane ) )
+assign hascycleway = or has_cycletrack has_lane
+
+assign isresidentialorliving = or highway=residential|living_street living_street=yes
+assign is_main_road          = highway=primary|primary_link|secondary|secondary_link|tertiary|tertiary_link
+assign is_paved_road_class   =
+  highway=motorway|motorway_link|trunk|trunk_link|primary|primary_link|secondary|secondary_link|tertiary|tertiary_link|unclassified|residential|living_street|service|cycleway
+
+#
+# Surface & terrain classification
+#
+assign is_gravel =
+  or surface=fine_gravel|compacted
+  or surface=gravel
+     ( and surface= tracktype=grade2 )
+
+assign is_good_trail_surface =
+  or is_gravel
+  or smoothness=excellent|very_good|good|intermediate|medium
+     ( and not assume_wet_conditions ( and surface=dirt|ground|earth mtb:scale=0-|0 ) )
+
+assign is_rough_or_singletrack =
+  or surface=ground|dirt|earth|grass|grass_paver|sand|mud|clay|rock|stone
+  or tracktype=grade4|grade5
+  or smoothness=bad|poor|rough|very_bad|horrible|very_horrible|impassable|robust_wheels|high_clearance|off_road_wheels
+     ( not or mtb:scale= mtb:scale=0- )
+
+assign is_unpaved =
+  or surface=unpaved|fine_gravel|compacted|gravel|pebblestone|ground|dirt|earth|grass|grass_paver|sand|mud|clay|rock|stone|wood
+  and surface=
+  and not smoothness=excellent|very_good|good
+      ( or tracktype=grade2|grade3|grade4|grade5 ( and highway=track|path|bridleway not tracktype=grade1 ) )
+
+assign is_loose_or_rough =
+  or surface=pebblestone|unpaved|ground|dirt|earth|grass|sand|mud|clay|rock|stone
+  or tracktype=grade3|grade4|grade5
+  or smoothness=bad|poor|rough|very_bad|horrible|very_horrible|impassable
+     ( and highway=track|path ( and surface= ( not or tracktype=grade1|grade2 smoothness=excellent|very_good|good ) ) )
+
+# Steep loose paths are harder in either direction, especially with bags.
+assign bad_when_steep =
+  and highway=track|path
+  and is_loose_or_rough
+      ( not or tracktype=grade1|grade2 surface=asphalt|concrete|paved|paving_stones|fine_gravel|compacted )
+
+assign uphillcost =
+  if not consider_elevation then 0
+  else if bad_when_steep then max ( if bikepacking_loaded then 95 else 75 ) climb_cost
+  else climb_cost
+assign uphillcutoff = if bad_when_steep then min 1.5 climb_cutoff else climb_cutoff
+assign downhillcost =
+  if not consider_elevation then 0
+  else if bad_when_steep then max ( if bikepacking_loaded then 75 else 55 ) base_downhillcost
+  else base_downhillcost
+assign downhillcutoff = if bad_when_steep then min 2.0 base_downhillcutoff else base_downhillcutoff
+
+assign uphillmaxslope =
+  if not steep_penalty then 0
+  else if bad_when_steep then ( if bikepacking_loaded then 7.5 else 8.5 )
+  else if bikepacking_loaded then 9.2 else 11.0
+assign uphillmaxslopecost =
+  if not steep_penalty then 0
+  else if bad_when_steep then ( if bikepacking_loaded then 150 else 120 )
+  else if bikepacking_loaded then 90 else 65
+assign downhillmaxslope =
+  if and steep_penalty bad_when_steep then ( if bikepacking_loaded then 8.5 else 9.5 )
+  else 0
+assign downhillmaxslopecost = if and steep_penalty bad_when_steep then 120 else 0
+
+assign maxspeed =
+  if is_rough_or_singletrack then 22
+  else if is_unpaved then 34
+  else 0
+
+# Allow winding forest paths and discourage short hops onto main roads.
+assign turncost =
+  if junction=roundabout then 10
+  else if is_main_road then 110
+  else if is_unpaved then 25
+  else 55
+
+assign initialclassifier =
+  if route=ferry then 3
+  else if is_main_road then 2
+  else 1
+
+assign initialcost =
+  if route=ferry then 10000
+  else if is_main_road then ( if has_cycletrack then 200 else 500 )
+  else 0
+
+# A cycle route relation never overrides a restriction. Permit short walks
+# where walking is allowed, including dismounts and one-way connectors.
+assign defaultaccess = not access=private|no|permit|military|agricultural|psv|hov|delivery|customers
+assign bikeaccess =
+  if not bicycle= then not bicycle=private|no|dismount|use_sidepath|permit
+  else if not vehicle= then not vehicle=private|no|permit|military|agricultural|psv|hov|emergency
+  else and defaultaccess not highway=footway|pedestrian|steps
+assign footaccess =
+  if foot= then or bicycle=dismount defaultaccess
+  else not foot=private|no|use_sidepath|permit
+assign destination_only =
+  if not bicycle= then bicycle=destination
+  else if not vehicle= then vehicle=destination
+  else access=destination
+
+assign badoneway =
+  if oneway:bicycle=no then false
+  else if oneway:bicycle=yes then reversedirection=yes
+  else and against_traffic
+       not or hascycleway ( or cycleway=opposite or cycleway:left=opposite cycleway:right=opposite )
+assign accesspenalty =
+  if and bikeaccess not badoneway then 0
+  else if not footaccess then 10000
+  else if junction=roundabout|circular then 60
+  else if is_main_road then 30
+  else 7
+
+# Quiet asphalt connects good gravel sections. The intensity setting
+# changes how much extra distance the router will trade for firm gravel.
+
+assign asphalt_surcharge =
+  if equal gravel_intensity 0 then 0.10
+  else if equal gravel_intensity 1 then 0.42
+  else 0.72
+
+assign wet_factor    = if assume_wet_conditions then 1.65 else 1.0
+assign loaded_rough  = if bikepacking_loaded then 1.35 else 1.0
+assign rough_scale   = multiply wet_factor loaded_rough
+
+assign surface_track_penalty =
+  if or route=ferry highway=steps then 0.0
+  # A cycleway on the road geometry can have its own surface.
+  else if and hascycleway ( not cycleway:surface= ) then
+  (
+    if cycleway:surface=fine_gravel|compacted then ( if assume_wet_conditions then 0.04 else 0.00 )
+    else if cycleway:surface=gravel then ( if assume_wet_conditions then 0.22 else 0.14 )
+    else if cycleway:surface=asphalt then asphalt_surcharge
+    else if cycleway:surface=paved then add asphalt_surcharge 0.04
+    else if cycleway:surface=concrete then add asphalt_surcharge 0.06
+    else if cycleway:surface=paving_stones then add asphalt_surcharge 0.12
+    else if cycleway:surface=sett then add asphalt_surcharge ( if assume_wet_conditions then 0.55 else 0.35 )
+    else if cycleway:surface=cobblestone then multiply ( add asphalt_surcharge 0.85 ) ( if assume_wet_conditions then 1.35 else 1.0 )
+    else multiply 0.40 rough_scale
+  )
+  # Prefer compacted surfaces to coarser gravel.
+  else if surface=fine_gravel|compacted then ( if assume_wet_conditions then 0.04 else 0.00 )
+  else if surface=gravel then ( if assume_wet_conditions then 0.22 else 0.14 )
+  # Paved / sealed surfaces (surcharge scales with gravel_intensity)
+  else if surface=asphalt then asphalt_surcharge
+  else if surface=paved then add asphalt_surcharge 0.04
+  else if surface=concrete then
+    ( if concrete=plates|lanes then add asphalt_surcharge 0.14 else add asphalt_surcharge 0.06 )
+  else if surface=paving_stones then add asphalt_surcharge 0.12
+  else if surface=sett then add asphalt_surcharge ( if assume_wet_conditions then 0.55 else 0.35 )
+  else if surface=cobblestone then multiply ( add asphalt_surcharge 0.85 ) ( if assume_wet_conditions then 1.35 else 1.0 )
+  else if surface=wood|metal then multiply 0.45 ( if assume_wet_conditions then 1.80 else 1.0 )
+  # Secondary unpaved surfaces
+  else if surface=pebblestone then multiply 0.25 loaded_rough
+  else if surface=unpaved then
+    ( if or tracktype=grade2 smoothness=excellent|very_good|good|intermediate then ( if assume_wet_conditions then 0.20 else 0.10 )
+      else multiply 0.40 rough_scale )
+  else if surface=grass_paver then multiply 0.45 wet_factor
+  # Allow smooth dirt connectors in dry weather.
+  else if surface=dirt|ground|earth then
+    ( if and not assume_wet_conditions ( or smoothness=excellent|very_good|good|intermediate mtb:scale=0-|0 )
+      then multiply 0.32 loaded_rough
+      else multiply 1.15 rough_scale )
+  else if surface=grass then multiply 1.85 rough_scale
+  else if surface=rock|stone then multiply 2.40 loaded_rough
+  else if surface=sand|mud|clay then multiply 12.00 rough_scale
+  # Untagged surface: infer carefully from tracktype, smoothness, highway class & cycle routes
+  else if tracktype=grade1 then add asphalt_surcharge 0.02
+  else if tracktype=grade2 then ( if assume_wet_conditions then 0.08 else 0.02 )
+  else if tracktype=grade3|grade4|grade5 then 0.0
+  else if is_paved_road_class then asphalt_surcharge
+  else if smoothness=excellent|very_good|good then 0.08
+  else if smoothness=intermediate|medium then 0.15
+  else if highway=track then
+    ( if any_cycleroute then multiply 0.45 wet_factor else multiply 1.15 rough_scale )
+  else if highway=path then
+    ( if or any_cycleroute bicycle=yes|designated then multiply 0.28 wet_factor
+      else if mtb:scale=0-|0 then multiply 0.25 loaded_rough
+      else multiply 1.10 rough_scale )
+  else if highway=pedestrian then add asphalt_surcharge 0.10
+  else multiply 1.25 rough_scale
+
+# A soft track or poor smoothness still matters when surface=gravel.
+assign tracktype_penalty =
+  if tracktype=grade3 then multiply ( if surface= then 0.38 else 0.22 ) rough_scale
+  else if tracktype=grade4 then multiply 4.00 rough_scale
+  else if tracktype=grade5 then multiply 30.00 rough_scale
+  else 0.0
+
+# Smoothness modifier (intermediate gravel is virtually free; bad/horrible avoided)
+assign smoothness_penalty =
+  if or smoothness= smoothness=excellent|very_good|good then 0.0
+  else if smoothness=intermediate|medium then 0.04
+  else if smoothness=bad|poor|rough then multiply 0.45 rough_scale
+  else if smoothness=very_bad then multiply 3.00 rough_scale
+  else if smoothness=horrible|very_horrible|robust_wheels|high_clearance|off_road_wheels then multiply 15.00 rough_scale
+  else 0.0
+
+#
+# Singletrack, alpine trail & off-road quality guards
+# Welcomes smooth mtb:scale=0-/0 light trails; blocks mtb:scale>=2 and alpine hiking.
+#
+assign mtb_penalty =
+  if mtb:scale= then 0.0
+  else if mtb:scale=0- then ( if bikepacking_loaded then 0.25 else 0.08 )
+  else if mtb:scale=0  then ( if bikepacking_loaded then 0.55 else 0.22 )
+  else if mtb:scale=0+ then ( if bikepacking_loaded then 1.40 else 0.75 )
+  else if mtb:scale=1- then ( if bikepacking_loaded then 3.20 else 1.80 )
+  else if mtb:scale=1|1+ then multiply 22.00 loaded_rough
+  else 10000
+
+assign mtb_uphill_penalty =
+  if or mtb:scale:uphill= mtb:scale:uphill=0|1 then 0.0
+  else if mtb:scale:uphill=2 then ( if bikepacking_loaded then 2.50 else 1.50 )
+  else if mtb:scale:uphill=3 then 5.00
+  else 10000
+
+assign sac_penalty =
+  if sac_scale= then 0.0
+  else if sac_scale=hiking|T1-hiking then
+    ( if or is_gravel tracktype=grade1|grade2 then 0.40 else multiply 1.60 loaded_rough )
+  else 10000
+
+assign trail_hazard_penalty =
+  add ( if trail_visibility=bad then 1.50 else if trail_visibility=horrible|no then 6.00 else 0.0 )
+  add ( if informal=yes then 2.00 else 0.0 )
+  add ( if 4wd_only=yes then 2.50 else if 4wd_only=recommended then 0.80 else 0.0 )
+  add ( if obstacle=fallen_tree|vegetation then 5.00 else 0.0 )
+  add ( if ford=stepping_stones then 8.00 else if ford=yes then 4.00 else 0.0 )
+      ( if and steep_penalty and bad_when_steep incline=15%|20%|25%|30%|-15%|-20%|-25%|-30%|steep then 2.50 else 0.0 )
+
+assign technical_penalty =
+  add ( max mtb_penalty ( max mtb_uphill_penalty sac_penalty ) ) trail_hazard_penalty
+
+# Road class sets the baseline. Add speed and traffic exposure separately
+# so even a quiet rural road with a high speed limit carries a penalty.
+assign traffic_scale =
+  if equal consider_traffic 0 then 0.0
+  else if equal consider_traffic 1 then 0.50
+  else if equal consider_traffic 2 then 1.00
+  else 1.60
+
+assign speed_penalty =
+  if not is_main_road then 0
+  else if maxspeed=110|120|130 then 10.0
+  else if maxspeed=100|rural then 5.0
+  else if maxspeed=90 then 3.5
+  else if maxspeed=80 then 2.0
+  else if maxspeed=70 then 1.2
+  else if maxspeed=60 then 0.6
+  else if maxspeed= then ( if highway=tertiary|tertiary_link then 0.4 else 1.5 )
+  else 0
+
+assign volume_penalty =
+  if estimated_traffic_class=6|7 then 2.4
+  else if estimated_traffic_class=5 then 1.5
+  else if estimated_traffic_class=4 then 0.8
+  else if estimated_traffic_class=3 then 0.25
+  else 0
+
+# Only a separate cycle track shields the rider from traffic. A painted
+# lane helps a little. Shared lanes still carry the full traffic penalty.
+assign trafficpenalty =
+  multiply traffic_scale
+    if has_cycletrack then min 0.30 volume_penalty
+    else if is_main_road then multiply ( if has_lane then 0.75 else 1.0 ) ( add speed_penalty volume_penalty )
+    else multiply 0.25 volume_penalty
+
+# Scenery preferences
+
+assign no_forest_penalty =
+  switch prefer_forests
+    switch estimated_forest_class=  0.18
+    switch estimated_forest_class=1 0.14
+    switch estimated_forest_class=2 0.11
+    switch estimated_forest_class=3 0.08
+    switch estimated_forest_class=4 0.05
+    switch estimated_forest_class=5 0.02
+    switch estimated_forest_class=6 0.00 0 0
+
+assign noise_penalty =
+  switch avoid_noise
+    switch estimated_noise_class=  0.00
+    switch estimated_noise_class=1 0.06
+    switch estimated_noise_class=2 0.12
+    switch estimated_noise_class=3 0.20
+    switch estimated_noise_class=4 0.30
+    switch estimated_noise_class=5 0.42
+    switch estimated_noise_class=6 0.55 0 0
+
+assign no_river_penalty =
+  switch prefer_rivers
+    switch estimated_river_class=  0.80
+    switch estimated_river_class=1 0.60
+    switch estimated_river_class=2 0.45
+    switch estimated_river_class=3 0.30
+    switch estimated_river_class=4 0.18
+    switch estimated_river_class=5 0.08
+    switch estimated_river_class=6 0.00 0 0
+
+assign town_penalty =
+  switch avoid_towns
+    switch estimated_town_class=  0.00
+    switch estimated_town_class=1 0.15
+    switch estimated_town_class=2 0.30
+    switch estimated_town_class=3 0.45
+    switch estimated_town_class=4 0.60
+    switch estimated_town_class=5 0.80
+    switch estimated_town_class=6 1.00 0 0
+
+# Gentle tie-breaker favouring official cycle routes
+assign no_cycleroute_nudge = if any_cycleroute then 0.0 else 0.04
+
+#
+# Base highway costfactor (anchored at 1.00 on tracks & gravel highways)
+#
+assign base_way_cf =
+  if or highway=motorway|motorway_link motorroad=yes then 10000
+  else if route=ferry then ( if allow_ferries then 5.67 else 10000 )
+  else if highway=trunk|trunk_link then ( if any_cycleroute then 18.0 else 35.0 )
+  else if highway=primary|primary_link then ( if has_cycletrack then 3.50 else 12.00 )
+  else if highway=secondary|secondary_link then ( if has_cycletrack then 2.80 else 9.00 )
+  else if highway=tertiary|tertiary_link then ( if has_cycletrack then 2.00 else 4.80 )
+  else if highway=unclassified then ( if any_cycleroute then 1.08 else 1.15 )
+  else if highway=track then 1.00
+  else if highway=cycleway then
+    ( if not foot=yes|designated then 1.02 else if segregated=yes then 1.08 else 1.25 )
+  else if highway=service then ( if service=parking_aisle|driveway then 2.20 else 1.10 )
+  else if highway=residential then
+    ( if or bicycle_road=yes cyclestreet=yes then 1.08
+      else if maxspeed=30|20|10 then 1.18
+      else 1.25 )
+  else if highway=living_street then 1.28
+  else if highway=road then 1.20
+  else if highway=path then
+    (
+      if or bicycle=yes|designated any_cycleroute then
+        ( if not foot=yes|designated then 1.04 else if segregated=yes then 1.10 else 1.22 )
+      else if foot=designated then 3.20
+      else if is_good_trail_surface then ( if bikepacking_loaded then 1.26 else 1.12 )
+      else 1.45
+    )
+  else if highway=footway then
+    (
+      if bicycle=yes|designated then
+        ( if segregated=yes then 1.35 else 1.75 )
+      else if footway=sidewalk then 4.50
+      else 3.50
+    )
+  else if highway=pedestrian then ( if or hascycleway bicycle=yes|designated then 2.40 else 8.00 )
+  else if highway=bridleway then ( if bicycle=yes|designated then 2.20 else 12.0 )
+  else if highway=steps then
+    ( if allow_steps then
+        ( if ramp:bicycle=yes then 60 else if ramp:stroller=yes then 75 else 250 )
+      else 10000 )
+  else 12.0
+
+assign costfactor =
+  if and highway= not route=ferry then 10000
+  else if highway=proposed|abandoned|construction|via_ferrata then 10000
+  else if smoothness=impassable then 10000
+  else if greater accesspenalty 9998 then 10000
+  else if greater technical_penalty 9998 then 10000
+  else if greater base_way_cf 9998 then 10000
+  else min 9999
+    add accesspenalty
+    add base_way_cf
+    add surface_track_penalty
+    add tracktype_penalty
+    add smoothness_penalty
+    add technical_penalty
+    add trafficpenalty
+    add no_forest_penalty
+    add noise_penalty
+    add no_river_penalty
+    add town_penalty
+        no_cycleroute_nudge
+
+# Extra cost for climbing and descending on loose surfaces
+assign uphillcostfactor =
+  if greater costfactor 9998 then costfactor
+  else if and consider_elevation is_loose_or_rough then add costfactor ( multiply 0.35 rough_scale )
+  else costfactor
+
+assign downhillcostfactor =
+  if greater costfactor 9998 then costfactor
+  else if and consider_elevation is_loose_or_rough then add costfactor ( multiply 0.30 rough_scale )
+  else costfactor
+
+#
+# Way priorities & classifier bitmask for voice hint generation
+#
+assign priorityclassifier =
+  if      highway=motorway                       then 30
+  else if highway=motorway_link                  then 29
+  else if highway=trunk                          then 28
+  else if highway=trunk_link                     then 27
+  else if highway=primary                        then 26
+  else if highway=primary_link                   then 25
+  else if highway=secondary                      then 24
+  else if highway=secondary_link                 then 23
+  else if highway=tertiary                       then 22
+  else if highway=tertiary_link                  then 21
+  else if highway=unclassified                   then 20
+  else if isresidentialorliving                  then  6
+  else if highway=service                        then  6
+  else if highway=cycleway                       then  6
+  else if or bicycle=designated bicycle_road=yes then  6
+  else if highway=track                          then ( if or tracktype=grade1 tracktype=grade2 then 6 else 4 )
+  else if highway=bridleway|road|path|footway    then  4
+  else if highway=steps                          then  2
+  else if highway=pedestrian                     then  2
+  else 0
+
+assign isgoodoneway = if reversedirection=yes then oneway=-1
+                      else if oneway= then junction=roundabout else oneway=yes|true|1
+assign isroundabout = junction=roundabout
+assign islinktype   = highway=motorway_link|trunk_link|primary_link|secondary_link|tertiary_link
+assign isgoodforcars =
+  if greater priorityclassifier 6 then true
+  else if or isresidentialorliving highway=service then true
+  else if and highway=track tracktype=grade1 then true
+  else false
+
+assign classifiermask =
+  add          badoneway
+  add multiply isgoodoneway   2
+  add multiply isroundabout   4
+  add multiply islinktype     8
+  add multiply isgoodforcars 16
+      multiply destination_only 64
+
+---context:node
+
+assign defaultaccess = not access=private|no|permit|agricultural
+assign bikeaccess =
+  if not bicycle= then not bicycle=private|no|dismount
+  else if not vehicle= then not vehicle=private|no|agricultural
+  else defaultaccess
+assign footaccess =
+  if foot= then or bicycle=dismount defaultaccess
+  else not foot=private|no
+
+# Tight barriers are particularly awkward with bags.
+assign barrier_cost =
+  if or barrier= barrier=no then 0
+  else if barrier=cattle_grid then 0
+  else if barrier=block|bollard then 20
+  else if barrier=gate|swing_gate|lift_gate then 45
+  else if barrier=cycle_barrier then ( if bikepacking_loaded then 140 else 75 )
+  else if barrier=stile|kissing_gate|turnstile|full-height_turnstile|horse_stile then 600
+  else 100
+
+assign stop_cost =
+  if or highway=traffic_signals ( and highway=crossing crossing=traffic_signals ) then 45
+  else if railway=level_crossing then 120
+  else if railway=crossing then 25
+  else if highway=stop then 15
+  else if highway=give_way then 5
+  else if highway=ford then 500
+  else if not traffic_calming= then 10
+  else 0
+
+assign initialcost =
+  if not bikeaccess then ( if footaccess then 350 else 1000000 )
+  else add barrier_cost stop_cost

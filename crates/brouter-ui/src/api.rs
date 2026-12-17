@@ -2,24 +2,9 @@
 
 use std::collections::HashMap;
 
+pub use brouter_expressions::{ParamType, ProfileParamMeta};
 use gloo_net::http::Request;
 use serde::{Deserialize, Serialize};
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(tag = "kind", rename_all = "lowercase")]
-pub enum ParamType {
-    Boolean,
-    Number,
-    Choice { options: Vec<(String, String)> },
-}
-
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct ProfileParamMeta {
-    pub name: String,
-    pub description: String,
-    pub default_value: f32,
-    pub param_type: ParamType,
-}
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct ProfileSummary {

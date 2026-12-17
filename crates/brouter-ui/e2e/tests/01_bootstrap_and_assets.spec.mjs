@@ -29,14 +29,12 @@ test.describe("01 · Bootstrap, Assets & Responsive Layout", () => {
     expect(mapBox.width).toBeGreaterThan(400);
     expect(mapBox.height).toBeGreaterThan(400);
 
-    // Curated web profiles loaded from /api/profiles (only tretvieh, fastbike, gravel)
-    const profileOptions = await page
-      .locator(".nav-profile-select option")
-      .allTextContents();
-    expect(profileOptions).toHaveLength(3);
-    expect(profileOptions[0].toLowerCase()).toContain("tretvieh");
-    expect(profileOptions[1].toLowerCase()).toContain("fastbike");
-    expect(profileOptions[2].toLowerCase()).toContain("gravel");
+    await expect(page.locator(".nav-profile-select option")).toHaveText([
+      "Tretvieh · Bike",
+      "Fastbike · Bike",
+      "Gravel · Bike",
+      "Vibepacking · Bike",
+    ]);
 
     await nav.getByRole("button", { name: "More" }).click();
     await page.getByRole("button", { name: "About" }).click();

@@ -20,16 +20,16 @@ use leptos::prelude::{GetUntracked, LocalStorage, Set, StoredValue, UpdateValue,
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 
 use crate::api::{
-    ComputedRoute, NogoCircle, NogoPolygon, SegmentInfo, WaypointPt, fetch_profile_source,
-    parse_route_geojson,
+    ComputedRoute, NogoCircle, NogoPolygon, ProfileSummary, SegmentInfo, WaypointPt,
+    fetch_profile_source, parse_route_geojson,
 };
 use crate::state::{EngineBackend, UiState};
 
 const EMBEDDED_LOOKUPS: &str = include_str!("../../../fixtures/profiles2/lookups.dat");
 const WASM_ROUTE_TIMEOUT_MS: u64 = 15_000;
 
-/// Built-in profiles embedded for zero-server offline WASM routing.
-const EMBEDDED_PROFILES: &[(&str, &str)] = &[
+/// Built-in profiles in planner order, also available for offline routing.
+pub(crate) const EMBEDDED_PROFILES: &[(&str, &str)] = &[
     (
         "tretvieh",
         include_str!("../../../fixtures/profiles2/tretvieh.brf"),
@@ -41,6 +41,10 @@ const EMBEDDED_PROFILES: &[(&str, &str)] = &[
     (
         "gravel",
         include_str!("../../../fixtures/profiles2/gravel.brf"),
+    ),
+    (
+        "vibepacking",
+        include_str!("../../../fixtures/profiles2/vibepacking.brf"),
     ),
 ];
 
@@ -62,6 +66,29 @@ pub fn embedded_profile_source(name: &str) -> Option<&'static str> {
         .iter()
         .find(|(k, _)| *k == name)
         .map(|(_, src)| *src)
+}
+
+/// Keep the profile controls available when the server catalog is unavailable.
+pub fn offline_fallback_profiles() -> Vec<ProfileSummary> {
+    let Ok(lookups) = embedded_lookups() else {
+        return Vec::new();
+    };
+    let overrides = HashMap::new();
+    EMBEDDED_PROFILES
+        .iter()
+        .filter_map(|&(name, source)| {
+            let profile =
+                CompiledProfile::compile(name, source, Arc::clone(&lookups), &overrides, false)
+                    .ok()?;
+            Some(ProfileSummary {
+                name: name.to_owned(),
+                valid_for_bikes: profile.global_bool("validForBikes", false),
+                valid_for_cars: profile.global_bool("validForCars", false),
+                valid_for_foot: profile.global_bool("validForFoot", false),
+                params: profile.declared_params,
+            })
+        })
+        .collect()
 }
 
 /// Compiles and validates a `.brf` profile locally against embedded `lookups.dat`.
@@ -123,7 +150,7 @@ pub async fn resolve_or_fetch_profile_source(
             Ok(src)
         }
         Err(e) => Err(format!(
-            "Profile `{prof}` is not embedded for offline WASM mode and could not be fetched ({e}). Switch to tretvieh/fastbike/gravel."
+            "Profile `{prof}` is not embedded for offline WASM mode and could not be fetched ({e}). Switch to one of the built-in profiles in the planner."
         )),
     }
 }

@@ -28,8 +28,8 @@ use crate::parcours::{FreeLegKey, SavedFreeLeg, compute_race_totals};
 use crate::ride::{NextStop, RideBanner, RouteStats};
 use crate::state::{DrawMode, EngineBackend, RouteColorMode, SidebarTab, UiState};
 use crate::wasm_engine::{
-    LocalExports, WasmRouterStore, file_list_to_vec, load_rd5_files_into_wasm,
-    resolve_or_fetch_profile_source,
+    EMBEDDED_PROFILES, LocalExports, WasmRouterStore, file_list_to_vec, load_rd5_files_into_wasm,
+    offline_fallback_profiles, resolve_or_fetch_profile_source,
 };
 
 // The initial map and a round trip without a start point share the same center.
@@ -55,26 +55,10 @@ fn sample_gpx_waypoints(coords: &[(f64, f64)], max_pts: usize) -> Vec<WaypointPt
     out
 }
 
-/// Curated profiles exposed in the web application (ordered by default preference).
-pub const WEB_PROFILES: &[&str] = &["tretvieh", "fastbike", "gravel"];
-
 fn filter_web_profiles(list: Vec<ProfileSummary>) -> Vec<ProfileSummary> {
-    WEB_PROFILES
+    EMBEDDED_PROFILES
         .iter()
-        .filter_map(|&wanted| list.iter().find(|p| p.name == wanted).cloned())
-        .collect()
-}
-
-fn offline_fallback_profiles() -> Vec<ProfileSummary> {
-    WEB_PROFILES
-        .iter()
-        .map(|&name| ProfileSummary {
-            name: name.to_owned(),
-            valid_for_bikes: true,
-            valid_for_cars: false,
-            valid_for_foot: false,
-            params: Vec::new(),
-        })
+        .filter_map(|&(wanted, _)| list.iter().find(|p| p.name == wanted).cloned())
         .collect()
 }
 
@@ -1222,6 +1206,7 @@ mod tests {
             "skating",
             "trekking",
             "tretvieh",
+            "vibepacking",
             "vm-forum-liegerad-schnell",
             "vm-forum-velomobil-schnell",
         ]
@@ -1239,6 +1224,6 @@ mod tests {
             .into_iter()
             .map(|p| p.name)
             .collect();
-        assert_eq!(filtered, vec!["tretvieh", "fastbike", "gravel"]);
+        assert_eq!(filtered, vec!["tretvieh", "fastbike", "gravel", "vibepacking"]);
     }
 }
