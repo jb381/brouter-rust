@@ -5,6 +5,8 @@
   let nogoPolygonLayer = null;
   let draftPolygonLayer = null;
   let routeLayer = null;
+  let routeHitLine = null;
+  let selection = null;
   let parcoursLayer = null;
   let savedLegsLayer = null;
   let segmentLayer = null;
@@ -318,6 +320,7 @@
       nogoPolygonLayer = L.layerGroup().addTo(map);
       draftPolygonLayer = L.layerGroup().addTo(map);
       routeLayer = L.layerGroup().addTo(map);
+      selection = null;
       poiLayer = L.layerGroup().addTo(map);
       photoLayer = L.layerGroup().addTo(map);
       weatherLayer = L.layerGroup().addTo(map);
@@ -496,6 +499,7 @@
     setRoute(coordsJson, slopeJson, useSlope) {
       if (!map || !routeLayer) return;
       routeLayer.clearLayers();
+      routeHitLine = null;
       const coords = JSON.parse(coordsJson);
       if (!coords || coords.length < 2) return;
       const latlngs = toLatLngs(coords);
@@ -522,7 +526,7 @@
       }
 
       // Transparent wider hit target on top so clicking anywhere along the route inserts a via-point
-      addHitLine(
+      routeHitLine = addHitLine(
         routeLayer,
         latlngs,
         () => (pinsLocked ? "Pins locked" : "Click route to insert a via-point"),
@@ -531,6 +535,52 @@
           if (callbacks.onRouteClick) callbacks.onRouteClick(ev.latlng.lng, ev.latlng.lat);
         }
       );
+      // Keep the selection visible when switching between slope and blue.
+      selection?.group.bringToFront();
+    },
+
+    setRouteSelection(start, end, reveal) {
+      if (!routeHitLine || !(start < end)) {
+        selection?.group.remove();
+        selection = null;
+        return;
+      }
+
+      // The hit line has one vertex per route point even in slope mode.
+      const points = routeHitLine.getLatLngs();
+      const at = (index) => {
+        const i = Math.floor(index);
+        const t = index - i;
+        if (!t) return points[i];
+        const a = points[i], b = points[i + 1];
+        return L.latLng(a.lat + t * (b.lat - a.lat), a.lng + t * (b.lng - a.lng));
+      };
+      const segment = points.slice(Math.floor(start) + 1, Math.ceil(end));
+      segment.unshift(at(start));
+      segment.push(at(end));
+      // Update the same paths while dragging, including both endpoint dots.
+      if (!selection) {
+        const group = L.featureGroup().addTo(map);
+        const casing = L.polyline([], { ...LINE_CAPS, weight: 11, color: "#1e293b" }).addTo(group);
+        const line = L.polyline([], {
+          ...LINE_CAPS, weight: 7, color: "#fbbf24", className: "route-selection",
+        }).addTo(group);
+        const dot = (pt) => L.circleMarker(pt, {
+          radius: 6, color: "#1e293b", weight: 3, fillColor: "#fbbf24",
+          fillOpacity: 1, interactive: false,
+        }).addTo(group);
+        selection = { group, casing, line, first: dot(segment[0]), last: dot(segment.at(-1)) };
+      }
+      selection.casing.setLatLngs(segment);
+      selection.line.setLatLngs(segment);
+      selection.first.setLatLng(segment[0]);
+      selection.last.setLatLng(segment.at(-1));
+
+      const bounds = selection.line.getBounds();
+      if (reveal && !map.getBounds().contains(bounds)) {
+        locationControl.pauseFollow();
+        map.fitBounds(bounds, { padding: [36, 36], maxZoom: map.getZoom() });
+      }
     },
 
     setParcoursSegments(jsonStr) {

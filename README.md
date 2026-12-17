@@ -16,12 +16,13 @@ An idiomatic, zero-`unsafe` Rust port of [`abrensch/brouter`](https://github.com
   - Built-in **`.rd5` segment downloader** (`brouter download`) and optional `--auto-download` with atomic no-clobber installation, strict streaming CRC32 verification, and per-tile singleflight deduplication.
 - **Built-in Interactive Web UI (Leptos WASM + Leaflet)**:
   - **Plan** a route, then use **Explore** to find places along it or check the weather. Choose a search distance from 100 m to 2 km.
+  - Open **Elevation** and drag across the graph with a mouse or finger to highlight that stretch on the map and see its length. Drag again to select a different stretch, or choose **Clear** or press **Esc** to remove the highlight.
   - **Ride** locks route editing and shows a preview. Choose **Start GPS** to follow your position, estimate remaining distance and climbing, and see upcoming turns and stops from your place searches. Pan to inspect the map and tap the location button to resume following. **End ride** stops tracking and restores editing. GPS fixes stay out of shared links. Map tile requests still reflect the area you view.
   - **More** contains exports, advanced profiles, Parcours, photos and offline routing. Load `.rd5` tiles under **Offline maps & data** or drop them onto the map to calculate routes locally in WebAssembly and download GPX, GeoJSON, KML or CSV files.
   - **Surface & Way-Type Breakdown Charts**: color-coded stacked horizontal bars for OSM `highway` and `surface` tags.
   - **No-Go Polygon Drawing & Roundtrip Loop Generator** directly on the map.
   - **Full URL Hash Permalink Parity**: encodes map view, waypoints (with `,d` direct beeline flags), circular & polygonal no-gos, active custom/built-in profile, `profile:<k>=<v>` overrides, and alternative index.
-  - Slope-colored routes, interactive elevation profile, address/coordinate search, click-on-route via-point insertion, 50-step Undo/Redo, `AbortController` cancellation, GPX overlay, live `.brf` editor, and self-hosted Leaflet 1.9.4 assets.
+  - Slope-colored routes, address/coordinate search, click-on-route via-point insertion, 50-step Undo/Redo, `AbortController` cancellation, GPX overlay, live `.brf` editor, and self-hosted Leaflet 1.9.4 assets.
 
 ## Workspace Layout
 

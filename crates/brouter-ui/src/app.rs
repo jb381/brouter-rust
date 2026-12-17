@@ -498,7 +498,7 @@ pub fn App() -> impl IntoView {
 
     // Sync elevation hover marker to Leaflet map
     Effect::new(move |_| {
-        let route = state.route.get();
+        let route = state.route.read();
         let pos = state.hovered_point_idx.get().and_then(|idx| {
             route
                 .as_ref()
