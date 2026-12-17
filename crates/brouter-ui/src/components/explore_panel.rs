@@ -1,5 +1,5 @@
 //! Explore & Data Enrichment sidebar panel + Photo Lightbox modal:
-//! - OpenStreetMap POIs via Overpass API (corridor & viewport search, via-point insert, GPX pinning)
+//! - OpenStreetMap POIs via Geofabrik Postpass with Overpass fallback (corridor & viewport search, via-point insert, GPX pinning)
 //! - Route weather & headwind/tailwind forecast via Open-Meteo + offline solar daylight warnings
 //! - Geotagged scenic & street-level photos via Wikimedia Commons & Panoramax
 
@@ -12,15 +12,15 @@ use crate::components::icons::{
 };
 use crate::components::sidebar::format_distance;
 use crate::enrichment::{
-    PhotoItem, PoiCategory, build_overpass_bbox_query, build_overpass_corridor_query,
-    count_pois_by_category, evaluate_daylight, fetch_overpass_pois, fetch_panoramax_photos,
-    fetch_route_weather, fetch_wikimedia_photos, format_datetime_local_input, format_hhmm_local,
-    in_europe_mirror_region, parse_datetime_local_input, sample_route_coords, wmo_weather_label,
+    PhotoItem, PoiCategory, PoiSearchScope, count_pois_by_category, evaluate_daylight,
+    fetch_osm_pois, fetch_panoramax_photos, fetch_route_weather, fetch_wikimedia_photos,
+    format_datetime_local_input, format_hhmm_local, parse_datetime_local_input,
+    sample_route_coords, wmo_weather_label,
 };
 use crate::map_bridge;
 use crate::state::{DrawMode, ExploreSection, UiState};
 
-const MAX_VIEWPORT_BBOX_DEG_SQ: f64 = 0.45;
+const MAX_VIEWPORT_BBOX_DEG_SQ: f64 = 0.85;
 
 /// Fetches Panoramax street-level photos around a single clicked map point and opens the first match.
 pub fn inspect_street_photo_at(state: UiState, lon: f64, lat: f64) {
@@ -56,23 +56,27 @@ pub fn inspect_street_photo_at(state: UiState, lon: f64, lat: f64) {
     });
 }
 
-fn run_poi_search(
-    state: UiState,
-    query: String,
-    cats: Vec<PoiCategory>,
-    route_pts: Option<Vec<RoutePoint>>,
-    regional: bool,
-    empty_msg: String,
-    found_msg: impl FnOnce(usize) -> String + 'static,
-) {
+fn run_poi_search(state: UiState, scope: PoiSearchScope) {
+    let cats = state.poi_categories.get_untracked();
+    let area = match &scope {
+        PoiSearchScope::Corridor { radius_m, .. } => format!("within {radius_m} m of the route"),
+        PoiSearchScope::Viewport { .. } => "in this map view".to_owned(),
+    };
     let seq = state.poi_seq.get_untracked() + 1;
     state.poi_seq.set(seq);
     state.poi_loading.set(true);
     state.poi_error.set(None);
-    state.poi_status.set(None);
+    state.poi_status.set(Some(format!("Searching for places {area}…")));
 
     spawn_local(async move {
-        let res = fetch_overpass_pois(&query, &cats, route_pts.as_deref(), regional).await;
+        let res = fetch_osm_pois(&scope, &cats, || {
+            // A route edit or Clear can invalidate the search between providers.
+            if state.poi_seq.get_untracked() != seq {
+                return false;
+            }
+            state.poi_status.set(Some("Trying another OpenStreetMap server…".to_owned()));
+            true
+        }).await;
         if state.poi_seq.get_untracked() != seq {
             return;
         }
@@ -81,13 +85,16 @@ fn run_poi_search(
             Ok(found) => {
                 let count = found.len();
                 state.pois.set(found);
-                state.poi_status.set(Some(if count == 0 {
-                    empty_msg
-                } else {
-                    found_msg(count)
+                state.poi_status.set(Some(match count {
+                    0 => format!("No matching places {area}."),
+                    1 => format!("Found 1 place {area}."),
+                    _ => format!("Found {count} places {area}."),
                 }));
             }
-            Err(e) => state.poi_error.set(Some(e)),
+            Err(e) => {
+                state.poi_status.set(None);
+                state.poi_error.set(Some(e));
+            }
         }
     });
 }
@@ -142,77 +149,35 @@ fn load_gallery_photos(
 
 #[component]
 pub fn ExplorePanel(state: UiState, photos_only: bool) -> impl IntoView {
+    let counts = Memo::new(move |_| count_pois_by_category(&state.pois.read()));
+    let route_points = move || state.route.with_untracked(|route| {
+        route.as_ref().map(|route| route.points.clone())
+    });
     let search_pois_along_route = move |_| {
-        let cats = state.poi_categories.get_untracked();
-        if cats.is_empty() {
-            state
-                .poi_error
-                .set(Some("Select at least one POI category first.".to_owned()));
-            return;
-        }
-        let Some(route) = state.route.get_untracked() else {
-            state
-                .poi_error
-                .set(Some("Plan a route first to search POIs along it.".to_owned()));
+        let Some(points) = route_points().filter(|points| points.len() >= 2) else {
+            state.poi_error.set(Some("Plan a route first to search along it.".to_owned()));
             return;
         };
-        let radius = state.poi_corridor_m.get_untracked();
-        let Some(query) = build_overpass_corridor_query(&cats, &route.points, radius) else {
-            state
-                .poi_error
-                .set(Some("Route is too short to build a POI corridor query.".to_owned()));
-            return;
-        };
-        let regional = route.points.iter().all(|p| in_europe_mirror_region(p.lat, p.lon));
-        run_poi_search(
-            state,
-            query,
-            cats,
-            Some(route.points),
-            regional,
-            format!("No matching OSM POIs found within {radius} m of this route."),
-            move |count| format!("Found {count} OSM POIs within {radius} m of route."),
-        );
+        run_poi_search(state, PoiSearchScope::Corridor {
+            route_points: points,
+            radius_m: state.poi_corridor_m.get_untracked(),
+        });
     };
 
     let search_pois_in_area = move |_| {
-        let cats = state.poi_categories.get_untracked();
-        if cats.is_empty() {
-            state
-                .poi_error
-                .set(Some("Select at least one POI category first.".to_owned()));
-            return;
-        }
-        let Some(bounds) = map_bridge::get_map_bounds() else {
-            state
-                .poi_error
-                .set(Some("Map viewport is not ready yet.".to_owned()));
+        let Some(bounds) = map_bridge::get_map_bounds().filter(|b| b.is_valid()) else {
+            state.poi_error.set(Some("Map viewport is not ready yet.".to_owned()));
             return;
         };
         if bounds.area_deg_sq() > MAX_VIEWPORT_BBOX_DEG_SQ {
-            state.poi_error.set(Some(
-                "Zoom in closer (around zoom 12+) before searching the visible map area."
-                    .to_owned(),
-            ));
+            state.poi_status.set(None);
+            state.poi_error.set(Some("Zoom in to search a smaller map area.".to_owned()));
             return;
         }
-        let Some(query) = build_overpass_bbox_query(&cats, bounds) else {
-            state
-                .poi_error
-                .set(Some("Invalid map viewport bounds.".to_owned()));
-            return;
-        };
-        let regional = in_europe_mirror_region(bounds.south, bounds.west)
-            && in_europe_mirror_region(bounds.north, bounds.east);
-        run_poi_search(
-            state,
-            query,
-            cats,
-            state.route.get_untracked().map(|r| r.points),
-            regional,
-            "No matching OSM POIs found in this map view.".to_owned(),
-            |count| format!("Found {count} OSM POIs in current map area."),
-        );
+        run_poi_search(state, PoiSearchScope::Viewport {
+            bounds,
+            route_points: route_points(),
+        });
     };
 
     let load_weather = move |_| {
@@ -279,7 +244,7 @@ pub fn ExplorePanel(state: UiState, photos_only: bool) -> impl IntoView {
                 }).collect_view()}
             </div>
             // ----------------------------------------------------------------
-            // 1. OpenStreetMap POIs (Overpass API)
+            // 1. OpenStreetMap POIs
             // ----------------------------------------------------------------
             <div class="subcard explore-card" hidden=move || photos_only || state.explore_section.get() != ExploreSection::Places>
                 <div class="subcard-header">
@@ -298,6 +263,7 @@ pub fn ExplorePanel(state: UiState, photos_only: bool) -> impl IntoView {
                         view! {
                             <button
                                 class="poi-chip"
+                                disabled=move || state.poi_loading.get()
                                 class:active=move || state.poi_categories.get().contains(&cat)
                                 aria-pressed=move || state.poi_categories.get().contains(&cat).to_string()
                                 on:click=move |_| state.toggle_poi_category(cat)
@@ -306,8 +272,7 @@ pub fn ExplorePanel(state: UiState, photos_only: bool) -> impl IntoView {
                                 <span>{cat.label()}</span>
                                 <IconCheck />
                                 {move || {
-                                    let counts = count_pois_by_category(&state.pois.get());
-                                    counts.get(&cat).copied().filter(|&n| n > 0).map(|n| view! {
+                                    counts.read().get(&cat).copied().filter(|&n| n > 0).map(|n| view! {
                                         <span class="poi-chip-count">{n}</span>
                                     })
                                 }}
@@ -316,7 +281,7 @@ pub fn ExplorePanel(state: UiState, photos_only: bool) -> impl IntoView {
                     }).collect_view()}
                 </div>
 
-                <fieldset class="explore-radius" hidden=move || state.route.read().is_none()>
+                <fieldset class="explore-radius" disabled=move || state.poi_loading.get() hidden=move || state.route.read().is_none()>
                     <legend>"Distance from route"</legend>
                     <div class="explore-radius-options">
                         {[(100, "100 m"), (250, "250 m"), (500, "500 m"), (1000, "1 km"), (2000, "2 km")]
@@ -342,9 +307,7 @@ pub fn ExplorePanel(state: UiState, photos_only: bool) -> impl IntoView {
                         disabled=move || state.poi_loading.get() || state.loading.get()
                         title="Find selected POIs along the computed route corridor"
                         on:click=search_pois_along_route
-                    >
-                        {move || if state.poi_loading.get() { "Searching…" } else { "Along route" }}
-                    </button>
+                    >"Along route"</button>
                     <button
                         class="explore-btn"
                         class:primary=move || state.route.read().is_none()
@@ -358,7 +321,7 @@ pub fn ExplorePanel(state: UiState, photos_only: bool) -> impl IntoView {
                     <div class="explore-notice explore-notice-err">{err}</div>
                 })}
                 {move || state.poi_status.get().map(|msg| view! {
-                    <div class="explore-notice">{msg}</div>
+                    <div class="explore-notice" role="status">{msg}</div>
                 })}
 
                 // Pinned POIs for GPX / GeoJSON / KML export

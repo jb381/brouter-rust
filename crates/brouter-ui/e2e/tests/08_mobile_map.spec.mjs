@@ -230,8 +230,15 @@ test("GPS progress, stops and recentering work without sharing or editing the ro
   await openApp(page, TEST_ROUTE.hash);
   const coords = (await (await response).json()).features[0].geometry.coordinates;
   const [lon, lat] = coords.at(-1);
-  await page.route("https://overpass.private.coffee/api/interpreter", route => route.fulfill({
-    json: { elements: [{ type: "node", id: 1, lat, lon, tags: { amenity: "drinking_water", name: "Fountain" } }] },
+  await page.route("https://postpass.geofabrik.de/api/interpreter", route => route.fulfill({
+    json: {
+      type: "FeatureCollection",
+      features: [{
+        type: "Feature",
+        geometry: { type: "Point", coordinates: [lon, lat] },
+        properties: { osm_id: 1, osm_type: "N", tags: { amenity: "drinking_water", name: "Fountain" } },
+      }],
+    },
   }));
   await page.locator(".ride-toggle").tap();
   const url = page.url();

@@ -70,11 +70,25 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather, Photos & Overlays)",
   }) => {
     const tracker = await setupPage(page);
 
-    // Deterministic Overpass mock returning Bike shop, Supermarket & Drinking water near TEST_ROUTE
-    let overpassBody = "";
-    await page.route("https://overpass.private.coffee/api/interpreter", async (route) => {
-      overpassBody = route.request().postData() || "";
-      await route.fulfill({ json: { elements: MOCK_POIS } });
+    // Deterministic Postpass GeoJSON mock returning Bike shop, Supermarket & Drinking water near TEST_ROUTE
+    let postpassCalls = 0;
+    let postpassBody = "";
+    await page.route("https://postpass.geofabrik.de/api/interpreter", async (route) => {
+      postpassCalls++;
+      postpassBody = route.request().postData() || "";
+      const features = MOCK_POIS.map((el) => ({
+        type: "Feature",
+        geometry: {
+          type: "Point",
+          coordinates: [el.lon ?? el.center.lon, el.lat ?? el.center.lat],
+        },
+        properties: {
+          osm_id: el.id,
+          osm_type: el.type === "way" ? "W" : "N",
+          tags: el.tags,
+        },
+      }));
+      await route.fulfill({ json: { type: "FeatureCollection", features } });
     });
 
     // Deterministic Open-Meteo Forecast mock (handles multi-location array)
@@ -171,8 +185,20 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather, Photos & Overlays)",
     await page.getByRole("button", { name: "Along route" }).click();
     await expect(page.locator(".poi-item")).toHaveCount(3);
     await expect(page.getByRole("radio", { name: "500 m", exact: true })).toBeChecked();
-    expect(decodeURIComponent(overpassBody)).toContain("around:500,");
+    expect(decodeURIComponent(postpassBody)).toContain("ST_DWithin");
+    expect(decodeURIComponent(postpassBody)).toContain(", 580)");
     await expect(page.locator(".brouter-poi-icon")).toHaveCount(3);
+
+    // A narrower search can reuse a complete result, as can restoring the selection.
+    const water = page.getByRole("group", { name: "POI categories" })
+      .getByRole("button", { name: /Drinking water/ });
+    await water.click();
+    await page.getByRole("button", { name: "Along route" }).click();
+    await expect(page.locator(".poi-item")).toHaveCount(2);
+    await water.click();
+    await page.getByRole("button", { name: "Along route" }).click();
+    await expect(page.locator(".poi-item")).toHaveCount(3);
+    expect(postpassCalls).toBe(1);
 
     // Pin Radhaus Mitte -> included in Pinned card and GPX export URL (&pois=...)
     const radhausRow = page.locator(".poi-item").filter({ hasText: "Radhaus Mitte" });
@@ -249,22 +275,28 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather, Photos & Overlays)",
     tracker.assertNoErrors();
   });
 
-  test("keeps the radius in sync and recovers from malformed Overpass replies", async ({ page }) => {
+  test("keeps the radius in sync and falls back across Postpass and Overpass mirrors", async ({ page }) => {
     const tracker = await setupPage(page);
-    const queries = [];
+    const postpassQueries = [];
+    const overpassQueries = [];
     let unavailable = false;
-    await page.route("https://overpass.private.coffee/api/interpreter", (route) =>
-      route.fulfill({ contentType: "text/html", body: "<html>Server error</html>" })
-    );
+    await page.route("https://postpass.geofabrik.de/api/interpreter", (route) => {
+      postpassQueries.push(new URLSearchParams(route.request().postData()).get("data"));
+      return route.fulfill({ contentType: "text/html", body: "<html>Postpass unavailable</html>" });
+    });
     await page.route("https://ovp.dresel.systems/api/interpreter", (route) => {
-      queries.push(new URLSearchParams(route.request().postData()).get("data"));
+      overpassQueries.push(new URLSearchParams(route.request().postData()).get("data"));
       return route.fulfill({ json: unavailable ? { remark: "timeout", elements: [] } : {
         elements: [
           { type: "node", id: 1, ...TEST_ROUTE.mid, tags: { man_made: "water_tap" } },
-          { type: "node", id: 2, ...TEST_ROUTE.mid, tags: { amenity: "drinking_water" } },
+          { type: "node", id: 2, ...TEST_ROUTE.b, tags: { amenity: "drinking_water", name: "Finish" } },
+          { type: "node", id: 3, lat: TEST_ROUTE.a.lat + 0.01, lon: TEST_ROUTE.a.lon, tags: { amenity: "drinking_water" } },
         ],
       } });
     });
+    await page.route("https://overpass.private.coffee/api/interpreter", (route) =>
+      route.fulfill({ contentType: "text/html", body: "<html>Server error</html>" })
+    );
     await openExploreOnTestRoute(page);
     const radius = page.getByRole("group", { name: "Distance from route" });
     const narrowRadius = radius.getByRole("radio", { name: "100 m", exact: true });
@@ -275,11 +307,54 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather, Photos & Overlays)",
     await expect(narrowRadius).toBeChecked();
     await page.getByRole("button", { name: "Along route" }).click();
     await expect(page.locator(".poi-item")).toHaveCount(1);
-    expect(queries[0]).toContain("around:100,");
+    await expect(page.locator(".poi-item")).toContainText("Finish");
+    expect(postpassQueries[0]).toContain(", 120)");
+    expect(overpassQueries[0]).toContain("out tags center qt 300;");
+    expect(overpassQueries[0]).not.toContain("around:");
     unavailable = true;
     await page.getByRole("button", { name: "This area" }).click();
     await expect(page.locator(".explore-notice-err")).toContainText("retry later");
     await expect(page.locator(".explore-notice-err")).not.toContainText("JSON");
+
+    // An outage must not cache an empty map. A retry can recover, and an
+    // area search must not reuse the previous corridor's distance filter.
+    unavailable = false;
+    await page.getByRole("button", { name: "This area" }).click();
+    await expect(page.locator(".poi-item")).toHaveCount(2);
+    await expect(page.locator(".explore-notice-err")).toHaveCount(0);
+    expect(postpassQueries).toHaveLength(3);
+    expect(postpassQueries[2]).toContain("ST_MakeEnvelope");
+    expect(postpassQueries[2]).not.toContain("ST_DWithin");
+    tracker.assertNoErrors();
+  });
+
+  test("reports area search progress and accepts a valid empty result", async ({ page }) => {
+    const tracker = await setupPage(page);
+    let releasePrimary, releaseRegional;
+    const primary = new Promise((resolve) => { releasePrimary = resolve; });
+    const regional = new Promise((resolve) => { releaseRegional = resolve; });
+    await page.route("https://postpass.geofabrik.de/api/interpreter", async (route) => {
+      await primary;
+      await route.fulfill({ json: { type: "FeatureCollection", features: [{}] } });
+    });
+    await page.route("https://ovp.dresel.systems/api/interpreter", async (route) => {
+      await regional;
+      await route.fulfill({ json: { remark: "timeout", elements: [] } });
+    });
+    await page.route("https://overpass.private.coffee/api/interpreter", (route) =>
+      route.fulfill({ json: { elements: [] } })
+    );
+    await openExploreOnTestRoute(page);
+    const area = page.getByRole("button", { name: "This area" });
+    const status = page.locator(".explore-notice[role=status]");
+    await area.click();
+    await expect(status).toContainText("Searching for places in this map view");
+    await expect(page.getByRole("button", { name: "Along route" })).toBeDisabled();
+    releasePrimary();
+    await expect(status).toContainText("Trying another OpenStreetMap server");
+    releaseRegional();
+    await expect(status).toContainText("No matching places in this map view");
+    await expect(area).toBeEnabled();
     tracker.assertNoErrors();
   });
 

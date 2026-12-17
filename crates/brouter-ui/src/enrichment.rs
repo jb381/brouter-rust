@@ -1,5 +1,5 @@
 //! Client-side data enrichment modules for BRouter Web UI:
-//! - OpenStreetMap POIs via Overpass API (with mirror fallback & route corridor / viewport queries)
+//! - OpenStreetMap POIs via Geofabrik Postpass (primary) with continent-aware Overpass fallback & caching
 //! - Street-level & scenic photos via Panoramax STAC API and Wikimedia Commons GeoSearch
 //! - Route weather & headwind/tailwind analysis via Open-Meteo Forecast API
 //! - Pure-Rust offline NOAA solar sunrise/sunset calculator for daylight warnings
@@ -9,7 +9,10 @@ use std::collections::{HashMap, HashSet};
 use gloo_net::http::Request;
 use serde::{Deserialize, Serialize};
 
-use crate::api::{ComputedRoute, RoutePoint, encode_uri_component, haversine_m};
+use crate::api::{ComputedRoute, RoutePoint, haversine_m};
+
+mod places;
+pub use places::{PoiSearchScope, fetch_osm_pois};
 
 struct PoiCategoryMeta {
     id: &'static str,
@@ -60,29 +63,6 @@ impl PoiCategory {
     pub const fn short_label(self) -> &'static str { self.meta().short_label }
     pub const fn color(self) -> &'static str { self.meta().color }
     pub const fn badge_char(self) -> &'static str { self.meta().badge_char }
-
-    /// Returns Overpass QL tag filter clauses for this category.
-    fn overpass_clauses(self) -> &'static [&'static str] {
-        match self {
-            Self::Bike => &[
-                r#"["shop"="bicycle"]"#,
-                r#"["amenity"="bicycle_repair_station"]"#,
-                r#"["amenity"="compressed_air"]"#,
-            ],
-            Self::Water => &[
-                r#"["amenity"="drinking_water"]"#,
-                r#"["man_made"="water_tap"]["drinking_water"="yes"]"#,
-                r#"["natural"="spring"]["drinking_water"="yes"]"#,
-            ],
-            Self::FoodShop => &[r#"["shop"~"^(supermarket|convenience|bakery)$"]"#],
-            Self::Lodging => {
-                &[r#"["tourism"~"^(hotel|guest_house|hostel|motel|camp_site|alpine_hut|wilderness_hut)$"]"#]
-            }
-            Self::Cafe => &[r#"["amenity"~"^(cafe|restaurant|fast_food|biergarten)$"]"#],
-            Self::Transport => &[r#"["railway"~"^(station|halt)$"]"#],
-            Self::Shelter => &[r#"["amenity"~"^(toilets|shelter)$"]"#],
-        }
-    }
 }
 
 /// Geographic bounding box (`south <= north`, `west <= east`).
@@ -416,33 +396,48 @@ pub fn sample_route_coords(points: &[RoutePoint], max_points: usize) -> Vec<(f64
     out
 }
 
-/// Finds nearest route point's `(cum_dist_m, off_route_m)` for a POI/photo coordinate.
+/// Projects a POI/photo coordinate onto the nearest route segment, returning `(cum_dist_m, off_route_m)`.
 pub fn project_onto_route(points: &[RoutePoint], lon: f64, lat: f64) -> Option<(f64, f64)> {
-    if points.is_empty() {
-        return None;
+    let first = points.first()?;
+    if points.len() == 1 {
+        return Some((first.cum_dist_m, haversine_m(lon, lat, first.lon, first.lat)));
     }
-    // Stride large routes to keep projection <1ms for hundreds of POIs
-    let step = (points.len() / 600).max(1);
-    let mut best_idx = 0usize;
-    let mut best_d = f64::INFINITY;
-    for (idx, p) in points.iter().enumerate().step_by(step) {
-        let d = haversine_m(lon, lat, p.lon, p.lat);
-        if d < best_d {
-            best_d = d;
-            best_idx = idx;
+    const METERS_PER_DEG: f64 = 111_320.0;
+    let cos_lat = lat.to_radians().cos().abs().max(0.01);
+    let m_per_lon = METERS_PER_DEG * cos_lat;
+
+    let mut best_d_sq = f64::INFINITY;
+    let mut best_cum = first.cum_dist_m;
+    let mut prev_x = (first.lon - lon) * m_per_lon;
+    let mut prev_y = (first.lat - lat) * METERS_PER_DEG;
+
+    for pair in points.windows(2) {
+        let a = &pair[0];
+        let b = &pair[1];
+        let bx = (b.lon - lon) * m_per_lon;
+        let by = (b.lat - lat) * METERS_PER_DEG;
+        let ax = prev_x;
+        let ay = prev_y;
+        prev_x = bx;
+        prev_y = by;
+
+        let dx = bx - ax;
+        let dy = by - ay;
+        let len_sq = dx * dx + dy * dy;
+        let t = if len_sq > 1e-6 {
+            (-(ax * dx + ay * dy) / len_sq).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let px = ax + t * dx;
+        let py = ay + t * dy;
+        let d_sq = px * px + py * py;
+        if d_sq < best_d_sq {
+            best_d_sq = d_sq;
+            best_cum = a.cum_dist_m + t * (b.cum_dist_m - a.cum_dist_m);
         }
     }
-    // Refine locally around best coarse match
-    let lo = best_idx.saturating_sub(step);
-    let hi = (best_idx + step + 1).min(points.len());
-    for (idx, p) in points.iter().enumerate().take(hi).skip(lo) {
-        let d = haversine_m(lon, lat, p.lon, p.lat);
-        if d < best_d {
-            best_d = d;
-            best_idx = idx;
-        }
-    }
-    Some((points[best_idx].cum_dist_m, best_d))
+    Some((best_cum, best_d_sq.sqrt()))
 }
 
 // ---------------------------------------------------------------------------
@@ -626,301 +621,6 @@ fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
     let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + (doe as i64) - 719_468
-}
-
-// ---------------------------------------------------------------------------
-// Overpass API (OpenStreetMap POIs)
-// ---------------------------------------------------------------------------
-
-const OVERPASS_GLOBAL: &str = "https://overpass.private.coffee/api/interpreter";
-const OVERPASS_EUROPE: &str = "https://ovp.dresel.systems/api/interpreter";
-
-// The regional mirror only carries the Geofabrik Europe extract. Keep the
-// fallback inside its coverage to avoid reporting empty results elsewhere.
-pub fn in_europe_mirror_region(lat: f64, lon: f64) -> bool {
-    (36.0..=71.0).contains(&lat) && (-11.0..=30.0).contains(&lon)
-}
-
-fn build_overpass_query(categories: &[PoiCategory], timeout_s: u32, filter: &str) -> String {
-    let mut body = format!("[out:json][timeout:{timeout_s}];\n(\n");
-    for &cat in categories {
-        for clause in cat.overpass_clauses() {
-            body.push_str(&format!("  nwr{clause}({filter});\n"));
-        }
-    }
-    body.push_str(");\nout center 250;");
-    body
-}
-
-/// Builds an Overpass QL query for selected categories inside a map viewport bounding box.
-pub fn build_overpass_bbox_query(categories: &[PoiCategory], bounds: MapBounds) -> Option<String> {
-    if categories.is_empty() || !bounds.is_valid() {
-        return None;
-    }
-    let bbox = format!(
-        "{:.5},{:.5},{:.5},{:.5}",
-        bounds.south, bounds.west, bounds.north, bounds.east
-    );
-    Some(build_overpass_query(categories, 18, &bbox))
-}
-
-/// Builds an Overpass QL query for selected categories within `radius_m` of a route polyline.
-pub fn build_overpass_corridor_query(
-    categories: &[PoiCategory],
-    route_points: &[RoutePoint],
-    radius_m: u32,
-) -> Option<String> {
-    if categories.is_empty() || route_points.len() < 2 {
-        return None;
-    }
-    // Sample up to 36 vertices so the Overpass `around` filter stays fast even on long routes
-    let samples = sample_route_coords(route_points, 36);
-    if samples.len() < 2 {
-        return None;
-    }
-    let coords: Vec<String> = samples
-        .iter()
-        .map(|(lat, lon)| format!("{lat:.5},{lon:.5}"))
-        .collect();
-    let filter = format!("around:{},{}", radius_m.clamp(100, 5000), coords.join(","));
-    Some(build_overpass_query(categories, 20, &filter))
-}
-
-fn classify_osm_tags(tags: &serde_json::Map<String, serde_json::Value>, allowed: &[PoiCategory]) -> Option<PoiCategory> {
-    let get = |k: &str| tags.get(k).and_then(|v| v.as_str()).unwrap_or("");
-    let shop = get("shop");
-    let amenity = get("amenity");
-    let tourism = get("tourism");
-    let railway = get("railway");
-    let man_made = get("man_made");
-    let natural = get("natural");
-
-    let candidate = if shop == "bicycle"
-        || amenity == "bicycle_repair_station"
-        || amenity == "compressed_air"
-    {
-        Some(PoiCategory::Bike)
-    } else if (amenity == "drinking_water" && matches!(get("drinking_water"), "" | "yes"))
-        || ((man_made == "water_tap" || natural == "spring") && get("drinking_water") == "yes")
-    {
-        Some(PoiCategory::Water)
-    } else if matches!(shop, "supermarket" | "convenience" | "bakery") {
-        Some(PoiCategory::FoodShop)
-    } else if matches!(
-        tourism,
-        "hotel" | "guest_house" | "hostel" | "motel" | "camp_site" | "alpine_hut" | "wilderness_hut"
-    ) {
-        Some(PoiCategory::Lodging)
-    } else if matches!(amenity, "cafe" | "restaurant" | "fast_food" | "biergarten") {
-        Some(PoiCategory::Cafe)
-    } else if matches!(railway, "station" | "halt") {
-        Some(PoiCategory::Transport)
-    } else if matches!(amenity, "toilets" | "shelter") {
-        Some(PoiCategory::Shelter)
-    } else {
-        None
-    }?;
-
-    if allowed.is_empty() || allowed.contains(&candidate) {
-        Some(candidate)
-    } else {
-        None
-    }
-}
-
-fn extract_poi_detail(tags: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
-    let get = |k: &str| {
-        tags.get(k)
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    };
-    let mut parts = Vec::new();
-    for key in ["shop", "tourism", "amenity", "railway", "man_made"] {
-        if let Some(val) = get(key) {
-            parts.push(val.replace('_', " "));
-            break;
-        }
-    }
-    if get("service:bicycle:pump") == Some("yes") {
-        parts.push("pump".to_owned());
-    }
-    if get("service:bicycle:tools") == Some("yes") || get("service:bicycle:repair") == Some("yes") {
-        parts.push("repair".to_owned());
-    }
-    if get("fee") == Some("no") {
-        parts.push("free".to_owned());
-    }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join(" · "))
-    }
-}
-
-fn sanitize_http_url(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
-        Some(trimmed.to_owned())
-    } else if !trimmed.is_empty() && !trimmed.contains(char::is_whitespace) && trimmed.contains('.') {
-        Some(format!("https://{trimmed}"))
-    } else {
-        None
-    }
-}
-
-/// Parses an Overpass JSON response into deduplicated, classified [`OsmPoi`] records.
-pub fn parse_overpass_response(
-    raw: &str,
-    requested_categories: &[PoiCategory],
-    route_points: Option<&[RoutePoint]>,
-) -> Result<Vec<OsmPoi>, String> {
-    let val: serde_json::Value =
-        serde_json::from_str(raw).map_err(|e| format!("Overpass JSON parse error: {e}"))?;
-    // Overpass can return HTTP 200 and a partial or empty result on timeout.
-    if val
-        .get("remark")
-        .and_then(|v| v.as_str())
-        .is_some_and(|s| !s.is_empty())
-    {
-        return Err("Incomplete Overpass response".to_owned());
-    }
-    let elements = val
-        .get("elements")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| "Overpass response missing elements array".to_owned())?;
-
-    let mut seen = HashSet::new();
-    let mut pois = Vec::with_capacity(elements.len());
-    for el in elements {
-        let Some(el_type) = el.get("type").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let Some(el_id) = el.get("id").and_then(|v| v.as_u64()) else {
-            continue;
-        };
-        let key = format!("{el_type}/{el_id}");
-        if !seen.insert(key.clone()) {
-            continue;
-        }
-        let lat_lon = |obj: &serde_json::Value| {
-            Some((obj.get("lat")?.as_f64()?, obj.get("lon")?.as_f64()?))
-        };
-        let Some((lat, lon)) = lat_lon(el).or_else(|| el.get("center").and_then(lat_lon)) else {
-            continue;
-        };
-        if !lat.is_finite() || !lon.is_finite() {
-            continue;
-        }
-        let Some(tags) = el.get("tags").and_then(|v| v.as_object()) else {
-            continue;
-        };
-        let Some(category) = classify_osm_tags(tags, requested_categories) else {
-            continue;
-        };
-
-        let get_tag = |k: &str| {
-            tags.get(k)
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-        };
-        let detail = extract_poi_detail(tags);
-        let name = get_tag("name")
-            .or_else(|| get_tag("brand"))
-            .or_else(|| get_tag("operator"))
-            .or_else(|| {
-                detail.clone().map(|mut d| {
-                    if let Some(first) = d.get_mut(..1) {
-                        first.make_ascii_uppercase();
-                    }
-                    d
-                })
-            })
-            .unwrap_or_else(|| category.label().to_owned());
-
-        let website = get_tag("website")
-            .or_else(|| get_tag("contact:website"))
-            .and_then(|u| sanitize_http_url(&u));
-        let phone = get_tag("phone").or_else(|| get_tag("contact:phone"));
-        let opening_hours = get_tag("opening_hours");
-        let osm_url = format!("https://www.openstreetmap.org/{el_type}/{el_id}");
-
-        let (route_dist_m, off_route_m) = route_points
-            .and_then(|pts| project_onto_route(pts, lon, lat))
-            .map_or((None, None), |(rd, off)| (Some(rd), Some(off)));
-
-        pois.push(OsmPoi {
-            id: key,
-            category,
-            name,
-            lat,
-            lon,
-            detail,
-            opening_hours,
-            website,
-            phone,
-            osm_url,
-            route_dist_m,
-            off_route_m,
-        });
-    }
-
-    // Sort along route when corridor mode, otherwise by category then name
-    pois.sort_by(|a, b| match (a.route_dist_m, b.route_dist_m) {
-        (Some(da), Some(db)) => da
-            .partial_cmp(&db)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.name.cmp(&b.name)),
-        _ => a
-            .category
-            .id()
-            .cmp(b.category.id())
-            .then_with(|| a.name.cmp(&b.name)),
-    });
-
-    Ok(pois)
-}
-
-/// Only a complete, parseable response counts as a successful search.
-pub async fn fetch_overpass_pois(
-    query: &str,
-    requested_categories: &[PoiCategory],
-    route_points: Option<&[RoutePoint]>,
-    use_europe_mirror: bool,
-) -> Result<Vec<OsmPoi>, String> {
-    let endpoints = [
-        Some(OVERPASS_GLOBAL),
-        use_europe_mirror.then_some(OVERPASS_EUROPE),
-    ];
-    let body = format!("data={}", encode_uri_component(query));
-    let mut rate_limited = false;
-    for endpoint in endpoints.into_iter().flatten() {
-        let signal = web_sys::AbortSignal::timeout_with_u32(22_000);
-        let Ok(req) = Request::post(endpoint)
-            .abort_signal(Some(&signal))
-            .header("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
-            .body(body.clone())
-        else {
-            continue;
-        };
-        let Ok(resp) = req.send().await else {
-            continue;
-        };
-        rate_limited |= resp.status() == 429;
-        if resp.ok()
-            && let Ok(text) = resp.text().await
-            && let Ok(pois) = parse_overpass_response(&text, requested_categories, route_points)
-        {
-            return Ok(pois);
-        }
-    }
-    if rate_limited {
-        Err("POI searches are temporarily rate limited. Wait a minute and try again.".to_owned())
-    } else {
-        Err("Couldn’t load OpenStreetMap places. Try a smaller area, fewer categories or retry later.".to_owned())
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1497,7 +1197,7 @@ pub fn count_pois_by_category(pois: &[OsmPoi]) -> HashMap<PoiCategory, usize> {
 mod tests {
     use super::*;
 
-    fn sample_route() -> ComputedRoute {
+    pub(super) fn sample_route() -> ComputedRoute {
         // Straight north route (~11.1 km) near Frankfurt
         let points = vec![
             RoutePoint { lon: 8.68, lat: 50.00, ele: Some(100.0), cum_dist_m: 0.0, grade_pct: 0.0 },
@@ -1518,116 +1218,6 @@ mod tests {
             highway_breakdown: Vec::new(),
             surface_breakdown: Vec::new(),
         }
-    }
-
-    #[test]
-    fn overpass_query_builders_generate_valid_bbox_and_corridor_ql() {
-        let bbox = MapBounds {
-            south: 50.0,
-            west: 8.6,
-            north: 50.1,
-            east: 8.8,
-            zoom: 13,
-        };
-        let ql = build_overpass_bbox_query(&[PoiCategory::Bike, PoiCategory::Water], bbox).unwrap();
-        assert!(ql.contains(r#"nwr["shop"="bicycle"](50.00000,8.60000,50.10000,8.80000);"#));
-        assert!(ql.contains(r#"nwr["amenity"="drinking_water"](50.00000,8.60000,50.10000,8.80000);"#));
-        assert!(ql.contains("out center 250;"));
-
-        let route = sample_route();
-        let cql = build_overpass_corridor_query(&[PoiCategory::Lodging], &route.points, 500).unwrap();
-        assert!(cql.contains("around:500,50.00000,8.68000,50.05000,8.68000,50.10000,8.68000"));
-        assert!(build_overpass_bbox_query(&[], bbox).is_none());
-    }
-
-    #[test]
-    fn parse_overpass_handles_nodes_ways_dedup_and_route_projection() {
-        let raw = r#"{
-          "elements": [
-            {
-              "type": "node", "id": 101, "lat": 50.05, "lon": 8.681,
-              "tags": {
-                "name": "Radhaus Mitte",
-                "shop": "bicycle",
-                "opening_hours": "Mo-Fr 09:00-18:00",
-                "website": "radhaus.example.de",
-                "service:bicycle:pump": "yes"
-              }
-            },
-            {
-              "type": "node", "id": 101, "lat": 50.05, "lon": 8.681,
-              "tags": { "name": "Duplicate", "shop": "bicycle" }
-            },
-            {
-              "type": "way", "id": 202, "center": { "lat": 50.01, "lon": 8.68 },
-              "tags": {
-                "name": "Rewe City",
-                "shop": "supermarket",
-                "phone": "+49 69 12345"
-              }
-            },
-            {
-              "type": "node", "id": 303, "lat": 50.09, "lon": 8.68,
-              "tags": { "amenity": "drinking_water", "fee": "no" }
-            }
-          ]
-        }"#;
-
-        let route = sample_route();
-        let pois = parse_overpass_response(
-            raw,
-            &[PoiCategory::Bike, PoiCategory::FoodShop, PoiCategory::Water],
-            Some(&route.points),
-        )
-        .unwrap();
-
-        assert_eq!(pois.len(), 3);
-        // Sorted by route_dist_m: Rewe (50.01) -> Radhaus (50.05) -> Drinking water (50.09)
-        assert_eq!(pois[0].name, "Rewe City");
-        assert_eq!(pois[0].category, PoiCategory::FoodShop);
-        assert_eq!(pois[0].phone.as_deref(), Some("+49 69 12345"));
-
-        assert_eq!(pois[1].name, "Radhaus Mitte");
-        assert_eq!(pois[1].category, PoiCategory::Bike);
-        assert_eq!(pois[1].website.as_deref(), Some("https://radhaus.example.de"));
-        assert!(pois[1].detail.as_deref().unwrap().contains("pump"));
-        assert!(pois[1].off_route_m.unwrap() < 150.0);
-
-        assert_eq!(pois[2].category, PoiCategory::Water);
-        assert!(pois[2].name.to_ascii_lowercase().contains("drinking water"));
-    }
-
-    #[test]
-    fn drinking_water_excludes_unknown_conditional_and_contradictory_tags() {
-        use serde_json::json;
-        for (tags, potable) in [
-            (json!({"man_made":"water_tap"}), false),
-            (json!({"man_made":"water_tap","drinking_water":"conditional"}), false),
-            (json!({"amenity":"drinking_water","drinking_water":"no"}), false),
-            (json!({"natural":"spring","drinking_water":"boil"}), false),
-            (json!({"man_made":"water_tap","drinking_water":"yes"}), true),
-            (json!({"amenity":"drinking_water"}), true),
-            (json!({"natural":"spring","drinking_water":"yes"}), true),
-        ] {
-            let category = classify_osm_tags(tags.as_object().unwrap(), &[PoiCategory::Water]);
-            assert_eq!(category.is_some(), potable, "{tags}");
-        }
-        let query = build_overpass_corridor_query(&[PoiCategory::Water], &sample_route().points, 250).unwrap();
-        assert!(query.contains(r#"["man_made"="water_tap"]["drinking_water"="yes"]"#));
-    }
-
-    #[test]
-    fn overpass_distinguishes_empty_results_from_provider_failures() {
-        for raw in [
-            "<html>Service unavailable</html>",
-            r#"{"remark":"runtime error: timeout","elements":[]}"#,
-            r#"{"error":"unavailable"}"#,
-        ] {
-            assert!(parse_overpass_response(raw, &[], None).is_err());
-        }
-        assert!(parse_overpass_response(r#"{"elements":[]}"#, &[], None).unwrap().is_empty());
-        assert!(in_europe_mirror_region(50.1, 8.6));
-        assert!(!in_europe_mirror_region(40.7, -74.0));
     }
 
     #[test]
