@@ -396,33 +396,46 @@ pub fn sample_route_coords(points: &[RoutePoint], max_points: usize) -> Vec<(f64
     out
 }
 
-/// Projects a POI/photo coordinate onto the nearest route segment, returning `(cum_dist_m, off_route_m)`.
-pub fn project_onto_route(points: &[RoutePoint], lon: f64, lat: f64) -> Option<(f64, f64)> {
+/// Closest position on the course, including distances along and away from it.
+pub struct RouteProjection {
+    pub lon: f64,
+    pub lat: f64,
+    pub cum_dist_m: f64,
+    pub off_route_m: f64,
+}
+
+pub fn project_onto_route(points: &[RoutePoint], lon: f64, lat: f64) -> Option<RouteProjection> {
     let first = points.first()?;
+    let mut best = RouteProjection {
+        lon: first.lon,
+        lat: first.lat,
+        cum_dist_m: first.cum_dist_m,
+        off_route_m: haversine_m(lon, lat, first.lon, first.lat),
+    };
     if points.len() == 1 {
-        return Some((first.cum_dist_m, haversine_m(lon, lat, first.lon, first.lat)));
+        return Some(best);
     }
     const METERS_PER_DEG: f64 = 111_320.0;
-    let cos_lat = lat.to_radians().cos().abs().max(0.01);
-    let m_per_lon = METERS_PER_DEG * cos_lat;
-
+    let m_per_lon = METERS_PER_DEG * lat.to_radians().cos().abs().max(0.01);
+    let wrap = |degrees: f64| {
+        if degrees > 180.0 {
+            degrees - 360.0
+        } else if degrees < -180.0 {
+            degrees + 360.0
+        } else {
+            degrees
+        }
+    };
     let mut best_d_sq = f64::INFINITY;
-    let mut best_cum = first.cum_dist_m;
-    let mut prev_x = (first.lon - lon) * m_per_lon;
-    let mut prev_y = (first.lat - lat) * METERS_PER_DEG;
-
     for pair in points.windows(2) {
         let a = &pair[0];
         let b = &pair[1];
-        let bx = (b.lon - lon) * m_per_lon;
-        let by = (b.lat - lat) * METERS_PER_DEG;
-        let ax = prev_x;
-        let ay = prev_y;
-        prev_x = bx;
-        prev_y = by;
-
-        let dx = bx - ax;
-        let dy = by - ay;
+        // Unwrap each segment locally so a date-line crossing stays a short segment.
+        let delta_lon = wrap(b.lon - a.lon);
+        let ax = wrap(a.lon - lon) * m_per_lon;
+        let ay = (a.lat - lat) * METERS_PER_DEG;
+        let dx = delta_lon * m_per_lon;
+        let dy = (b.lat - a.lat) * METERS_PER_DEG;
         let len_sq = dx * dx + dy * dy;
         let t = if len_sq > 1e-6 {
             (-(ax * dx + ay * dy) / len_sq).clamp(0.0, 1.0)
@@ -434,10 +447,13 @@ pub fn project_onto_route(points: &[RoutePoint], lon: f64, lat: f64) -> Option<(
         let d_sq = px * px + py * py;
         if d_sq < best_d_sq {
             best_d_sq = d_sq;
-            best_cum = a.cum_dist_m + t * (b.cum_dist_m - a.cum_dist_m);
+            best.lon = wrap(a.lon + t * delta_lon);
+            best.lat = a.lat + t * (b.lat - a.lat);
+            best.cum_dist_m = a.cum_dist_m + t * (b.cum_dist_m - a.cum_dist_m);
         }
     }
-    Some((best_cum, best_d_sq.sqrt()))
+    best.off_route_m = best_d_sq.sqrt();
+    Some(best)
 }
 
 // ---------------------------------------------------------------------------
@@ -731,7 +747,7 @@ pub fn parse_wikimedia_geosearch(
         let captured_at = meta_val("DateTimeOriginal").map(|s| s.chars().take(10).collect());
         let route_dist_m = route_points
             .and_then(|pts| project_onto_route(pts, lon, lat))
-            .map(|(d, _)| d);
+            .map(|projection| projection.cum_dist_m);
 
         out.push(PhotoItem {
             id: format!("wm-{page_id}"),
@@ -817,7 +833,7 @@ pub fn parse_panoramax_search(
         let page_url = format!("https://api.panoramax.xyz/#focus=pic&pic={id}");
         let route_dist_m = route_points
             .and_then(|pts| project_onto_route(pts, lon, lat))
-            .map(|(d, _)| d);
+            .map(|projection| projection.cum_dist_m);
 
         out.push(PhotoItem {
             id: format!("px-{id}"),

@@ -5,7 +5,7 @@ use std::fmt::Write;
 use brouter_mapaccess::WaypointType;
 use brouter_util::{RawCoord, escape_json, escape_xml10};
 
-use crate::config::{OutputFormat, TurnInstructionMode};
+use crate::config::{OutputFormat, Poi, TurnInstructionMode};
 use crate::track::{BROUTER_VERSION, MESSAGES_HEADER, OsmTrack};
 
 pub fn format_track(track: &OsmTrack, format: OutputFormat) -> String {
@@ -61,6 +61,11 @@ fn wp_type_label(wpt_type: WaypointType) -> &'static str {
 
 /// Formats an `OsmTrack` as GPX 1.1 matching `btools.router.FormatGpx`.
 pub fn format_gpx(track: &OsmTrack) -> String {
+    format_gpx_with_waypoints(track, &track.pois, true)
+}
+
+/// Select POIs and turn cues at download time without cloning the track or changing its directions.
+pub fn format_gpx_with_waypoints(track: &OsmTrack, pois: &[Poi], include_turns: bool) -> String {
     let mut s = String::with_capacity(track.nodes.len() * 64 + 1024);
     let _ = writeln!(s, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
     let _ = writeln!(
@@ -82,7 +87,7 @@ pub fn format_gpx(track: &OsmTrack) -> String {
     );
     let _ = writeln!(s, " creator=\"BRouter-{BROUTER_VERSION}\" version=\"1.1\">");
 
-    for poi in &track.pois {
+    for poi in pois {
         write_gpx_wpt(&mut s, poi.coord, &poi.name, "poi");
     }
     if track.export_waypoints {
@@ -99,66 +104,37 @@ pub fn format_gpx(track: &OsmTrack) -> String {
     }
 
     // Turn instructions (mode-aware GPX formatting matching FormatGpx)
-    let ti_mode = track
-        .voice_hints
-        .as_ref()
-        .map_or(TurnInstructionMode::None, |v| v.turn_instruction_mode);
-    if let Some(vhl) = &track.voice_hints
-        && !vhl.list.is_empty()
-            && matches!(
-                ti_mode,
-                TurnInstructionMode::AutoChoose
-                    | TurnInstructionMode::LocusStyle
-                    | TurnInstructionMode::OsmAndStyle
-                    | TurnInstructionMode::GpsiesStyle
-                    | TurnInstructionMode::OruxStyle
-            )
-        {
-            for hint in &vhl.list {
-                let _ = writeln!(
-                    s,
-                    " <wpt lon=\"{}\" lat=\"{}\">",
-                    hint.coord.format_lon(),
-                    hint.coord.format_lat()
-                );
-                match ti_mode {
-                    TurnInstructionMode::OsmAndStyle => {
-                        let _ = writeln!(
-                            s,
-                            "  <name>{}</name>",
-                            escape_xml10(&hint.cmd.human_label(hint.roundabout_exit))
-                        );
-                        let _ = writeln!(s, "  <desc>{}</desc>", hint.cmd.osmand_command());
-                        let _ = writeln!(s, "  <type>{}</type>", hint.cmd.osmand_command());
-                    }
-                    TurnInstructionMode::LocusStyle => {
-                        let _ = writeln!(
-                            s,
-                            "  <name>{}</name>",
-                            escape_xml10(&hint.cmd.human_label(hint.roundabout_exit))
-                        );
-                        let _ = writeln!(s, "  <sym>{}</sym>", hint.cmd.locus_action(hint.roundabout_exit));
-                    }
-                    TurnInstructionMode::OruxStyle => {
-                        let _ = writeln!(
-                            s,
-                            "  <name>{}</name>",
-                            escape_xml10(&hint.cmd.human_label(hint.roundabout_exit))
-                        );
-                        let _ = writeln!(s, "  <sym>{}</sym>", hint.cmd.orux_action(hint.roundabout_exit));
-                    }
-                    _ => {
-                        let _ = writeln!(
-                            s,
-                            "  <name>{}</name>",
-                            escape_xml10(&hint.cmd.human_label(hint.roundabout_exit))
-                        );
-                        let _ = writeln!(s, "  <sym>{}</sym>", hint.cmd.symbol());
-                    }
+    if include_turns
+        && let Some(vhl) = &track.voice_hints
+        && vhl.turn_instruction_mode.writes_gpx_waypoints()
+    {
+        for hint in &vhl.list {
+            let _ = writeln!(
+                s,
+                " <wpt lon=\"{}\" lat=\"{}\">",
+                hint.coord.format_lon(),
+                hint.coord.format_lat()
+            );
+            let name = hint.cmd.human_label(hint.roundabout_exit);
+            let _ = writeln!(s, "  <name>{}</name>", escape_xml10(&name));
+            match vhl.turn_instruction_mode {
+                TurnInstructionMode::OsmAndStyle => {
+                    let _ = writeln!(s, "  <desc>{}</desc>", hint.cmd.osmand_command());
+                    let _ = writeln!(s, "  <type>{}</type>", hint.cmd.osmand_command());
                 }
-                let _ = writeln!(s, " </wpt>");
+                TurnInstructionMode::LocusStyle => {
+                    let _ = writeln!(s, "  <sym>{}</sym>", hint.cmd.locus_action(hint.roundabout_exit));
+                }
+                TurnInstructionMode::OruxStyle => {
+                    let _ = writeln!(s, "  <sym>{}</sym>", hint.cmd.orux_action(hint.roundabout_exit));
+                }
+                _ => {
+                    let _ = writeln!(s, "  <sym>{}</sym>", hint.cmd.symbol());
+                }
             }
+            let _ = writeln!(s, " </wpt>");
         }
+    }
 
     let _ = writeln!(s, " <trk>");
     let _ = writeln!(s, "  <name>{}</name>", escape_xml10(&track.name));

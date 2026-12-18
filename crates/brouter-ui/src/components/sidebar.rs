@@ -1,17 +1,14 @@
 //! Planner navigation, advanced tools and focused panels for use on the road.
 
-use brouter_core::OutputFormat;
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
-use crate::api::{
-    ParamType, TagShare, append_pois_to_url, build_route_url, fetch_profile_source,
-    reverse_waypoints, trigger_blob_download,
-};
+use crate::api::{ParamType, TagShare, fetch_profile_source, reverse_waypoints};
 use crate::components::explore_panel::ExplorePanel;
+use crate::components::export_panel::ExportPanel;
 use crate::components::icons::{
     BrandLogo, IconArrow, IconBan, IconBike, IconCamera, IconCar, IconClose, IconCompass,
-    IconDatabase, IconDownload, IconFlag, IconFoot, IconLoop, IconPanelLeft, IconPolygon,
+    IconDatabase, IconFlag, IconFoot, IconLoop, IconPanelLeft, IconPolygon,
     IconReverse, IconRoute, IconSettings,
 };
 use crate::components::instructions::{DataTab, TurnsTab};
@@ -97,46 +94,6 @@ fn BreakdownBar(title: &'static str, items: Vec<TagShare>) -> impl IntoView {
         </div>
     }
     .into_any()
-}
-
-pub fn route_export_url(
-    state: UiState,
-    format: &str,
-    timode: i32,
-    include_pois: bool,
-) -> String {
-    let url = build_route_url(
-        &state.waypoints.get(),
-        &state.nogos.get(),
-        &state.nogo_polygons.get(),
-        &state.active_profile_name(),
-        &state.param_overrides.get(),
-        state.alternative_idx.get(),
-        format,
-        timode,
-    );
-    if include_pois {
-        append_pois_to_url(url, &state.pinned_pois.get())
-    } else {
-        url
-    }
-}
-
-pub fn download_local_route(
-    state: UiState,
-    filename: &str,
-    mime: &str,
-    fmt: OutputFormat,
-    include_pois: bool,
-) {
-    if let Some(exp) = state.local_exports.get_untracked() {
-        let pois = if include_pois {
-            state.pinned_pois.get_untracked()
-        } else {
-            Vec::new()
-        };
-        trigger_blob_download(filename, mime, &exp.export(fmt, &pois));
-    }
 }
 
 #[component]
@@ -256,6 +213,7 @@ pub fn Sidebar(
     close_ref: NodeRef<leptos::html::Button>,
     children: Children,
 ) -> impl IntoView {
+    let include_gpx_turns = RwSignal::new(false);
     let open_editor = move |_| {
         let name = state.active_profile_name();
         let seq = state.editor_seq.get_untracked() + 1;
@@ -728,6 +686,9 @@ pub fn Sidebar(
 
                     SidebarTab::More => view! {
                         <div class="tab-section more-tab">
+                            {move || (state.route.read().is_some() && !state.loading.get()).then(|| view! {
+                                <ExportPanel state=state include_gpx_turns=include_gpx_turns />
+                            })}
                             <div class="more-links">
                                 <button on:click=move |_| state.sidebar_tab.set(SidebarTab::Parcours)>
                                     <IconFlag />"Parcours & race"<IconArrow />
@@ -745,36 +706,6 @@ pub fn Sidebar(
                                     <IconCompass />"About"<IconArrow />
                                 </button>
                             </div>
-                            {move || state.route.read().as_ref().map(|_| {
-                                const EXPORTS: &[(&str, &str, &str, &str, OutputFormat, i32, bool)] = &[
-                                    ("GPX", "gpx", "route.gpx", "application/gpx+xml", OutputFormat::Gpx, 3, true),
-                                    ("GeoJSON", "geojson", "route.geojson", "application/geo+json", OutputFormat::GeoJson, 3, true),
-                                    ("KML", "kml", "route.kml", "application/vnd.google-earth.kml+xml", OutputFormat::Kml, 0, true),
-                                    ("CSV", "csv", "route.csv", "text/tab-separated-values", OutputFormat::Csv, 0, false),
-                                ];
-                                let is_local = state.engine_backend.get() == EngineBackend::LocalWasm;
-                                view! {
-                                    <div class="subcard">
-                                        <span class="subcard-title">"Export route"</span>
-                                        <div class="download-grid">
-                                            {EXPORTS.iter().map(|&(label, query_fmt, fname, mime, out_fmt, timode, include_pois)| {
-                                                if is_local {
-                                                    view! {
-                                                        <button class="btn-link" on:click=move |_| {
-                                                            download_local_route(state, fname, mime, out_fmt, include_pois);
-                                                        }><IconDownload />{label}</button>
-                                                    }.into_any()
-                                                } else {
-                                                    let href = route_export_url(state, query_fmt, timode, include_pois);
-                                                    view! {
-                                                        <a class="btn-link" href=href download=fname><IconDownload />{label}</a>
-                                                    }.into_any()
-                                                }
-                                            }).collect_view()}
-                                        </div>
-                                    </div>
-                                }
-                            })}
                         </div>
                     }.into_any(),
                     SidebarTab::About => view! {

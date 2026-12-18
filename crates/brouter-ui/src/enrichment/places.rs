@@ -488,7 +488,7 @@ fn build_osm_poi(
 
     let (route_dist_m, off_route_m) = route_points
         .and_then(|pts| project_onto_route(pts, lon, lat))
-        .map_or((None, None), |(rd, off)| (Some(rd), Some(off)));
+        .map_or((None, None), |p| (Some(p.cum_dist_m), Some(p.off_route_m)));
 
     Some(OsmPoi {
         id: key,

@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 import { test, expect } from "@playwright/test";
 import {
   TEST_ROUTE,
@@ -210,6 +211,58 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather, Photos & Overlays)",
     const gpxHref = await page.locator('.download-grid a[download="route.gpx"]').getAttribute("href");
     expect(gpxHref).toContain("&pois=");
     expect(gpxHref).toContain("Radhaus%20Mitte");
+    const gpx = await (await page.request.get(gpxHref)).text();
+    expect(gpx).toContain("<name>Radhaus Mitte</name>");
+    expect(gpx.match(/<wpt /g)).toHaveLength(1);
+
+    // Direct download positions reminders on the course without opening another app.
+    const direct = page.getByRole("button", { name: "GPX with pins on route" });
+    await expect(direct).toBeEnabled();
+    await expect(direct).toHaveAccessibleDescription(/1 pin on the track/);
+    const turns = page.getByRole("checkbox", { name: /Include turn instructions/ });
+    await turns.check();
+    const withTurnsHref = await page.locator('.download-grid a[download="route.gpx"]').getAttribute("href");
+    expect(withTurnsHref).toContain("timode=3");
+    const withTurns = await (await page.request.get(withTurnsHref)).text();
+    expect(withTurns).toContain("<name>Radhaus Mitte</name>");
+    expect(withTurns.match(/<wpt /g).length).toBeGreaterThan(1);
+    expect(withTurns.split("<trk>")[1]).toEqual(gpx.split("<trk>")[1]);
+    const [pinnedFile] = await Promise.all([page.waitForEvent("download"), direct.click()]);
+    expect(pinnedFile.suggestedFilename()).toBe("route-with-pins.gpx");
+    expect(page.context().pages()).toHaveLength(1);
+    await expect(turns).toBeChecked();
+    const projected = await readFile(await pinnedFile.path(), "utf8");
+    expect(projected).toContain(`Original location: ${MOCK_POIS[0].lat.toFixed(6)}, ${MOCK_POIS[0].lon.toFixed(6)}`);
+    expect(projected.match(/<trkpt /g)).toHaveLength(gpx.match(/<trkpt /g).length);
+
+    // Every app uses the displayed route, even with turn cues enabled and no router available.
+    const blockRouter = route => route.abort("blockedbyclient");
+    await page.route("**/brouter?**", blockRouter);
+    for (const [service, host] of [
+      ["Garmin Connect", "connect.garmin.com"],
+      ["komoot", "www.komoot.com"],
+      ["Strava", "www.strava.com"],
+    ]) {
+      await page.context().route(`https://${host}/**`, route => route.fulfill({ body: "Import" }));
+      const [download, tab] = await Promise.all([
+        page.waitForEvent("download"),
+        page.waitForEvent("popup"),
+        page.getByRole("link", { name: new RegExp(service) }).click(),
+      ]);
+      await tab.close();
+      const course = await readFile(await download.path(), "utf8");
+      expect(course).toContain("<name>Radhaus Mitte</name>");
+      expect(course.match(/<wpt /g)).toHaveLength(1);
+      expect(course.split("<trk>")[1]).toEqual(projected.split("<trk>")[1]);
+      if (service === "Garmin Connect") {
+        expect(course).toBe(projected);
+      } else {
+        expect(course).toContain(`<wpt lat="${MOCK_POIS[0].lat.toFixed(6)}" lon="${MOCK_POIS[0].lon.toFixed(6)}">`);
+      }
+    }
+    await page.unroute("**/brouter?**", blockRouter);
+    await turns.uncheck();
+    await expect(page.locator('.download-grid a[download="route.gpx"]')).toHaveAttribute("href", gpxHref);
 
     await nav.getByRole("button", { name: "Explore" }).click();
     // Insert Rewe City as a via-point -> route waypoint count rises from 2 to 3

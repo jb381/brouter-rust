@@ -3,9 +3,12 @@
 use std::borrow::Cow;
 
 pub fn escape_xml10(s: &str) -> Cow<'_, str> {
-    let needs_escape = s
-        .bytes()
-        .any(|b| matches!(b, b'&' | b'<' | b'>' | b'\'' | b'"' | b'\t' | b'\n' | b'\r'));
+    let needs_escape = s.chars().any(|ch| {
+        matches!(
+            ch,
+            '&' | '<' | '>' | '\'' | '"' | '\0'..='\u{1f}' | '\u{fffe}' | '\u{ffff}'
+        )
+    });
     if !needs_escape {
         return Cow::Borrowed(s);
     }
@@ -20,6 +23,8 @@ pub fn escape_xml10(s: &str) -> Cow<'_, str> {
             '\t' => out.push_str("&#x9;"),
             '\n' => out.push_str("&#xA;"),
             '\r' => out.push_str("&#xD;"),
+            // XML 1.0 forbids these characters even as numeric references.
+            '\0'..='\u{1f}' | '\u{fffe}' | '\u{ffff}' => {}
             other => out.push(other),
         }
     }
@@ -60,6 +65,7 @@ mod tests {
     #[test]
     fn xml_and_json_escaping() {
         assert_eq!(escape_xml10("plain"), "plain");
+        assert_eq!(escape_xml10("Café\0\x0b\u{fffe}\u{ffff}"), "Café");
         assert_eq!(
             escape_xml10("<a & \"b\">\n"),
             "&lt;a &amp; &quot;b&quot;&gt;&#xA;"

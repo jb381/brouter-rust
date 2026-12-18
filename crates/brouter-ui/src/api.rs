@@ -365,15 +365,10 @@ pub fn build_roundtrip_url(
     url
 }
 
-/// Triggers a client-side file download via an ephemeral Blob URL (used in offline WASM mode).
+/// Triggers a client-side file download via a temporary Blob URL.
 pub fn trigger_blob_download(filename: &str, mime_type: &str, content: &str) {
     use wasm_bindgen::JsCast;
-    let Some(win) = web_sys::window() else {
-        return;
-    };
-    let Some(doc) = win.document() else {
-        return;
-    };
+
     let parts = js_sys::Array::of1(&wasm_bindgen::JsValue::from_str(content));
     let opts = web_sys::BlobPropertyBag::new();
     opts.set_type(mime_type);
@@ -383,14 +378,21 @@ pub fn trigger_blob_download(filename: &str, mime_type: &str, content: &str) {
     let Ok(url) = web_sys::Url::create_object_url_with_blob(&blob) else {
         return;
     };
-    if let Ok(el) = doc.create_element("a")
+    if let Some(doc) = web_sys::window().and_then(|win| win.document())
+        && let Ok(el) = doc.create_element("a")
         && let Ok(anchor) = el.dyn_into::<web_sys::HtmlAnchorElement>()
     {
         anchor.set_href(&url);
         anchor.set_download(filename);
         anchor.click();
     }
-    let _ = web_sys::Url::revoke_object_url(&url);
+    // Let the browser start reading the download before releasing the Blob.
+    leptos::prelude::set_timeout(
+        move || {
+            let _ = web_sys::Url::revoke_object_url(&url);
+        },
+        std::time::Duration::from_secs(30),
+    );
 }
 
 pub fn parse_lat_lon_query(input: &str) -> Option<(f64, f64)> {

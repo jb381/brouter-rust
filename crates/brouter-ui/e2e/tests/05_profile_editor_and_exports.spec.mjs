@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 import { test, expect } from "@playwright/test";
 import { TEST_ROUTE, openApp, openPlanner, setupPage, waitForRouteSummary } from "./helpers.mjs";
 
@@ -94,6 +95,8 @@ test.describe("05 · Profile Editor, Parameter Overrides, Exports & GPX Import",
     await waitForRouteSummary(page);
 
     await page.getByRole("button", { name: "More", exact: true }).click();
+    await expect(page.getByRole("button", { name: "GPX with pins on route" })).toBeDisabled();
+    await expect(page.getByText("Pin places in Explore to add course points.")).toBeVisible();
     const links = page.locator(".download-grid a.btn-link");
     await expect(links).toHaveCount(4);
 
@@ -113,8 +116,58 @@ test.describe("05 · Profile Editor, Parameter Overrides, Exports & GPX Import",
       expect(resp.status()).toBe(200);
       const body = await resp.text();
       expect(body).toContain(marker);
+      if (label === "GPX") {
+        expect(href).toContain("timode=0");
+        expect(body).not.toContain("<wpt ");
+      }
     }
 
+    tracker.assertNoErrors();
+  });
+
+  test("GPX turns are opt-in and app shortcuts download a clean track before manual import", async ({
+    page, context,
+  }) => {
+    const tracker = await setupPage(page);
+    await openApp(page, ROUTE_HASH + "&profile:turnInstructionMode=2");
+    await openPlanner(page);
+    await waitForRouteSummary(page);
+    await page.getByRole("button", { name: "More", exact: true }).click();
+
+    const turns = page.getByRole("checkbox", { name: /Include turn instructions/ });
+    await expect(turns).not.toBeChecked();
+    await turns.check();
+    await expect(page.getByRole("link", { name: "GPX", exact: true })).toHaveAttribute("href", /timode=2/);
+    await expect(page.getByRole("link", { name: "GeoJSON" })).toHaveAttribute("href", /timode=2/);
+
+    // Stub the new tabs so the test never contacts a third-party service.
+    await context.route("https://**/*", (route) => route.fulfill({ body: "Import" }));
+    for (const [name, url] of [
+      ["Garmin Connect", "https://connect.garmin.com/app/courses"],
+      ["komoot", "https://www.komoot.com/upload"],
+      ["Strava", "https://www.strava.com/maps/create"],
+    ]) {
+      const link = page.getByRole("link", { name });
+      const icon = link.locator("img");
+      await expect(icon).toHaveAttribute("src", /^assets\/export\//);
+      await expect(icon).toHaveAttribute("alt", "");
+      await expect(icon).toHaveJSProperty("naturalWidth", 96);
+      await expect(link).toHaveAttribute("rel", /noreferrer/);
+      const [file, tab] = await Promise.all([
+        page.waitForEvent("download"),
+        page.waitForEvent("popup"),
+        link.click(),
+      ]);
+      await expect(tab).toHaveURL(url);
+      await tab.close();
+      const gpx = await readFile(await file.path(), "utf8");
+      expect(gpx).toContain("<trkpt ");
+      expect(gpx).not.toContain("<wpt ");
+    }
+    await expect(turns).toBeChecked();
+    await turns.uncheck();
+    await expect(page.getByRole("link", { name: "GPX", exact: true })).toHaveAttribute("href", /timode=0/);
+    await expect(page.getByRole("link", { name: "GeoJSON" })).toHaveAttribute("href", /timode=2/);
     tracker.assertNoErrors();
   });
 
