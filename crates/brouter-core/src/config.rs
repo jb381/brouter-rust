@@ -111,6 +111,14 @@ impl TurnInstructionMode {
         }
     }
 
+    /// Whether this mode represents turn cues as individual GPX waypoints.
+    pub fn writes_gpx_waypoints(self) -> bool {
+        matches!(
+            self,
+            Self::AutoChoose | Self::LocusStyle | Self::OsmAndStyle | Self::GpsiesStyle | Self::OruxStyle
+        )
+    }
+
     pub fn code(self) -> u8 {
         self as u8
     }

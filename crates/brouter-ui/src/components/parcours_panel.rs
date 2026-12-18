@@ -152,7 +152,7 @@ pub fn ParcoursPanel(
                             "geojson",
                             3,
                         );
-                        fetch_route(&url, None).await
+                        fetch_route(&url, None).await.map(|route| (route, None))
                     }
                     EngineBackend::LocalWasm => {
                         resolve_or_fetch_profile_source(wasm_store, &prof)
@@ -168,7 +168,7 @@ pub fn ParcoursPanel(
                                         leg.alternative_idx,
                                         None,
                                     )
-                                    .map(|b| b.route)
+                                    .map(|b| (b.route, Some(b.exports)))
                                 })
                             })
                     }
@@ -179,13 +179,14 @@ pub fn ParcoursPanel(
                 }
 
                 match result {
-                    Ok(route) => {
+                    Ok((route, exports)) => {
                         leg.route = Some(route.clone());
                         leg.error = None;
                         state.free_legs.update(|map| {
                             map.insert(key, leg);
                         });
                         if state.active_leg.get_untracked() == Some(key) {
+                            state.local_exports.set(exports);
                             state.route.set(Some(route));
                             state.error.set(None);
                         }

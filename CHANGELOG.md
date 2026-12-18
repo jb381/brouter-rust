@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Reorder waypoints in the planner and free-leg editor by dragging or using the move buttons (#19).
+- Download **GPX with pins on route** to place reminders on the track without opening another app.
+- Download a GPX and open the route import page for Garmin Connect, komoot or Strava from **More → Export to another app**.
+
+### Fixed
+- The Garmin shortcut places pinned stops on the track so off-route shops can appear as course points. GPX descriptions retain the original locations.
+- Web GPX downloads now keep pinned places and omit the generated turn waypoints that Garmin Connect showed as generic course points. Turn instructions remain available under **More → Export route** (#20).
+
 ## [0.8.0] - Vibepacking and Explore improvements
 
 ### Added

@@ -997,6 +997,56 @@ h1 { font: 650 20px/1.3 var(--font); letter-spacing: -.035em; }
 
 .download-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 7px; }
 .download-grid .btn-link { font-size: 12px; }
+.gpx-turns {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding-block: 4px;
+  font-size: 13px;
+  cursor: pointer;
+}
+.gpx-turns input { margin-top: 2px; width: 16px; height: 16px; accent-color: var(--accent); }
+.gpx-turns:has(input:disabled) { color: var(--muted); cursor: default; }
+.gpx-turns small, .app-export small {
+  display: block;
+  margin-top: 2px;
+  font: 400 12px/1.45 var(--font);
+  color: var(--muted);
+}
+.on-route-gpx {
+  min-height: 44px;
+  justify-content: flex-start;
+  gap: 9px;
+}
+.on-route-gpx svg:last-child { margin-left: auto; }
+.on-route-gpx:enabled { color: var(--accent); background: var(--accent-soft); border-color: transparent; }
+.on-route-gpx:enabled:hover { color: var(--accent-hover); border-color: currentColor; }
+.on-route-gpx + .hint-sub { margin-top: -6px; }
+.export-destinations {
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  background: var(--surface);
+}
+.app-export {
+  display: grid;
+  grid-template-columns: 40px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 650;
+  text-decoration: none;
+  transition: background-color .15s;
+}
+.app-export:first-child { border-radius: 11px 11px 0 0; }
+.app-export:last-child { border-radius: 0 0 11px 11px; }
+.app-export + .app-export { border-top: 1px solid var(--border); }
+.app-export img { border-radius: 9px; }
+.app-export svg { color: var(--muted); }
+.app-export:is(:hover, :focus-visible) { background: var(--surface-subtle); }
+.app-export:active { background: var(--accent-soft); }
+.app-export:is(:hover, :focus-visible) svg { color: var(--accent); }
 .stats-grid, .parcours-actions-grid, .weather-summary-grid, .photo-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

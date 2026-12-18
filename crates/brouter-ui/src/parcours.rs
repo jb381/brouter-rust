@@ -3,10 +3,13 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::fmt::Write;
 
+use brouter_util::escape_xml10;
 use serde::{Deserialize, Serialize};
 
 use crate::api::{ComputedRoute, WaypointPt, downsample_lon_lat, haversine_m, is_valid_lon_lat};
+use crate::enrichment::{PinnedPoi, project_onto_route};
 
 /// High-contrast jewel/magenta/teal palette for mandatory parcours overlays,
 /// deliberately distinct from BRouter's green-blue-yellow-orange-red slope ramp.
@@ -430,21 +433,6 @@ pub fn natural_filename_cmp(a: &str, b: &str) -> Ordering {
     ab.len().cmp(&bb.len()).then_with(|| a.cmp(b))
 }
 
-fn escape_xml(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
 pub fn sanitize_filename(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     let mut prev_dash = false;
@@ -469,7 +457,7 @@ fn write_trkpt(out: &mut String, lat: f64, lon: f64, ele: Option<f64>) {
     match ele {
         Some(e) if e.is_finite() => {
             out.push_str(&format!(
-                "      <trkpt lat=\"{lat:.6}\" lon=\"{lon:.6}\"><ele>{e:.1}</ele></trkpt>\n"
+                "      <trkpt lat=\"{lat:.6}\" lon=\"{lon:.6}\"><ele>{e:.2}</ele></trkpt>\n"
             ));
         }
         _ => {
@@ -481,7 +469,7 @@ fn write_trkpt(out: &mut String, lat: f64, lon: f64, ele: Option<f64>) {
 }
 
 fn write_wpt(out: &mut String, lat: f64, lon: f64, name: &str, sym: Option<&str>) {
-    let name_xml = escape_xml(name);
+    let name_xml = escape_xml10(name);
     match sym {
         Some(s) => out.push_str(&format!(
             "  <wpt lat=\"{lat:.6}\" lon=\"{lon:.6}\"><name>{name_xml}</name><sym>{s}</sym></wpt>\n"
@@ -498,7 +486,7 @@ fn write_gpx_document(
     write_wpts: impl FnOnce(&mut String),
     write_trkpts: impl FnOnce(&mut String),
 ) -> String {
-    let title_xml = escape_xml(title);
+    let title_xml = escape_xml10(title);
     let mut out = String::with_capacity(est_pts * 72 + 1024);
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     out.push_str("<gpx xmlns=\"http://www.topografix.com/GPX/1/1\" version=\"1.1\" creator=\"BRouter.rs Ultra-Cycling Planner\">\n");
@@ -512,6 +500,59 @@ fn write_gpx_document(
     out.push_str("  </trk>\n");
     out.push_str("</gpx>\n");
     out
+}
+
+#[derive(Clone, Copy)]
+pub enum PinPlacement {
+    Original,
+    OnRoute,
+}
+
+/// Use the displayed track for manual imports, even if the routing server is unavailable.
+pub fn export_course_gpx(
+    title: &str,
+    route: &ComputedRoute,
+    pins: &[PinnedPoi],
+    placement: PinPlacement,
+) -> String {
+    write_gpx_document(
+        title,
+        route.points.len(),
+        |out| match placement {
+            PinPlacement::Original => {
+                for pin in pins {
+                    write_wpt(out, pin.lat, pin.lon, &pin.name, None);
+                }
+            }
+            PinPlacement::OnRoute => write_course_reminders(out, route, pins),
+        },
+        |out| {
+            for pt in &route.points {
+                write_trkpt(out, pt.lat, pt.lon, pt.ele);
+            }
+        },
+    )
+}
+
+// Garmin Connect can skip waypoints away from the track. Place reminders on
+// the course without moving the actual pins or adding detours.
+fn write_course_reminders(out: &mut String, route: &ComputedRoute, pins: &[PinnedPoi]) {
+    let mut reminders: Vec<_> = pins
+        .iter()
+        .filter_map(|pin| {
+            project_onto_route(&route.points, pin.lon, pin.lat).map(|pos| (pos, pin))
+        })
+        .collect();
+    reminders.sort_by(|(a, _), (b, _)| a.cum_dist_m.total_cmp(&b.cum_dist_m));
+
+    for (pos, pin) in reminders {
+        let _ = writeln!(
+            out,
+            r#"  <wpt lat="{:.6}" lon="{:.6}"><name>{}</name><desc>Place is {:.0} m off course (straight line). Original location: {:.6}, {:.6}</desc><type>poi</type></wpt>"#,
+            pos.lat, pos.lon, escape_xml10(&pin.name),
+            pos.off_route_m, pin.lat, pin.lon,
+        );
+    }
 }
 
 /// Generates a standards-compliant GPX 1.1 document for a single routed free leg.
@@ -677,6 +718,50 @@ mod tests {
             highway_breakdown: Vec::new(),
             surface_breakdown: Vec::new(),
         }
+    }
+
+    #[test]
+    fn on_route_reminders_follow_course_order_and_preserve_original_places() {
+        let route = sample_route(
+            &[(9.0, 52.0, 72.75), (9.0, 52.0, 72.75), (9.01, 52.0, 74.25)],
+            685,
+            1,
+            120,
+        );
+        let pin = |id: &str, lon| PinnedPoi {
+            id: id.into(),
+            name: "Bakery & Café".into(),
+            lon,
+            lat: 52.0008,
+            category: crate::enrichment::PoiCategory::Cafe,
+        };
+        let pins = [pin("1", 9.008), pin("2", 9.002)];
+        let gpx = export_course_gpx("A & B", &route, &pins, PinPlacement::OnRoute);
+        let original = export_course_gpx("A & B", &route, &pins, PinPlacement::Original);
+        assert!(original.contains(r#"<wpt lat="52.000800" lon="9.008000">"#));
+        assert!(original.contains(r#"<wpt lat="52.000800" lon="9.002000">"#));
+        assert_eq!(original.split_once("<trk>").unwrap().1, gpx.split_once("<trk>").unwrap().1);
+        assert_eq!(gpx.matches("<wpt ").count(), 2);
+        assert_eq!(gpx.matches("<name>Bakery &amp; Café</name>").count(), 2);
+        assert_eq!(gpx.matches("89 m off course").count(), 2);
+        assert!(gpx.contains("Original location: 52.000800, 9.002000"));
+        let early = gpx.find(r#"<wpt lat="52.000000" lon="9.002000">"#).unwrap();
+        let late = gpx.find(r#"<wpt lat="52.000000" lon="9.008000">"#).unwrap();
+        assert!(early < late);
+        let parsed = parse_gpx_track(&gpx, "route.gpx").unwrap();
+        assert_eq!(parsed.points.len(), route.points.len());
+        for (pt, original) in parsed.points.iter().zip(&route.points) {
+            assert_eq!((pt.lon, pt.lat, pt.ele), (original.lon, original.lat, original.ele));
+        }
+    }
+
+    #[test]
+    fn projection_uses_the_short_segment_across_the_date_line() {
+        let route = sample_route(&[(179.99, 2.0, 0.0), (-179.99, 2.0, 0.0)], 2225, 0, 300);
+        let point = project_onto_route(&route.points, -179.995, 2.001).unwrap();
+        assert!((point.lon + 179.995).abs() < 1e-8);
+        assert!((point.lat - 2.0).abs() < 1e-8);
+        assert!((point.off_route_m - 111.32).abs() < 0.01);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 pub mod elevation_chart;
 pub mod explore_panel;
+pub mod export_panel;
 pub mod icons;
 pub mod instructions;
 pub mod parcours_panel;

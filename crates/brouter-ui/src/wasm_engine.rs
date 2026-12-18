@@ -107,9 +107,19 @@ pub struct LocalExports {
 }
 
 impl LocalExports {
-    fn track_with_pois(&self, pois: &[crate::enrichment::PinnedPoi]) -> OsmTrack {
-        let mut track = (*self.track).clone();
-        track.pois = pois
+    pub fn export(
+        &self,
+        fmt: OutputFormat,
+        pois: &[crate::enrichment::PinnedPoi],
+        include_gpx_turns: bool,
+    ) -> String {
+        if fmt == OutputFormat::Csv {
+            return format_track(&self.track, fmt);
+        }
+        if fmt == OutputFormat::GeoJson && pois.is_empty() {
+            return self.geojson.clone();
+        }
+        let pois: Vec<Poi> = pois
             .iter()
             .map(|p| Poi {
                 name: p.sanitized_wire_name(),
@@ -117,21 +127,15 @@ impl LocalExports {
                 selev: i16::MIN,
             })
             .collect();
-        track
-    }
-
-    pub fn export(
-        &self,
-        fmt: OutputFormat,
-        pois: &[crate::enrichment::PinnedPoi],
-    ) -> String {
+        if fmt == OutputFormat::Gpx {
+            return brouter_core::format::format_gpx_with_waypoints(&self.track, &pois, include_gpx_turns);
+        }
         if pois.is_empty() {
-            if matches!(fmt, OutputFormat::GeoJson) {
-                return self.geojson.clone();
-            }
             return format_track(&self.track, fmt);
         }
-        format_track(&self.track_with_pois(pois), fmt)
+        let mut track = (*self.track).clone();
+        track.pois = pois;
+        format_track(&track, fmt)
     }
 }
 
@@ -603,6 +607,43 @@ mod tests {
     }
 
     #[test]
+    fn gpx_turn_waypoints_are_optional_and_independent_of_pinned_places() {
+        use brouter_core::{PathElement, VoiceCmd, VoiceHint, VoiceHintList};
+
+        let coord = RawCoord::from_lon_lat(8.7, 50.0);
+        let mut hint = VoiceHint::new(coord, 400, 0, Default::default());
+        hint.cmd = VoiceCmd::KeepRight;
+        let mut track = OsmTrack::new("Test");
+        track.nodes.push(PathElement::new(coord, 400, 0, None));
+        track.voice_hints = Some(VoiceHintList {
+            turn_instruction_mode: TurnInstructionMode::OsmAndStyle,
+            transport_mode: 1,
+            list: vec![hint],
+        });
+        let exports = LocalExports {
+            track: Arc::new(track),
+            geojson: String::new(),
+        };
+        let pinned = [crate::enrichment::PinnedPoi {
+            id: "node/1".into(),
+            name: "Bakery & Café".into(),
+            lon: 8.7,
+            lat: 50.0,
+            category: crate::enrichment::PoiCategory::Bike,
+        }];
+        let clean = exports.export(OutputFormat::Gpx, &pinned, false);
+        assert_eq!(clean.matches("<wpt ").count(), 1);
+        assert!(clean.contains("<name>Bakery &amp; Café</name>"));
+        assert!(!clean.contains("Keep right"));
+        let cues = exports.export(OutputFormat::Gpx, &pinned, true);
+        assert_eq!(cues.matches("<wpt ").count(), 2);
+        assert!(cues.contains("<name>Keep right</name>"));
+        assert_eq!(clean.split_once("<trk>").unwrap().1, cues.split_once("<trk>").unwrap().1);
+        assert!(!exports.export(OutputFormat::Gpx, &[], false).contains("<wpt "));
+        assert_eq!(exports.export(OutputFormat::Gpx, &[], true), brouter_core::format_gpx(&exports.track));
+    }
+
+    #[test]
     fn route_local_supports_all_embedded_profiles_nogos_direct_and_exports() {
         let (rd5, start, end, mid) = build_synthetic_e5_n50_rd5();
         let mut store = WasmRouterStore::new();
@@ -627,10 +668,10 @@ mod tests {
             assert!(bundle.route.points.len() >= 2);
             if name == "tretvieh" {
                 base_dist = bundle.route.distance_m;
-                assert!(bundle.exports.export(OutputFormat::Gpx, &[]).contains("<trkpt"));
-                assert!(bundle.exports.export(OutputFormat::GeoJson, &[]).contains("FeatureCollection"));
-                assert!(bundle.exports.export(OutputFormat::Kml, &[]).contains("<coordinates>"));
-                assert!(bundle.exports.export(OutputFormat::Csv, &[]).contains("Longitude\tLatitude"));
+                assert!(bundle.exports.export(OutputFormat::Gpx, &[], false).contains("<trkpt"));
+                assert!(bundle.exports.export(OutputFormat::GeoJson, &[], false).contains("FeatureCollection"));
+                assert!(bundle.exports.export(OutputFormat::Kml, &[], false).contains("<coordinates>"));
+                assert!(bundle.exports.export(OutputFormat::Csv, &[], false).contains("Longitude\tLatitude"));
 
                 let pinned = vec![crate::enrichment::PinnedPoi {
                     id: "node/99".into(),
@@ -639,9 +680,9 @@ mod tests {
                     lat: mid.1,
                     category: crate::enrichment::PoiCategory::Bike,
                 }];
-                assert!(bundle.exports.export(OutputFormat::Gpx, &pinned).contains("<name>Bike Repair</name>"));
-                assert!(bundle.exports.export(OutputFormat::GeoJson, &pinned).contains("Bike Repair"));
-                assert!(bundle.exports.export(OutputFormat::Kml, &pinned).contains("Bike Repair"));
+                assert!(bundle.exports.export(OutputFormat::Gpx, &pinned, false).contains("<name>Bike Repair</name>"));
+                assert!(bundle.exports.export(OutputFormat::GeoJson, &pinned, false).contains("Bike Repair"));
+                assert!(bundle.exports.export(OutputFormat::Kml, &pinned, false).contains("Bike Repair"));
             }
         }
 

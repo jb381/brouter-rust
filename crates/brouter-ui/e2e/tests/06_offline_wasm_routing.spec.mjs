@@ -70,6 +70,36 @@ test.describe("06 · Offline In-Browser WASM Routing Mode", () => {
     await nav.getByRole("button", { name: "More" }).click();
     await expect(page.locator(".download-grid button.btn-link")).toHaveCount(4);
 
+    const [download] = await Promise.all([
+      page.waitForEvent("download"),
+      page.getByRole("button", { name: "GPX", exact: true }).click(),
+    ]);
+    const gpx = fs.readFileSync(await download.path(), "utf8");
+    expect(gpx).toContain("<trkpt ");
+    expect(gpx).not.toContain("<wpt ");
+    expect(serverRouteCalls).toBe(0);
+
+    await page.getByRole("checkbox", { name: /Include turn instructions/ }).check();
+    const [withTurns] = await Promise.all([
+      page.waitForEvent("download"),
+      page.getByRole("button", { name: "GPX", exact: true }).click(),
+    ]);
+    const withCues = fs.readFileSync(await withTurns.path(), "utf8");
+    expect(withCues).toContain("<wpt ");
+    expect(withCues.split("<trk>")[1]).toEqual(gpx.split("<trk>")[1]);
+
+    await page.context().route("https://connect.garmin.com/**", route => route.fulfill({ body: "Import" }));
+    const [garmin, tab] = await Promise.all([
+      page.waitForEvent("download"),
+      page.waitForEvent("popup"),
+      page.getByRole("link", { name: /Garmin Connect/ }).click(),
+    ]);
+    await tab.close();
+    const course = fs.readFileSync(await garmin.path(), "utf8");
+    expect(course.match(/<trkpt /g)).toHaveLength(gpx.match(/<trkpt /g).length);
+    expect(course).not.toContain("<wpt ");
+    expect(serverRouteCalls).toBe(0);
+
     // Verify offline custom .brf validation in Profile editor
     await page.getByRole("button", { name: "Advanced profile" }).click();
     const intensity = page.locator(".param-item", { hasText: "gravel_intensity" }).locator("select");
