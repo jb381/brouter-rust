@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0] - GPX exports and waypoint reordering
+
 ### Added
 - Reorder waypoints in the planner and free-leg editor by dragging or using the move buttons (#19).
 - Download **GPX with pins on route** to place reminders on the track without opening another app.
