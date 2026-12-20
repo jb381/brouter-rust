@@ -11,7 +11,6 @@
   let savedLegsLayer = null;
   let segmentLayer = null;
   let poiLayer = null;
-  let photoLayer = null;
   let weatherLayer = null;
   let hoverMarker = null;
   let pinsLocked = false;
@@ -27,7 +26,6 @@
     onViewChange: null,
     onPoiAddVia: null,
     onPoiTogglePin: null,
-    onPhotoSelect: null,
   };
   let resizeObserver = null;
 
@@ -385,7 +383,6 @@
       routeLayer = L.layerGroup().addTo(map);
       selection = null;
       poiLayer = L.layerGroup().addTo(map);
-      photoLayer = L.layerGroup().addTo(map);
       weatherLayer = L.layerGroup().addTo(map);
       waypointLayer = L.layerGroup().addTo(map);
 
@@ -403,7 +400,6 @@
             "Waymarked Hiking": waymarkedLayer("hiking"),
             "Waymarked MTB": waymarkedLayer("mtb"),
             "OSM Points of Interest": poiLayer,
-            "Route Photos": photoLayer,
             "Weather & Wind": weatherLayer,
             "Installed .rd5 Segments": segmentLayer,
             "Mandatory Parcours GPX": parcoursLayer,
@@ -841,8 +837,8 @@
       map.setView([lat, lon], targetZoom, { animate: true });
     },
 
-    setEnrichmentCallbacks(onPoiAddVia, onPoiTogglePin, onPhotoSelect) {
-      Object.assign(callbacks, { onPoiAddVia, onPoiTogglePin, onPhotoSelect });
+    setEnrichmentCallbacks(onPoiAddVia, onPoiTogglePin) {
+      Object.assign(callbacks, { onPoiAddVia, onPoiTogglePin });
     },
 
     getBounds() {
@@ -929,72 +925,6 @@
           )
         );
         marker.bindPopup(container, { maxWidth: 260, className: "brouter-rich-popup" });
-      }
-    },
-
-    setPhotos(jsonStr) {
-      if (!map || !photoLayer) return;
-      photoLayer.clearLayers();
-      const photos = JSON.parse(jsonStr);
-      if (!photos || photos.length === 0) return;
-
-      for (const ph of photos) {
-        const bg = ph.color || "#0284c7";
-        const icon = L.divIcon({
-          className: "brouter-photo-icon",
-          html: `<span style="background:${escapeHtml(bg)}">📷</span>`,
-          iconSize: [26, 26],
-          iconAnchor: [13, 13],
-        });
-        const marker = L.marker([ph.lat, ph.lon], { icon }).addTo(photoLayer);
-        marker.bindTooltip(`${escapeHtml(ph.title)} (${escapeHtml(ph.source_label)})`, {
-          direction: "top",
-          offset: [0, -14],
-        });
-
-        const thumbSrc = safeHttpUrl(ph.thumb_url);
-        const metaParts = [ph.source_label];
-        if (ph.captured_at) metaParts.push(ph.captured_at);
-        if (typeof ph.route_dist_m === "number") {
-          metaParts.push(`km ${(ph.route_dist_m / 1000).toFixed(1)}`);
-        }
-
-        const container = el(
-          "div",
-          { class: "photo-popup" },
-          thumbSrc &&
-            el("img", {
-              src: thumbSrc,
-              alt: ph.title || "Route photo",
-              loading: "lazy",
-              class: "photo-popup-img",
-              onClick: (ev) => {
-                ev.stopPropagation();
-                if (callbacks.onPhotoSelect) callbacks.onPhotoSelect(ph.id);
-              },
-            }),
-          el("div", { class: "poi-popup-title" }, ph.title || "Photo"),
-          el("div", { class: "poi-popup-meta" }, metaParts.join(" · ")),
-          el(
-            "div",
-            { class: "poi-popup-actions" },
-            el(
-              "button",
-              {
-                type: "button",
-                class: "poi-popup-btn poi-popup-btn-primary",
-                onClick: (ev) => {
-                  ev.stopPropagation();
-                  if (callbacks.onPhotoSelect) callbacks.onPhotoSelect(ph.id);
-                  marker.closePopup();
-                },
-              },
-              "Preview"
-            ),
-            extLink(ph.page_url, "Source", "poi-popup-btn")
-          )
-        );
-        marker.bindPopup(container, { maxWidth: 270, className: "brouter-rich-popup" });
       }
     },
 

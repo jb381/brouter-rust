@@ -187,10 +187,6 @@ svg_icons! {
         <rect x="4" y="11" width="16" height="10" rx="2" />
         <path d="M8 11V7a4 4 0 0 1 8 0v4" />
     },
-    IconCamera("ui-icon-sm", "2") => {
-        <path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3Z" />
-        <circle cx="12" cy="13" r="3" />
-    },
     IconWind("ui-icon-sm", "2") => {
         <path d="M17.7 7.7a2.5 2.5 0 1 1 1.8 4.3H2" />
         <path d="M9.6 4.6A2 2 0 1 1 11 8H2" />

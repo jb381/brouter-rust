@@ -1,60 +1,21 @@
-//! Explore & Data Enrichment sidebar panel + Photo Lightbox modal:
+//! Explore & Data Enrichment sidebar panel:
 //! - OpenStreetMap POIs via Geofabrik Postpass with Overpass fallback (corridor & viewport search, via-point insert, GPX pinning)
 //! - Route weather & headwind/tailwind forecast via Open-Meteo + offline solar daylight warnings
-//! - Geotagged scenic & street-level photos via Wikimedia Commons & Panoramax
 
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
-use crate::api::RoutePoint;
-use crate::components::icons::{
-    IconCamera, IconCheck, IconClose, IconCompass, IconPin, IconSun, IconWind,
-};
+use crate::components::icons::{IconCheck, IconPin, IconSun, IconWind};
 use crate::components::sidebar::format_distance;
 use crate::enrichment::{
-    PhotoItem, PoiCategory, PoiSearchScope, count_pois_by_category, evaluate_daylight,
-    fetch_osm_pois, fetch_panoramax_photos, fetch_route_weather, fetch_wikimedia_photos,
-    format_datetime_local_input, format_hhmm_local, parse_datetime_local_input,
-    sample_route_coords, wmo_weather_label,
+    PoiCategory, PoiSearchScope, count_pois_by_category, evaluate_daylight, fetch_osm_pois,
+    fetch_route_weather, format_datetime_local_input, format_hhmm_local,
+    parse_datetime_local_input, wmo_weather_label,
 };
 use crate::map_bridge;
-use crate::state::{DrawMode, ExploreSection, UiState};
+use crate::state::{ExploreSection, UiState};
 
 const MAX_VIEWPORT_BBOX_DEG_SQ: f64 = 0.85;
-
-/// Fetches Panoramax street-level photos around a single clicked map point and opens the first match.
-pub fn inspect_street_photo_at(state: UiState, lon: f64, lat: f64) {
-    let seq = state.photo_seq.get_untracked() + 1;
-    state.photo_seq.set(seq);
-    state.photo_loading.set(true);
-    state.photo_error.set(None);
-    let route_pts = state.route.get_untracked().map(|r| r.points);
-
-    spawn_local(async move {
-        let res = fetch_panoramax_photos(&[(lat, lon)], 0.0025, 10, route_pts.as_deref()).await;
-        if state.photo_seq.get_untracked() != seq {
-            return;
-        }
-        state.photo_loading.set(false);
-        match res {
-            Ok(items) if items.is_empty() => {
-                state.photo_error.set(Some(
-                    "No Panoramax street-level photos found within ~250 m of this spot.".to_owned(),
-                ));
-            }
-            Ok(items) => {
-                let first_id = items.first().map(|p| p.id.clone());
-                state.replace_photos(items);
-                if state.draw_mode.get_untracked() == DrawMode::StreetPhoto {
-                    state.selected_photo_id.set(first_id);
-                }
-            }
-            Err(e) => {
-                state.photo_error.set(Some(e));
-            }
-        }
-    });
-}
 
 fn run_poi_search(state: UiState, scope: PoiSearchScope) {
     let cats = state.poi_categories.get_untracked();
@@ -99,56 +60,8 @@ fn run_poi_search(state: UiState, scope: PoiSearchScope) {
     });
 }
 
-fn load_gallery_photos(
-    state: UiState,
-    empty_msg: &'static str,
-    fetch: impl FnOnce(Vec<(f64, f64)>, bool, Option<Vec<RoutePoint>>) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<Vec<PhotoItem>, String>>>,
-    > + 'static,
-) {
-    let route = state.route.get_untracked();
-    let has_route = route.is_some();
-    let anchors: Vec<(f64, f64)> = if let Some(ref r) = route {
-        sample_route_coords(&r.points, 4)
-    } else if let Some(b) = map_bridge::get_map_bounds() {
-        let (lon, lat) = b.center();
-        vec![(lat, lon)]
-    } else if let Some((_, lat, lon)) = state.map_view.get_untracked() {
-        vec![(lat, lon)]
-    } else {
-        Vec::new()
-    };
-    if anchors.is_empty() {
-        state
-            .photo_error
-            .set(Some("Move the map or plan a route first.".to_owned()));
-        return;
-    }
-    let seq = state.photo_seq.get_untracked() + 1;
-    state.photo_seq.set(seq);
-    state.photo_loading.set(true);
-    state.photo_error.set(None);
-    let route_pts = route.map(|r| r.points);
-
-    spawn_local(async move {
-        let res = fetch(anchors, has_route, route_pts).await;
-        if state.photo_seq.get_untracked() != seq {
-            return;
-        }
-        state.photo_loading.set(false);
-        match res {
-            Ok(items) if items.is_empty() => {
-                state.replace_photos(Vec::new());
-                state.photo_error.set(Some(empty_msg.to_owned()));
-            }
-            Ok(items) => state.replace_photos(items),
-            Err(e) => state.photo_error.set(Some(e)),
-        }
-    });
-}
-
 #[component]
-pub fn ExplorePanel(state: UiState, photos_only: bool) -> impl IntoView {
+pub fn ExplorePanel(state: UiState) -> impl IntoView {
     let counts = Memo::new(move |_| count_pois_by_category(&state.pois.read()));
     let route_points = move || state.route.with_untracked(|route| {
         route.as_ref().map(|route| route.points.clone())
@@ -206,43 +119,15 @@ pub fn ExplorePanel(state: UiState, photos_only: bool) -> impl IntoView {
         });
     };
 
-    let load_wikimedia = move |_| {
-        load_gallery_photos(
-            state,
-            "No geotagged Wikimedia Commons photos found nearby.",
-            |anchors, _, route_pts| {
-                Box::pin(async move {
-                    fetch_wikimedia_photos(&anchors, 2_500, route_pts.as_deref()).await
-                })
-            },
-        );
-    };
-
-    let load_panoramax = move |_| {
-        load_gallery_photos(
-            state,
-            "No Panoramax street-level imagery found here yet. Try Wikimedia scenic photos.",
-            |anchors, has_route, route_pts| {
-                Box::pin(async move {
-                    let half_deg = if has_route { 0.008 } else { 0.012 };
-                    fetch_panoramax_photos(&anchors, half_deg, 8, route_pts.as_deref()).await
-                })
-            },
-        );
-    };
-
     view! {
         <div class="tab-section explore-tab">
-            <div hidden=photos_only class="explore-switch" role="group" aria-label="Explore">
+            <div class="explore-switch" role="group" aria-label="Explore">
                 {[
                     (ExploreSection::Places, "Places"),
                     (ExploreSection::Weather, "Weather"),
                 ].into_iter().map(|(section, label)| view! {
                     <button aria-pressed=move || (state.explore_section.get() == section).to_string()
                         on:click=move |_| {
-                            if state.draw_mode.get_untracked() == DrawMode::StreetPhoto {
-                                state.draw_mode.set(DrawMode::Waypoint);
-                            }
                             state.explore_section.set(section);
                         }
                     >{label}</button>
@@ -251,7 +136,7 @@ pub fn ExplorePanel(state: UiState, photos_only: bool) -> impl IntoView {
             // ----------------------------------------------------------------
             // 1. OpenStreetMap POIs
             // ----------------------------------------------------------------
-            <div class="subcard explore-card" hidden=move || photos_only || state.explore_section.get() != ExploreSection::Places>
+            <div class="subcard explore-card" hidden=move || state.explore_section.get() != ExploreSection::Places>
                 <div class="subcard-header">
                     <span class="subcard-title">"Find a stop"</span>
                     {move || (!state.pois.read().is_empty()
@@ -444,7 +329,7 @@ pub fn ExplorePanel(state: UiState, photos_only: bool) -> impl IntoView {
             // ----------------------------------------------------------------
             // 2. Weather, Headwind/Tailwind & Offline Daylight (Open-Meteo)
             // ----------------------------------------------------------------
-            <div class="subcard explore-card" hidden=move || photos_only || state.explore_section.get() != ExploreSection::Weather>
+            <div class="subcard explore-card" hidden=move || state.explore_section.get() != ExploreSection::Weather>
                 <div class="subcard-header">
                     <span class="subcard-title explore-section-head">
                         <IconWind />
@@ -627,199 +512,6 @@ pub fn ExplorePanel(state: UiState, photos_only: bool) -> impl IntoView {
                     <p class="hint-sub">"Plan a route to see sunset margins, rain risk, and headwind/tailwind along your ride."</p>
                 })}
             </div>
-
-            // ----------------------------------------------------------------
-            // 3. Geotagged Photos & Street Previews (Wikimedia + Panoramax)
-            // ----------------------------------------------------------------
-            <div class="subcard explore-card" hidden=!photos_only>
-                <div class="subcard-header">
-                    <span class="subcard-title explore-section-head">
-                        <IconCamera />
-                        <span>"Photos & street preview"</span>
-                    </span>
-                    {move || (!state.photos.read().is_empty()
-                        || state.photo_error.read().is_some()).then(|| view! {
-                        <button
-                            class="btn-compact"
-                            on:click=move |_| state.clear_photos()
-                        >"Clear"</button>
-                    })}
-                </div>
-                <p class="hint-sub">
-                    "Check road surfaces or browse nearby landmarks."
-                </p>
-
-                <div class="explore-action-row photo-action-row">
-                    <button
-                        class="explore-btn"
-                        disabled=move || state.photo_loading.get()
-                        on:click=load_panoramax
-                    >
-                        {move || if state.photo_loading.get() { "Loading…" } else { "Panoramax" }}
-                    </button>
-                    <button
-                        class="explore-btn"
-                        disabled=move || state.photo_loading.get()
-                        on:click=load_wikimedia
-                    >"Wikimedia"</button>
-                    <button
-                        class="explore-btn"
-                        disabled=move || state.draw_mode.get() == DrawMode::Ride
-                        class:primary=move || state.draw_mode.get() == DrawMode::StreetPhoto
-                        title="Click any spot on the map to inspect the nearest Panoramax street-level photo"
-                        on:click=move |_| {
-                            let next = if state.draw_mode.get_untracked() == DrawMode::StreetPhoto {
-                                DrawMode::Waypoint
-                            } else {
-                                DrawMode::StreetPhoto
-                            };
-                            state.roundtrip_open.set(false);
-                            state.draw_mode.set(next);
-                            if next == DrawMode::StreetPhoto {
-                                state.reveal_map();
-                            }
-                        }
-                    >
-                        <IconCompass />
-                        <span>{move || if state.draw_mode.get() == DrawMode::StreetPhoto { "Picking…" } else { "Pick on map" }}</span>
-                    </button>
-                </div>
-
-                {move || state.photo_error.get().map(|err| view! {
-                    <div class="explore-notice explore-notice-err">{err}</div>
-                })}
-
-                {move || {
-                    let photos = state.photos.get();
-                    (!photos.is_empty()).then(|| view! {
-                        <div class="photo-grid">
-                            {photos.into_iter().map(|ph| {
-                                let id_click = ph.id.clone();
-                                let lat = ph.lat;
-                                let lon = ph.lon;
-                                let badge_style = format!("background:{};", ph.source.color());
-                                let km_tag = ph.route_dist_m.map(|d| format!("km {:.1}", d / 1000.0));
-                                view! {
-                                    <button
-                                        class="photo-card"
-                                        on:click=move |_| {
-                                            state.selected_photo_id.set(Some(id_click.clone()));
-                                            map_bridge::pan_to(lon, lat);
-                                        }
-                                    >
-                                        <div class="photo-card-thumb-wrap">
-                                            <img src=ph.thumb_url alt=ph.title.clone() loading="lazy" />
-                                            <span class="photo-card-badge" style=badge_style>{ph.source.label()}</span>
-                                            {km_tag.map(|k| view! {
-                                                <span class="photo-card-km">{k}</span>
-                                            })}
-                                        </div>
-                                        <span class="photo-card-title">{ph.title}</span>
-                                    </button>
-                                }
-                            }).collect_view()}
-                        </div>
-                    })
-                }}
-            </div>
         </div>
-    }
-}
-
-/// Lightbox modal for inspecting Panoramax street-level and Wikimedia Commons photos at full size.
-#[component]
-pub fn PhotoLightboxModal(state: UiState) -> impl IntoView {
-    view! {
-        {move || {
-            let sel_id = state.selected_photo_id.get()?;
-            let photos = state.photos.get();
-            let idx = photos.iter().position(|p| p.id == sel_id)?;
-            let photo = photos[idx].clone();
-            let total = photos.len();
-            let prev_id = if idx > 0 { Some(photos[idx - 1].id.clone()) } else { None };
-            let next_id = if idx + 1 < total { Some(photos[idx + 1].id.clone()) } else { None };
-            let lat = photo.lat;
-            let lon = photo.lon;
-            let badge_style = format!("background:{};", photo.source.color());
-
-            Some(view! {
-                <div
-                    class="editor-overlay photo-lightbox-backdrop"
-                    role="dialog"
-                    aria-modal="true"
-                    aria-label="Photo preview"
-                    on:click=move |ev| {
-                        if ev.target() == ev.current_target() {
-                            state.selected_photo_id.set(None);
-                        }
-                    }
-                >
-                    <div class="editor-modal photo-lightbox-card">
-                        <div class="card-title">
-                            <div class="photo-lightbox-head-title">
-                                <span class="photo-card-badge" style=badge_style>{photo.source.label()}</span>
-                                <strong>{photo.title.clone()}</strong>
-                            </div>
-                            <button
-                                class="icon-del"
-                                aria-label="Close photo preview"
-                                on:click=move |ev| {
-                                    ev.stop_propagation();
-                                    state.selected_photo_id.set(None);
-                                }
-                            ><IconClose /></button>
-                        </div>
-                        <div class="photo-lightbox-body">
-                            <img src=photo.full_url alt=photo.title.clone() />
-                        </div>
-                        <div class="photo-lightbox-meta">
-                            <span>
-                                {format!(
-                                    "{}/{total}{}{}",
-                                    idx + 1,
-                                    photo.captured_at.as_ref().map(|d| format!(" · {d}")).unwrap_or_default(),
-                                    photo.attribution.as_ref().map(|a| format!(" · {a}")).unwrap_or_default(),
-                                )}
-                            </span>
-                            <div class="btn-row">
-                                {prev_id.map(|pid| view! {
-                                    <button
-                                        class="btn-compact"
-                                        on:click=move |ev| {
-                                            ev.stop_propagation();
-                                            state.selected_photo_id.set(Some(pid.clone()));
-                                        }
-                                    >"← Prev"</button>
-                                })}
-                                {next_id.map(|nid| view! {
-                                    <button
-                                        class="btn-compact"
-                                        on:click=move |ev| {
-                                            ev.stop_propagation();
-                                            state.selected_photo_id.set(Some(nid.clone()));
-                                        }
-                                    >"Next →"</button>
-                                })}
-                                <button
-                                    class="btn-compact"
-                                    on:click=move |ev| {
-                                        ev.stop_propagation();
-                                        state.selected_photo_id.set(None);
-                                        state.reveal_map();
-                                        map_bridge::pan_to_zoom(lon, lat, 16);
-                                    }
-                                >"Center map"</button>
-                                <a
-                                    class="btn-link btn-compact"
-                                    href=photo.page_url
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                >"Open source"</a>
-                            </div>
-                        </div>
-                    </div>
-                </div>
-            })
-        }}
     }
 }

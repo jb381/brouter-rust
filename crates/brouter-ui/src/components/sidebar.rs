@@ -7,7 +7,7 @@ use crate::api::{ParamType, TagShare, fetch_profile_source, reverse_waypoints};
 use crate::components::explore_panel::ExplorePanel;
 use crate::components::export_panel::ExportPanel;
 use crate::components::icons::{
-    BrandLogo, IconArrow, IconBan, IconBike, IconCamera, IconCar, IconClose, IconCompass,
+    BrandLogo, IconArrow, IconBan, IconBike, IconCar, IconClose, IconCompass,
     IconDatabase, IconFlag, IconFoot, IconLoop, IconPanelLeft, IconPolygon,
     IconReverse, IconRoute, IconSettings,
 };
@@ -281,11 +281,6 @@ pub fn Sidebar(
     let scroll = NodeRef::<leptos::html::Div>::new();
     Effect::new(move |_| {
         let tab = active_tab();
-        if tab != SidebarTab::Photos
-            && state.draw_mode.get_untracked() == DrawMode::StreetPhoto
-        {
-            state.draw_mode.set(DrawMode::Waypoint);
-        }
         state.explore_section.track();
         if state.sidebar_open.get()
             && let Some(panel) = scroll.get()
@@ -309,8 +304,6 @@ pub fn Sidebar(
                     && !ev.default_prevented()
                     && state.sidebar_open.get_untracked()
                     && !state.editor_open.get_untracked()
-                    && state.selected_photo_id.get_untracked().is_none()
-                    && state.draw_mode.get_untracked() != DrawMode::StreetPhoto
                 {
                     ev.prevent_default();
                     state.sidebar_open.set(false);
@@ -354,7 +347,6 @@ pub fn Sidebar(
                     SidebarTab::Turns => "Directions",
                     SidebarTab::Data => "Routing data",
                     SidebarTab::More => "More",
-                    SidebarTab::Photos => "Photos",
                     SidebarTab::About => "About",
                 }}</h1>
                 {move || (active_tab() == SidebarTab::Waypoints).then(|| view! {
@@ -722,9 +714,6 @@ pub fn Sidebar(
                                 <button on:click=move |_| state.sidebar_tab.set(SidebarTab::Profile)>
                                     <IconSettings />"Advanced profile"<IconArrow />
                                 </button>
-                                <button on:click=move |_| state.sidebar_tab.set(SidebarTab::Photos)>
-                                    <IconCamera />"Photos & street preview"<IconArrow />
-                                </button>
                                 <button on:click=move |_| state.sidebar_tab.set(SidebarTab::About)>
                                     <IconCompass />"About"<IconArrow />
                                 </button>
@@ -737,8 +726,7 @@ pub fn Sidebar(
                             <VersionFooter />
                         </div>
                     }.into_any(),
-                    SidebarTab::Photos => view! { <ExplorePanel state=state photos_only=true /> }.into_any(),
-                    SidebarTab::Explore => view! { <ExplorePanel state=state photos_only=false /> }.into_any(),
+                    SidebarTab::Explore => view! { <ExplorePanel state=state /> }.into_any(),
                     SidebarTab::Parcours => view! { <ParcoursPanel state=state wasm_store=wasm_store /> }.into_any(),
                     SidebarTab::Turns => view! {
                         <button class="primary start-ride" hidden=move || state.route.read().is_none() || state.ride_tab.get().is_some()

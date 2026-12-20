@@ -151,19 +151,18 @@ select { cursor: pointer; }
 .planner-heading, .subcard-header, .section-meta, .custom-badge-row,
 .sidebar-footer, .elevation-header, .param-item, .editor-modal .card-title,
 .roundtrip-head, .free-leg-head, .active-leg-foot, .active-leg-banner,
-.pinned-pois-head, .daylight-row, .photo-lightbox-meta, .poi-popup-head {
+.pinned-pois-head, .daylight-row, .poi-popup-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
 }
 .planner-heading, .subcard-header, .section-meta, .custom-badge-row,
-.sidebar-footer, .param-item, .active-leg-banner, .daylight-row, .photo-lightbox-meta {
+.sidebar-footer, .param-item, .active-leg-banner, .daylight-row {
   gap: 8px;
 }
 .sidebar-footer-meta, .search-result-title, .search-result-sub, .gpx-ref-name,
 .parcours-name, .active-leg-banner-text span, .pinned-poi-name, .poi-item-name,
-.poi-item-sub, .poi-item-detour, .weather-cp-cond, .photo-card-title,
-.photo-lightbox-head-title strong {
+.poi-item-sub, .poi-item-detour, .weather-cp-cond {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1050,7 +1049,7 @@ h1 { font: 650 20px/1.3 var(--font); letter-spacing: -.035em; }
 .app-export:is(:hover, :focus-visible) { background: var(--surface-subtle); }
 .app-export:active { background: var(--accent-soft); }
 .app-export:is(:hover, :focus-visible) svg { color: var(--accent); }
-.stats-grid, .parcours-actions-grid, .weather-summary-grid, .photo-grid {
+.stats-grid, .parcours-actions-grid, .weather-summary-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
 }
@@ -1294,8 +1293,7 @@ button.tools-toggle[aria-expanded="true"] { color: white; background: var(--acce
 .free-leg-card, .free-leg-title-col, .active-leg-editor, .leg-wpt-list,
 .active-leg-banner-text, .pinned-pois-box, .pinned-pois-list,
 .poi-results-list, .poi-item-body, .poi-item-actions, .weather-dep-label,
-.daylight-card, .weather-report-wrap, .weather-checkpoints, .photo-card,
-.poi-popup, .photo-popup {
+.daylight-card, .weather-report-wrap, .weather-checkpoints, .poi-popup {
   display: flex;
   flex-direction: column;
 }
@@ -1518,7 +1516,7 @@ button.tools-toggle[aria-expanded="true"] { color: white; background: var(--acce
 .wpt-lock-icon .ui-icon-sm { width: 14px; height: 14px; }
 
 /* ============================================================================
- * Explore & Data Enrichment (OSM POIs, Weather/Daylight, Photos & Map Popups)
+ * Explore & Data Enrichment (OSM POIs, Weather/Daylight & Map Popups)
  * ============================================================================ */
 
 .explore-tab { gap: 18px; }
@@ -1662,47 +1660,8 @@ button.tools-toggle[aria-expanded="true"] { color: white; background: var(--acce
   white-space: nowrap;
 }
 
-/* Photos & Lightbox */
-.photo-action-row .explore-btn { display: inline-flex; align-items: center; justify-content: center; gap: 4px; }
-.photo-grid { gap: 8px; max-height: 310px; overflow-y: auto; }
-.photo-card {
-  padding: 0;
-  overflow: hidden;
-  border-radius: 10px;
-  border: 1px solid var(--border);
-  background: #ffffff;
-  text-align: left;
-}
-.photo-card:hover { border-color: var(--accent); }
-.photo-card-thumb-wrap { position: relative; width: 100%; aspect-ratio: 4 / 3; background: #e2e8f0; overflow: hidden; }
-.photo-card-thumb-wrap img { width: 100%; height: 100%; object-fit: cover; display: block; }
-.photo-card-badge, .photo-card-km {
-  position: absolute;
-  font-weight: 700;
-  color: #ffffff;
-  padding: 1px 6px;
-  border-radius: 999px;
-}
-.photo-card-badge { top: 5px; left: 5px; font-size: 9.5px; }
-.photo-card-km { bottom: 5px; right: 5px; font-size: 10px; background: rgba(15, 23, 42, 0.75); }
-.photo-card-title { font-size: 11px; font-weight: 550; padding: 6px 7px; color: var(--text); }
-.photo-lightbox-card { max-width: min(820px, 94vw); max-height: 90dvh; }
-.photo-lightbox-head-title { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.photo-lightbox-head-title .photo-card-badge { position: static; flex: none; }
-.photo-lightbox-body {
-  display: flex;
-  justify-content: center;
-  align-items: center;
-  background: #0f172a;
-  border-radius: 10px;
-  overflow: hidden;
-  max-height: 62dvh;
-}
-.photo-lightbox-body img { max-width: 100%; max-height: 62dvh; object-fit: contain; display: block; }
-.photo-lightbox-meta { flex-wrap: wrap; font-size: 12px; color: var(--muted); }
-
-/* Leaflet POI, Photo & Weather Markers / Popups */
-.brouter-poi-icon span, .brouter-photo-icon span {
+/* Leaflet POI & Weather Markers / Popups */
+.brouter-poi-icon span {
   display: grid;
   place-items: center;
   width: 24px;
@@ -1729,7 +1688,7 @@ button.tools-toggle[aria-expanded="true"] { color: white; background: var(--acce
   white-space: nowrap;
 }
 .weather-pin-arrow { display: inline-block; font-size: 13px; line-height: 1; }
-.poi-popup, .photo-popup { gap: 5px; font-family: var(--font); }
+.poi-popup { gap: 5px; font-family: var(--font); }
 .poi-popup-cat { font-size: 10px; font-weight: 700; color: #ffffff; padding: 1px 7px; border-radius: 999px; }
 .poi-popup-km { font-size: 11px; font-weight: 700; color: #2563eb; }
 .poi-popup-title { font-size: 13px; font-weight: 700; color: #0f172a; }
@@ -1752,7 +1711,6 @@ button.tools-toggle[aria-expanded="true"] { color: white; background: var(--acce
 .poi-popup-btn:hover { background: #e2e8f0; }
 .poi-popup-btn-primary { background: var(--accent); border-color: var(--accent); color: #ffffff; }
 .poi-popup-btn-primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
-.photo-popup-img { width: 100%; max-height: 140px; object-fit: cover; border-radius: 7px; cursor: pointer; }
 
 /* Location is a Leaflet control so it stacks with the zoom and attribution controls. */
 #brouter-map .locate-control { margin: 0 var(--inset) 12px 0; position: relative; }
@@ -1798,7 +1756,7 @@ button.tools-toggle[aria-expanded="true"] { color: white; background: var(--acce
     .leg-wpt-row:has(.wpt-move) .wpt-jump { flex-basis: 100%; }
     .leg-wpt-row .wpt-move { margin-left: auto; }
   }
-  .explore-tab .poi-results-list, .explore-tab .photo-grid { max-height: none; }
+  .explore-tab .poi-results-list { max-height: none; }
   .poi-popup-actions .poi-popup-btn, .explore-tab .poi-item-main { min-height: 44px; }
   .explore-tab .explore-btn { padding: 6px; }
   .explore-tab .weather-datetime-input, .sidebar .nav-profile-select { font-size: 16px; }
@@ -1808,7 +1766,6 @@ button.tools-toggle[aria-expanded="true"] { color: white; background: var(--acce
   .explore-tab .weather-cp-row { grid-template-columns: auto 1fr auto; font-size: 13px; }
   .weather-cp-row .weather-cp-cond { grid-area: 2 / 1 / 3 / 3; }
   .weather-cp-row .weather-cp-wind, .weather-cp-row .weather-cp-rain { text-align: right; }
-  .explore-tab .photo-action-row .explore-btn { flex-basis: 110px; }
   .sidebar-scroll { scroll-padding-block: 12px; }
   .back-to-map { display: flex; margin: 8px var(--gutter) max(10px, env(safe-area-inset-bottom)); min-height: 46px; font-size: 14px; }
   .sidebar-footer { padding-bottom: max(8px, env(safe-area-inset-bottom)); }
