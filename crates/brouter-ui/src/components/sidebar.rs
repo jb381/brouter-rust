@@ -277,7 +277,7 @@ pub fn Sidebar(
     );
     let scroll = NodeRef::<leptos::html::Div>::new();
     Effect::new(move |_| {
-        let tab = active_tab();
+        let _ = active_tab();
         state.explore_section.track();
         if state.sidebar_open.get()
             && let Some(panel) = scroll.get()

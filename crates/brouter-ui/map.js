@@ -13,7 +13,6 @@
   let poiLayer = null;
   let weatherLayer = null;
   let hoverMarker = null;
-  let pinsLocked = false;
   let locationControl;
   let callbacks = {
     onMapClick: null,
@@ -78,22 +77,17 @@
       .replace(/'/g, "&#39;");
   }
 
-  // Keep snapshots and the optional ride watch mutually exclusive. Invalidate
-  // pending callbacks when stopping or changing modes, even after clearWatch.
+  // One-shot location snapshot button. Invalidate pending callbacks on destroy.
   function addLocateControl(map) {
     const control = L.control({ position: "bottomright" });
-    // Show the rider even when a waypoint marker occupies the same spot.
+    // Show the user even when a waypoint marker occupies the same spot.
     const pane = map.createPane("locationPane");
     pane.style.zIndex = "625";
     pane.style.pointerEvents = "none";
     const options = { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 };
     let fix = null;
     let marker, expiry, messageTimeout, button, status;
-    let watchId = null;
     let generation = 0;
-    let follow = false;
-    const pauseFollow = () => { follow = false; };
-    map.on("dragstart popupopen", pauseFollow);
 
     function announce(message) {
       clearTimeout(messageTimeout);
@@ -107,50 +101,18 @@
       fix = null;
     }
     function destroy() {
-      watch(false);
+      generation++;
+      clearFix();
       clearTimeout(messageTimeout);
-      map.off("dragstart popupopen", pauseFollow);
     }
-    function showFix(coords, center, zoom) {
+    function showFix(coords, zoom) {
       fix = L.latLng(coords.latitude, coords.longitude);
-      if (center) map.setView(fix, zoom, { animate: false });
+      map.setView(fix, zoom, { animate: false });
       if (marker) marker.setLatLng(fix);
       else marker = L.circleMarker(fix, {
         className: "location-fix", pane: "locationPane", interactive: false,
         radius: 9, color: "white", weight: 3, fillColor: "#2159ed", fillOpacity: 1,
       }).addTo(map);
-    }
-    function watch(start) {
-      const token = ++generation;
-      if (watchId !== null) navigator.geolocation.clearWatch(watchId);
-      watchId = null;
-      button.disabled = false;
-      status.textContent = "";
-      clearFix();
-      follow = start;
-      if (!start) return;
-      if (!navigator.geolocation?.watchPosition) {
-        if (callbacks.gps) callbacks.gps("unavailable", 0, 0, 0);
-        return;
-      }
-      const weak = () => {
-        if (token !== generation) return;
-        clearFix();
-        if (callbacks.gps) callbacks.gps("weak", 0, 0, 0);
-      };
-      watchId = navigator.geolocation.watchPosition(({ coords }) => {
-        if (token !== generation) return;
-        if (!(coords.accuracy <= 60)) return weak();
-        showFix(coords, follow, marker ? map.getZoom() : Math.max(map.getZoom(), 15));
-        clearTimeout(expiry);
-        expiry = setTimeout(weak, 25000);
-        if (callbacks.gps) callbacks.gps("fix", coords.longitude, coords.latitude, coords.accuracy);
-      }, ({ code }) => {
-        if (token !== generation) return;
-        if (code !== 1) return weak();
-        watch(false);
-        if (callbacks.gps) callbacks.gps("denied", 0, 0, 0);
-      }, options);
     }
 
     control.onAdd = () => {
@@ -163,12 +125,6 @@
       status = L.DomUtil.create("span", "locate-status", box);
       status.setAttribute("role", "status");
       button.onclick = () => {
-        if (watchId !== null) {
-          follow = true;
-          if (marker) map.setView(fix, Math.max(map.getZoom(), 15), { animate: false });
-          else announce("Waiting for GPS…");
-          return;
-        }
         if (!navigator.geolocation) return announce("Location unavailable.");
         const token = ++generation;
         button.disabled = true;
@@ -176,7 +132,7 @@
         navigator.geolocation.getCurrentPosition(({ coords }) => {
           if (token !== generation) return;
           button.disabled = false;
-          showFix(coords, true, Math.max(map.getZoom(), 15));
+          showFix(coords, Math.max(map.getZoom(), 15));
           clearTimeout(expiry);
           expiry = setTimeout(clearFix, 60000);
           announce(`Location snapshot · ±${Math.round(coords.accuracy)} m`);
@@ -190,8 +146,8 @@
     };
     control.addTo(map);
     return {
-      watch, pauseFollow, destroy,
-      privateView: (center) => watchId !== null || (fix !== null && center.distanceTo(fix) < 1000),
+      destroy,
+      privateView: (center) => fix !== null && center.distanceTo(fix) < 1000,
     };
   }
 
@@ -238,7 +194,7 @@
     layer.on("contextmenu", (ev) => {
       L.DomEvent.preventDefault(ev);
       L.DomEvent.stopPropagation(ev);
-      if (!pinsLocked && callbacks[cbName]) callbacks[cbName](idx);
+      if (callbacks[cbName]) callbacks[cbName](idx);
     });
   }
 
@@ -266,12 +222,6 @@
   }
 
   window.__brouterMap = {
-    setGpsCallback(callback) { callbacks.gps = callback; },
-    watchLocation(start) {
-      if (!locationControl) return;
-      locationControl.watch(start);
-    },
-
     init(
       containerId,
       onMapClick,
@@ -315,7 +265,6 @@
       }
       routeHitLine = null;
       selection = null;
-      pinsLocked = false;
       if (map) {
         map.remove();
         hoverMarker = null;
@@ -442,10 +391,8 @@
       }
     },
 
-    setWaypoints(jsonStr, lockEndpoints, lockPins) {
+    setWaypoints(jsonStr, lockEndpoints) {
       if (!map || !waypointLayer) return;
-      if (pinsLocked !== lockPins) map.closePopup();
-      pinsLocked = lockPins;
       const pts = safeParseJson(jsonStr, "setWaypoints");
       if (!Array.isArray(pts)) return;
       waypointLayer.clearLayers();
@@ -464,13 +411,10 @@
           iconAnchor: [16, 16],
         });
         const marker = L.marker([pt.lat, pt.lon], {
-          draggable: !isLockedEnd && !pinsLocked,
-          interactive: !pinsLocked,
-          keyboard: !pinsLocked,
+          draggable: !isLockedEnd,
           zIndexOffset: 1000,
           icon,
         }).addTo(waypointLayer);
-        if (pinsLocked) return;
         const tip = isLockedEnd
           ? isStart
             ? "Leg Start (anchored to parcours end)"
@@ -600,10 +544,10 @@
       routeHitLine = addHitLine(
         routeLayer,
         latlngs,
-        () => (pinsLocked ? "Pins locked" : "Click route to insert a via-point"),
+        "Click route to insert a via-point",
         { sticky: true, opacity: 0.9 },
         (ev) => {
-          if (!pinsLocked && callbacks.onRouteClick) callbacks.onRouteClick(ev.latlng.lng, ev.latlng.lat);
+          if (callbacks.onRouteClick) callbacks.onRouteClick(ev.latlng.lng, ev.latlng.lat);
         }
       );
       // Keep the selection visible when switching between slope and blue.
@@ -663,7 +607,6 @@
 
       const bounds = selection.line.getBounds();
       if (reveal && !map.getBounds().contains(bounds)) {
-        locationControl.pauseFollow();
         map.fitBounds(bounds, { padding: [36, 36], maxZoom: map.getZoom() });
       }
     },
@@ -764,7 +707,7 @@
         }
 
         addHitLine(savedLegsLayer, latlngs, tip, { sticky: true, opacity: 0.95 }, () => {
-          if (!pinsLocked && callbacks.onSavedLegClick) {
+          if (callbacks.onSavedLegClick) {
             callbacks.onSavedLegClick(leg.from_id, leg.to_id);
           }
         });
@@ -818,7 +761,6 @@
 
     fitRoute(jsonStr) {
       if (!map) return;
-      locationControl.pauseFollow();
       const coords = JSON.parse(jsonStr);
       if (!coords || coords.length < 2) return;
       map.fitBounds(L.latLngBounds(toLatLngs(coords)), { padding: [36, 36] });
@@ -826,13 +768,11 @@
 
     panTo(lon, lat) {
       if (!map) return;
-      locationControl.pauseFollow();
       map.panTo([lat, lon], { animate: true, duration: 0.35 });
     },
 
     panToZoom(lon, lat, minZoom) {
       if (!map) return;
-      locationControl.pauseFollow();
       const targetZoom = Math.max(map.getZoom(), minZoom || 13);
       map.setView([lat, lon], targetZoom, { animate: true });
     },
@@ -903,7 +843,7 @@
                 class: "poi-popup-btn poi-popup-btn-primary",
                 onClick: (ev) => {
                   ev.stopPropagation();
-                  if (!pinsLocked && callbacks.onPoiAddVia) callbacks.onPoiAddVia(poi.lon, poi.lat);
+                  if (callbacks.onPoiAddVia) callbacks.onPoiAddVia(poi.lon, poi.lat);
                   marker.closePopup();
                 },
               },
@@ -916,7 +856,7 @@
                 class: "poi-popup-btn",
                 onClick: (ev) => {
                   ev.stopPropagation();
-                  if (!pinsLocked && callbacks.onPoiTogglePin) callbacks.onPoiTogglePin(poi.id);
+                  if (callbacks.onPoiTogglePin) callbacks.onPoiTogglePin(poi.id);
                   marker.closePopup();
                 },
               },

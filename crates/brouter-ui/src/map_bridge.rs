@@ -107,12 +107,11 @@ pub fn show_segments_overlay() {
     call_bridge("showSegmentsOverlay", &Array::new());
 }
 
-pub fn sync_waypoints(waypoints: &[WaypointPt], lock_endpoints: bool, locked: bool) {
+pub fn sync_waypoints(waypoints: &[WaypointPt], lock_endpoints: bool) {
     if let Ok(json) = serde_json::to_string(waypoints) {
-        let args = Array::of3(
+        let args = Array::of2(
             &JsValue::from_str(&json),
             &JsValue::from_bool(lock_endpoints),
-            &JsValue::from_bool(locked),
         );
         call_bridge("setWaypoints", &args);
     }
@@ -411,14 +410,4 @@ pub fn sync_weather(report: Option<&RouteWeatherReport>, tz_offset_east_min: i32
         None => Vec::new(),
     };
     send_json("setWeatherPoints", &payload);
-}
-
-pub fn register_gps(on_fix: impl Fn(String, f64, f64, f64) + 'static) {
-    let callback = Closure::<dyn Fn(String, f64, f64, f64)>::new(on_fix);
-    call_bridge("setGpsCallback", &Array::of1(callback.as_ref()));
-    callback.forget();
-}
-
-pub fn watch_location(start: bool) {
-    call_bridge("watchLocation", &Array::of1(&JsValue::from_bool(start)));
 }

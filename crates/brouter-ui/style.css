@@ -1791,21 +1791,16 @@ button.tools-toggle[aria-expanded="true"] { color: white; background: var(--acce
   .elevation-drawer { position: relative; }
   .elevation-chart-wrap { height: 90px; padding-right: 82px; }
   .seg-toggle { flex-direction: column; }
-  .riding .elevation-chart-wrap { padding-right: 0; }
   @container (min-width: 550px) {
     .elevation-header { grid-template-columns: minmax(286px, 1fr) minmax(254px, 1.1fr); }
     .route-actions { border-bottom: none; border-right: 1px solid var(--border); padding: 4px 8px; }
     .nav-stats > span { font-size: 13px; }
   }
   @container (min-width: 550px) and (max-width: 664px) {
-    .ride-toggle svg { display: none; }
-    .route-actions .ride-toggle { padding-inline: 8px; }
     .nav-stats > span { font-size: 12px; }
     .elevation-header-left button { font-size: 10px; }
   }
 }
-
-.fit-locked { position: absolute; z-index: 800; bottom: 44px; left: var(--inset); min-height: 44px; border: none; box-shadow: var(--float); }
 
 /* Shortcuts open just the requested information, leaving the full planner separate. */
 .ride-panel { position: absolute; inset: 0 auto 0 0; width: min(390px, 100%); }
@@ -1822,44 +1817,3 @@ button.tools-toggle[aria-expanded="true"] { color: white; background: var(--acce
 
 .more-tab .download-grid .btn-link { min-height: 44px; }
 .about-tab .sidebar-footer { padding-inline: 0; flex-wrap: wrap; }
-.route-actions .ride-toggle { background: var(--accent); color: white; border: none; min-height: 44px; padding-inline: 14px; white-space: nowrap; }
-.ride-toggle:enabled:hover { background: var(--accent-hover); }
-.ride-toggle:disabled { opacity: .6; }
-.route-actions .exit-ride { background: var(--text); }
-.riding :is(.poi-popup-actions, .elevation-header-right, .ele-range-badge, .ele-weather-badge) { display: none; }
-.riding .ride-shortcut { display: flex; }
-.ride-guidance { position: absolute; z-index: 910; top: var(--inset); left: var(--inset); width: min(440px, calc(100% - 84px)); }
-.map-wrap:has(.leaflet-control-layers-expanded) .ride-guidance { visibility: hidden; }
-.ride-banner { display: flex; align-items: center; gap: 6px; background: var(--text); padding: 8px; border-radius: 16px; box-shadow: var(--float); }
-.ride-cue { display: flex; align-items: center; flex: 1; min-width: 0; text-align: left; padding: 0 6px; color: white; min-height: 48px; }
-.ride-cue small { color: #bfd5ff; font-size: 13px; }
-.ride-cue strong { display: block; font: 800 clamp(15px, 4vw, 20px)/1.25 var(--font); overflow-wrap: anywhere; }
-.gps-toggle { min-height: 44px; padding: 6px 10px; border: 0; color: var(--accent-hover); }
-.gps-toggle[aria-pressed=true], .gps-toggle[aria-pressed=true]:hover:enabled { color: white; background: #09765e; }
-.next-stop { margin-top: 8px; max-width: 100%; min-height: 44px; box-shadow: var(--float); border: none; }
-.next-stop strong { white-space: nowrap; color: var(--accent-hover); }
-.next-stop small { white-space: nowrap; color: var(--muted); }
-.next-stop span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-@media (min-width: 769px) and (min-height: 561px) {
-  .riding .elevation-header-left button { min-height: 44px; gap: 5px; padding: 5px; }
-  .riding .elevation-header-left { gap: 4px; }
-  .riding .elevation-header { flex-wrap: wrap; }
-  .riding .route-actions { margin-left: auto; }
-}
-@media (max-width: 440px) {
-  .ride-cue { padding-inline: 2px; }
-  .gps-toggle { font-size: 12px; padding: 5px 8px; width: 61px; }
-  .route-actions .ride-toggle { padding-inline: 10px; }
-  .exit-ride svg { display: none; }
-}
-@media (max-width: 359px) {
-  .ride-toggle svg { display: none; }
-  .ride-cue small { font-size: 11px; }
-}
-@media (max-height: 390px) and (min-width: 550px) {
-  .ride-guidance:has(.next-stop) { display: grid; grid-template-columns: 1.5fr 1fr; align-items: start; gap: 8px; width: min(660px, calc(100% - 84px)); }
-  .ride-banner, .next-stop { min-width: 0; }
-  .next-stop { margin-top: 0; flex-wrap: wrap; gap: 2px 6px; padding: 5px; }
-  .next-stop .ui-icon { display: none; }
-  .ride-cue strong { font-size: 15px; }
-}

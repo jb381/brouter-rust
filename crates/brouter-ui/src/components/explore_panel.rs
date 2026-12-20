@@ -220,7 +220,7 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
                 {move || {
                     let pinned = state.pinned_pois.get();
                     (!pinned.is_empty()).then(|| view! {
-                        <div class="pinned-pois-box" hidden=move || state.riding()>
+                        <div class="pinned-pois-box">
                             <div class="pinned-pois-head">
                                 <span class="field-title">
                                     <IconPin />
@@ -305,7 +305,7 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
                                                 })}
                                             </span>
                                         </button>
-                                        <div class="poi-item-actions" hidden=move || state.riding()>
+                                        <div class="poi-item-actions">
                                             <button
                                                 class="btn-compact"
                                                 title="Insert this POI as a via-point along the route"

@@ -115,7 +115,7 @@ test.describe("03 · Elevation Chart, Slope Toggle & Data Tab", () => {
     tracker.assertNoErrors();
   });
 
-  test("enters Ride mode and opens road segments from More", async ({
+  test("opens road segments from More", async ({
     page,
   }) => {
     const tracker = await setupPage(page);
@@ -124,14 +124,6 @@ test.describe("03 · Elevation Chart, Slope Toggle & Data Tab", () => {
     await waitForRouteSummary(page);
 
     const nav = page.getByRole("navigation", { name: "Planner" });
-
-    // Ride mode hides the planner and shows GPS status without directions.
-    await page.locator(".ride-toggle").click();
-    await expect(page.locator(".ride-cue")).toContainText("Location off");
-    await expect(page.locator(".sidebar")).toBeHidden();
-    await expect(page.getByRole("group", { name: "Route tools" }).getByRole("button")).toHaveCount(3);
-    await page.getByText("End ride").click();
-    await openPlanner(page);
 
     // Data tab shows engine toggle, installed segments, and route message rows
     await nav.getByRole("button", { name: "More" }).click();

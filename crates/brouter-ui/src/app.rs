@@ -24,7 +24,6 @@ use crate::components::search_box::SearchBox;
 use crate::components::sidebar::{Sidebar, format_distance};
 use crate::map_bridge;
 use crate::parcours::{FreeLegKey, SavedFreeLeg, compute_race_totals};
-use crate::ride::{NextStop, RideBanner, RouteStats};
 use crate::state::{DrawMode, EngineBackend, RouteColorMode, SidebarTab, UiState};
 use crate::wasm_engine::{
     EMBEDDED_PROFILES, LocalExports, WasmRouterStore, file_list_to_vec, load_rd5_files_into_wasm,
@@ -63,7 +62,6 @@ fn filter_web_profiles(list: Vec<ProfileSummary>) -> Vec<ProfileSummary> {
 
 fn handle_draw_click(state: UiState, lon: f64, lat: f64, on_waypoint: impl FnOnce()) {
     match state.draw_mode.get_untracked() {
-        DrawMode::Ride => {}
         DrawMode::Waypoint => on_waypoint(),
         DrawMode::Nogo => {
             state.push_history();
@@ -216,7 +214,7 @@ pub fn App() -> impl IntoView {
             }
         }
         let mod_key = ev.ctrl_key() || ev.meta_key();
-        if !mod_key || state.draw_mode.get_untracked() == DrawMode::Ride {
+        if !mod_key {
             return;
         }
         let key = ev.key();
@@ -355,12 +353,9 @@ pub fn App() -> impl IntoView {
             },
             (lat, lon, zoom),
         );
-        crate::ride::register(state);
         map_bridge::register_enrichment_callbacks(
             move |lon, lat| {
-                if state.draw_mode.get_untracked() != DrawMode::Ride {
-                    state.insert_via_point_smart(lon, lat);
-                }
+                state.insert_via_point_smart(lon, lat);
             },
             move |poi_id| {
                 state.toggle_pin_poi_by_id(&poi_id);
@@ -372,11 +367,7 @@ pub fn App() -> impl IntoView {
     Effect::new(move |_| {
         let wpts = state.waypoints.get();
         let lock_endpoints = state.active_leg.get().is_some();
-        map_bridge::sync_waypoints(
-            &wpts,
-            lock_endpoints,
-            state.draw_mode.get() == DrawMode::Ride,
-        );
+        map_bridge::sync_waypoints(&wpts, lock_endpoints);
     });
     Effect::new(move |_| {
         let nogos = state.nogos.get();
@@ -421,11 +412,6 @@ pub fn App() -> impl IntoView {
         map_bridge::sync_pois(&pois, &pinned);
     });
     Effect::new(move |_| {
-        if state.riding() {
-            tools_open.set(false);
-        }
-    });
-    Effect::new(move |_| {
         let report = state.weather_report.get();
         let tz = state.tz_offset_east_min.get();
         map_bridge::sync_weather(report.as_ref(), tz);
@@ -434,9 +420,6 @@ pub fn App() -> impl IntoView {
     // distances and wind bearings belong to the previous geometry.
     Effect::new(move |_| {
         state.route.track();
-        if state.draw_mode.get_untracked() == DrawMode::Ride {
-            state.end_ride();
-        }
         state.clear_pois();
         state.clear_weather();
     });
@@ -713,12 +696,12 @@ pub fn App() -> impl IntoView {
                     ><IconUpload /><span>"Import"</span></button>
                     <ShareButton state=state />
                 </Sidebar>
-                <main class="main-pane" class:riding=move || state.riding() inert=move || state.ride_tab.get().is_some()>
+                <main class="main-pane" inert=move || state.ride_tab.get().is_some()>
                     <div
                         class="map-wrap"
                         on:dragover=move |ev: web_sys::DragEvent| {
                             ev.prevent_default();
-                            if state.draw_mode.get_untracked() != DrawMode::Ride && !state.gpx_dragging.get_untracked() {
+                            if !state.gpx_dragging.get_untracked() {
                                 state.gpx_dragging.set(true);
                             }
                         }
@@ -728,8 +711,7 @@ pub fn App() -> impl IntoView {
                         on:drop=move |ev: web_sys::DragEvent| {
                             ev.prevent_default();
                             state.gpx_dragging.set(false);
-                            if state.draw_mode.get_untracked() != DrawMode::Ride
-                                && let Some(dt) = ev.data_transfer()
+                            if let Some(dt) = ev.data_transfer()
                                 && let Some(files) = dt.files()
                             {
                                 load_dropped_files(files);
@@ -756,13 +738,7 @@ pub fn App() -> impl IntoView {
                             }
                         />
 
-                        {move || state.riding().then(|| view! {
-                            <div class="ride-guidance">
-                                <RideBanner state=state />
-                                <NextStop state=state />
-                            </div>
-                        })}
-                        <div class="map-search" hidden=move || state.riding()>
+                        <div class="map-search">
                             <button class="planner-launch" node_ref=planner_launch aria-label="Open planner"
                                 aria-controls="planner" aria-expanded=move || state.sidebar_open.get().to_string()
                                 hidden=move || state.sidebar_open.get()
@@ -775,7 +751,7 @@ pub fn App() -> impl IntoView {
                         </div>
 
                         <div class="map-history" role="group" aria-label="History"
-                            hidden=move || state.draw_mode.get() == DrawMode::Ride || (state.undo_stack.read().is_empty() && state.redo_stack.read().is_empty())
+                            hidden=move || state.undo_stack.read().is_empty() && state.redo_stack.read().is_empty()
                         >
                             <button
                                 class="tool-btn"
@@ -791,20 +767,15 @@ pub fn App() -> impl IntoView {
                             ><IconRedo /></button>
                         </div>
 
-                        <button class="fit-locked" title="Zoom to fit route"
-                            hidden=move || state.draw_mode.get() != DrawMode::Ride
-                            on:click=fit_route
-                        ><IconFit />"Fit route"</button>
-
                         // Dismissing the tools must not drop a waypoint on the map.
-                        <div class="tools-backdrop" hidden=move || !tools_open.get() || state.riding()
+                        <div class="tools-backdrop" hidden=move || !tools_open.get()
                             on:click=move |_| tools_open.set(false)
                         ></div>
-                        <button hidden=move || state.draw_mode.get() == DrawMode::Ride class="tools-toggle" aria-controls="map-tools"
+                        <button class="tools-toggle" aria-controls="map-tools"
                             aria-expanded=move || tools_open.get().to_string()
                             on:click=move |_| tools_open.update(|open| *open = !*open)
                         ><IconSettings />"Tools"</button>
-                        <div hidden=move || state.draw_mode.get() == DrawMode::Ride class="map-toolbar" id="map-tools" role="group" aria-label="Map tools"
+                        <div class="map-toolbar" id="map-tools" role="group" aria-label="Map tools"
                             class:tools-open=move || tools_open.get()
                             on:click=move |_| tools_open.set(false)
                         >
@@ -999,7 +970,7 @@ pub fn App() -> impl IntoView {
                         // Imported GPX / multi-parcours status pill
                         {move || {
                             let segs = state.parcours_segments.get();
-                            if state.riding() || segs.is_empty() {
+                            if segs.is_empty() {
                                 return None;
                             }
                             if segs.len() == 1 {
@@ -1111,9 +1082,7 @@ pub fn App() -> impl IntoView {
                         })}
                     </div>
 
-                    <ElevationChart state=state tools_open=tools_open>
-                        <RouteStats state=state />
-                    </ElevationChart>
+                    <ElevationChart state=state tools_open=tools_open />
                 </main>
 
                 {move || state.sidebar_open.get().then(|| view! {
