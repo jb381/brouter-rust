@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.4] - BRouter.courses branding and Explore updates
+
+### Changed
+- The planner, API explorer and README now share the BRouter.courses Alpine logo. The README logo links to the route planner (#28).
+- Choose stop categories in Explore with an icon-based picker (#26).
+
+### Removed
+- Removed the circle drawing tool from the map. You can still draw polygons to avoid areas (#26).
+
 ## [0.9.3] - Consistent export filenames
 
 ### Changed
