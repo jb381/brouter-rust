@@ -2,6 +2,7 @@
 
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
+use web_sys::PointerEvent;
 
 use crate::api::{ParamType, TagShare, fetch_profile_source, reverse_waypoints};
 use crate::components::explore_panel::ExplorePanel;
@@ -207,12 +208,80 @@ fn WaypointActions(state: UiState) -> impl IntoView {
 }
 
 #[component]
+fn SidebarResizeHandle(
+    width: RwSignal<Option<i32>>,
+    panel: NodeRef<leptos::html::Aside>,
+) -> impl IntoView {
+    const MIN: i32 = 352;
+    const MAX: i32 = 480;
+    const STEP: i32 = 16;
+
+    let default_width = RwSignal::new(MIN);
+    let update_default_width = move || {
+        if let Some(px) = web_sys::window().and_then(|win| win.inner_width().ok()?.as_f64()) {
+            // Match the default responsive width in style.css.
+            default_width.set((px * 0.28).round().clamp(f64::from(MIN), 388.0) as i32);
+        }
+    };
+    update_default_width();
+    let resize = window_event_listener(leptos::ev::resize, move |_| update_default_width());
+    on_cleanup(move || resize.remove());
+
+    let handle = NodeRef::<leptos::html::Div>::new();
+    let drag = RwSignal::new(None::<(i32, i32, i32)>);
+    let set_width = move |px: i32| width.set(Some(px.clamp(MIN, MAX)));
+
+    view! {
+        <div class="sidebar-resize" node_ref=handle role="separator" tabindex="0"
+            class:dragging=move || drag.get().is_some()
+            aria-label="Resize planner" aria-controls="planner" aria-orientation="vertical"
+            aria-valuemin=MIN aria-valuemax=MAX
+            aria-valuenow=move || width.get().unwrap_or_else(|| default_width.get())
+            on:pointerdown=move |ev: PointerEvent| {
+                if ev.is_primary() && ev.button() == 0
+                    && let (Some(handle), Some(panel)) = (handle.get(), panel.get())
+                    && handle.set_pointer_capture(ev.pointer_id()).is_ok()
+                {
+                    drag.set(Some((ev.pointer_id(), ev.client_x(), panel.offset_width())));
+                }
+            }
+            on:pointermove=move |ev: PointerEvent| {
+                if let Some((id, start_x, start_width)) = drag.get_untracked()
+                    && ev.pointer_id() == id
+                {
+                    set_width(start_width + ev.client_x() - start_x);
+                }
+            }
+            on:lostpointercapture=move |ev: PointerEvent| {
+                if drag.get_untracked().is_some_and(|(id, _, _)| id == ev.pointer_id()) {
+                    drag.set(None);
+                }
+            }
+            on:keydown=move |ev| {
+                let current = width.get_untracked().unwrap_or_else(|| default_width.get_untracked());
+                let next = match ev.key().as_str() {
+                    "ArrowLeft" => current - STEP,
+                    "ArrowRight" => current + STEP,
+                    "Home" => MIN,
+                    "End" => MAX,
+                    _ => return,
+                };
+                ev.prevent_default();
+                set_width(next);
+            }
+        ></div>
+    }
+}
+
+#[component]
 pub fn Sidebar(
     state: UiState,
     wasm_store: StoredValue<WasmRouterStore, LocalStorage>,
     close_ref: NodeRef<leptos::html::Button>,
     children: Children,
 ) -> impl IntoView {
+    let panel = NodeRef::<leptos::html::Aside>::new();
+    let width = RwSignal::new(None::<i32>);
     let include_gpx_turns = RwSignal::new(false);
     let open_editor = move |_| {
         let name = state.active_profile_name();
@@ -287,7 +356,8 @@ pub fn Sidebar(
     });
 
     view! {
-        <aside id="planner" class="sidebar"
+        <aside id="planner" class="sidebar" node_ref=panel
+            style=move || width.get().map(|px| format!("--planner-width: {px}px")).unwrap_or_default()
             class:ride-panel=move || state.ride_tab.get().is_some()
             class:sidebar-open=move || state.sidebar_open.get()
             on:keydown=move |ev| {
@@ -698,6 +768,7 @@ pub fn Sidebar(
             <button class="back-to-map" on:click=move |_| state.sidebar_open.set(false)>
                 <IconRoute />"Back to map"
             </button>
+            <SidebarResizeHandle width=width panel=panel />
         </aside>
     }
 }
