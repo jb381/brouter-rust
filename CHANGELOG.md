@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.3] - Consistent export filenames
+
+### Changed
+- Online and offline route downloads now share a filename based on the routing profile and distance. Alternatives, turn cues, on-route pins and app-specific GPX exports have distinct suffixes. Race legs include their number and endpoints (#25).
+
+### Removed
+- Removed the directions panel and ride mode from the web planner. GPX downloads still support optional turn instructions (#23).
+
 ## [0.9.2] - Remove photos and street preview
 
 ### Removed
