@@ -46,7 +46,7 @@ pub fn import_gpx_files(mut gpx_files: Vec<web_sys::File>, state: UiState, open_
             };
             match parse_gpx_track(&text, &name) {
                 Ok(parsed) => {
-                    state.add_parcours_segment(parsed, name);
+                    state.add_parcours_segment(parsed);
                     added_count += 1;
                 }
                 Err(err) => {

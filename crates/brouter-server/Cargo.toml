@@ -13,7 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 brouter-util.workspace = true
-brouter-expressions = { workspace = true, features = ["serde"] }
+brouter-expressions.workspace = true
 brouter-mapaccess.workspace = true
 brouter-core.workspace = true
 brouter-map-creator.workspace = true

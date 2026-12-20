@@ -18,4 +18,4 @@ serde = { workspace = true, optional = true }
 
 [features]
 default = ["serde"]
-serde = ["dep:serde", "brouter-util/serde"]
+serde = ["dep:serde"]

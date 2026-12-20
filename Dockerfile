@@ -10,8 +10,8 @@ WORKDIR /src
 # Copy workspace manifests, sources, and bundled profile/map fixtures
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
-COPY docs ./docs
-COPY fixtures ./fixtures
+COPY docs/openapi.yaml ./docs/openapi.yaml
+COPY fixtures/profiles2 ./fixtures/profiles2
 
 ARG BROUTER_VERSION=""
 ARG BROUTER_GIT_SHA=""

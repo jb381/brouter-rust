@@ -8,7 +8,7 @@ pub mod params;
 pub mod profiles;
 
 pub use http::{AppState, McpHttpConfig, build_router};
-pub use profiles::{ProfileStore, ProfileSummary};
+pub use profiles::ProfileStore;
 
 #[cfg(test)]
 mod tests {

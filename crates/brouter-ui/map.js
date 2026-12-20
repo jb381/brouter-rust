@@ -170,10 +170,10 @@
     return node;
   }
 
-  function extLink(url, label, cls) {
+  function extLink(url, label) {
     const href = safeHttpUrl(url);
     return href
-      ? el("a", { href, target: "_blank", rel: "noopener noreferrer", class: cls }, label)
+      ? el("a", { href, target: "_blank", rel: "noopener noreferrer" }, label)
       : null;
   }
 
@@ -789,7 +789,6 @@
         west: b.getWest(),
         north: b.getNorth(),
         east: b.getEast(),
-        zoom: Math.round(map.getZoom()),
       });
     },
 

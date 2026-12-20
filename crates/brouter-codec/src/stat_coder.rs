@@ -62,11 +62,6 @@ impl<'a> StatBitReader<'a> {
     }
 
     #[inline]
-    pub fn inner(&self) -> &BitReader<'a> {
-        &self.inner
-    }
-
-    #[inline]
     pub fn inner_mut(&mut self) -> &mut BitReader<'a> {
         &mut self.inner
     }

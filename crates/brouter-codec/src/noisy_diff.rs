@@ -20,11 +20,6 @@ impl NoisyDiffDecoder {
     }
 
     #[inline]
-    pub fn noisy_bits(&self) -> u32 {
-        self.noisy_bits
-    }
-
-    #[inline]
     pub fn decode_signed(&self, reader: &mut StatBitReader<'_>) -> i32 {
         reader.decode_noisy_diff(self.noisy_bits)
     }

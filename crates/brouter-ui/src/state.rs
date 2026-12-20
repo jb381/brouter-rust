@@ -345,14 +345,13 @@ impl UiState {
     }
 
     /// Appends a parsed GPX track as a new mandatory parcours segment with a distinct color.
-    pub fn add_parcours_segment(&self, parsed: ParsedGpxTrack, filename: String) -> u64 {
+    pub fn add_parcours_segment(&self, parsed: ParsedGpxTrack) -> u64 {
         let id = self.next_parcours_id.get_untracked();
         self.next_parcours_id.set(id + 1);
         let color = parcours_color_for_index((id as usize).saturating_sub(1));
         let seg = ParcoursSegment {
             id,
             name: parsed.name,
-            filename,
             points: parsed.points,
             distance_m: parsed.distance_m,
             ascent_m: parsed.ascent_m,
@@ -851,18 +850,18 @@ mod tests {
         let owner = Owner::new();
         owner.with(|| {
             let state = UiState::new();
-            let id1 = state.add_parcours_segment(
-                mk_parsed("Start", &[(16.37, 48.20), (16.30, 48.18)]),
-                "01.gpx".into(),
-            );
-            let id2 = state.add_parcours_segment(
-                mk_parsed("Peak 1", &[(10.45, 46.52), (10.50, 46.55)]),
-                "02.gpx".into(),
-            );
-            let id3 = state.add_parcours_segment(
-                mk_parsed("Finish", &[(7.26, 43.70), (7.27, 43.69)]),
-                "03.gpx".into(),
-            );
+            let id1 = state.add_parcours_segment(mk_parsed(
+                "Start",
+                &[(16.37, 48.20), (16.30, 48.18)],
+            ));
+            let id2 = state.add_parcours_segment(mk_parsed(
+                "Peak 1",
+                &[(10.45, 46.52), (10.50, 46.55)],
+            ));
+            let id3 = state.add_parcours_segment(mk_parsed(
+                "Finish",
+                &[(7.26, 43.70), (7.27, 43.69)],
+            ));
 
             // Select Leg 1 (id1.end -> id2.start)
             assert!(state.select_free_leg((id1, id2)).is_some());
@@ -965,8 +964,6 @@ mod tests {
                 distance_m: 15_000,
                 filtered_ascend_m: 120,
                 total_time_s: 3600,
-                total_energy_j: 0,
-                cost: 15_000,
                 coords_json: "[[8.68,50.11],[8.80,50.20]]".into(),
                 slope_segments_json: "[]".into(),
                 points: Vec::new(),
@@ -983,18 +980,18 @@ mod tests {
             state.alternative_idx.set(2);
             state.route.set(Some(normal_route.clone()));
 
-            let id1 = state.add_parcours_segment(
-                mk_parsed("Start", &[(16.37, 48.20), (16.30, 48.18)]),
-                "01.gpx".into(),
-            );
-            let id2 = state.add_parcours_segment(
-                mk_parsed("Peak 1", &[(10.45, 46.52), (10.50, 46.55)]),
-                "02.gpx".into(),
-            );
-            let id3 = state.add_parcours_segment(
-                mk_parsed("Finish", &[(7.26, 43.70), (7.27, 43.69)]),
-                "03.gpx".into(),
-            );
+            let id1 = state.add_parcours_segment(mk_parsed(
+                "Start",
+                &[(16.37, 48.20), (16.30, 48.18)],
+            ));
+            let id2 = state.add_parcours_segment(mk_parsed(
+                "Peak 1",
+                &[(10.45, 46.52), (10.50, 46.55)],
+            ));
+            let id3 = state.add_parcours_segment(mk_parsed(
+                "Finish",
+                &[(7.26, 43.70), (7.27, 43.69)],
+            ));
 
             // Enter free leg 1 and mutate profile/overrides/alt/waypoints
             assert!(state.select_free_leg((id1, id2)).is_some());
@@ -1028,8 +1025,6 @@ mod tests {
             distance_m: 15_000,
             filtered_ascend_m: 120,
             total_time_s: 3600,
-            total_energy_j: 0,
-            cost: 15_000,
             coords_json: "[[8.68,50.11],[8.80,50.20]]".into(),
             slope_segments_json: "[]".into(),
             points: Vec::new(),
@@ -1049,14 +1044,14 @@ mod tests {
                 state.engine_backend.set(EngineBackend::Server);
                 state.route.set(Some(mk_route()));
 
-                let id1 = state.add_parcours_segment(
-                    mk_parsed("Start", &[(16.37, 48.20), (16.30, 48.18)]),
-                    "01.gpx".into(),
-                );
-                let id2 = state.add_parcours_segment(
-                    mk_parsed("Finish", &[(10.45, 46.52), (10.50, 46.55)]),
-                    "02.gpx".into(),
-                );
+                let id1 = state.add_parcours_segment(mk_parsed(
+                    "Start",
+                    &[(16.37, 48.20), (16.30, 48.18)],
+                ));
+                let id2 = state.add_parcours_segment(mk_parsed(
+                    "Finish",
+                    &[(10.45, 46.52), (10.50, 46.55)],
+                ));
 
                 assert!(state.select_free_leg((id1, id2)).is_some());
                 match mutation {

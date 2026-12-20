@@ -48,7 +48,6 @@ pub struct ParsedGpxTrack {
 pub struct ParcoursSegment {
     pub id: u64,
     pub name: String,
-    pub filename: String,
     pub points: Vec<GpxTrackPoint>,
     pub distance_m: i32,
     pub ascent_m: i32,
@@ -720,8 +719,6 @@ mod tests {
             distance_m: dist_m,
             filtered_ascend_m: asc_m,
             total_time_s: time_s,
-            total_energy_j: 0,
-            cost: dist_m,
             coords_json: "[]".into(),
             slope_segments_json: "[]".into(),
             points: pts
@@ -839,7 +836,6 @@ mod tests {
         let seg1 = ParcoursSegment {
             id: 1,
             name: "Start <Vienna>".into(),
-            filename: "01.gpx".into(),
             points: vec![
                 GpxTrackPoint { lon: 16.37, lat: 48.20, ele: Some(170.0) },
                 GpxTrackPoint { lon: 16.30, lat: 48.18, ele: Some(210.0) },
@@ -853,7 +849,6 @@ mod tests {
         let seg2 = ParcoursSegment {
             id: 2,
             name: "Peak 1".into(),
-            filename: "02.gpx".into(),
             points: vec![
                 GpxTrackPoint { lon: 10.45, lat: 46.52, ele: Some(1200.0) },
                 GpxTrackPoint { lon: 10.46, lat: 46.53, ele: Some(2758.0) },

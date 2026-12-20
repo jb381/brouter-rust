@@ -144,7 +144,6 @@ pub fn sync_route_styled(
 
 #[derive(Serialize)]
 struct JsParcoursSegment<'a> {
-    id: u64,
     index: usize,
     name: &'a str,
     color: &'a str,
@@ -159,7 +158,6 @@ pub fn sync_parcours_segments(segments: &[ParcoursSegment]) {
         .iter()
         .enumerate()
         .map(|(idx, seg)| JsParcoursSegment {
-            id: seg.id,
             index: idx,
             name: &seg.name,
             color: seg.color,
