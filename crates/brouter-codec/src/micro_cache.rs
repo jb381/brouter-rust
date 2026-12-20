@@ -82,7 +82,18 @@ pub trait MicroCacheVisitor {
         ele_diff: i32,
         way_tags: Option<&TagValueWrapper>,
     );
-    fn on_reverse_match(&mut self, _n: usize, _link_coord: RawCoord, _m: &mut dyn WaypointMatcher) {}
+    /// Resolves reverse-link transfer nodes for waypoint matching (calling `m.start` /
+    /// `m.transfer_node` / `m.end` for each matching resolved reverse link in the graph, and
+    /// skipping unresolved placeholders so no fictitious straight chord is manufactured).
+    fn on_reverse_match(
+        &mut self,
+        _n: usize,
+        _link_coord: RawCoord,
+        _way_tags: &TagValueWrapper,
+        _use_as_start: bool,
+        _m: &mut dyn WaypointMatcher,
+    ) {
+    }
     fn on_link_end(
         &mut self,
         n: usize,
@@ -304,10 +315,7 @@ pub fn decode_micro_cache<V: MicroCacheVisitor>(
                 let use_as_start = way_validator
                     .as_deref_mut()
                     .is_none_or(|v| v.check_start_way(&wt.data));
-                if m.start(ilon, ilat, link_coord.ilon, link_coord.ilat, use_as_start) {
-                    visitor.on_reverse_match(n, link_coord, m);
-                    m.end();
-                }
+                visitor.on_reverse_match(n, link_coord, wt, use_as_start, m);
             }
 
             visitor.on_link_end(n, target_idx, is_reverse, link_coord, way_tags);

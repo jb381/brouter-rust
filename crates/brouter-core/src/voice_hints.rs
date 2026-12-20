@@ -335,11 +335,9 @@ pub fn process_voice_hints(
     let mut roundabout_angle = 0.0f32;
     let mut roundabout_exit = 0i32;
 
-    for (idx, input) in inputs.iter().enumerate() {
+    for input in &inputs {
         let turn_angle = input.good_way.turnangle;
-        if idx > 0 {
-            distance += f64::from(input.good_way.linkdist);
-        }
+        distance += f64::from(input.good_way.linkdist);
 
         let current_prio = input.good_way.prio();
         let old_prio = input
@@ -533,10 +531,6 @@ pub fn process_voice_hints(
         i += 1;
     }
 
-    if matches!(final_list.last().map(|h| h.cmd), Some(VoiceCmd::End)) {
-        final_list.pop();
-    }
-
     vhl.list = final_list;
     track.voice_hints = Some(vhl);
 }
@@ -552,5 +546,64 @@ mod tests {
         vh.angle = -30.0;
         vh.calc_command();
         assert_eq!(vh.cmd, VoiceCmd::TurnSlightlyLeft);
+    }
+
+    #[test]
+    fn process_voice_hints_includes_final_segment_distance() {
+        use crate::track::PathElement;
+
+        let mut track = OsmTrack::new("turn_dist");
+        let c0 = RawCoord::new(188_000_000, 140_000_000);
+        let c1 = RawCoord::new(188_000_000, 140_003_000);
+        let c2 = RawCoord::new(188_005_000, 140_003_000);
+
+        let seg1 = MessageData {
+            linkdist: 300,
+            priorityclassifier: 20,
+            turnangle: 0.0,
+            ..Default::default()
+        };
+        let seg2 = MessageData {
+            linkdist: 500,
+            priorityclassifier: 20,
+            turnangle: 90.0,
+            ..Default::default()
+        };
+        track.nodes = vec![
+            PathElement::new(c0, 400, 0, None),
+            PathElement::new(c1, 400, 300, Some(seg1)),
+            PathElement::new(c2, 400, 800, Some(seg2)),
+        ];
+        // Add a straight-ahead side road at c1 so a TurnRight hint is emitted at c1
+        track.detour_map.insert(
+            c1.pack_id(),
+            vec![MessageData {
+                linkdist: 200,
+                priorityclassifier: 20,
+                turnangle: 0.0,
+                costfactor: 1.0,
+                ..Default::default()
+            }],
+        );
+
+        process_voice_hints(
+            &mut track,
+            TurnInstructionMode::OsmAndStyle,
+            true,
+            40.0,
+            false,
+            true,
+        );
+        let hints = &track.voice_hints.as_ref().unwrap().list;
+        let turn = hints
+            .iter()
+            .find(|h| h.index_in_track == 1)
+            .expect("expected right turn hint at junction c1");
+        assert_eq!(turn.cmd, VoiceCmd::TurnRight);
+        assert!(
+            (turn.distance_to_next - 500.0).abs() < 1e-6,
+            "final segment length (500 m) must be included in distance_to_next, got {}",
+            turn.distance_to_next
+        );
     }
 }

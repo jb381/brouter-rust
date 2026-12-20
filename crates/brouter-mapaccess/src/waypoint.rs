@@ -1,7 +1,6 @@
 //! Waypoint snapping and island pair exclusion matching
 //! `MatchedWaypoint`, `OsmNodePairSet`, and `WaypointMatcherImpl`.
 
-use std::cmp::Ordering;
 use std::collections::HashSet;
 
 use brouter_codec::WaypointMatcher;
@@ -40,6 +39,10 @@ impl NodePairSet {
 
     pub fn clear_temp_pairs(&mut self) {
         self.temp_pairs.clear();
+    }
+
+    pub fn has_temp_pairs(&self) -> bool {
+        !self.temp_pairs.is_empty()
     }
 
     pub fn freeze_temp_pairs(&mut self) {
@@ -138,6 +141,18 @@ pub struct WaypointMatcherImpl<'a> {
     pub use_dynamic_range: bool,
 }
 
+/// Returns whether waypoint `idx` borders at least one routed leg (or is a non-direct single query)
+/// and therefore needs road-network snapping.
+#[inline]
+pub fn waypoint_needs_snapping(waypoints: &[MatchedWaypoint], idx: usize) -> bool {
+    if waypoints.len() == 1 {
+        return waypoints[0].wpt_type != WaypointType::Direct;
+    }
+    let has_in = idx > 0 && waypoints[idx - 1].wpt_type != WaypointType::Direct;
+    let has_out = idx + 1 < waypoints.len() && waypoints[idx].wpt_type != WaypointType::Direct;
+    has_in || has_out
+}
+
 impl<'a> WaypointMatcherImpl<'a> {
     pub fn new(
         waypoints: &'a mut [MatchedWaypoint],
@@ -186,6 +201,13 @@ impl<'a> WaypointMatcherImpl<'a> {
     }
 
     #[inline]
+    pub fn has_match_idx(&self, idx: usize) -> bool {
+        self.waypoints
+            .get(idx)
+            .is_some_and(|mwp| mwp.radius < self.max_distance || mwp.crosspoint.is_some())
+    }
+
+    #[inline]
     pub fn needs_retry(&self, idx: usize, retry_range: f64) -> bool {
         self.waypoints
             .get(idx)
@@ -208,17 +230,10 @@ impl<'a> WaypointMatcherImpl<'a> {
             if !self.use_as_start_way && i == 0 {
                 continue;
             }
-            let prev_is_direct = i > 0 && self.waypoints[i - 1].wpt_type == WaypointType::Direct;
-            let mwp = &mut self.waypoints[i];
-            if mwp.wpt_type == WaypointType::Direct && (i == 0 || prev_is_direct) {
-                if mwp.crosspoint.is_none() {
-                    mwp.crosspoint = Some(mwp.waypoint);
-                    mwp.has_update = true;
-                    self.any_update = true;
-                }
+            if !waypoint_needs_snapping(self.waypoints, i) {
                 continue;
             }
-
+            let mwp = &mut self.waypoints[i];
             if let Some(proj) = seg.project_point(mwp.waypoint, mwp.radius, true) {
                 mwp.radius = proj.radius;
                 mwp.has_update = true;
@@ -243,7 +258,6 @@ fn push_candidate(ways: &mut Vec<WaypointCandidate>, cand: WaypointCandidate) {
         a.radius
             .total_cmp(&b.radius)
             .then_with(|| a.direction_diff.total_cmp(&b.direction_diff))
-            .then(Ordering::Equal)
     });
     if ways.len() > MAX_CANDIDATES {
         ways.truncate(MAX_CANDIDATES);
