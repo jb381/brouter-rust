@@ -10,7 +10,11 @@ use crate::map_bridge;
 use crate::state::UiState;
 
 #[component]
-pub fn SearchBox(state: UiState, #[prop(optional)] stop: Option<&'static str>) -> impl IntoView {
+pub fn SearchBox(
+    state: UiState,
+    #[prop(optional)] stop: Option<&'static str>,
+    #[prop(optional)] input_ref: NodeRef<leptos::html::Input>,
+) -> impl IntoView {
     let placeholder = match stop {
         Some("A") => "Choose a starting point",
         Some(_) => "Choose a destination",
@@ -94,8 +98,11 @@ pub fn SearchBox(state: UiState, #[prop(optional)] stop: Option<&'static str>) -
                 <input
                     type="text"
                     class="search-input"
+                    node_ref=input_ref
                     placeholder=if stop.is_some() { placeholder } else { "Search the map" }
                     aria-label=placeholder
+                    title=stop.is_none().then_some("Search the map (/ with map focused)")
+                    aria-keyshortcuts=stop.is_none().then_some("/")
                     disabled=waiting_for_start
                     enterkeyhint="search"
                     prop:value=move || query.get()
