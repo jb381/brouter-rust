@@ -757,6 +757,7 @@ pub fn Sidebar(
                     SidebarTab::About => view! {
                         <div class="tab-section about-tab">
                             <BrandLogo />
+                            <p>"Built with <3 by jb381"</p>
                             <VersionFooter />
                         </div>
                     }.into_any(),
