@@ -2,9 +2,9 @@
 //! URL hash permalinks, AbortController request cancellation, undo/redo, click-to-insert via-points,
 //! drag-and-drop GPX overlay, collapsible planner, and bottom elevation drawer.
 
+use leptos::ev;
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
-use wasm_bindgen::closure::Closure;
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 
 use crate::api::{
@@ -147,8 +147,6 @@ pub fn App() -> impl IntoView {
     let state = UiState::new();
     let tools_open = RwSignal::new(false);
     let wasm_store = StoredValue::new_local(WasmRouterStore::new());
-    let request_seq = RwSignal::new(0u64);
-    let active_abort = StoredValue::new_local(Option::<web_sys::AbortController>::None);
 
     // Restore initial state from URL hash permalink if present
     let initial_permalink = web_sys::window()
@@ -184,64 +182,75 @@ pub fn App() -> impl IntoView {
     // Keep the last public viewport in copied links while viewing a GPS fix.
     let permalink_view = RwSignal::new(Some((zoom, lat, lon)));
 
-    // Global keyboard shortcuts: Ctrl/Cmd+Z for Undo, Ctrl/Cmd+Shift+Z or Ctrl+Y for Redo
-    Effect::new(move |_| {
-        let Some(win) = web_sys::window() else {
-            return;
-        };
-        let cb = Closure::<dyn Fn(web_sys::KeyboardEvent)>::new(move |ev: web_sys::KeyboardEvent| {
-            if ev.key() == "Escape" {
-                if state.selected_photo_id.get_untracked().is_some() {
-                    ev.prevent_default();
-                    state.selected_photo_id.set(None);
-                    return;
-                }
-                if state.draw_mode.get_untracked() == DrawMode::StreetPhoto {
-                    ev.prevent_default();
-                    state.draw_mode.set(DrawMode::Waypoint);
-                    return;
-                }
-                if tools_open.get_untracked() {
-                    tools_open.set(false);
-                    return;
-                }
-            }
-            // Do not hijack native undo/redo while typing in inputs or textareas
-            if let Some(target) = ev.target()
-                && let Some(el) = target.dyn_ref::<web_sys::Element>()
-            {
-                let tag = el.tag_name();
-                if tag.eq_ignore_ascii_case("INPUT")
-                    || tag.eq_ignore_ascii_case("TEXTAREA")
-                    || tag.eq_ignore_ascii_case("SELECT")
-                {
-                    return;
-                }
-            }
-            let mod_key = ev.ctrl_key() || ev.meta_key();
-            if !mod_key || state.draw_mode.get_untracked() == DrawMode::Ride {
+    // Global keyboard shortcuts: Escape dismissal, Ctrl/Cmd+Z for Undo, Ctrl/Cmd+Shift+Z or Ctrl+Y for Redo
+    let keydown_handle = window_event_listener(ev::keydown, move |ev: web_sys::KeyboardEvent| {
+        if ev.key() == "Escape" && !ev.default_prevented() {
+            if state.editor_open.get_untracked() {
+                ev.prevent_default();
+                state.editor_seq.update(|s| *s += 1);
+                state.editor_open.set(false);
                 return;
             }
-            let key = ev.key();
-            if key.eq_ignore_ascii_case("z") {
+            if state.selected_photo_id.get_untracked().is_some() {
                 ev.prevent_default();
-                if ev.shift_key() {
-                    state.redo();
-                } else {
-                    state.undo();
-                }
-            } else if key.eq_ignore_ascii_case("y") {
-                ev.prevent_default();
-                state.redo();
+                state.selected_photo_id.set(None);
+                return;
             }
-        });
-        let _ = win.add_event_listener_with_callback("keydown", cb.as_ref().unchecked_ref());
-        cb.forget();
+            if state.draw_mode.get_untracked() == DrawMode::StreetPhoto {
+                ev.prevent_default();
+                state.draw_mode.set(DrawMode::Waypoint);
+                return;
+            }
+            if tools_open.get_untracked() {
+                ev.prevent_default();
+                tools_open.set(false);
+                return;
+            }
+            if state.roundtrip_open.get_untracked() {
+                ev.prevent_default();
+                state.roundtrip_open.set(false);
+                return;
+            }
+        }
+        if state.editor_open.get_untracked() || state.selected_photo_id.get_untracked().is_some() {
+            return;
+        }
+        // Do not hijack native undo/redo while typing in inputs or textareas
+        if let Some(target) = ev.target()
+            && let Some(el) = target.dyn_ref::<web_sys::Element>()
+        {
+            let tag = el.tag_name();
+            if tag.eq_ignore_ascii_case("INPUT")
+                || tag.eq_ignore_ascii_case("TEXTAREA")
+                || tag.eq_ignore_ascii_case("SELECT")
+            {
+                return;
+            }
+        }
+        let mod_key = ev.ctrl_key() || ev.meta_key();
+        if !mod_key || state.draw_mode.get_untracked() == DrawMode::Ride {
+            return;
+        }
+        let key = ev.key();
+        if key.eq_ignore_ascii_case("z") {
+            ev.prevent_default();
+            if ev.shift_key() {
+                state.redo();
+            } else {
+                state.undo();
+            }
+        } else if key.eq_ignore_ascii_case("y") {
+            ev.prevent_default();
+            state.redo();
+        }
     });
+    on_cleanup(move || keydown_handle.remove());
 
     // Fetch profiles & installed .rd5 segments on startup (falls back to embedded profiles offline)
     Effect::new(move |_| {
         let preferred = permalink_profile.clone();
+        let initial_selected = state.selected_profile.get_untracked();
+        let initial_custom = state.custom_profile_id.get_untracked();
         spawn_local(async move {
             match fetch_profiles().await {
                 Ok(list) if !list.is_empty() => {
@@ -251,15 +260,20 @@ pub fn App() -> impl IntoView {
                     } else {
                         filtered
                     };
-                    if let Some(ref linked) = preferred {
-                        if !catalog.iter().any(|p| p.name == *linked) {
-                            // Keep linked custom/non-catalog profile active instead of silently rewriting it
-                            state.custom_profile_id.set(Some(linked.clone()));
+                    let profile_untouched = state.active_leg.get_untracked().is_none()
+                        && state.selected_profile.get_untracked() == initial_selected
+                        && state.custom_profile_id.get_untracked() == initial_custom;
+                    if profile_untouched {
+                        if let Some(ref linked) = preferred {
+                            if !catalog.iter().any(|p| p.name == *linked) {
+                                // Keep linked custom/non-catalog profile active instead of silently rewriting it
+                                state.custom_profile_id.set(Some(linked.clone()));
+                            }
+                        } else if !catalog.iter().any(|p| p.name == "tretvieh")
+                            && let Some(first) = catalog.first()
+                        {
+                            state.selected_profile.set(first.name.clone());
                         }
-                    } else if !catalog.iter().any(|p| p.name == "tretvieh")
-                        && let Some(first) = catalog.first()
-                    {
-                        state.selected_profile.set(first.name.clone());
                     }
                     state.profiles.set(catalog);
                 }
@@ -500,7 +514,9 @@ pub fn App() -> impl IntoView {
         let ov = state.param_overrides.get();
         let alt = state.alternative_idx.get();
         let backend = state.engine_backend.get();
-        let _local_segs = state.local_segments.get();
+        if backend == EngineBackend::LocalWasm {
+            state.local_segments.track();
+        }
 
         // Skip redundant recalculation immediately after committing a freshly generated roundtrip
         if state.skip_next_route_calc.get_untracked() {
@@ -508,15 +524,13 @@ pub fn App() -> impl IntoView {
             return;
         }
 
-        // Abort any previous in-flight HTTP request so server cancels worker immediately
-        active_abort.update_value(|prev| {
-            if let Some(ctrl) = prev.take() {
-                ctrl.abort();
-            }
-        });
+        // Cancel any active batch free-leg run when the user edits route parameters
+        if state.batch_routing_legs.get_untracked() {
+            state.cancel_batch_routing();
+        }
 
-        let seq = request_seq.get_untracked() + 1;
-        request_seq.set(seq);
+        // Abort any previous in-flight HTTP request so server cancels worker immediately
+        let seq = state.cancel_active_route();
         state.hovered_point_idx.set(None);
         let active_leg_key = state.active_leg.get_untracked();
         let selected_prof = state.selected_profile.get_untracked();
@@ -554,15 +568,15 @@ pub fn App() -> impl IntoView {
                 let url = build_route_url(&wpts, &nogos, &polys, &prof, &ov, alt, "geojson", 3);
                 let controller = web_sys::AbortController::new().ok();
                 let signal = controller.as_ref().map(|c| c.signal());
-                active_abort.set_value(controller);
+                let _ = state.route_abort.try_set_value(controller);
                 state.loading.set(true);
 
                 spawn_local(async move {
                     let res = fetch_route(&url, signal.as_ref()).await.map(|r| (r, None));
-                    if request_seq.get_untracked() != seq {
+                    if state.route_request_seq.get_untracked() != seq {
                         return;
                     }
-                    active_abort.set_value(None);
+                    let _ = state.route_abort.try_set_value(None);
                     commit_route_result(state, active_leg_key, res);
                 });
             }
@@ -570,7 +584,7 @@ pub fn App() -> impl IntoView {
                 state.loading.set(true);
                 spawn_local(async move {
                     let source_res = resolve_or_fetch_profile_source(wasm_store, &prof).await;
-                    if request_seq.get_untracked() != seq {
+                    if state.route_request_seq.get_untracked() != seq {
                         return;
                     }
                     let res = source_res.and_then(|src| {
@@ -595,6 +609,9 @@ pub fn App() -> impl IntoView {
     };
 
     let generate_roundtrip = move |_| {
+        if state.active_leg.get_untracked().is_some() {
+            return;
+        }
         let mut start = state
             .waypoints
             .get_untracked()
@@ -618,13 +635,10 @@ pub fn App() -> impl IntoView {
         let alt = state.alternative_idx.get_untracked();
         let backend = state.engine_backend.get_untracked();
 
-        active_abort.update_value(|prev| {
-            if let Some(ctrl) = prev.take() {
-                ctrl.abort();
-            }
-        });
-        let seq = request_seq.get_untracked() + 1;
-        request_seq.set(seq);
+        if state.batch_routing_legs.get_untracked() {
+            state.cancel_batch_routing();
+        }
+        let seq = state.cancel_active_route();
         state.loading.set(true);
         state.error.set(None);
 
@@ -635,7 +649,7 @@ pub fn App() -> impl IntoView {
                 );
                 let controller = web_sys::AbortController::new().ok();
                 let signal = controller.as_ref().map(|c| c.signal());
-                active_abort.set_value(controller);
+                let _ = state.route_abort.try_set_value(controller);
                 spawn_local(async move {
                     let res = fetch_roundtrip(&url, signal.as_ref())
                         .await
@@ -644,17 +658,17 @@ pub fn App() -> impl IntoView {
                             exports: None,
                             loop_waypoints: Some(wpts),
                         });
-                    if request_seq.get_untracked() != seq {
+                    if state.route_request_seq.get_untracked() != seq {
                         return;
                     }
-                    active_abort.set_value(None);
+                    let _ = state.route_abort.try_set_value(None);
                     commit_roundtrip_result(state, res);
                 });
             }
             EngineBackend::LocalWasm => {
                 spawn_local(async move {
                     let source_res = resolve_or_fetch_profile_source(wasm_store, &prof).await;
-                    if request_seq.get_untracked() != seq {
+                    if state.route_request_seq.get_untracked() != seq {
                         return;
                     }
                     let res = source_res.and_then(|src| {
@@ -845,8 +859,17 @@ pub fn App() -> impl IntoView {
                             <button
                                 class="tool-btn"
                                 class:tool-active=move || state.roundtrip_open.get()
+                                disabled=move || state.active_leg.get().is_some()
+                                title=move || if state.active_leg.get().is_some() {
+                                    "Finish editing the free leg before planning a round trip"
+                                } else {
+                                    "Plan a round trip"
+                                }
                                 aria-label="Plan a round trip"
                                 on:click=move |_| {
+                                    if state.active_leg.get_untracked().is_some() {
+                                        return;
+                                    }
                                     state.draw_mode.set(DrawMode::Waypoint);
                                     state.roundtrip_open.update(|o| *o = !*o);
                                 }
@@ -1023,6 +1046,7 @@ pub fn App() -> impl IntoView {
                                                 if state.active_leg.get_untracked().is_some() {
                                                     state.exit_free_leg(true);
                                                 }
+                                                state.skip_next_route_calc.set(false);
                                                 state.push_history();
                                                 state.waypoints.set(sample_gpx_waypoints(&coords_for_route, 8));
                                             }
@@ -1140,6 +1164,7 @@ pub fn App() -> impl IntoView {
 
 #[component]
 fn ShareButton(state: UiState) -> impl IntoView {
+    let copy_seq = RwSignal::new(0u64);
     let copy_share_link = move |_| {
         if let Some(win) = web_sys::window()
             && let Ok(href) = win.location().href()
@@ -1154,17 +1179,17 @@ fn ShareButton(state: UiState) -> impl IntoView {
                     state.error.set(Some("Copy the link from your browser’s address bar.".into()));
                     return;
                 }
+                let seq = copy_seq.try_get_untracked().unwrap_or(0) + 1;
+                let _ = copy_seq.try_set(seq);
                 state.link_copied.set(true);
-                let win_clone = win.clone();
-                let cb = Closure::once(move || {
-                    state.link_copied.set(false);
-                });
-                let _ = win_clone
-                    .set_timeout_with_callback_and_timeout_and_arguments_0(
-                        cb.as_ref().unchecked_ref(),
-                        1800,
-                    );
-                cb.forget();
+                set_timeout(
+                    move || {
+                        if copy_seq.try_get_untracked() == Some(seq) {
+                            state.link_copied.set(false);
+                        }
+                    },
+                    std::time::Duration::from_millis(1800),
+                );
             });
         }
     };

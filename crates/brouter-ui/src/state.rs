@@ -64,6 +64,20 @@ pub struct HistorySnapshot {
 
 const MAX_HISTORY: usize = 50;
 
+#[derive(Debug, Clone)]
+pub struct NormalPlannerSnapshot {
+    pub waypoints: Vec<WaypointPt>,
+    pub selected_profile: String,
+    pub custom_profile_id: Option<String>,
+    pub param_overrides: HashMap<String, String>,
+    pub alternative_idx: u8,
+    pub engine_backend: EngineBackend,
+    pub nogos: Vec<NogoCircle>,
+    pub nogo_polygons: Vec<NogoPolygon>,
+    pub route: Option<ComputedRoute>,
+    pub local_exports: Option<LocalExports>,
+}
+
 #[derive(Clone, Copy)]
 pub struct UiState {
     pub profiles: RwSignal<Vec<ProfileSummary>>,
@@ -98,6 +112,8 @@ pub struct UiState {
     pub route: RwSignal<Option<ComputedRoute>>,
     pub loading: RwSignal<bool>,
     pub error: RwSignal<Option<String>>,
+    pub route_request_seq: RwSignal<u64>,
+    pub route_abort: StoredValue<Option<web_sys::AbortController>, LocalStorage>,
     pub selected_turn: RwSignal<Option<usize>>,
     pub hovered_point_idx: RwSignal<Option<usize>>,
     pub editor_open: RwSignal<bool>,
@@ -113,6 +129,9 @@ pub struct UiState {
     pub active_leg: RwSignal<Option<FreeLegKey>>,
     pub batch_routing_legs: RwSignal<bool>,
     pub batch_route_gen: RwSignal<u64>,
+    pub batch_status: RwSignal<Option<String>>,
+    pub batch_abort: StoredValue<Option<web_sys::AbortController>, LocalStorage>,
+    pub normal_snapshot: StoredValue<Option<NormalPlannerSnapshot>, LocalStorage>,
     pub link_copied: RwSignal<bool>,
     pub gpx_dragging: RwSignal<bool>,
     // Enrichment: OSM POIs, Panoramax/Wikimedia photos, Open-Meteo weather & daylight
@@ -188,6 +207,8 @@ impl UiState {
             route: RwSignal::new(None),
             loading: RwSignal::new(false),
             error: RwSignal::new(None),
+            route_request_seq: RwSignal::new(0),
+            route_abort: StoredValue::new_local(None),
             selected_turn: RwSignal::new(None),
             hovered_point_idx: RwSignal::new(None),
             editor_open: RwSignal::new(false),
@@ -203,6 +224,9 @@ impl UiState {
             active_leg: RwSignal::new(None),
             batch_routing_legs: RwSignal::new(false),
             batch_route_gen: RwSignal::new(0),
+            batch_status: RwSignal::new(None),
+            batch_abort: StoredValue::new_local(None),
+            normal_snapshot: StoredValue::new_local(None),
             link_copied: RwSignal::new(false),
             gpx_dragging: RwSignal::new(false),
             poi_categories: RwSignal::new(vec![
@@ -328,10 +352,28 @@ impl UiState {
         self.apply_history(self.redo_stack, self.undo_stack);
     }
 
+    /// Aborts any in-flight single-leg HTTP route request and invalidates pending responses.
+    pub fn cancel_active_route(&self) -> u64 {
+        let _ = self.route_abort.try_update_value(|prev| {
+            if let Some(ctrl) = prev.take() {
+                ctrl.abort();
+            }
+        });
+        let next = self.route_request_seq.get_untracked() + 1;
+        self.route_request_seq.set(next);
+        next
+    }
+
     /// Cancels any in-flight batch free-leg routing job.
     pub fn cancel_batch_routing(&self) {
         self.batch_route_gen.update(|g| *g += 1);
         self.batch_routing_legs.set(false);
+        self.batch_status.set(None);
+        let _ = self.batch_abort.try_update_value(|prev| {
+            if let Some(ctrl) = prev.take() {
+                ctrl.abort();
+            }
+        });
     }
 
     /// Removes intermediate via-points while preserving start and end anchors.
@@ -417,7 +459,23 @@ impl UiState {
 
         // Cancel any running batch route operation and persist the outgoing active leg
         self.cancel_batch_routing();
-        self.snapshot_active_leg();
+        if self.active_leg.get_untracked().is_none() {
+            let snap = NormalPlannerSnapshot {
+                waypoints: self.waypoints.get_untracked(),
+                selected_profile: self.selected_profile.get_untracked(),
+                custom_profile_id: self.custom_profile_id.get_untracked(),
+                param_overrides: self.param_overrides.get_untracked(),
+                alternative_idx: self.alternative_idx.get_untracked(),
+                engine_backend: self.engine_backend.get_untracked(),
+                nogos: self.nogos.get_untracked(),
+                nogo_polygons: self.nogo_polygons.get_untracked(),
+                route: self.route.get_untracked(),
+                local_exports: self.local_exports.get_untracked(),
+            };
+            self.normal_snapshot.set_value(Some(snap));
+        } else {
+            self.snapshot_active_leg();
+        }
 
         let existing = self.free_legs.get_untracked().get(&key).cloned();
         let leg = existing.unwrap_or_else(|| {
@@ -451,13 +509,38 @@ impl UiState {
         if save_current {
             self.snapshot_active_leg();
         }
+        self.cancel_active_route();
         self.active_leg.set(None);
         self.undo_stack.update(|s| s.clear());
         self.redo_stack.update(|s| s.clear());
-        self.waypoints.set(Vec::new());
-        self.route.set(None);
-        self.local_exports.set(None);
-        self.error.set(None);
+        if let Some(snap) = self.normal_snapshot.try_update_value(Option::take).flatten() {
+            let reuse_route = snap.route.is_some()
+                && self.engine_backend.get_untracked() == snap.engine_backend
+                && self.nogos.get_untracked() == snap.nogos
+                && self.nogo_polygons.get_untracked() == snap.nogo_polygons;
+            self.selected_profile.set(snap.selected_profile);
+            self.custom_profile_id.set(snap.custom_profile_id);
+            self.param_overrides.set(snap.param_overrides);
+            self.alternative_idx.set(snap.alternative_idx);
+            if reuse_route {
+                self.local_exports.set(snap.local_exports);
+                self.skip_next_route_calc.set(true);
+                self.waypoints.set(snap.waypoints);
+                self.route.set(snap.route);
+            } else {
+                self.local_exports.set(None);
+                self.skip_next_route_calc.set(false);
+                self.waypoints.set(snap.waypoints);
+                self.route.set(None);
+            }
+            self.error.set(None);
+        } else {
+            self.waypoints.set(Vec::new());
+            self.route.set(None);
+            self.local_exports.set(None);
+            self.error.set(None);
+        }
+        self.loading.set(false);
     }
 
     /// Resets a free leg's saved route and via-points back to unplanned state.
@@ -539,6 +622,9 @@ impl UiState {
         self.photo_seq.update(|seq| *seq += 1);
         self.photo_loading.set(false);
         self.photo_error.set(None);
+        if self.draw_mode.get_untracked() == DrawMode::StreetPhoto {
+            self.draw_mode.set(DrawMode::Waypoint);
+        }
         self.replace_photos(Vec::new());
     }
 
@@ -924,5 +1010,138 @@ mod tests {
             state.insert_via_point_smart(8.68, 50.11);
             assert_eq!(state.waypoints.get_untracked().len(), 1);
         });
+    }
+
+    #[test]
+    fn free_leg_enter_and_exit_restores_prior_normal_planner_state() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let state = UiState::new();
+            let normal_wpts = vec![WaypointPt::new(8.68, 50.11), WaypointPt::new(8.80, 50.20)];
+            let mut normal_overrides = HashMap::new();
+            normal_overrides.insert("avoid_main_roads".to_owned(), "2.0".to_owned());
+            let normal_route = ComputedRoute {
+                distance_m: 15_000,
+                filtered_ascend_m: 120,
+                total_time_s: 3600,
+                total_energy_j: 0,
+                cost: 15_000,
+                coords_json: "[[8.68,50.11],[8.80,50.20]]".into(),
+                slope_segments_json: "[]".into(),
+                points: Vec::new(),
+                voice_hints: Vec::new(),
+                message_rows: Vec::new(),
+                highway_breakdown: Vec::new(),
+                surface_breakdown: Vec::new(),
+            };
+
+            state.waypoints.set(normal_wpts.clone());
+            state.selected_profile.set("gravel".to_owned());
+            state.custom_profile_id.set(Some("custom_abc".to_owned()));
+            state.param_overrides.set(normal_overrides.clone());
+            state.alternative_idx.set(2);
+            state.route.set(Some(normal_route.clone()));
+
+            let id1 = state.add_parcours_segment(
+                mk_parsed("Start", &[(16.37, 48.20), (16.30, 48.18)]),
+                "01.gpx".into(),
+            );
+            let id2 = state.add_parcours_segment(
+                mk_parsed("Peak 1", &[(10.45, 46.52), (10.50, 46.55)]),
+                "02.gpx".into(),
+            );
+            let id3 = state.add_parcours_segment(
+                mk_parsed("Finish", &[(7.26, 43.70), (7.27, 43.69)]),
+                "03.gpx".into(),
+            );
+
+            // Enter free leg 1 and mutate profile/overrides/alt/waypoints
+            assert!(state.select_free_leg((id1, id2)).is_some());
+            state.selected_profile.set("fastbike".to_owned());
+            state.custom_profile_id.set(None);
+            state.param_overrides.set(HashMap::new());
+            state.alternative_idx.set(0);
+            state.add_waypoint_point(13.0, 47.2);
+
+            // Switch directly to free leg 2 (must NOT overwrite saved normal snapshot)
+            assert!(state.select_free_leg((id2, id3)).is_some());
+            state.selected_profile.set("tretvieh".to_owned());
+            state.alternative_idx.set(1);
+
+            // Exit free-leg mode -> restores exact pre-free-leg normal state
+            state.exit_free_leg(true);
+            assert_eq!(state.active_leg.get_untracked(), None);
+            assert_eq!(state.waypoints.get_untracked(), normal_wpts);
+            assert_eq!(state.selected_profile.get_untracked(), "gravel");
+            assert_eq!(state.custom_profile_id.get_untracked().as_deref(), Some("custom_abc"));
+            assert_eq!(state.param_overrides.get_untracked(), normal_overrides);
+            assert_eq!(state.alternative_idx.get_untracked(), 2);
+            assert_eq!(state.route.get_untracked(), Some(normal_route));
+            assert!(state.skip_next_route_calc.get_untracked());
+        });
+    }
+
+    #[test]
+    fn exit_free_leg_invalidates_cached_route_when_backend_or_nogos_change() {
+        let mk_route = || ComputedRoute {
+            distance_m: 15_000,
+            filtered_ascend_m: 120,
+            total_time_s: 3600,
+            total_energy_j: 0,
+            cost: 15_000,
+            coords_json: "[[8.68,50.11],[8.80,50.20]]".into(),
+            slope_segments_json: "[]".into(),
+            points: Vec::new(),
+            voice_hints: Vec::new(),
+            message_rows: Vec::new(),
+            highway_breakdown: Vec::new(),
+            surface_breakdown: Vec::new(),
+        };
+
+        for mutation in ["backend", "nogos", "polygons"] {
+            let owner = Owner::new();
+            owner.with(|| {
+                let state = UiState::new();
+                let normal_wpts = vec![WaypointPt::new(8.68, 50.11), WaypointPt::new(8.80, 50.20)];
+                state.waypoints.set(normal_wpts.clone());
+                state.selected_profile.set("gravel".to_owned());
+                state.engine_backend.set(EngineBackend::Server);
+                state.route.set(Some(mk_route()));
+
+                let id1 = state.add_parcours_segment(
+                    mk_parsed("Start", &[(16.37, 48.20), (16.30, 48.18)]),
+                    "01.gpx".into(),
+                );
+                let id2 = state.add_parcours_segment(
+                    mk_parsed("Finish", &[(10.45, 46.52), (10.50, 46.55)]),
+                    "02.gpx".into(),
+                );
+
+                assert!(state.select_free_leg((id1, id2)).is_some());
+                match mutation {
+                    "backend" => state.engine_backend.set(EngineBackend::LocalWasm),
+                    "nogos" => state.nogos.set(vec![NogoCircle {
+                        lon: 8.74,
+                        lat: 50.15,
+                        radius: 250.0,
+                    }]),
+                    "polygons" => state.nogo_polygons.set(vec![NogoPolygon {
+                        points: vec![(8.72, 50.14), (8.75, 50.14), (8.74, 50.17)],
+                    }]),
+                    _ => unreachable!(),
+                }
+
+                state.exit_free_leg(true);
+                assert_eq!(state.active_leg.get_untracked(), None);
+                assert_eq!(state.waypoints.get_untracked(), normal_wpts);
+                assert_eq!(state.selected_profile.get_untracked(), "gravel");
+                assert_eq!(state.route.get_untracked(), None, "case: {mutation}");
+                assert!(state.local_exports.get_untracked().is_none(), "case: {mutation}");
+                assert!(
+                    !state.skip_next_route_calc.get_untracked(),
+                    "case: {mutation}"
+                );
+            });
+        }
     }
 }

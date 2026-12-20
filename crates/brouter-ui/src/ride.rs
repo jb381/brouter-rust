@@ -28,6 +28,9 @@ impl Gps {
 // Project onto segments, not just vertices. A rider halfway along a long straight
 // can be hundreds of metres from either endpoint. Prefer continuity at crossings.
 fn locate(points: &[RoutePoint], lon: f64, lat: f64, last: Option<f64>, ascend: i32) -> Gps {
+    if points.len() < 2 {
+        return Gps::Unavailable;
+    }
     let x_scale = 111_195.0 * lat.to_radians().cos();
     let mut best = f64::INFINITY;
     let mut along = 0.0;
@@ -238,15 +241,50 @@ pub fn NextStop(state: UiState) -> impl IntoView {
         {move || {
             let Gps::OnRoute { along, .. } = state.gps.get() else { return None };
             let pois = state.pois.read();
+            let pinned = state.pinned_pois.read();
+            let route = state.route.read();
             let radius = f64::from(state.poi_corridor_m.get());
-            let (d, poi) = pois.iter().filter(|p| matches!(p.category, PoiCategory::Water | PoiCategory::Cafe | PoiCategory::FoodShop | PoiCategory::Bike))
-                .filter(|p| p.off_route_m.is_some_and(|offset| offset <= radius))
-                .filter_map(|p| Some((p.route_dist_m? - along, p)))
-                .filter(|(d, _)| *d > 0.0)
-                .min_by(|a,b| a.0.total_cmp(&b.0))?;
-            let (lon, lat) = (poi.lon, poi.lat);
-            let offset = poi.off_route_m.unwrap_or_default().round() as i32;
-            let name = format!("{} · {}", poi.category.short_label(), poi.name);
+            let is_stop = |cat: PoiCategory| {
+                matches!(cat, PoiCategory::Water | PoiCategory::Cafe | PoiCategory::FoodShop | PoiCategory::Bike)
+            };
+            let mut best: Option<(f64, f64, f64, i32, String)> = None;
+            let mut consider = |dist_ahead: f64, lon: f64, lat: f64, off_m: f64, cat: PoiCategory, name: &str| {
+                if dist_ahead > 0.0 && best.as_ref().is_none_or(|b| dist_ahead < b.0) {
+                    best = Some((
+                        dist_ahead,
+                        lon,
+                        lat,
+                        off_m.round() as i32,
+                        format!("{} · {name}", cat.short_label()),
+                    ));
+                }
+            };
+            for p in pois.iter() {
+                if is_stop(p.category)
+                    && let Some(off) = p.off_route_m.filter(|&o| o <= radius)
+                    && let Some(rd) = p.route_dist_m
+                {
+                    consider(rd - along, p.lon, p.lat, off, p.category, &p.name);
+                }
+            }
+            if let Some(route_ref) = route.as_ref() {
+                for pin in pinned.iter() {
+                    if is_stop(pin.category)
+                        && let Some(proj) = crate::enrichment::project_onto_route(&route_ref.points, pin.lon, pin.lat)
+                        && proj.off_route_m <= radius
+                    {
+                        consider(
+                            proj.cum_dist_m - along,
+                            pin.lon,
+                            pin.lat,
+                            proj.off_route_m,
+                            pin.category,
+                            &pin.name,
+                        );
+                    }
+                }
+            }
+            let (d, lon, lat, offset, name) = best?;
             Some(view! {
                 <button class="next-stop" on:click=move |_| map_bridge::pan_to_zoom(lon,lat,16)>
                     <IconDirections /> <strong>{format_distance(d.round() as i32)}</strong>
@@ -314,6 +352,15 @@ mod tests {
                 along: 1668.,
                 climb_left: 0
             }
+        );
+    }
+
+    #[test]
+    fn locate_handles_fewer_than_two_points_without_infinity_saturation() {
+        assert_eq!(locate(&[], 8.68, 50.11, None, 0), Gps::Unavailable);
+        assert_eq!(
+            locate(&[point(8.68, 0.0, 100.0)], 8.68, 50.11, None, 0),
+            Gps::Unavailable
         );
     }
 }

@@ -80,7 +80,7 @@ pub fn ParcoursPanel(
     wasm_store: StoredValue<WasmRouterStore, LocalStorage>,
 ) -> impl IntoView {
     let gpx_add_ref = NodeRef::<leptos::html::Input>::new();
-    let batch_status = RwSignal::new(None::<String>);
+    let batch_status = state.batch_status;
 
     let route_legs_batch = move |only_unrouted: bool| {
         state.snapshot_active_leg();
@@ -119,8 +119,10 @@ pub fn ParcoursPanel(
             return;
         }
 
-        let batch_gen = state.batch_route_gen.get_untracked() + 1;
-        state.batch_route_gen.set(batch_gen);
+        state.cancel_batch_routing();
+        state.cancel_active_route();
+        state.loading.set(false);
+        let batch_gen = state.batch_route_gen.get_untracked();
         state.batch_routing_legs.set(true);
         state.error.set(None);
         let total_jobs = jobs.len();
@@ -133,7 +135,7 @@ pub fn ParcoursPanel(
                 if state.batch_route_gen.get_untracked() != batch_gen {
                     return;
                 }
-                batch_status.set(Some(format!(
+                let _ = batch_status.try_set(Some(format!(
                     "Routing Leg {leg_num} ({}/{total_jobs})…",
                     done_idx + 1
                 )));
@@ -152,7 +154,14 @@ pub fn ParcoursPanel(
                             "geojson",
                             3,
                         );
-                        fetch_route(&url, None).await.map(|route| (route, None))
+                        let controller = web_sys::AbortController::new().ok();
+                        let signal = controller.as_ref().map(|c| c.signal());
+                        let _ = state.batch_abort.try_set_value(controller);
+                        let res = fetch_route(&url, signal.as_ref()).await.map(|route| (route, None));
+                        if state.batch_route_gen.get_untracked() == batch_gen {
+                            let _ = state.batch_abort.try_set_value(None);
+                        }
+                        res
                     }
                     EngineBackend::LocalWasm => {
                         resolve_or_fetch_profile_source(wasm_store, &prof)
@@ -205,8 +214,9 @@ pub fn ParcoursPanel(
             if state.batch_route_gen.get_untracked() != batch_gen {
                 return;
             }
+            let _ = state.batch_abort.try_set_value(None);
             state.batch_routing_legs.set(false);
-            batch_status.set(None);
+            let _ = batch_status.try_set(None);
 
             let segs_now = state.parcours_segments.get_untracked();
             let legs_now = state.free_legs.get_untracked();

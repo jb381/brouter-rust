@@ -243,21 +243,27 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather, Photos & Overlays)",
       ["komoot", "www.komoot.com"],
       ["Strava", "www.strava.com"],
     ]) {
-      await page.context().route(`https://${host}/**`, route => route.fulfill({ body: "Import" }));
-      const [download, tab] = await Promise.all([
-        page.waitForEvent("download"),
-        page.waitForEvent("popup"),
-        page.getByRole("link", { name: new RegExp(service) }).click(),
-      ]);
-      await tab.close();
-      const course = await readFile(await download.path(), "utf8");
-      expect(course).toContain("<name>Radhaus Mitte</name>");
-      expect(course.match(/<wpt /g)).toHaveLength(1);
-      expect(course.split("<trk>")[1]).toEqual(projected.split("<trk>")[1]);
-      if (service === "Garmin Connect") {
-        expect(course).toBe(projected);
-      } else {
-        expect(course).toContain(`<wpt lat="${MOCK_POIS[0].lat.toFixed(6)}" lon="${MOCK_POIS[0].lon.toFixed(6)}">`);
+      const pattern = `https://${host}/**`;
+      const handler = route => route.fulfill({ body: "Import" });
+      await page.context().route(pattern, handler);
+      try {
+        const [download, tab] = await Promise.all([
+          page.waitForEvent("download"),
+          page.waitForEvent("popup"),
+          page.getByRole("link", { name: new RegExp(service) }).click(),
+        ]);
+        await tab.close();
+        const course = await readFile(await download.path(), "utf8");
+        expect(course).toContain("<name>Radhaus Mitte</name>");
+        expect(course.match(/<wpt /g)).toHaveLength(1);
+        expect(course.split("<trk>")[1]).toEqual(projected.split("<trk>")[1]);
+        if (service === "Garmin Connect") {
+          expect(course).toBe(projected);
+        } else {
+          expect(course).toContain(`<wpt lat="${MOCK_POIS[0].lat.toFixed(6)}" lon="${MOCK_POIS[0].lon.toFixed(6)}">`);
+        }
+      } finally {
+        await page.context().unroute(pattern, handler);
       }
     }
     await page.unroute("**/brouter?**", blockRouter);

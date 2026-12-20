@@ -47,8 +47,8 @@ fn scroll_drag(drag: StoredValue<Option<Drag>>, target: RwSignal<Option<usize>>,
             if step != 0 {
                 panel.set_scroll_top(panel.scroll_top() + step);
                 let next = row_at(active.x, active.y);
-                if target.get_untracked() != next {
-                    target.set(next);
+                if target.try_get_untracked().flatten() != next {
+                    let _ = target.try_set(next);
                 }
             }
         }
@@ -61,15 +61,19 @@ pub fn WaypointList(
     state: UiState,
     #[prop(optional)] anchors: Option<(String, String)>,
 ) -> impl IntoView {
+    let drag = StoredValue::new(None::<Drag>);
+    let source = RwSignal::new(None::<usize>);
+    let target = RwSignal::new(None::<usize>);
+
     move || {
+        drag.set_value(None);
+        source.set(None);
+        target.set(None);
         let points = state.waypoints.get();
         let len = points.len();
         let movable = state.movable_waypoints();
         let locked = state.active_leg.get().is_some();
         let leg = anchors.is_some();
-        let drag = StoredValue::new(None::<Drag>);
-        let source = RwSignal::new(None::<usize>);
-        let target = RwSignal::new(None::<usize>);
 
         let start = move |ev: PointerEvent, from| {
             if !ev.is_primary() || ev.button() != 0 || drag.get_value().is_some() {
@@ -198,7 +202,11 @@ pub fn WaypointList(
                                     title="Use a straight line to the next waypoint"
                                     on:click=move |_| {
                                         state.push_history();
-                                        state.waypoints.update(|list| list[i].direct = !direct);
+                                        state.waypoints.update(|list| {
+                                            if let Some(w) = list.get_mut(i) {
+                                                w.direct = !direct;
+                                            }
+                                        });
                                     }
                                 >{if direct { "Direct" } else { "Route" }}</button>
                             })}
@@ -218,7 +226,11 @@ pub fn WaypointList(
                                 <button class="icon-del" title=if leg { "Remove via-point" } else { "Remove waypoint" }
                                     on:click=move |_| {
                                         state.push_history();
-                                        state.waypoints.update(|list| { list.remove(i); });
+                                        state.waypoints.update(|list| {
+                                            if i < list.len() {
+                                                list.remove(i);
+                                            }
+                                        });
                                     }
                                 >"×"</button>
                             })}

@@ -428,12 +428,33 @@ fn extract_poi_detail(tags: &serde_json::Map<String, serde_json::Value>) -> Opti
     }
 }
 
-fn sanitize_http_url(raw: &str) -> Option<String> {
+/// Strict HTTP(S) URL sanitizer for external API image/page URLs (requires explicit scheme).
+pub(super) fn sanitize_strict_http_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+    if trimmed.is_empty() || trimmed.contains(char::is_whitespace) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("http://") {
         Some(trimmed.to_owned())
-    } else if !trimmed.is_empty() && !trimmed.contains(char::is_whitespace) && trimmed.contains('.')
-    {
+    } else {
+        None
+    }
+}
+
+pub(super) fn sanitize_http_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains(char::is_whitespace) || trimmed.starts_with("//") {
+        return None;
+    }
+    if let Some(url) = sanitize_strict_http_url(trimmed) {
+        return Some(url);
+    }
+    let before_slash = trimmed.split(['/', '?', '#']).next().unwrap_or(trimmed);
+    if before_slash.contains(':') {
+        return None;
+    }
+    if trimmed.contains('.') {
         Some(format!("https://{trimmed}"))
     } else {
         None
@@ -1353,5 +1374,37 @@ mod tests {
                 .0
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn sanitize_http_url_rejects_non_http_schemes_and_allows_http_or_domains() {
+        assert_eq!(sanitize_http_url("https://example.org/path"), Some("https://example.org/path".into()));
+        assert_eq!(sanitize_http_url("http://example.org"), Some("http://example.org".into()));
+        assert_eq!(sanitize_http_url("radhaus.example.de"), Some("https://radhaus.example.de".into()));
+        assert_eq!(sanitize_http_url("mailto:user@example.org"), None);
+        assert_eq!(sanitize_http_url("javascript:alert('x.y')"), None);
+        assert_eq!(sanitize_http_url("data:text/html,a.b"), None);
+        assert_eq!(sanitize_http_url("ftp://files.example.org/a"), None);
+        assert_eq!(sanitize_http_url("//evil.example.org/a.js"), None);
+        assert_eq!(sanitize_http_url("not a url.com"), None);
+        assert_eq!(sanitize_http_url(""), None);
+    }
+
+    #[test]
+    fn sanitize_strict_http_url_requires_explicit_http_scheme() {
+        assert_eq!(
+            sanitize_strict_http_url("https://example.org/photo.jpg"),
+            Some("https://example.org/photo.jpg".into())
+        );
+        assert_eq!(
+            sanitize_strict_http_url("HTTP://example.org/photo.jpg"),
+            Some("HTTP://example.org/photo.jpg".into())
+        );
+        assert_eq!(sanitize_strict_http_url("missing.jpg"), None);
+        assert_eq!(sanitize_strict_http_url("radhaus.example.de"), None);
+        assert_eq!(sanitize_strict_http_url("//evil.example.org/a.jpg"), None);
+        assert_eq!(sanitize_strict_http_url("javascript:alert(1)"), None);
+        assert_eq!(sanitize_strict_http_url("https://example.org/has space"), None);
+        assert_eq!(sanitize_strict_http_url(""), None);
     }
 }

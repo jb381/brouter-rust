@@ -78,7 +78,14 @@ pub fn ElevationChart(
         state.hovered_point_idx.set(None);
     });
     let escape = window_event_listener(ev::keydown, move |ev| {
-        if ev.key() == "Escape" && !ev.default_prevented() {
+        if ev.key() == "Escape"
+            && !ev.default_prevented()
+            && !state.editor_open.get_untracked()
+            && state.selected_photo_id.get_untracked().is_none()
+            && state.draw_mode.get_untracked() != crate::state::DrawMode::StreetPhoto
+            && !tools_open.get_untracked()
+            && !state.roundtrip_open.get_untracked()
+        {
             clear_selection();
         }
     });
@@ -146,8 +153,8 @@ pub fn ElevationChart(
                         <span class="legend-chip"><i style="background:#15803d;"></i>"-6%"</span>
                         <span class="legend-chip"><i style="background:#22c55e;"></i>"-2%"</span>
                         <span class="legend-chip"><i style="background:#2563eb;"></i>"0%"</span>
-                        <span class="legend-chip"><i style="background:#eab308;"></i>"+3%"</span>
-                        <span class="legend-chip"><i style="background:#f97316;"></i>"+6%"</span>
+                        <span class="legend-chip"><i style="background:#eab308;"></i>"+2%"</span>
+                        <span class="legend-chip"><i style="background:#f97316;"></i>"+5%"</span>
                         <span class="legend-chip"><i style="background:#dc2626;"></i>"+8%+"</span>
                     </div>
                     <div class="seg-toggle" title="Route line color mode on map">

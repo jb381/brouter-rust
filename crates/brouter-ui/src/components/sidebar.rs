@@ -281,6 +281,11 @@ pub fn Sidebar(
     let scroll = NodeRef::<leptos::html::Div>::new();
     Effect::new(move |_| {
         let tab = active_tab();
+        if tab != SidebarTab::Photos
+            && state.draw_mode.get_untracked() == DrawMode::StreetPhoto
+        {
+            state.draw_mode.set(DrawMode::Waypoint);
+        }
         state.explore_section.track();
         if state.sidebar_open.get()
             && let Some(panel) = scroll.get()
@@ -302,9 +307,12 @@ pub fn Sidebar(
             on:keydown=move |ev| {
                 if ev.key() == "Escape"
                     && !ev.default_prevented()
+                    && state.sidebar_open.get_untracked()
+                    && !state.editor_open.get_untracked()
                     && state.selected_photo_id.get_untracked().is_none()
                     && state.draw_mode.get_untracked() != DrawMode::StreetPhoto
                 {
+                    ev.prevent_default();
                     state.sidebar_open.set(false);
                 }
             }
@@ -419,19 +427,34 @@ pub fn Sidebar(
                                                             }
                                                         />
                                                     }.into_any(),
-                                                    ParamType::Number => view! {
-                                                        <input
-                                                            type="number"
-                                                            step="any"
-                                                            prop:value=move || {
-                                                                state.param_overrides.get()
-                                                                    .get(&p_read)
-                                                                    .cloned()
-                                                                    .unwrap_or_else(|| format!("{default_val}"))
-                                                            }
-                                                            on:change=move |ev| set_val(event_target_value(&ev))
-                                                        />
-                                                    }.into_any(),
+                                                    ParamType::Number => {
+                                                        let p_write_num = pname.clone();
+                                                        view! {
+                                                            <input
+                                                                type="number"
+                                                                step="any"
+                                                                prop:value=move || {
+                                                                    state.param_overrides.get()
+                                                                        .get(&p_read)
+                                                                        .cloned()
+                                                                        .unwrap_or_else(|| format!("{default_val}"))
+                                                                }
+                                                                on:change=move |ev| {
+                                                                    let raw = event_target_value(&ev);
+                                                                    let trimmed = raw.trim();
+                                                                    let valid = !trimmed.is_empty()
+                                                                        && trimmed.parse::<f64>().is_ok_and(f64::is_finite);
+                                                                    state.param_overrides.update(|m| {
+                                                                        if valid {
+                                                                            m.insert(p_write_num.clone(), trimmed.to_owned());
+                                                                        } else {
+                                                                            m.remove(&p_write_num);
+                                                                        }
+                                                                    });
+                                                                }
+                                                            />
+                                                        }.into_any()
+                                                    }
                                                     ParamType::Choice { options } => {
                                                         let ui_default = if pname == "turnInstructionMode" {
                                                             "3".to_owned()

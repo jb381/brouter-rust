@@ -49,12 +49,12 @@ impl PoiCategory {
     const fn meta(self) -> PoiCategoryMeta {
         match self {
             Self::Bike => PoiCategoryMeta { id: "bike", label: "Bike & repair", short_label: "Bike", color: "#2563eb", badge_char: "B" },
-            Self::Water => PoiCategoryMeta { id: "water", label: "Drinking water", short_label: "Water", color: "#0284c7", badge_char: "W" },
-            Self::FoodShop => PoiCategoryMeta { id: "food_shop", label: "Shops & bakeries", short_label: "Shop", color: "#16a34a", badge_char: "S" },
+            Self::Water => PoiCategoryMeta { id: "water", label: "Drinking water", short_label: "Water", color: "#0369a1", badge_char: "W" },
+            Self::FoodShop => PoiCategoryMeta { id: "food_shop", label: "Shops & bakeries", short_label: "Shop", color: "#15803d", badge_char: "S" },
             Self::Lodging => PoiCategoryMeta { id: "lodging", label: "Hotels & camp", short_label: "Stay", color: "#7c3aed", badge_char: "H" },
-            Self::Cafe => PoiCategoryMeta { id: "cafe", label: "Cafés & food", short_label: "Café", color: "#d97706", badge_char: "C" },
+            Self::Cafe => PoiCategoryMeta { id: "cafe", label: "Cafés & food", short_label: "Café", color: "#b45309", badge_char: "C" },
             Self::Transport => PoiCategoryMeta { id: "transport", label: "Train stations", short_label: "Rail", color: "#475569", badge_char: "T" },
-            Self::Shelter => PoiCategoryMeta { id: "shelter", label: "Toilets & shelter", short_label: "Rest", color: "#0d9488", badge_char: "R" },
+            Self::Shelter => PoiCategoryMeta { id: "shelter", label: "Toilets & shelter", short_label: "Rest", color: "#0f766e", badge_char: "R" },
         }
     }
 
@@ -606,6 +606,21 @@ pub fn format_datetime_local_input(utc_secs: i64, tz_offset_east_min: i32) -> St
     format!("{y:04}-{mo:02}-{d:02}T{h:02}:{m:02}")
 }
 
+fn days_in_month(year: i32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
 /// Parses `YYYY-MM-DDTHH:MM` (from `<input type="datetime-local">`) into Unix UTC seconds.
 pub fn parse_datetime_local_input(value: &str, tz_offset_east_min: i32) -> Option<i64> {
     let (date_part, time_part) = value.trim().split_once('T')?;
@@ -616,8 +631,10 @@ pub fn parse_datetime_local_input(value: &str, tz_offset_east_min: i32) -> Optio
     let mut t_it = time_part.split(':');
     let hour: i64 = t_it.next()?.parse().ok()?;
     let min: i64 = t_it.next()?.parse().ok()?;
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
+    let max_day = days_in_month(year, month);
+    if max_day == 0
+        || day < 1
+        || day > max_day
         || !(0..=23).contains(&hour)
         || !(0..=59).contains(&min)
     {
@@ -664,6 +681,13 @@ pub fn parse_wikimedia_geosearch(
 ) -> Result<Vec<PhotoItem>, String> {
     let val: serde_json::Value =
         serde_json::from_str(raw).map_err(|e| format!("Wikimedia JSON parse error: {e}"))?;
+    if let Some(err_info) = val
+        .get("error")
+        .and_then(|e| e.get("info"))
+        .and_then(|v| v.as_str())
+    {
+        return Err(format!("Wikimedia error: {err_info}"));
+    }
     let Some(pages) = val
         .get("query")
         .and_then(|q| q.get("pages"))
@@ -710,18 +734,22 @@ pub fn parse_wikimedia_geosearch(
         else {
             continue;
         };
-        let Some(full_url) = info.get("url").and_then(|v| v.as_str()).map(ToOwned::to_owned) else {
+        let Some(full_url) = info
+            .get("url")
+            .and_then(|v| v.as_str())
+            .and_then(places::sanitize_strict_http_url)
+        else {
             continue;
         };
         let thumb_url = info
             .get("thumburl")
             .and_then(|v| v.as_str())
-            .map(ToOwned::to_owned)
+            .and_then(places::sanitize_strict_http_url)
             .unwrap_or_else(|| full_url.clone());
         let page_url = info
             .get("descriptionurl")
             .and_then(|v| v.as_str())
-            .map(ToOwned::to_owned)
+            .and_then(places::sanitize_strict_http_url)
             .unwrap_or_else(|| full_url.clone());
 
         let meta = info.get("extmetadata");
@@ -800,7 +828,7 @@ pub fn parse_panoramax_search(
                 .and_then(|a| a.get(name))
                 .and_then(|o| o.get("href"))
                 .and_then(|v| v.as_str())
-                .map(ToOwned::to_owned)
+                .and_then(places::sanitize_strict_http_url)
         };
         let Some(thumb_url) = asset_href("thumb").or_else(|| asset_href("sd")) else {
             continue;
@@ -830,7 +858,11 @@ pub fn parse_panoramax_search(
             Some(dt) => format!("Street view ({dt})"),
             None => "Street-level photo".to_owned(),
         };
-        let page_url = format!("https://api.panoramax.xyz/#focus=pic&pic={id}");
+        let raw_page_url = format!(
+            "https://api.panoramax.xyz/#focus=pic&pic={}",
+            crate::api::encode_uri_component(id)
+        );
+        let page_url = places::sanitize_strict_http_url(&raw_page_url).unwrap_or_else(|| full_url.clone());
         let route_dist_m = route_points
             .and_then(|pts| project_onto_route(pts, lon, lat))
             .map(|projection| projection.cum_dist_m);
@@ -875,11 +907,9 @@ where
 
     for &(lat, lon) in anchors.iter().take(4) {
         let url = build_url(lat, lon);
-        match Request::get(&url).send().await {
-            Ok(resp) if resp.ok() => {
-                if let Ok(text) = resp.text().await
-                    && let Ok(items) = parse(&text)
-                {
+        match crate::api::get_text_with_timeout(&url, 8_000).await {
+            Ok(text) => match parse(&text) {
+                Ok(items) => {
                     for item in items {
                         if !seen.insert(item.id.clone()) {
                             continue;
@@ -895,9 +925,9 @@ where
                         all.push(item);
                     }
                 }
-            }
-            Ok(resp) => last_err = Some(format!("{provider} HTTP {}", resp.status())),
-            Err(e) => last_err = Some(format!("{provider} network error: {e}")),
+                Err(e) => last_err = Some(e),
+            },
+            Err(e) => last_err = Some(format!("{provider} {e}")),
         }
     }
 
@@ -1117,7 +1147,6 @@ pub fn parse_open_meteo_response(
         };
         let temp_c = get_f64("temperature_2m")?;
         let precip_prob_pct = get_f64("precipitation_probability")?.clamp(0.0, 100.0).round() as u8;
-        let _ = get_f64("precipitation")?;
         let wind_speed_kmh = get_f64("wind_speed_10m")?.max(0.0);
         let wind_from_deg = get_f64("wind_direction_10m")?.rem_euclid(360.0);
         let weather_code = get_f64("weather_code")?.clamp(0.0, 999.0).round() as u16;
@@ -1448,5 +1477,81 @@ mod tests {
         assert_eq!(format_datetime_local_input(ts, 120), "2026-07-15T09:30");
         assert_eq!(format_hhmm_local(ts, 120), "09:30");
         assert_eq!(format_hhmm_local(ts, 0), "07:30");
+    }
+
+    #[test]
+    fn datetime_local_rejects_invalid_calendar_dates() {
+        assert!(parse_datetime_local_input("2026-02-31T10:00", 0).is_none());
+        assert!(parse_datetime_local_input("2026-02-29T10:00", 0).is_none());
+        assert!(parse_datetime_local_input("2024-02-29T10:00", 0).is_some());
+        assert!(parse_datetime_local_input("2026-04-31T10:00", 0).is_none());
+        assert!(parse_datetime_local_input("2026-00-10T10:00", 0).is_none());
+        assert!(parse_datetime_local_input("2026-13-01T10:00", 0).is_none());
+        assert!(parse_datetime_local_input("1900-02-29T10:00", 0).is_none());
+        assert!(parse_datetime_local_input("2000-02-29T10:00", 0).is_some());
+    }
+
+    #[test]
+    fn open_meteo_parser_ignores_null_or_missing_precipitation() {
+        let route = sample_route();
+        let dep = 1_750_000_000i64;
+        let samples = build_weather_samples(&route, dep, 2);
+        let loc_null = serde_json::json!({
+            "hourly": {
+                "time": [dep, dep + 3600],
+                "temperature_2m": [16.0, 17.0],
+                "precipitation_probability": [20, 30],
+                "precipitation": [null, null],
+                "weather_code": [1, 2],
+                "wind_speed_10m": [10.0, 12.0],
+                "wind_direction_10m": [180.0, 180.0]
+            }
+        });
+        let loc_missing = serde_json::json!({
+            "hourly": {
+                "time": [dep, dep + 3600],
+                "temperature_2m": [16.5, 18.0],
+                "precipitation_probability": [10, 15],
+                "weather_code": [0, 1],
+                "wind_speed_10m": [8.0, 9.0],
+                "wind_direction_10m": [180.0, 180.0]
+            }
+        });
+        let raw = serde_json::json!([loc_null, loc_missing]).to_string();
+        let report = parse_open_meteo_response(&raw, &samples, dep).expect("parse without precipitation");
+        assert_eq!(report.checkpoints.len(), 2);
+        assert_eq!(report.max_precip_prob_pct, 20);
+    }
+
+    #[test]
+    fn photo_parsers_sanitize_urls_encode_ids_and_report_api_errors() {
+        let err_raw = r#"{"error":{"code":"badquery","info":"Invalid coordinate"}}"#;
+        assert!(parse_wikimedia_geosearch(err_raw, None).unwrap_err().contains("Invalid coordinate"));
+
+        let bad_wm = r#"{
+          "query": { "pages": { "1": {
+            "pageid": 1,
+            "title": "File:Bad.jpg",
+            "coordinates": [{"lat": 50.0, "lon": 8.6}],
+            "imageinfo": [{"url": "javascript:alert(1)"}]
+          }}}
+        }"#;
+        assert!(parse_wikimedia_geosearch(bad_wm, None).unwrap().is_empty());
+
+        let px_raw = r#"{
+          "type": "FeatureCollection",
+          "features": [{
+            "id": "a/b&c=1",
+            "geometry": { "type": "Point", "coordinates": [8.682, 50.110] },
+            "assets": {
+              "thumb": { "href": "javascript:alert(1)" },
+              "sd": { "href": "https://panoramax.example/sd.jpg" }
+            }
+          }]
+        }"#;
+        let px = parse_panoramax_search(px_raw, None).unwrap();
+        assert_eq!(px.len(), 1);
+        assert_eq!(px[0].thumb_url, "https://panoramax.example/sd.jpg");
+        assert!(px[0].page_url.contains("a%2Fb%26c%3D1"));
     }
 }

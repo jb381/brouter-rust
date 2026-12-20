@@ -239,7 +239,12 @@ pub fn ExplorePanel(state: UiState, photos_only: bool) -> impl IntoView {
                     (ExploreSection::Weather, "Weather"),
                 ].into_iter().map(|(section, label)| view! {
                     <button aria-pressed=move || (state.explore_section.get() == section).to_string()
-                        on:click=move |_| state.explore_section.set(section)
+                        on:click=move |_| {
+                            if state.draw_mode.get_untracked() == DrawMode::StreetPhoto {
+                                state.draw_mode.set(DrawMode::Waypoint);
+                            }
+                            state.explore_section.set(section);
+                        }
                     >{label}</button>
                 }).collect_view()}
             </div>
@@ -249,7 +254,9 @@ pub fn ExplorePanel(state: UiState, photos_only: bool) -> impl IntoView {
             <div class="subcard explore-card" hidden=move || photos_only || state.explore_section.get() != ExploreSection::Places>
                 <div class="subcard-header">
                     <span class="subcard-title">"Find a stop"</span>
-                    {move || (!state.pois.read().is_empty()).then(|| view! {
+                    {move || (!state.pois.read().is_empty()
+                        || state.poi_error.read().is_some()
+                        || state.poi_status.read().is_some()).then(|| view! {
                         <button
                             class="btn-compact"
                             on:click=move |_| state.clear_pois()
@@ -443,7 +450,8 @@ pub fn ExplorePanel(state: UiState, photos_only: bool) -> impl IntoView {
                         <IconWind />
                         <span>"Weather, wind & daylight"</span>
                     </span>
-                    {move || state.weather_report.read().is_some().then(|| view! {
+                    {move || (state.weather_report.read().is_some()
+                        || state.weather_error.read().is_some()).then(|| view! {
                         <button
                             class="btn-compact"
                             on:click=move |_| state.clear_weather()
@@ -629,7 +637,8 @@ pub fn ExplorePanel(state: UiState, photos_only: bool) -> impl IntoView {
                         <IconCamera />
                         <span>"Photos & street preview"</span>
                     </span>
-                    {move || (!state.photos.read().is_empty()).then(|| view! {
+                    {move || (!state.photos.read().is_empty()
+                        || state.photo_error.read().is_some()).then(|| view! {
                         <button
                             class="btn-compact"
                             on:click=move |_| state.clear_photos()

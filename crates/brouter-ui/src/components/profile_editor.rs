@@ -13,8 +13,10 @@ pub fn ProfileEditorModal(
     state: UiState,
     wasm_store: StoredValue<WasmRouterStore, LocalStorage>,
 ) -> impl IntoView {
+    let uploading = RwSignal::new(false);
     let close_editor = move || {
         state.editor_seq.update(|s| *s += 1);
+        uploading.set(false);
         state.editor_open.set(false);
     };
 
@@ -34,6 +36,7 @@ pub fn ProfileEditorModal(
                     state
                         .editor_status
                         .set(Some(format!("Applied offline custom profile: {local_id}")));
+                    uploading.set(false);
                     state.editor_open.set(false);
                 }
                 Err(e) => {
@@ -43,6 +46,7 @@ pub fn ProfileEditorModal(
             return;
         }
 
+        uploading.set(true);
         state.editor_status.set(Some("Compiling & uploading...".into()));
         spawn_local(async move {
             match upload_custom_profile(&src).await {
@@ -54,11 +58,13 @@ pub fn ProfileEditorModal(
                         state
                             .editor_status
                             .set(Some(format!("Applied custom profile: {id}")));
+                        uploading.set(false);
                         state.editor_open.set(false);
                     }
                 }
                 Err(e) => {
                     if state.editor_seq.get_untracked() == seq && state.editor_open.get_untracked() {
+                        uploading.set(false);
                         state.editor_status.set(Some(format!("Compile error: {e}")));
                     }
                 }
@@ -70,6 +76,8 @@ pub fn ProfileEditorModal(
         {move || state.editor_open.get().then(|| view! {
             <div class="editor-overlay" on:keydown=move |ev| {
                 if ev.key() == "Escape" {
+                    ev.prevent_default();
+                    ev.stop_propagation();
                     close_editor();
                 }
             }>
@@ -82,6 +90,8 @@ pub fn ProfileEditorModal(
                         prop:value=move || state.editor_source.get()
                         on:input=move |ev| {
                             state.editor_seq.update(|s| *s += 1);
+                            uploading.set(false);
+                            state.editor_status.set(None);
                             state.editor_source.set(event_target_value(&ev));
                         }
                     />
@@ -90,7 +100,7 @@ pub fn ProfileEditorModal(
                     })}
                     <div class="btn-row" style="justify-content:flex-end;">
                         <button on:click=move |_| close_editor()>"Cancel"</button>
-                        <button class="primary" on:click=apply_custom>"Compile and apply"</button>
+                        <button class="primary" disabled=move || uploading.get() on:click=apply_custom>"Compile and apply"</button>
                     </div>
                 </div>
             </div>
