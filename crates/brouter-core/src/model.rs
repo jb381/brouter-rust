@@ -1,8 +1,6 @@
 //! Path cost models (`StdModel`, `KinematicModel`, `KinematicNoCostModel`) and
 //! `advance_link` matching `OsmPath`, `StdPath`, and `KinematicPath`.
 
-use std::sync::Arc;
-
 use brouter_expressions::{CompiledProfile, NodeEvaluator, WayEvaluator};
 use brouter_mapaccess::{GraphArena, LinkId, NodeId, TransferNode, decode_geometry, is_turn_forbidden};
 use brouter_util::{RawCoord, calc_angle, lon_lat_to_meter_scales};
@@ -228,25 +226,16 @@ pub const NO_NODE: u32 = u32::MAX;
 /// Sentinel for absent `LinkId` in compact `PathState` slots.
 pub const NO_LINK: u32 = u32::MAX;
 
-/// Compact 12-byte parent-pointer record for closed A\* states.
-///
-/// Storing closed search states here instead of retaining full ~104-byte `PathState`
-/// structs lets `run_astar` recycle open-frontier slots and cut A\* state RAM by ~5–8×.
-#[derive(Debug, Clone, Copy)]
-pub struct TraceNode {
-    pub parent: u32,
-    pub target: NodeId,
-    pub cost: i32,
-}
-
-/// Detail-mode-only fields boxed off `PathState` so Pass 1 / Pass 2 states stay compact.
-#[derive(Debug, Clone, Default)]
-pub struct PathDetail {
-    /// Chain of path elements back to start (only populated in `detail_mode`).
-    pub parent: Option<Arc<ChainNode>>,
-    /// Message for the final segment ending at `target_node`.
-    pub message: Option<MessageData>,
-    /// Message captured on the first section (`nsection == 0`) for voice-hint detour branches.
+/// Flat track-element and detour-message collector passed to [`advance_link`] during
+/// deterministic linear detail replay (eliminates `Arc<ChainNode>` and recursive drops).
+#[derive(Debug, Default)]
+pub struct DetailCollector {
+    /// Track elements accumulated in forward travel order across the replayed leg.
+    pub nodes: Vec<PathElement>,
+    /// When true, relaxes turn-restriction and `cost_factor > 9998` checks to capture off-route
+    /// voice-hint detour branches (returning immediately after section 0 without pushing track nodes).
+    pub permissive_detour: bool,
+    /// First-section message captured for voice-hint detour branches.
     pub first_section_message: Option<MessageData>,
 }
 
@@ -259,7 +248,7 @@ pub struct PathState {
     pub target_node: NodeId,
     link_raw: u32,
     pub tree_depth: u32,
-    /// Parent index in `run_astar`'s `paths` arena (`NO_PARENT` for start paths, used when `!detail_mode`).
+    /// Parent index in `run_astar`'s compact `SearchTrace` arena (`NO_PARENT` for start paths).
     pub parent_idx: u32,
     pub origin_lon: i32,
     pub origin_lat: i32,
@@ -271,15 +260,6 @@ pub struct PathState {
     /// Whether this step snapped onto the destination endpoint within the 1.5 m snap radius.
     pub snapped_endpoint: bool,
     pub model_state: ModelState,
-    /// Detail-pass chain & message telemetry (`None` during Pass 1 and Pass 2).
-    pub detail: Option<Box<PathDetail>>,
-}
-
-/// Immutable persistent linked-list node for O(1) parent sharing during A\* search.
-#[derive(Debug, Clone)]
-pub struct ChainNode {
-    pub elem: PathElement,
-    pub parent: Option<Arc<ChainNode>>,
 }
 
 impl PathState {
@@ -301,7 +281,6 @@ impl PathState {
             bitfield: PATH_START_BIT,
             snapped_endpoint: false,
             model_state: ModelState::new(model),
-            detail: None,
         }
     }
 
@@ -316,12 +295,6 @@ impl PathState {
     }
 
     #[inline]
-    pub fn take_detour_message(&mut self) -> Option<MessageData> {
-        let d = self.detail.as_mut()?;
-        d.first_section_message.take().or_else(|| d.message.take())
-    }
-
-    #[inline]
     pub fn get_bit(&self, mask: u8) -> bool {
         (self.bitfield & mask) != 0
     }
@@ -333,6 +306,11 @@ impl PathState {
         } else {
             self.bitfield &= !mask;
         }
+    }
+
+    #[inline]
+    pub fn is_on_destination(&self) -> bool {
+        self.get_bit(IS_ON_DESTINATION_BIT)
     }
 
     #[inline]
@@ -380,74 +358,31 @@ impl PathState {
             _ => self.cost > other.cost,
         }
     }
-
-    /// Materializes this path chain into an `OsmTrack` in forward order (`start -> end`).
-    ///
-    /// In detail mode, when `self.snapped_endpoint` is true, `self.parent` already terminates
-    /// at the snapped destination crosspoint — we do NOT append the underlying graph target
-    /// beyond the destination (matching upstream `OsmPath` / `RoutingEngine.compileTrack`).
-    pub fn compile_track(&self, arena: &GraphArena, detail_mode: bool) -> OsmTrack {
-        let mut nodes = Vec::new();
-        let target = arena.node(self.target_node);
-        let mut cur = self.detail.as_ref().and_then(|d| d.parent.clone());
-        if !(detail_mode && self.snapped_endpoint) {
-            let target_already = cur.as_ref().is_some_and(|p| p.elem.coord == target.coord);
-            if !target_already {
-                nodes.push(PathElement::new(
-                    target.coord,
-                    target.selev,
-                    self.cost,
-                    self.detail.as_ref().and_then(|d| d.message.clone()),
-                ));
-            }
-        }
-        while let Some(node) = cur {
-            nodes.push(node.elem.clone());
-            cur = node.parent.clone();
-        }
-        nodes.reverse();
-        let mut track = OsmTrack::new("brouter");
-        track.cost = self.cost;
-        track.nodes = nodes;
-        track.build_indices();
-        track
-    }
-
-    /// Materializes a non-detail (`detail_mode == false`) track directly from compact 12-byte
-    /// `TraceNode` records without retaining full `PathState` structs or allocating `Arc<ChainNode>`.
-    pub fn compile_track_from_trace(
-        trace: &[TraceNode],
-        end_idx: usize,
-        arena: &GraphArena,
-    ) -> OsmTrack {
-        let mut nodes = Vec::new();
-        let mut cur_idx = end_idx;
-        let final_cost = trace[end_idx].cost;
-        loop {
-            let t = trace[cur_idx];
-            let target = arena.node(t.target);
-            nodes.push(PathElement::new(target.coord, target.selev, t.cost, None));
-            if t.parent == NO_PARENT {
-                break;
-            }
-            cur_idx = t.parent as usize;
-        }
-        nodes.reverse();
-        let mut track = OsmTrack::new("brouter");
-        track.cost = final_cost;
-        track.nodes = nodes;
-        track.build_indices();
-        track
-    }
 }
 
 #[inline]
 fn interpolate_ele(e1: i16, e2: i16, fraction: f64) -> i16 {
-    if e1 == i16::MIN || e2 == i16::MIN {
+    if fraction <= 0.0 {
+        e1
+    } else if fraction >= 1.0 {
+        e2
+    } else if e1 == i16::MIN || e2 == i16::MIN {
         i16::MIN
     } else {
-        (f64::from(e1) * (1.0 - fraction) + f64::from(e2) * fraction) as i16
+        (f64::from(e1) * (1.0 - fraction) + f64::from(e2) * fraction).round() as i16
     }
+}
+
+#[inline]
+fn apply_nogo_cost(cost: &mut i32, nogo_cost: f64) -> bool {
+    if !nogo_cost.is_finite()
+        || nogo_cost < 0.0
+        || nogo_cost + f64::from(*cost) >= 2_000_000_000.0
+    {
+        return false;
+    }
+    *cost += nogo_cost as i32;
+    true
 }
 
 /// Expands `origin` across `link_id`, computing all way, turn, elevation, nogo, and node costs.
@@ -463,7 +398,7 @@ pub fn advance_link(
     node_eval: &mut NodeEvaluator,
     ref_track: Option<&OsmTrack>,
     pre_paths: &[PrePath],
-    detail_mode: bool,
+    detail: Option<&mut DetailCollector>,
     transfer_buf: &mut Vec<TransferNode>,
 ) -> Option<PathState> {
     let source_id = origin.target_node;
@@ -476,21 +411,11 @@ pub fn advance_link(
 
     let desc = arena.link_description(link)?;
 
-    // Only allocate persistent ChainNode in detail mode; Pass 1/2 link via `parent_idx`
-    let mut parent_chain = if detail_mode {
-        let origin_detail = origin.detail.as_deref();
-        Some(Arc::new(ChainNode {
-            elem: PathElement::new(
-                source_node.coord,
-                source_node.selev,
-                origin.cost,
-                origin_detail.and_then(|d| d.message.clone()),
-            ),
-            parent: origin_detail.and_then(|d| d.parent.clone()),
-        }))
-    } else {
-        None
-    };
+    let record_detail = detail.is_some();
+    let permissive_detour = detail.as_deref().is_some_and(|d| d.permissive_detour);
+    let collect_track = record_detail && !permissive_detour;
+    let mut section_msg = record_detail.then(MessageData::default);
+    let mut link_elems: Vec<PathElement> = Vec::new();
 
     let mut path = PathState {
         cost: origin.cost,
@@ -509,15 +434,6 @@ pub fn advance_link(
         bitfield: origin.bitfield,
         snapped_endpoint: false,
         model_state: origin.model_state.clone(),
-        detail: if detail_mode {
-            Some(Box::new(PathDetail {
-                parent: None,
-                message: Some(MessageData::default()),
-                first_section_message: None,
-            }))
-        } else {
-            None
-        },
     };
 
     let wb = way_eval.evaluate_by_id(
@@ -545,7 +461,7 @@ pub fn advance_link(
             return None;
         }
         let iic = ic as i32;
-        if let Some(m) = path.detail.as_mut().and_then(|d| d.message.as_mut()) {
+        if let Some(m) = section_msg.as_mut() {
             m.linkinitcost += iic;
         }
         path.cost += iic;
@@ -594,16 +510,12 @@ pub fn advance_link(
     let mut nogo_cost = 0.0f64;
 
     let n_sections = transfer_buf.len() + 1;
-    let way_desc_str = if detail_mode {
-        Some(
-            ctx.profile
-                .lookups
-                .way
-                .key_value_description(is_reverse, desc),
-        )
-    } else {
-        None
-    };
+    let way_desc_str = record_detail.then(|| {
+        ctx.profile
+            .lookups
+            .way
+            .key_value_description(ctx.inverse_direction ^ is_reverse, desc)
+    });
 
     for nsection in 0..n_sections {
         path.origin_lon = lon1;
@@ -619,10 +531,10 @@ pub fn advance_link(
 
         let mut is_startpoint = lon0 == -1 && lat0 == -1;
 
-        // Turn restriction check on first section (skipped in detail mode so voice hints work)
+        // Turn restriction check on first section (relaxed only for off-route voice-hint detours)
         if nsection == 0
             && ctx.config.consider_turn_restrictions
-            && !detail_mode
+            && !permissive_detour
             && !is_startpoint
             && source_node.has_restrictions()
         {
@@ -654,19 +566,6 @@ pub fn advance_link(
             }
         }
 
-        // Rotate MessageData per section in detail mode
-        if detail_mode
-            && let Some(d) = path.detail.as_mut()
-            && d.message.as_ref().is_some_and(|m| m.way_key_values.is_some())
-        {
-            if let Some(prev_node) = parent_chain.take() {
-                let mut updated = (*prev_node).clone();
-                updated.elem.message = d.message.take();
-                parent_chain = Some(Arc::new(updated));
-            }
-            d.message = Some(MessageData::default());
-        }
-
         let mut seg = ctx.calc_distance(lon1, lat1, lon2, lat2, nogo_cost);
         nogo_cost = seg.nogo_cost;
 
@@ -676,32 +575,33 @@ pub fn advance_link(
                 stop_at_endpoint = true;
                 ele2 = interpolate_ele(ele1, ele2, seg.way_fraction);
             } else {
-                // Start snap inside this link: reset cost/state
+                // Start snap inside this link: reset cost/state and interpolate start elevation
+                // identically across search and detail replay.
                 path.cost = 0;
                 path.model_state.reset();
+                link_dist_total = 0;
                 lon0 = -1;
                 lat0 = -1;
                 is_startpoint = true;
+                ele1 = interpolate_ele(ele1, ele2, 1.0 - seg.way_fraction);
 
-                if detail_mode {
+                if collect_track {
+                    link_elems.clear();
+                    section_msg = Some(MessageData::default());
                     if seg.way_fraction > 0.0 {
-                        ele1 = interpolate_ele(ele1, ele2, 1.0 - seg.way_fraction);
-                        parent_chain = Some(Arc::new(ChainNode {
-                            elem: PathElement::new(seg.shortest_coord, ele1, 0, None),
-                            parent: None,
-                        }));
-                    } else {
-                        parent_chain = None;
+                        link_elems.push(PathElement::new(seg.shortest_coord, ele1, 0, None));
                     }
                 }
 
                 if ctx.check_pending_endpoint() {
+                    // Discard the first probe's nogo cost over `(start_cp -> lon2)` so we neither
+                    // double-charge soft nogos nor reject on hard nogos lying past `end_cp`.
                     seg = ctx.calc_distance(
                         seg.shortest_coord.ilon,
                         seg.shortest_coord.ilat,
                         lon2,
                         lat2,
-                        nogo_cost,
+                        0.0,
                     );
                     nogo_cost = seg.nogo_cost;
                     if seg.shortest_match {
@@ -713,7 +613,7 @@ pub fn advance_link(
         }
 
         let dist = seg.dist_m;
-        if let Some(m) = path.detail.as_mut().and_then(|d| d.message.as_mut()) {
+        if let Some(m) = section_msg.as_mut() {
             m.linkdist += dist;
         }
         link_dist_total += dist;
@@ -775,7 +675,7 @@ pub fn advance_link(
                 cosangle,
                 nsection,
                 last_prio,
-                detail_mode,
+                collect_track,
                 ehbd,
                 ehbu,
                 total_time,
@@ -783,7 +683,7 @@ pub fn advance_link(
                 elevation_buffer,
                 uphill_cost_div,
                 downhill_cost_div,
-                path.detail.as_mut().and_then(|d| d.message.as_mut()),
+                section_msg.as_mut(),
             ),
             (
                 ModelState::Kinematic {
@@ -817,14 +717,14 @@ pub fn advance_link(
                     total_energy,
                     floating_angle_left,
                     floating_angle_right,
-                    path.detail.as_mut().and_then(|d| d.message.as_mut()),
+                    section_msg.as_mut(),
                 )
             }
             _ => return None,
         };
 
         if section_cost < 0.0
-            || (cost_factor > 9998.0 && !detail_mode)
+            || (cost_factor > 9998.0 && !permissive_detour)
             || section_cost + f64::from(path.cost) >= 2_000_000_000.0
         {
             return None;
@@ -834,45 +734,46 @@ pub fn advance_link(
         }
         path.cost += section_cost as i32;
 
-        if let Some(d) = path.detail.as_mut()
-            && let Some(m) = d.message.as_mut()
-        {
+        if let Some(m) = section_msg.as_mut() {
             m.turnangle = angle as f32;
             m.time = path.model_state.total_time() as f32;
             m.energy = path.model_state.total_energy() as f32;
             m.priorityclassifier = path.priority_classifier;
             m.classifiermask = classifier_mask;
-            m.lon = lon2;
-            m.lat = lat2;
-            m.ele = if stop_at_endpoint { ele2 } else { origin_ele2 };
-            m.way_key_values = way_desc_str.clone();
-            if nsection == 0 {
-                d.first_section_message = Some(m.clone());
+            if stop_at_endpoint {
+                m.lon = seg.shortest_coord.ilon;
+                m.lat = seg.shortest_coord.ilat;
+                m.ele = ele2;
+            } else {
+                m.lon = lon2;
+                m.lat = lat2;
+                m.ele = origin_ele2;
             }
+            m.way_key_values = way_desc_str.clone();
+        }
+
+        if permissive_detour {
+            if let Some(d) = detail {
+                d.first_section_message = section_msg;
+            }
+            return Some(path);
         }
 
         if stop_at_endpoint {
-            if !nogo_cost.is_finite()
-                || nogo_cost < 0.0
-                || nogo_cost + f64::from(path.cost) >= 2_000_000_000.0
-            {
+            if !apply_nogo_cost(&mut path.cost, nogo_cost) {
                 return None;
             }
-            path.cost += nogo_cost as i32;
             path.snapped_endpoint = true;
-            if let Some(d) = path.detail.as_mut() {
-                let ep_elem = PathElement::new(
+            path.selev = ele2;
+            if let Some(d) = detail {
+                link_elems.push(PathElement::new(
                     seg.shortest_coord,
                     ele2,
                     path.cost,
-                    d.message.clone(),
-                );
-                d.parent = Some(Arc::new(ChainNode {
-                    elem: ep_elem,
-                    parent: parent_chain,
-                }));
+                    section_msg,
+                ));
+                d.nodes.extend(link_elems);
             }
-            path.selev = ele2;
             return Some(path);
         }
 
@@ -880,19 +781,22 @@ pub fn advance_link(
             // Reference track penalty for alternative routes
             if let Some(rt) = ref_track
                 && rt.contains_node(target_node.coord.pack_id())
-                    && rt.contains_node(source_node.coord.pack_id())
-                {
-                    path.cost += link_dist_total;
-                }
+                && rt.contains_node(source_node.coord.pack_id())
+            {
+                path.cost += link_dist_total;
+            }
             path.selev = ele2;
             break;
         }
 
-        if detail_mode {
-            parent_chain = Some(Arc::new(ChainNode {
-                elem: PathElement::new(RawCoord::new(lon2, lat2), origin_ele2, path.cost, None),
-                parent: parent_chain,
-            }));
+        if collect_track {
+            link_elems.push(PathElement::new(
+                RawCoord::new(lon2, lat2),
+                origin_ele2,
+                path.cost,
+                section_msg.take(),
+            ));
+            section_msg = Some(MessageData::default());
         }
         lon0 = lon1;
         lat0 = lat1;
@@ -901,13 +805,9 @@ pub fn advance_link(
         ele1 = ele2;
     }
 
-    if !nogo_cost.is_finite()
-        || nogo_cost < 0.0
-        || nogo_cost + f64::from(path.cost) >= 2_000_000_000.0
-    {
+    if !apply_nogo_cost(&mut path.cost, nogo_cost) {
         return None;
     }
-    path.cost += nogo_cost as i32;
 
     // Target node cost evaluation
     if let Some(node_desc) = arena.node_description(target_node) {
@@ -929,11 +829,11 @@ pub fn advance_link(
             if *ekin > e_cap {
                 *ekin = e_cap;
             }
-            if let Some(m) = path.detail.as_mut().and_then(|d| d.message.as_mut()) {
+            if let Some(m) = section_msg.as_mut() {
                 m.vnode1 = (f64::from(nb.max_speed) + 0.5) as i32;
             }
         }
-        if let Some(m) = path.detail.as_mut().and_then(|d| d.message.as_mut()) {
+        if let Some(m) = section_msg.as_mut() {
             m.linknodecost += nb.initial_cost as i32;
             m.node_key_values = Some(
                 ctx.profile
@@ -945,8 +845,14 @@ pub fn advance_link(
         path.cost += nb.initial_cost as i32;
     }
 
-    if let Some(d) = path.detail.as_mut() {
-        d.parent = parent_chain;
+    if let Some(d) = detail {
+        link_elems.push(PathElement::new(
+            target_node.coord,
+            target_node.selev,
+            path.cost,
+            section_msg,
+        ));
+        d.nodes.extend(link_elems);
     }
     Some(path)
 }

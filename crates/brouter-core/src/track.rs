@@ -26,6 +26,36 @@ fn find_incline_token(msg: &str) -> Option<&str> {
         .find_map(|tok| tok.strip_prefix("incline="))
 }
 
+/// Parses an OSM `incline=` tag into quarter-meters per 100 m (matching `selev` units).
+fn parse_incline_qm_per_100m(msg: &str) -> Option<f64> {
+    let rest = find_incline_token(msg)?;
+    let revers = msg.contains("reversedirection=yes");
+    let (val_str, is_deg) = if let Some(pos) = rest.find('°') {
+        (&rest[..pos], true)
+    } else {
+        (rest.split('%').next().unwrap_or(rest), false)
+    };
+    let parsed = val_str.trim().parse::<f64>().ok()?;
+    if !parsed.is_finite() {
+        return None;
+    }
+    let signed = if revers { -parsed } else { parsed };
+    let qm_per_100m = if is_deg {
+        400.0 * signed.to_radians().tan()
+    } else {
+        4.0 * signed
+    };
+    qm_per_100m.is_finite().then_some(qm_per_100m)
+}
+
+#[inline]
+fn set_node_selev(node: &mut PathElement, selev: i16) {
+    node.selev = selev;
+    if let Some(m) = node.message.as_mut() {
+        m.ele = selev;
+    }
+}
+
 /// Per-section routing cost & tag telemetry (port of `btools.router.MessageData`).
 #[derive(Debug, Clone, Default)]
 pub struct MessageData {
@@ -247,7 +277,7 @@ impl OsmTrack {
                 if let Some(last) = self.nodes.last_mut()
                     && last.selev == i16::MIN
                 {
-                    last.selev = elem.selev;
+                    set_node_selev(last, elem.selev);
                 }
                 continue;
             }
@@ -267,156 +297,101 @@ impl OsmTrack {
     /// Interpolates missing (`i16::MIN`) elevations across bridges, tunnels, and start/end
     /// beeline segments (port of `RoutingEngine.postElevationCheck`).
     pub fn post_elevation_check(&mut self) {
-        let our_size = self.nodes.len();
-        if our_size == 0 {
+        let len = self.nodes.len();
+        let Some(first_valid) = self.nodes.iter().position(|n| n.selev != i16::MIN) else {
             return;
+        };
+        let last_valid = self
+            .nodes
+            .iter()
+            .rposition(|n| n.selev != i16::MIN)
+            .unwrap_or(first_valid);
+
+        // Fill leading and trailing missing elevations (e.g. beeline legs)
+        let first_elev = self.nodes[first_valid].selev;
+        for node in &mut self.nodes[..first_valid] {
+            set_node_selev(node, first_elev);
         }
-        let mut last_elev = i16::MIN;
-        let mut last_valid_elev = i16::MIN;
-        let mut start_elev = i16::MIN;
-        let mut start_idx: usize = 0;
-        let mut dist: i32 = 0;
+        let last_elev = self.nodes[last_valid].selev;
+        for node in &mut self.nodes[last_valid + 1..len] {
+            set_node_selev(node, last_elev);
+        }
 
-        for idx in 0..our_size {
-            let cur_elev = self.nodes[idx].selev;
-            if cur_elev != i16::MIN {
-                last_valid_elev = cur_elev;
+        // Interpolate each interior gap `[gap_start..gap_end)` between valid anchors
+        // `start_anchor = gap_start - 1` and `end_anchor = gap_end`, preserving valid anchors.
+        let mut idx = first_valid + 1;
+        while idx < last_valid {
+            if self.nodes[idx].selev != i16::MIN {
+                idx += 1;
+                continue;
             }
-            if cur_elev == i16::MIN && last_elev != i16::MIN && idx < our_size - 1 {
-                start_elev = if idx > 1 {
-                    self.nodes[idx - 2].selev
-                } else {
-                    i16::MIN
-                };
-                if start_elev == i16::MIN {
-                    start_elev = last_elev;
-                }
-                start_idx = idx;
-                dist = if idx > 0 {
-                    self.nodes[idx].calc_distance(&self.nodes[idx - 1])
-                } else {
-                    0
-                };
-            } else if cur_elev != i16::MIN && last_elev == i16::MIN && start_elev != i16::MIN {
-                let mut end_elev = if idx + 1 < our_size {
-                    self.nodes[idx + 1].selev
-                } else {
-                    i16::MIN
-                };
-                if end_elev == i16::MIN {
-                    end_elev = cur_elev;
-                }
-                let end_idx = idx;
-                let anchor_idx = if start_idx > 1 {
-                    start_idx - 2
-                } else {
-                    start_idx - 1
-                };
-                let diff_elev = i32::from(end_elev) - i32::from(start_elev);
-                if start_idx > 0 {
-                    dist += self.nodes[anchor_idx].calc_distance(&self.nodes[start_idx - 1]);
-                }
-                if idx > 0 {
-                    dist += self.nodes[idx].calc_distance(&self.nodes[idx - 1]);
-                }
-                let mut dist_rest = dist;
-                let mut incline = if dist > 0 {
-                    f64::from(diff_elev) / (f64::from(dist) / 100.0)
-                } else {
-                    0.0
-                };
-                let mut last_msg = String::new();
-                let mut tmp_incline = 0.0f64;
-                let mut start_incline = 0.0f64;
-                let mut selev = f64::from(self.nodes[anchor_idx].selev);
-                let mut has_incline_tags = false;
-                let mut prev_coord = self.nodes[anchor_idx].coord;
+            let gap_start = idx;
+            while idx < last_valid && self.nodes[idx].selev == i16::MIN {
+                idx += 1;
+            }
+            let gap_end = idx;
+            let start_anchor = gap_start - 1;
+            let start_elev = f64::from(self.nodes[start_anchor].selev);
+            let end_elev = f64::from(self.nodes[gap_end].selev);
 
-                let range_start = start_idx.saturating_sub(1);
-                for node in &mut self.nodes[range_start..=end_idx] {
-                    if let Some(msg) = node
-                        .message
-                        .as_ref()
-                        .and_then(|m| m.way_key_values.as_deref())
-                        && msg != last_msg
-                    {
-                        let revers = msg.contains("reversedirection=yes");
-                        if let Some(rest) = find_incline_token(msg) {
-                            let tok = rest
-                                .split('%')
-                                .next()
-                                .unwrap_or(rest)
-                                .split('°')
-                                .next()
-                                .unwrap_or(rest)
-                                .trim();
-                            if let Ok(parsed) = tok.parse::<f64>()
-                                && parsed.is_finite()
-                            {
-                                has_incline_tags = true;
-                                tmp_incline = if revers { -parsed } else { parsed };
-                            } else {
-                                tmp_incline = 0.0;
-                            }
-                        } else {
-                            tmp_incline = 0.0;
-                        }
-                        if start_incline == 0.0 {
-                            start_incline = tmp_incline;
-                        } else if start_incline < 0.0 && tmp_incline > 0.0 && dist_rest > 0 {
-                            let diff = f64::from(end_elev) - selev;
-                            tmp_incline = diff / (f64::from(dist_rest) / 100.0);
-                        }
-                        last_msg.clear();
-                        last_msg.push_str(msg);
+            let total_dist: i32 = (gap_start..=gap_end)
+                .map(|k| self.nodes[k].calc_distance(&self.nodes[k - 1]))
+                .sum();
+            let mut dist_rest = total_dist;
+            let mut incline = if total_dist > 0 {
+                (end_elev - start_elev) / (f64::from(total_dist) / 100.0)
+            } else {
+                0.0
+            };
+
+            let mut last_msg = String::new();
+            let mut tmp_incline = 0.0f64;
+            let mut start_incline = 0.0f64;
+            let mut has_incline_tags = false;
+            let mut selev = start_elev;
+            let mut prev_coord = self.nodes[start_anchor].coord;
+
+            for node in &mut self.nodes[gap_start..gap_end] {
+                if let Some(msg) = node
+                    .message
+                    .as_ref()
+                    .and_then(|m| m.way_key_values.as_deref())
+                    && msg != last_msg
+                {
+                    if let Some(parsed_qm) = parse_incline_qm_per_100m(msg) {
+                        has_incline_tags = true;
+                        tmp_incline = parsed_qm;
+                    } else {
+                        tmp_incline = 0.0;
                     }
-                    let cur_coord = node.coord;
-                    let tmp_dist = distance(
-                        cur_coord.ilon,
-                        cur_coord.ilat,
-                        prev_coord.ilon,
-                        prev_coord.ilat,
-                    )
+                    if start_incline == 0.0 {
+                        start_incline = tmp_incline;
+                    } else if start_incline < 0.0 && tmp_incline > 0.0 && dist_rest > 0 {
+                        tmp_incline = (end_elev - selev) / (f64::from(dist_rest) / 100.0);
+                    }
+                    last_msg.clear();
+                    last_msg.push_str(msg);
+                }
+                let cur_coord = node.coord;
+                let tmp_dist = distance(
+                    cur_coord.ilon,
+                    cur_coord.ilat,
+                    prev_coord.ilon,
+                    prev_coord.ilat,
+                )
+                .round()
+                .max(1.0) as i32;
+                dist_rest -= tmp_dist;
+                if has_incline_tags {
+                    incline = tmp_incline;
+                }
+                selev += f64::from(tmp_dist) / 100.0 * incline;
+                let rounded = selev
                     .round()
-                    .max(1.0) as i32;
-                    dist_rest -= tmp_dist;
-                    if has_incline_tags {
-                        incline = tmp_incline;
-                    }
-                    selev += f64::from(tmp_dist) / 100.0 * incline;
-                    let rounded = selev
-                        .round()
-                        .clamp(f64::from(i16::MIN + 1), f64::from(i16::MAX)) as i16;
-                    node.selev = rounded;
-                    if let Some(m) = node.message.as_mut() {
-                        m.ele = rounded;
-                    }
-                    prev_coord = cur_coord;
-                }
-                dist = 0;
-            } else if cur_elev != i16::MIN && last_elev == i16::MIN && start_idx == 0 {
-                // Fill missing elevations at track start (e.g. leading beeline legs)
-                for node in &mut self.nodes[..idx] {
-                    node.selev = cur_elev;
-                    if let Some(m) = node.message.as_mut() {
-                        m.ele = cur_elev;
-                    }
-                }
-            } else if cur_elev == i16::MIN && idx == our_size - 1 && last_valid_elev != i16::MIN {
-                // Fill one or more consecutive missing elevations at track end (e.g. trailing beeline legs)
-                for node in self.nodes.iter_mut().rev() {
-                    if node.selev != i16::MIN {
-                        break;
-                    }
-                    node.selev = last_valid_elev;
-                    if let Some(m) = node.message.as_mut() {
-                        m.ele = last_valid_elev;
-                    }
-                }
-            } else if cur_elev == i16::MIN && idx > 0 {
-                dist += self.nodes[idx].calc_distance(&self.nodes[idx - 1]);
+                    .clamp(f64::from(i16::MIN + 1), f64::from(i16::MAX)) as i16;
+                set_node_selev(node, rounded);
+                prev_coord = cur_coord;
             }
-            last_elev = self.nodes[idx].selev;
         }
     }
 
@@ -624,6 +599,49 @@ mod tests {
         assert_eq!(
             track.nodes[2].selev, track.nodes[1].selev,
             "expected incline=up after incline=5% to reset tmp_incline to 0.0"
+        );
+    }
+
+    #[test]
+    fn post_elevation_check_uses_quarter_meter_incline_units_and_preserves_anchors() {
+        let make_node = |ilat: i32, selev: i16, tags: &str| {
+            let msg = MessageData {
+                way_key_values: Some(tags.into()),
+                ele: selev,
+                ..Default::default()
+            };
+            PathElement::new(RawCoord::new(188_000_000, ilat), selev, 0, Some(msg))
+        };
+        // ~111 m per 1_000 microdegrees latitude: 5% grade over 111 m = +5.55 m = +22.2 quarter-meters
+        let mut track = OsmTrack::new("qm_units");
+        track.nodes = vec![
+            make_node(140_000_000, 400, "highway=road"),
+            make_node(140_001_000, i16::MIN, "incline=5%"),
+            make_node(140_002_000, 500, "highway=road"),
+            make_node(140_003_000, 900, "highway=road"),
+        ];
+        track.post_elevation_check();
+        assert_eq!(track.nodes[0].selev, 400, "start anchor must not be modified");
+        assert_eq!(track.nodes[2].selev, 500, "end anchor must not be overwritten by node[3]");
+        assert_eq!(track.nodes[3].selev, 900);
+        assert!(
+            (420..=425).contains(&track.nodes[1].selev),
+            "5% over ~111m should add ~22 quarter-meters (got {})",
+            track.nodes[1].selev
+        );
+
+        // Degree incline: 5° -> tan(5°) ≈ 0.0875 -> ~38.8 quarter-meters over 111 m
+        let mut deg_track = OsmTrack::new("deg_units");
+        deg_track.nodes = vec![
+            make_node(140_000_000, 400, "highway=road"),
+            make_node(140_001_000, i16::MIN, "incline=5°"),
+            make_node(140_002_000, 500, "highway=road"),
+        ];
+        deg_track.post_elevation_check();
+        assert!(
+            (435..=442).contains(&deg_track.nodes[1].selev),
+            "5° over ~111m should add ~39 quarter-meters (got {})",
+            deg_track.nodes[1].selev
         );
     }
 }

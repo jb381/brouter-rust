@@ -428,11 +428,17 @@ impl<'a, 'f> ParserState<'a, 'f> {
                     else_br: Box::new(else_br),
                 }
             }
-            tok if BinOp::from_token(tok).is_some() => Expr::Binary(
-                BinOp::from_token(tok).unwrap(),
-                Box::new(self.parse_required(level + 1, None, allow_simplify)?),
-                Box::new(self.parse_required(level + 1, None, allow_simplify)?),
-            ),
+            tok if BinOp::from_token(tok).is_some() => {
+                let op = BinOp::from_token(tok).unwrap();
+                let lhs = self.parse_required(level + 1, None, allow_simplify)?;
+                let rhs_simplify = match (op, lhs.as_number()) {
+                    (BinOp::And, Some(0.0)) if allow_simplify => false,
+                    (BinOp::Or, Some(v)) if allow_simplify && v != 0.0 => false,
+                    _ => allow_simplify,
+                };
+                let rhs = self.parse_required(level + 1, None, rhs_simplify)?;
+                Expr::Binary(op, Box::new(lhs), Box::new(rhs))
+            }
             "not" => Expr::Not(Box::new(self.parse_required(
                 level + 1,
                 None,
@@ -649,6 +655,17 @@ fn parse_context_with_global(
                 parse_no_start_way_comment(c, lookups, &mut no_start_ways);
             }
         }
+    }
+    for &(nidx, _) in &no_start_ways {
+        if let Some(slot) = ctx_state.lookup_idx_used.get_mut(nidx) {
+            *slot = true;
+        }
+    }
+    if context == "way"
+        && let Some(incline_idx) = lookups.name_idx("incline")
+        && let Some(slot) = ctx_state.lookup_idx_used.get_mut(incline_idx)
+    {
+        *slot = true;
     }
 
     let output_var_indices = builtin_vars
@@ -883,5 +900,34 @@ assign initialcost = 0
             }
             other => panic!("expected Choice, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn dead_boolean_short_circuit_and_metadata_lookup_retention() {
+        let lookups =
+            Arc::new(LookupMetadata::from_file("../../fixtures/profiles2/lookups.dat").unwrap());
+        let src = "\
+---context:global
+assign check_start_way = true
+# %noStartWay% | avoid motorways | string | tag=highway,motorway
+---context:way
+assign dead_and = and 0 ( divide 1 0 )
+assign dead_or = or 1 ( divide 1 0 )
+assign costfactor = add 1 dead_and
+---context:node
+assign initialcost = 0
+";
+        let prof = CompiledProfile::compile("short_circuit_meta", src, Arc::clone(&lookups), &HashMap::new(), false)
+            .expect("dead short-circuit branch must not fail with DivisionByZero");
+        let hw_idx = lookups.way.name_idx("highway").expect("highway lookup");
+        let inc_idx = lookups.way.name_idx("incline").expect("incline lookup");
+        assert!(
+            prof.way.is_lookup_idx_used(hw_idx),
+            "noStartWay lookup key must remain retained during tile decoding"
+        );
+        assert!(
+            prof.way.is_lookup_idx_used(inc_idx),
+            "incline lookup key must remain retained for post_elevation_check"
+        );
     }
 }

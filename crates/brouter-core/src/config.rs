@@ -250,14 +250,15 @@ impl RoutingConfig {
 
         let profile_ti = profile.global_var("turnInstructionMode", 0.0) as i32;
         let turn_instruction_mode = match req.turn_instruction_mode {
-            Some(TurnInstructionMode::AutoChoose) | None => {
+            Some(TurnInstructionMode::AutoChoose) => TurnInstructionMode::OsmAndStyle,
+            Some(explicit) => explicit,
+            None => {
                 if profile_ti == 1 {
                     TurnInstructionMode::OsmAndStyle
                 } else {
                     TurnInstructionMode::from_code(profile_ti)
                 }
             }
-            Some(explicit) => explicit,
         };
 
         let max_speed_kmh = if foot_mode {
@@ -295,22 +296,12 @@ impl RoutingConfig {
             consider_crossing: profile.global_bool("consider_crossing", false),
             crossing_prio_h: profile.global_var("crossing_Prio_H", 0.0) as i32,
             crossing_prio_l: profile.global_var("crossing_Prio_L", 0.0) as i32,
-            cost_to_left_from_h: [
-                profile.global_var("cost_ToLeft_from_H_class1", 0.0) as i32,
-                profile.global_var("cost_ToLeft_from_H_class2", 0.0) as i32,
-                profile.global_var("cost_ToLeft_from_H_class3", 0.0) as i32,
-                profile.global_var("cost_ToLeft_from_H_class4", 0.0) as i32,
-                profile.global_var("cost_ToLeft_from_H_class5", 0.0) as i32,
-                profile.global_var("cost_ToLeft_from_H_class6", 0.0) as i32,
-            ],
-            cost_to_right_from_h: [
-                profile.global_var("cost_ToRight_from_H_class1", 0.0) as i32,
-                profile.global_var("cost_ToRight_from_H_class2", 0.0) as i32,
-                profile.global_var("cost_ToRight_from_H_class3", 0.0) as i32,
-                profile.global_var("cost_ToRight_from_H_class4", 0.0) as i32,
-                profile.global_var("cost_ToRight_from_H_class5", 0.0) as i32,
-                profile.global_var("cost_ToRight_from_H_class6", 0.0) as i32,
-            ],
+            cost_to_left_from_h: std::array::from_fn(|i| {
+                profile.global_var(&format!("cost_ToLeft_from_H_class{}", i + 1), 0.0) as i32
+            }),
+            cost_to_right_from_h: std::array::from_fn(|i| {
+                profile.global_var(&format!("cost_ToRight_from_H_class{}", i + 1), 0.0) as i32
+            }),
             timeout_ms: req.timeout_ms,
         }
     }
@@ -346,6 +337,8 @@ pub struct SearchContext {
     pub active_target: Option<SegmentTarget>,
     pub pending_endpoint: Option<SegmentTarget>,
     pub is_endpoint: bool,
+    pub start_matched: bool,
+    pub start_match_radius: f64,
 }
 
 impl SearchContext {
@@ -361,6 +354,8 @@ impl SearchContext {
             active_target: None,
             pending_endpoint: None,
             is_endpoint: false,
+            start_matched: false,
+            start_match_radius: f64::INFINITY,
         }
     }
 
@@ -426,6 +421,8 @@ impl SearchContext {
         self.active_target = Some(target);
         self.pending_endpoint = pending;
         self.is_endpoint = is_endpoint;
+        self.start_matched = false;
+        self.start_match_radius = f64::INFINITY;
     }
 
     pub fn check_pending_endpoint(&mut self) -> bool {
@@ -442,6 +439,8 @@ impl SearchContext {
         self.active_target = None;
         self.pending_endpoint = None;
         self.is_endpoint = false;
+        self.start_matched = false;
+        self.start_match_radius = f64::INFINITY;
     }
 
     /// Computes distance in meters, shortest-waypoint snap, and nogo penalty for one sub-section
@@ -467,69 +466,70 @@ impl SearchContext {
         let mut shortest_coord = RawCoord::new(lon1, lat1);
         let mut nogo_cost = accumulated_nogo_cost;
 
-        if seg.d > 0.0 {
-            // 1. Check active start/end waypoint snap target first (matches index 0 in Java's nogopoints)
-            if let Some(target) = self.active_target.as_mut()
-                && let Some(proj) = seg.project_point(target.coord, target.radius, false)
-            {
-                shortest_match = true;
-                target.radius = proj.radius;
-                way_fraction = proj.way_fraction;
-                shortest_coord = proj.point;
+        // 1. Check active start/end waypoint snap target first (supports zero-length segments
+        //    so coincident start/end snaps on exact vertices are never skipped).
+        if let Some(target) = self.active_target.as_mut()
+            && let Some(proj) = seg.project_point(target.coord, target.radius, false)
+        {
+            shortest_match = true;
+            target.radius = proj.radius;
+            way_fraction = proj.way_fraction;
+            shortest_coord = proj.point;
 
-                if self.is_endpoint {
-                    way_fraction = 1.0 - way_fraction;
-                    lon2 = shortest_coord.ilon;
-                    lat2 = shortest_coord.ilat;
-                } else {
-                    nogo_cost = 0.0;
-                    lon1 = shortest_coord.ilon;
-                    lat1 = shortest_coord.ilat;
-                }
-                seg = SegmentGeo::new(
-                    RawCoord::new(lon1, lat1),
-                    RawCoord::new(lon2, lat2),
-                    dlon2m,
-                    dlat2m,
-                );
+            if self.is_endpoint {
+                way_fraction = 1.0 - way_fraction;
+                lon2 = shortest_coord.ilon;
+                lat2 = shortest_coord.ilat;
+            } else {
+                self.start_matched = true;
+                self.start_match_radius = proj.radius;
+                nogo_cost = 0.0;
+                lon1 = shortest_coord.ilon;
+                lat1 = shortest_coord.ilat;
             }
+            seg = SegmentGeo::new(
+                RawCoord::new(lon1, lat1),
+                RawCoord::new(lon2, lat2),
+                dlon2m,
+                dlat2m,
+            );
+        }
 
-            // 2. Check nogo areas against the (possibly truncated) segment
-            if seg.d > 0.0 {
-                for nogo in &self.active_nogos {
-                    if seg.project_point(nogo.center, nogo.radius, false).is_none() {
-                        continue;
-                    }
+        // 2. Check nogo areas against the (possibly truncated) segment
+        if seg.d > 0.0 {
+            for nogo in &self.active_nogos {
+                if seg.project_point(nogo.center, nogo.radius, false).is_none() {
+                    continue;
+                }
 
-                    match &nogo.polygon {
-                        None => match nogo.weight {
-                            None => nogo_cost = -1.0,
-                            Some(w) => {
-                                if nogo_cost >= 0.0 {
-                                    nogo_cost +=
-                                        nogo.distance_within_circle(lon1, lat1, lon2, lat2, seg.d)
-                                            * w;
-                                }
+                match &nogo.polygon {
+                    None => match nogo.weight {
+                        None => nogo_cost = -1.0,
+                        Some(w) => {
+                            if nogo_cost >= 0.0 {
+                                nogo_cost +=
+                                    nogo.distance_within_circle(lon1, lat1, lon2, lat2, seg.d)
+                                        * w;
                             }
-                        },
-                        Some(poly) => {
-                            let hit = poly.intersects(lon1, lat1, lon2, lat2)
-                                || (poly.closed
-                                    && (poly.is_within(i64::from(lon1), i64::from(lat1))
-                                        || poly.is_within(i64::from(lon2), i64::from(lat2))));
-                            if hit {
-                                match nogo.weight {
-                                    None => nogo_cost = -1.0,
-                                    Some(w) => {
-                                        if nogo_cost >= 0.0 {
-                                            nogo_cost += if poly.closed {
-                                                poly.distance_within_polygon(
-                                                    lon1, lat1, lon2, lat2,
-                                                ) * w
-                                            } else {
-                                                w
-                                            };
-                                        }
+                        }
+                    },
+                    Some(poly) => {
+                        let hit = poly.intersects(lon1, lat1, lon2, lat2)
+                            || (poly.closed
+                                && (poly.is_within(i64::from(lon1), i64::from(lat1))
+                                    || poly.is_within(i64::from(lon2), i64::from(lat2))));
+                        if hit {
+                            match nogo.weight {
+                                None => nogo_cost = -1.0,
+                                Some(w) => {
+                                    if nogo_cost >= 0.0 {
+                                        nogo_cost += if poly.closed {
+                                            poly.distance_within_polygon(
+                                                lon1, lat1, lon2, lat2,
+                                            ) * w
+                                        } else {
+                                            w
+                                        };
                                     }
                                 }
                             }
