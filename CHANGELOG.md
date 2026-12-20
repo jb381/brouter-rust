@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] - Elevation zoom, keyboard shortcuts, resizable sidebar, and routing engine fixes
+
+### Added
+- Drag a range on the elevation graph or select a climb, then choose **Zoom** to fit that section while keeping the original distance labels. Choose **Full route** to restore the overview (#32).
+- Press `/` to focus search, `F` to fit the route when the map has focus, and `Esc` to cancel an unfinished avoid-area polygon. Route undo and redo respect native text editing and focused controls (#29).
+- Resize the desktop planner sidebar between 352 and 480 px by dragging its divider or using the arrow keys, `Home`, or `End`. The map updates to match and the width persists when reopening during the same session (#30).
+
+### Changed
+- Sized the floating map search toolbar to its visible controls, leaving room for **Clear** and **Search** when they appear (#31).
+- Replaced the third A* detail-reconstruction pass with deterministic linear replay backed by reset-proof guide edges and exact trace nodes, enforcing turn restrictions and forbidden ways while eliminating recursive chain drops on WASM (#33).
+
+### Fixed
+- Fixed core routing engine, map access, and expression parser correctness bugs: same-segment loop and oneway re-entry, inverse routing parity and forward fallback, safe cost-cutting splices, final track indices and island retries, start snapping and parallel start edge ties, nogo accuracy and exact rational polygon symmetry, curved-link `point_info` and endpoint metadata, anchor-to-anchor elevation interpolation (`incline=%` and `incline=°`), final voice-hint distance and explicit `AutoChoose` precedence, reverse-link matching and direct-only routes, and dead-branch constant folding with `incline`/`no_start_ways` lookup retention (#33).
+
 ## [0.10.0] - Classified climbs in the elevation profile
 
 ### Added
