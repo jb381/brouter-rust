@@ -223,7 +223,9 @@ jobs:
               --mcp-stateless
               "--ui-url=https://${PUBLIC_DOMAIN}"
               "--mcp-allowed-origin=https://${PUBLIC_DOMAIN}"
+              "--mcp-allowed-origin=https://www.${PUBLIC_DOMAIN}"
               "--mcp-allowed-origin=https://${GCP_PROJECT_ID}.web.app"
+              "--mcp-allowed-origin=https://${GCP_PROJECT_ID}.firebaseapp.com"
             )
             local seen="|"
             local h
@@ -256,7 +258,7 @@ jobs:
             --clear-volumes \
             --clear-volume-mounts \
             --add-volume="name=gcs-cache,type=in-memory,size-limit=1536Mi" \
-            --add-volume="name=segments,type=cloud-storage,bucket=${GCS_SEGMENTS_BUCKET},readonly=true,mount-options=cache-dir=cr-volume:gcs-cache;file-cache-max-size-mb=1536;file-cache-cache-file-for-range-read=true;file-cache-enable-parallel-downloads=true;metadata-cache-ttl-secs=300" \
+            --add-volume="name=segments,type=cloud-storage,bucket=${GCS_SEGMENTS_BUCKET},readonly=true,mount-options=cache-dir=cr-volume:gcs-cache;file-cache-max-size-mb=1400;file-cache-cache-file-for-range-read=true;file-cache-enable-parallel-downloads=true;metadata-cache-ttl-secs=300" \
             --add-volume-mount="volume=gcs-cache,mount-path=/tmp/gcs-cache" \
             --add-volume-mount="volume=segments,mount-path=/data/segments" \
             --set-env-vars="RUST_LOG=info" \
@@ -291,7 +293,7 @@ jobs:
             --region="${GCP_REGION}" \
             --command="/usr/local/bin/sync-europe-segments.sh" \
             --cpu=2 \
-            --memory=1Gi \
+            --memory=2Gi \
             --task-timeout=3600s \
             --max-retries=1 \
             --clear-volumes \
