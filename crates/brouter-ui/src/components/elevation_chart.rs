@@ -1,6 +1,8 @@
 //! Interactive BRouter-web style elevation profile chart with slope coloring,
 //! crisp HTML axis/tooltip overlays (zero SVG text distortion), and map hover, click and range selection.
 
+use std::borrow::Cow;
+
 use brouter_core::climbs::{Category, Climb};
 use leptos::ev;
 use leptos::prelude::*;
@@ -67,6 +69,30 @@ fn track_index(points: &[RoutePoint], distance: f64) -> f64 {
     (i - 1) as f64 + (distance - prev) / (points[i].cum_dist_m - prev)
 }
 
+/// Include interpolated endpoints so a selection inside a sparse leg still
+/// fills the plot and offscreen peaks do not affect its vertical scale.
+fn visible_profile(points: &[RoutePoint], start: f64, end: f64) -> Vec<RoutePoint> {
+    let edge = |distance| {
+        let index = track_index(points, distance);
+        let mut point = points[index as usize].clone();
+        let fraction = index.fract();
+        if fraction > 0.0 {
+            let next = &points[index as usize + 1];
+            point.ele = point.ele.zip(next.ele).map(|(a, b)| a + fraction * (b - a));
+            point.grade_pct += fraction * (next.grade_pct - point.grade_pct);
+        }
+        point.cum_dist_m = distance;
+        point
+    };
+    let first = points.partition_point(|p| p.cum_dist_m <= start);
+    let last = points.partition_point(|p| p.cum_dist_m < end);
+    let mut profile = Vec::with_capacity(last - first + 2);
+    profile.push(edge(start));
+    profile.extend_from_slice(&points[first..last]);
+    profile.push(edge(end));
+    profile
+}
+
 #[derive(Clone, Copy)]
 struct Drag {
     pointer_id: i32,
@@ -75,14 +101,14 @@ struct Drag {
     moved: bool,
 }
 
-fn plot_distance(ev: &PointerEvent, max_dist: f64) -> Option<(Element, f64)> {
+fn plot_distance(ev: &PointerEvent, start: f64, end: f64) -> Option<(Element, f64)> {
     let el = ev.current_target()?.dyn_into::<Element>().ok()?;
     let rect = el.get_bounding_client_rect();
     if rect.width() <= 0.0 {
         return None;
     }
     let frac = ((f64::from(ev.client_x()) - rect.left()) / rect.width()).clamp(0.0, 1.0);
-    Some((el, frac * max_dist))
+    Some((el, start + frac * (end - start)))
 }
 
 #[derive(Clone, Copy)]
@@ -106,6 +132,7 @@ fn climb_picker(
     climbs: &[Climb],
     state: UiState,
     selection: RwSignal<Option<Selection>>,
+    zoom: RwSignal<Option<(f64, f64)>>,
 ) -> impl IntoView + use<> {
     let count = climbs.len();
     // Dragging a custom range shouldn't update every climb card on every move.
@@ -121,6 +148,12 @@ fn climb_picker(
         let Some(climb) = route.climbs.get(index) else {
             return;
         };
+        if zoom
+            .get_untracked()
+            .is_some_and(|(start, end)| climb.start_m < start || climb.end_m > end)
+        {
+            zoom.set(None);
+        }
         state.hovered_point_idx.set(None);
         selection.set(Some(Selection {
             start: climb.start_m,
@@ -335,263 +368,325 @@ pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoVi
                 }
 
                 let max_dist = pts.last().map_or(1.0, |p| p.cum_dist_m).max(1.0);
-                let Some((min_ele, max_ele)) = elevation_bounds(pts) else {
+                let Some(bounds) = elevation_bounds(pts) else {
                     return view! {
                         <div class="elevation-empty">"No elevation data available for this route."</div>
                     }.into_any();
                 };
 
-                let span = (max_ele - min_ele).max(10.0);
-                let plot_h = H - PAD_T - PAD_B;
-                let bottom_y = PAD_T + plot_h;
-                let mid_ele = (min_ele + max_ele) * 0.5;
+                let zoom = RwSignal::new(None::<(f64, f64)>);
+                let picker = (!route.climbs.is_empty())
+                    .then(|| climb_picker(&route.climbs, state, selection, zoom));
 
-                let sample_idx = profile_indices(pts);
-
-                let mut area_pts = String::with_capacity(sample_idx.len() * 14 + 32);
-                let mut colored_runs: Vec<(&'static str, String)> = Vec::new();
-                for (si, &pi) in sample_idx.iter().enumerate() {
-                    let p = &pts[pi];
-                    let x = (p.cum_dist_m / max_dist) * W;
-                    let e = p.ele.unwrap_or(min_ele);
-                    let y = PAD_T + (1.0 - (e - min_ele) / span) * plot_h;
-                    if si > 0 {
-                        area_pts.push(' ');
-                    }
-                    area_pts.push_str(&format!("{x:.1},{y:.1}"));
-
-                    if si > 0 {
-                        let prev = &pts[sample_idx[si - 1]];
-                        let px = (prev.cum_dist_m / max_dist) * W;
-                        let pe = prev.ele.unwrap_or(min_ele);
-                        let py = PAD_T + (1.0 - (pe - min_ele) / span) * plot_h;
-                        let col = slope_color((prev.grade_pct + p.grade_pct) * 0.5);
-                        if let Some((last_col, path_str)) = colored_runs.last_mut()
-                            && *last_col == col
-                        {
-                            path_str.push_str(&format!(" L{x:.1},{y:.1}"));
-                        } else {
-                            colored_runs.push((col, format!("M{px:.1},{py:.1} L{x:.1},{y:.1}")));
-                        }
-                    }
-                }
-                area_pts.push_str(&format!(" {W:.1},{bottom_y:.1} 0.0,{bottom_y:.1}"));
-
-                let start_drag = move |ev: PointerEvent| {
-                    if !ev.is_primary() || ev.button() != 0 || drag.get_value().is_some() {
-                        return;
-                    }
-                    if let Some((el, start_m)) = plot_distance(&ev, max_dist)
-                        && el.set_pointer_capture(ev.pointer_id()).is_ok()
-                    {
-                        drag.set_value(Some(Drag {
-                            pointer_id: ev.pointer_id(),
-                            start_x: ev.client_x(),
-                            start_m,
-                            moved: false,
-                        }));
-                    }
-                };
-
-                let update_pointer = move |ev: PointerEvent, finished: bool| {
-                    if !ev.is_primary() {
-                        return;
-                    }
-                    let Some((_, distance)) = plot_distance(&ev, max_dist) else { return };
-                    let route = state.route.read_untracked();
-                    let Some(route) = route.as_ref() else { return };
-                    let points = &route.points;
-                    let nearest = || track_index(points, distance).round() as usize;
-                    let Some(mut active) = drag.get_value() else {
-                        if !finished && ev.pointer_type() != "touch" {
-                            state.hovered_point_idx.set(Some(nearest()));
-                        }
-                        return;
-                    };
-                    if active.pointer_id != ev.pointer_id() {
-                        return;
-                    }
-
-                    // Ignore a little hand movement on taps. Once a drag starts,
-                    // returning to the anchor must never trigger click-to-pan.
-                    active.moved |= ev.client_x().abs_diff(active.start_x) >= 5;
-                    drag.set_value((!finished).then_some(active));
-                    if active.moved {
-                        state.hovered_point_idx.set(None);
-                        let start = active.start_m.min(distance);
-                        let end = active.start_m.max(distance);
-                        selection.set((start < end).then_some(Selection { start, end, climb: None }));
-                        map_bridge::set_route_selection(
-                            track_index(points, start), track_index(points, end), finished,
-                        );
-                    } else if finished && let Some(pt) = points.get(nearest()) {
-                        clear_selection();
-                        map_bridge::pan_to(pt.lon, pt.lat);
-                    }
-                };
-
-                let cancel_drag = move |ev: PointerEvent| {
-                    if drag.get_value().is_some_and(|d| d.pointer_id == ev.pointer_id()) {
-                        clear_selection();
-                        state.hovered_point_idx.set(None);
-                    }
-                };
-
-                let climbs = &route.climbs;
-                let spans = climbs.iter().map(|c| view! {
-                    <div class="climb-span" data-category=category_label(c.category) style=format!(
-                        "left:{:.3}%; width:{:.3}%;",
-                        c.start_m / max_dist * 100.0,
-                        c.length_m() / max_dist * 100.0,
-                    )></div>
-                }).collect_view();
-                let picker = (!climbs.is_empty()).then(|| climb_picker(climbs, state, selection));
-                let hover_overlay = move || {
-                    let idx = state.hovered_point_idx.get()?;
+                let chart = move || {
                     let route = state.route.read_untracked();
                     let route = route.as_ref()?;
-                    let pt = route.points.get(idx)?;
-                    let i = route.climbs.partition_point(|c| c.end_m < pt.cum_dist_m);
-                    let climb = route.climbs.get(i).filter(|c| c.start_m <= pt.cum_dist_m)
-                        .map(|c| format!("Climb {} · {}", i + 1, category_label(c.category)));
-                    let x_pct = (pt.cum_dist_m / max_dist * 100.0).clamp(0.0, 100.0);
-                    let e = pt.ele.unwrap_or(min_ele);
-                    let y_pct = ((PAD_T + (1.0 - (e - min_ele) / span) * plot_h) / H * 100.0)
-                        .clamp(0.0, 100.0);
-                    let dist_str = if pt.cum_dist_m >= 1000.0 {
-                        format!("{:.2} km", pt.cum_dist_m / 1000.0)
-                    } else {
-                        format!("{:.0} m", pt.cum_dist_m)
+                    let window = zoom.get();
+                    let (start_m, end_m) = window.unwrap_or((0.0, max_dist));
+                    let width_m = end_m - start_m;
+                    let fraction = move |m| (m - start_m) / width_m;
+                    let points = window.map_or_else(
+                        || Cow::Borrowed(route.points.as_slice()),
+                        |(start, end)| Cow::Owned(visible_profile(&route.points, start, end)),
+                    );
+                    let (min_ele, max_ele) = window.and_then(|_| elevation_bounds(&points)).unwrap_or(bounds);
+                    let span = (max_ele - min_ele).max(10.0);
+                    let plot_h = H - PAD_T - PAD_B;
+                    let bottom_y = PAD_T + plot_h;
+                    let axis_top = if window.is_some() { min_ele + span } else { max_ele };
+                    let mid_ele = (min_ele + axis_top) * 0.5;
+
+                    let sample_idx = profile_indices(&points);
+
+                    let mut area_pts = String::with_capacity(sample_idx.len() * 14 + 32);
+                    let mut colored_runs: Vec<(&'static str, String)> = Vec::new();
+                    for (si, &pi) in sample_idx.iter().enumerate() {
+                        let p = &points[pi];
+                        let x = fraction(p.cum_dist_m) * W;
+                        let e = p.ele.unwrap_or(min_ele);
+                        let y = PAD_T + (1.0 - (e - min_ele) / span) * plot_h;
+                        if si > 0 {
+                            area_pts.push(' ');
+                        }
+                        area_pts.push_str(&format!("{x:.1},{y:.1}"));
+
+                        if si > 0 {
+                            let prev = &points[sample_idx[si - 1]];
+                            let px = fraction(prev.cum_dist_m) * W;
+                            let pe = prev.ele.unwrap_or(min_ele);
+                            let py = PAD_T + (1.0 - (pe - min_ele) / span) * plot_h;
+                            let col = slope_color((prev.grade_pct + p.grade_pct) * 0.5);
+                            if let Some((last_col, path_str)) = colored_runs.last_mut()
+                                && *last_col == col
+                            {
+                                path_str.push_str(&format!(" L{x:.1},{y:.1}"));
+                            } else {
+                                colored_runs.push((col, format!("M{px:.1},{py:.1} L{x:.1},{y:.1}")));
+                            }
+                        }
+                    }
+                    area_pts.push_str(&format!(" {W:.1},{bottom_y:.1} 0.0,{bottom_y:.1}"));
+
+                    let start_drag = move |ev: PointerEvent| {
+                        if !ev.is_primary() || ev.button() != 0 || drag.get_value().is_some() {
+                            return;
+                        }
+                        if let Some((el, start_m)) = plot_distance(&ev, start_m, end_m)
+                            && el.set_pointer_capture(ev.pointer_id()).is_ok()
+                        {
+                            drag.set_value(Some(Drag {
+                                pointer_id: ev.pointer_id(),
+                                start_x: ev.client_x(),
+                                start_m,
+                                moved: false,
+                            }));
+                        }
                     };
-                    let ele_str = format!("{e:.0} m");
-                    let grade_str = format!("{:+.1}%", pt.grade_pct);
-                    let grade_col = if pt.grade_pct <= -6.0 {
-                        "#4ade80"
-                    } else if pt.grade_pct <= -2.0 {
-                        "#86efac"
-                    } else if pt.grade_pct < 2.0 {
-                        "#60a5fa"
-                    } else if pt.grade_pct < 5.0 {
-                        "#fde047"
-                    } else if pt.grade_pct < 8.0 {
-                        "#fb923c"
-                    } else {
-                        "#f87171"
+
+                    let update_pointer = move |ev: PointerEvent, finished: bool| {
+                        if !ev.is_primary() {
+                            return;
+                        }
+                        let Some((_, distance)) = plot_distance(&ev, start_m, end_m) else { return };
+                        let route = state.route.read_untracked();
+                        let Some(route) = route.as_ref() else { return };
+                        let points = &route.points;
+                        let nearest = || track_index(points, distance).round() as usize;
+                        let Some(mut active) = drag.get_value() else {
+                            if !finished && ev.pointer_type() != "touch" {
+                                state.hovered_point_idx.set(Some(nearest()));
+                            }
+                            return;
+                        };
+                        if active.pointer_id != ev.pointer_id() {
+                            return;
+                        }
+
+                        // Ignore a little hand movement on taps. Once a drag starts,
+                        // returning to the anchor must never trigger click-to-pan.
+                        active.moved |= ev.client_x().abs_diff(active.start_x) >= 5;
+                        drag.set_value((!finished).then_some(active));
+                        if active.moved {
+                            state.hovered_point_idx.set(None);
+                            let start = active.start_m.min(distance);
+                            let end = active.start_m.max(distance);
+                            selection.set((start < end).then_some(Selection { start, end, climb: None }));
+                            map_bridge::set_route_selection(
+                                track_index(points, start), track_index(points, end), finished,
+                            );
+                        } else if finished && let Some(pt) = points.get(nearest()) {
+                            clear_selection();
+                            map_bridge::pan_to(pt.lon, pt.lat);
+                        }
                     };
-                    let flip_left = x_pct > 75.0;
-                    let tip_style = if flip_left {
-                        format!("right: {:.2}%;", 100.0 - x_pct + 1.2)
-                    } else {
-                        format!("left: {:.2}%;", x_pct + 1.2)
+
+                    let cancel_drag = move |ev: PointerEvent| {
+                        if drag.get_value().is_some_and(|d| d.pointer_id == ev.pointer_id()) {
+                            clear_selection();
+                            state.hovered_point_idx.set(None);
+                        }
+                    };
+
+                    let spans = route.climbs.iter().filter_map(|c| {
+                        let start = c.start_m.max(start_m);
+                        let end = c.end_m.min(end_m);
+                        if start >= end {
+                            return None;
+                        }
+                        Some(view! {
+                            <div class="climb-span" data-category=category_label(c.category) style=format!(
+                                "left:{:.3}%; width:{:.3}%;",
+                                fraction(start) * 100.0,
+                                (end - start) / width_m * 100.0,
+                            )></div>
+                        })
+                    }).collect_view();
+                    let hover_overlay = move || {
+                        let idx = state.hovered_point_idx.get()?;
+                        let route = state.route.read_untracked();
+                        let route = route.as_ref()?;
+                        let pt = route.points.get(idx)?;
+                        let i = route.climbs.partition_point(|c| c.end_m < pt.cum_dist_m);
+                        let climb = route.climbs.get(i).filter(|c| c.start_m <= pt.cum_dist_m)
+                            .map(|c| format!("Climb {} · {}", i + 1, category_label(c.category)));
+                        if window.is_some() && !(start_m..=end_m).contains(&pt.cum_dist_m) {
+                            return None;
+                        }
+                        let x_pct = (fraction(pt.cum_dist_m) * 100.0).clamp(0.0, 100.0);
+                        let e = pt.ele.unwrap_or(min_ele);
+                        let y_pct = ((PAD_T + (1.0 - (e - min_ele) / span) * plot_h) / H * 100.0)
+                            .clamp(0.0, 100.0);
+                        let dist_str = if pt.cum_dist_m >= 1000.0 {
+                            format!("{:.2} km", pt.cum_dist_m / 1000.0)
+                        } else {
+                            format!("{:.0} m", pt.cum_dist_m)
+                        };
+                        let ele_str = format!("{e:.0} m");
+                        let grade_str = format!("{:+.1}%", pt.grade_pct);
+                        let grade_col = if pt.grade_pct <= -6.0 {
+                            "#4ade80"
+                        } else if pt.grade_pct <= -2.0 {
+                            "#86efac"
+                        } else if pt.grade_pct < 2.0 {
+                            "#60a5fa"
+                        } else if pt.grade_pct < 5.0 {
+                            "#fde047"
+                        } else if pt.grade_pct < 8.0 {
+                            "#fb923c"
+                        } else {
+                            "#f87171"
+                        };
+                        let flip_left = x_pct > 75.0;
+                        let tip_style = if flip_left {
+                            format!("right: {:.2}%;", 100.0 - x_pct + 1.2)
+                        } else {
+                            format!("left: {:.2}%;", x_pct + 1.2)
+                        };
+                        Some(view! {
+                            <div class="ele-crosshair" style=format!("left:{x_pct:.3}%;")></div>
+                            <div class="ele-dot" style=format!("left:{x_pct:.3}%; top:{y_pct:.3}%;")></div>
+                            <div class="ele-tooltip" style=tip_style>
+                                <strong>{dist_str}</strong>
+                                <span>" · "</span>
+                                <span>{ele_str}</span>
+                                <span>" · "</span>
+                                <span style=format!("color:{grade_col}; font-weight:700;")>{grade_str}</span>
+                                <small class="ele-drag-hint">{climb.unwrap_or_else(|| "Drag to select a section".to_owned())}</small>
+                            </div>
+                        })
+                    };
+
+                    let km_span = width_m / 1000.0;
+                    let ticks: Vec<String> = (0..=4)
+                        .map(|k| {
+                            let d = (start_m + width_m * f64::from(k) / 4.0) / 1000.0;
+                            if km_span < 0.05 && window.is_some() {
+                                format!("{:.0} m", d * 1000.0)
+                            } else if km_span < 5.0 {
+                                format!("{d:.2} km")
+                            } else if km_span < 50.0 {
+                                format!("{d:.1} km")
+                            } else {
+                                format!("{d:.0} km")
+                            }
+                        })
+                        .collect();
+
+                    let zoomable = move |s: Selection| s.end - s.start >= 1.0
+                        && (s.start > start_m || s.end < end_m);
+                    let change_zoom = move |range| {
+                        clear_selection();
+                        state.hovered_point_idx.set(None);
+                        zoom.set(range);
+                    };
+                    let zoom_to_selection = move || {
+                        if let Some(s) = selection.get_untracked().filter(|s| zoomable(*s)) {
+                            change_zoom(Some((s.start, s.end)));
+                        }
                     };
                     Some(view! {
-                        <div class="ele-crosshair" style=format!("left:{x_pct:.3}%;")></div>
-                        <div class="ele-dot" style=format!("left:{x_pct:.3}%; top:{y_pct:.3}%;")></div>
-                        <div class="ele-tooltip" style=tip_style>
-                            <strong>{dist_str}</strong>
-                            <span>" · "</span>
-                            <span>{ele_str}</span>
-                            <span>" · "</span>
-                            <span style=format!("color:{grade_col}; font-weight:700;")>{grade_str}</span>
-                            <small class="ele-drag-hint">{climb.unwrap_or_else(|| "Drag to highlight on map".to_owned())}</small>
+                        <div class="elevation-chart-wrap">
+                            <div class="ele-yaxis">
+                                <span>{format!("{axis_top:.0} m")}</span>
+                                <span>{format!("{mid_ele:.0} m")}</span>
+                                <span>{format!("{min_ele:.0} m")}</span>
+                            </div>
+                            <div class="ele-plot-col">
+                                <div
+                                    class="ele-plot-area"
+                                    role="img"
+                                    aria-label="Elevation profile. Drag to select a section for zooming or click to pan the map."
+                                    on:pointerdown=start_drag
+                                    on:pointermove=move |ev| update_pointer(ev, false)
+                                    on:pointerup=move |ev| update_pointer(ev, true)
+                                    on:pointercancel=cancel_drag
+                                    on:lostpointercapture=cancel_drag
+                                    on:pointerleave=move |_| state.hovered_point_idx.set(None)
+                                >
+                                    <svg
+                                        class="elevation-svg"
+                                        viewBox=format!("0 0 {W} {H}")
+                                        preserveAspectRatio="none"
+                                    >
+                                        <defs>
+                                            <linearGradient id="eleFill" x1="0" y1="0" x2="0" y2="1">
+                                                <stop offset="0%" stop-color="#315bee" stop-opacity="0.32" />
+                                                <stop offset="100%" stop-color="#315bee" stop-opacity="0.03" />
+                                            </linearGradient>
+                                        </defs>
+                                        <line x1="0" y1=PAD_T x2=W y2=PAD_T stroke="#e2e8f0" stroke-width="1" vector-effect="non-scaling-stroke" />
+                                        <line x1="0" y1={PAD_T + plot_h * 0.5} x2=W y2={PAD_T + plot_h * 0.5} stroke="#e2e8f0" stroke-width="1" stroke-dasharray="4 4" vector-effect="non-scaling-stroke" />
+                                        <line x1="0" y1=bottom_y x2=W y2=bottom_y stroke="#cbd5e1" stroke-width="1" vector-effect="non-scaling-stroke" />
+                                        <polygon points=area_pts fill="url(#eleFill)" />
+                                        {colored_runs.into_iter().map(|(col, d)| view! {
+                                            <path
+                                                d=d
+                                                fill="none"
+                                                stroke=col
+                                                stroke-width="2.4"
+                                                stroke-linejoin="round"
+                                                stroke-linecap="round"
+                                                vector-effect="non-scaling-stroke"
+                                            />
+                                        }).collect_view()}
+                                    </svg>
+                                    {spans}
+                                    {move || selection.get().map(|Selection { start, end, .. }| view! {
+                                        <div class="ele-selection" style=format!(
+                                            "left:{:.3}%; width:{:.3}%;",
+                                            fraction(start) * 100.0,
+                                            (end - start) / width_m * 100.0,
+                                        )></div>
+                                    })}
+                                    {hover_overlay}
+                                </div>
+                                <div class="ele-xaxis" class:has-actions=move || window.is_some() || selection.get().is_some()>
+                                    {ticks.into_iter().map(|t| view! { <span>{t}</span> }).collect_view()}
+                                    <div class="ele-axis-actions">
+                                        <button
+                                            class="ele-zoom"
+                                            hidden=move || !selection.get().is_some_and(zoomable)
+                                            aria-label="Zoom to selection"
+                                            // A swipe can suppress the click on the next tap.
+                                            on:pointerup=move |ev: PointerEvent| {
+                                                if ev.is_primary() && ev.pointer_type() == "touch" {
+                                                    zoom_to_selection();
+                                                }
+                                            }
+                                            on:click=move |_| zoom_to_selection()
+                                        >"Zoom"</button>
+                                        <button
+                                            class="ele-clear"
+                                            hidden=move || selection.get().is_none()
+                                            title="Clear selection (Esc)"
+                                            // Browsers can suppress the click immediately after a swipe.
+                                            on:pointerup=move |ev: PointerEvent| {
+                                                if ev.is_primary() && ev.pointer_type() == "touch" {
+                                                    clear_selection();
+                                                }
+                                            }
+                                            on:click=move |_| clear_selection()
+                                        >
+                                            <span class="ele-selection-distance" class:zoomed=window.is_some()>{move || selection.get().map(|Selection { start, end, .. }| {
+                                                format_distance((end - start).round() as i32)
+                                            })}" · "</span>
+                                            "Clear ×"
+                                        </button>
+                                        <button class="ele-zoom" hidden=window.is_none()
+                                            on:pointerup=move |ev: PointerEvent| {
+                                                if ev.is_primary() && ev.pointer_type() == "touch" {
+                                                    change_zoom(None);
+                                                }
+                                            }
+                                            on:click=move |_| change_zoom(None)
+                                        >"Full route"</button>
+                                    </div>
+                                </div>
+                            </div>
                         </div>
                     })
                 };
-
-                let km_total = max_dist / 1000.0;
-                let ticks: Vec<String> = (0..=4)
-                    .map(|k| {
-                        let d = km_total * f64::from(k) / 4.0;
-                        if km_total < 5.0 {
-                            format!("{d:.2} km")
-                        } else if km_total < 50.0 {
-                            format!("{d:.1} km")
-                        } else {
-                            format!("{d:.0} km")
-                        }
-                    })
-                    .collect();
-
-                view! {
-                    {picker}
-                    <div class="elevation-chart-wrap">
-                        <div class="ele-yaxis">
-                            <span>{format!("{max_ele:.0} m")}</span>
-                            <span>{format!("{mid_ele:.0} m")}</span>
-                            <span>{format!("{min_ele:.0} m")}</span>
-                        </div>
-                        <div class="ele-plot-col">
-                            <div
-                                class="ele-plot-area"
-                                role="img"
-                                aria-label="Elevation profile. Drag to highlight a section on the map or click to pan."
-                                on:pointerdown=start_drag
-                                on:pointermove=move |ev| update_pointer(ev, false)
-                                on:pointerup=move |ev| update_pointer(ev, true)
-                                on:pointercancel=cancel_drag
-                                on:lostpointercapture=cancel_drag
-                                on:pointerleave=move |_| state.hovered_point_idx.set(None)
-                            >
-                                <svg
-                                    class="elevation-svg"
-                                    viewBox=format!("0 0 {W} {H}")
-                                    preserveAspectRatio="none"
-                                >
-                                    <defs>
-                                        <linearGradient id="eleFill" x1="0" y1="0" x2="0" y2="1">
-                                            <stop offset="0%" stop-color="#315bee" stop-opacity="0.32" />
-                                            <stop offset="100%" stop-color="#315bee" stop-opacity="0.03" />
-                                        </linearGradient>
-                                    </defs>
-                                    <line x1="0" y1=PAD_T x2=W y2=PAD_T stroke="#e2e8f0" stroke-width="1" vector-effect="non-scaling-stroke" />
-                                    <line x1="0" y1={PAD_T + plot_h * 0.5} x2=W y2={PAD_T + plot_h * 0.5} stroke="#e2e8f0" stroke-width="1" stroke-dasharray="4 4" vector-effect="non-scaling-stroke" />
-                                    <line x1="0" y1=bottom_y x2=W y2=bottom_y stroke="#cbd5e1" stroke-width="1" vector-effect="non-scaling-stroke" />
-                                    <polygon points=area_pts fill="url(#eleFill)" />
-                                    {colored_runs.into_iter().map(|(col, d)| view! {
-                                        <path
-                                            d=d
-                                            fill="none"
-                                            stroke=col
-                                            stroke-width="2.4"
-                                            stroke-linejoin="round"
-                                            stroke-linecap="round"
-                                            vector-effect="non-scaling-stroke"
-                                        />
-                                    }).collect_view()}
-                                </svg>
-                                {spans}
-                                {move || selection.get().map(|Selection { start, end, .. }| view! {
-                                    <div class="ele-selection" style=format!(
-                                        "left:{:.3}%; width:{:.3}%;",
-                                        start / max_dist * 100.0,
-                                        (end - start) / max_dist * 100.0,
-                                    )></div>
-                                })}
-                                {hover_overlay}
-                            </div>
-                            <div class="ele-xaxis" class:has-selection=move || selection.get().is_some()>
-                                {ticks.into_iter().map(|t| view! { <span>{t}</span> }).collect_view()}
-                                <button
-                                    class="ele-clear"
-                                    hidden=move || selection.get().is_none()
-                                    title="Clear selection (Esc)"
-                                    // Browsers can suppress the click immediately after a swipe.
-                                    on:pointerup=move |ev: PointerEvent| {
-                                        if ev.is_primary() && ev.pointer_type() == "touch" {
-                                            clear_selection();
-                                        }
-                                    }
-                                    on:click=move |_| clear_selection()
-                                >
-                                    {move || selection.get().map(|Selection { start, end, .. }| {
-                                        format_distance((end - start).round() as i32)
-                                    })}
-                                    " · Clear ×"
-                                </button>
-                            </div>
-                        </div>
-                    </div>
-                }.into_any()
+                view! { {picker} {chart} }.into_any()
             })}
         </section>
     }
@@ -620,6 +715,23 @@ mod tests {
         assert_eq!(&indices[..3], &[0, 37, 38]);
         assert_eq!(indices.last(), Some(&9999));
         assert!(indices.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
+    fn zoom_between_sparse_points_limits_elevation_to_visible_section() {
+        let points =
+            [(0.0, 100.0), (1000.0, 300.0), (2000.0, 800.0)].map(|(cum_dist_m, ele)| RoutePoint {
+                lon: 0.0,
+                lat: 0.0,
+                ele: Some(ele),
+                cum_dist_m,
+                grade_pct: 0.0,
+            });
+        let profile = visible_profile(&points, 250.0, 750.0);
+        assert_eq!(profile.len(), 2);
+        assert_eq!(profile[0].cum_dist_m, 250.0);
+        assert_eq!(profile[1].cum_dist_m, 750.0);
+        assert_eq!(elevation_bounds(&profile), Some((150.0, 250.0)));
     }
 
     #[test]

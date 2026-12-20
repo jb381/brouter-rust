@@ -988,25 +988,31 @@ h1 { font: 650 20px/1.3 var(--font); letter-spacing: -.035em; }
 }
 
 .ele-drag-hint { display: block; color: #cbd5e1; font-size: 10px; }
-.ele-xaxis.has-selection span:not(:first-child, :last-of-type) { visibility: hidden; }
-.ele-clear {
+.ele-xaxis.has-actions > span:not(:first-child, :last-of-type) { visibility: hidden; }
+.ele-axis-actions {
   position: absolute;
   left: 50%;
   bottom: -4px;
   transform: translateX(-50%);
+  display: flex;
+  gap: 4px;
+}
+.ele-axis-actions button {
   min-height: 24px;
   touch-action: manipulation;
   border-radius: 12px;
-  border-color: #fbbf24;
-  background: #fffbeb;
-  padding: 2px 10px;
-  gap: 4px;
+  padding: 2px 8px;
   font-size: 11px;
   white-space: nowrap;
 }
+.ele-clear { border-color: #fbbf24; background: #fffbeb; }
+.ele-zoom { border-color: var(--accent); color: var(--accent); }
 .ele-clear:hover:enabled { background: #fef3c7; }
+@container (max-width: 430px) {
+  .ele-selection-distance.zoomed { display: none; }
+}
 @media (pointer: coarse) {
-  .ele-clear { min-height: 32px; border-radius: 16px; }
+  .ele-axis-actions button { min-height: 32px; border-radius: 16px; }
 }
 
 .params-list { display: flex; flex-direction: column; gap: 7px; }
