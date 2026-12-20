@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.1] - Project-wide hardening, bug fixes, and UI polish
+
+### Fixed
+- **Core routing, codec & map-creator**: Hardened `.rd5` micro-cache and tag-value decoding against corrupt bitstreams (division-by-zero, OOM, stack overflow, and depth ≥ 32 Huffman overflow), fixed multi-link reverse weaving, concave soft-nogo polygon sorting, island-check nogo cleanup, interpolated endpoint elevation, zero-length segment `NaN`s, `format_iso_time` for routes ≥ 31 days, `incline=` parsing, merged left-turn voice hints, `Expr::simplify` boolean normalization and dead-branch division-by-zero, `key=|val` lookup parsing, `wasm32` lookup decode overflow, `skating.brf` / `vm-forum-*.brf` profile controls, `ByteArrayUnifier` eviction leak, iterative Douglas-Peucker pruning, `RelationMerger`, `.bef` validation/cache capping, and PBF validation (#22).
+- **Server & MCP**: Rejected non-finite nogo weights (`weight=inf`), added HTTP DoS parameter bounds, wired `--timeout-secs > 60` and semaphore queue timeouts, added shutdown-aware 1 MiB `/mcp` body cap, replaced full-wipe profile caches with LRU + disk profile cap, moved tile download I/O to `tokio::fs` with panic-safe cleanup, made MCP `validate_profile(save=true)` single-compile and cancel-safe, added pre-route checks to `export_route_gpx`, improved geocoding bias/fallback/parsing, fixed IPv6 UI URLs, and synced OpenAPI/MCP/README docs (#22).
+- **Web UI, JS & CSS**: Resolved tab-unmount disposed-signal panics, UTF-8 filename and waypoint-index panics, drag signal leak, single-leg vs. batch routing races, free-leg editing wiping normal routes, `Escape`/`Ctrl+Z` modal conflicts, fetch body timeouts, `map.js` null/re-init/selection guards, WCAG AA contrast (`#c93528` destination pin/badge and Explore category colors), aligned `+2%`/`+5%` slope legend chips, `viewport-fit=cover`, z-index overlaps, and E2E test hygiene (#22).
+
+### Changed
+- **Deployment, Docker & Scripts**: Cleaned unused Cargo dependencies, raised Cloud Run `brouter-sync-segments` memory to 2 GiB, added GCSFuse file-cache headroom, added `www.` and `.firebaseapp.com` to `--mcp-allowed-origin`, switched Docker healthcheck to `/api/version`, hardened Firebase Hosting headers and caching, and hardened `sync-europe-segments.sh` and `release.sh` (#22).
+
 ## [0.9.0] - GPX exports and waypoint reordering
 
 ### Added
