@@ -408,7 +408,6 @@ mod native {
     #[derive(Debug, Clone)]
     pub struct FileSegmentSource {
         primary_dir: PathBuf,
-        secondary_dir: Option<PathBuf>,
         cache: Arc<RwLock<HeaderCache>>,
         tile_cache: Option<Arc<Mutex<MicroTileLru>>>,
     }
@@ -417,17 +416,11 @@ mod native {
         pub fn new(primary_dir: impl Into<PathBuf>) -> Self {
             Self {
                 primary_dir: primary_dir.into(),
-                secondary_dir: None,
                 cache: Arc::new(RwLock::new(HeaderCache::default())),
                 tile_cache: Some(Arc::new(Mutex::new(MicroTileLru::new(
                     DEFAULT_TILE_CACHE_BYTES,
                 )))),
             }
-        }
-
-        pub fn with_secondary(mut self, secondary_dir: impl Into<PathBuf>) -> Self {
-            self.secondary_dir = Some(secondary_dir.into());
-            self
         }
 
         /// Configures the maximum byte budget for the cross-request 1/32° micro-tile LRU cache.
@@ -454,17 +447,9 @@ mod native {
         }
 
         fn resolve_stamp(&self, base_name: &str) -> Option<FileStamp> {
-            let filename = format!("{base_name}.rd5");
-            let candidates = std::iter::once(self.primary_dir.join(&filename))
-                .chain(self.secondary_dir.iter().map(|d| d.join(&filename)));
-            for path in candidates {
-                if let Ok(meta) = std::fs::metadata(&path)
-                    && meta.is_file()
-                {
-                    return Some(Self::stamp_from_meta(path, &meta));
-                }
-            }
-            None
+            let path = self.primary_dir.join(format!("{base_name}.rd5"));
+            let meta = std::fs::metadata(&path).ok()?;
+            meta.is_file().then(|| Self::stamp_from_meta(path, &meta))
         }
 
         fn load_physical_cached(
@@ -610,40 +595,30 @@ mod native {
         }
 
         fn list_segments(&self) -> Vec<SegmentBounds> {
-            let mut map: HashMap<String, SegmentBounds> = HashMap::new();
-            let dirs = self
-                .secondary_dir
-                .iter()
-                .chain(std::iter::once(&self.primary_dir));
-            for dir in dirs {
-                let Ok(entries) = std::fs::read_dir(dir) else {
+            let Ok(entries) = std::fs::read_dir(&self.primary_dir) else {
+                return Vec::new();
+            };
+            let mut out = Vec::new();
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("rd5") {
+                    continue;
+                }
+                let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
                     continue;
                 };
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.extension().and_then(|e| e.to_str()) != Some("rd5") {
-                        continue;
-                    }
-                    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-                        continue;
-                    };
-                    if let Some((lon_min, lat_min)) = parse_segment_name(name) {
-                        let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                        map.insert(
-                            name.to_owned(),
-                            SegmentBounds {
-                                name: name.to_owned(),
-                                lon_min,
-                                lat_min,
-                                lon_max: lon_min + 5,
-                                lat_max: lat_min + 5,
-                                size_bytes,
-                            },
-                        );
-                    }
+                if let Some((lon_min, lat_min)) = parse_segment_name(name) {
+                    let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    out.push(SegmentBounds {
+                        name: name.to_owned(),
+                        lon_min,
+                        lat_min,
+                        lon_max: lon_min + 5,
+                        lat_max: lat_min + 5,
+                        size_bytes,
+                    });
                 }
             }
-            let mut out: Vec<SegmentBounds> = map.into_values().collect();
             out.sort_by(|a, b| a.name.cmp(&b.name));
             out
         }

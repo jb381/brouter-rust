@@ -174,7 +174,6 @@ mod tests {
             name: "brouter-server".to_owned(),
             version: "0.4.0".to_owned(),
             git_sha: Some("d6fc4f7".to_owned()),
-            release_tag: Some("v0.4.0".to_owned()),
         };
         assert_eq!(
             format_build_tooltip("0.4.0", "d6fc4f7", Some(&sv)),

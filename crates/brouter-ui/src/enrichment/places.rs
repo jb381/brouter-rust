@@ -85,7 +85,6 @@ fn route_bounds_padded(points: &[RoutePoint], radius_m: u32) -> Option<MapBounds
         west: (west - dlon).max(-179.99),
         north: (north + dlat).min(89.99),
         east: (east + dlon).min(179.99),
-        zoom: 12,
     })
 }
 
@@ -428,8 +427,8 @@ fn extract_poi_detail(tags: &serde_json::Map<String, serde_json::Value>) -> Opti
     }
 }
 
-/// Strict HTTP(S) URL sanitizer for external API image/page URLs (requires explicit scheme).
-pub(super) fn sanitize_strict_http_url(raw: &str) -> Option<String> {
+/// Strict HTTP(S) URL sanitizer requiring an explicit `http://` or `https://` scheme.
+fn sanitize_strict_http_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.contains(char::is_whitespace) {
         return None;
@@ -939,7 +938,6 @@ mod tests {
             west: 8.6,
             north: 50.1,
             east: 8.8,
-            zoom: 13,
         };
         let key = |route_points| {
             scope_cache_key(&PoiSearchScope::Viewport {
@@ -964,7 +962,6 @@ mod tests {
             west: 8.6,
             north: 50.1,
             east: 8.8,
-            zoom: 13,
         };
         let ql = build_overpass_bbox_query(&[PoiCategory::Bike, PoiCategory::Water], bbox).unwrap();
         assert!(ql.contains("[bbox:50.00000,8.60000,50.10000,8.80000]"));
@@ -991,7 +988,6 @@ mod tests {
             west: 8.6,
             north: 50.1,
             east: 8.8,
-            zoom: 13,
         };
         let sql =
             build_postpass_bbox_query(&[PoiCategory::Bike, PoiCategory::Water], bbox).unwrap();
@@ -1109,7 +1105,6 @@ mod tests {
             west: 13.3,
             north: 52.6,
             east: 13.5,
-            zoom: 12,
         };
         assert_eq!(
             dresel_regional_endpoint(berlin),
@@ -1121,7 +1116,6 @@ mod tests {
             west: -74.05,
             north: 40.8,
             east: -73.9,
-            zoom: 12,
         };
         assert_eq!(dresel_regional_endpoint(nyc), Some(OVERPASS_DRESEL_NA));
 
@@ -1130,7 +1124,6 @@ mod tests {
             west: 139.6,
             north: 35.8,
             east: 139.8,
-            zoom: 12,
         };
         assert_eq!(dresel_regional_endpoint(tokyo), Some(OVERPASS_DRESEL_AS));
 
@@ -1139,7 +1132,6 @@ mod tests {
             west: 151.1,
             north: -33.8,
             east: 151.3,
-            zoom: 12,
         };
         assert_eq!(dresel_regional_endpoint(sydney), Some(OVERPASS_DRESEL_OC));
 
@@ -1149,7 +1141,6 @@ mod tests {
             west: -40.0,
             north: 31.0,
             east: -39.0,
-            zoom: 10,
         };
         assert_eq!(dresel_regional_endpoint(ocean), None);
         let endpoints = overpass_endpoints_for_bounds(ocean);

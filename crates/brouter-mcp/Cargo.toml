@@ -9,9 +9,9 @@ description = "Model Context Protocol (MCP) server for BRouter Rust built with r
 
 [dependencies]
 brouter-util.workspace = true
-brouter-expressions = { workspace = true, features = ["serde"] }
-brouter-mapaccess = { workspace = true, features = ["serde"] }
-brouter-core = { workspace = true, features = ["serde"] }
+brouter-expressions.workspace = true
+brouter-mapaccess.workspace = true
+brouter-core.workspace = true
 rmcp.workspace = true
 reqwest.workspace = true
 schemars.workspace = true

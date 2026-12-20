@@ -75,7 +75,7 @@ input, textarea, select {
 input, select { accent-color: var(--accent); }
 select { cursor: pointer; }
 .btn-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
-.ui-icon, .ui-icon-sm, .turn-svg {
+.ui-icon, .ui-icon-sm {
   width: 19px;
   height: 19px;
   display: block;
@@ -169,7 +169,7 @@ select { cursor: pointer; }
 .sidebar-resize:is(:hover, :focus-visible, .dragging)::before { background: var(--accent); }
 .sidebar-resize:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .ride-panel .sidebar-resize { display: none; }
-.planner-heading, .subcard-header, .section-meta, .custom-badge-row,
+.planner-heading, .subcard-header, .custom-badge-row,
 .sidebar-footer, .elevation-header, .param-item, .editor-modal .card-title,
 .roundtrip-head, .free-leg-head, .active-leg-foot, .active-leg-banner,
 .pinned-pois-head, .daylight-row, .poi-popup-head {
@@ -177,7 +177,7 @@ select { cursor: pointer; }
   align-items: center;
   justify-content: space-between;
 }
-.planner-heading, .subcard-header, .section-meta, .custom-badge-row,
+.planner-heading, .subcard-header, .custom-badge-row,
 .sidebar-footer, .param-item, .active-leg-banner, .daylight-row {
   gap: 8px;
 }
@@ -234,7 +234,7 @@ h1 { font: 650 20px/1.3 var(--font); letter-spacing: -.035em; }
 .subcard, .wpt-list { gap: 10px; }
 .subcard-title { font-size: 15px; font-weight: 700; }
 .field-title { font-size: 13px; font-weight: 650; color: #33405a; }
-.section-meta, .custom-badge-row { font-size: 12px; color: var(--muted); }
+.custom-badge-row { font-size: 12px; color: var(--muted); }
 .hint-sub { color: var(--muted); font-size: 12.5px; line-height: 1.6; }
 .profile-row { display: flex; align-items: center; gap: 12px; }
 .nav-profile-wrap { position: relative; flex: 1; min-width: 0; }
@@ -1115,8 +1115,6 @@ h1 { font: 650 20px/1.3 var(--font); letter-spacing: -.035em; }
   vertical-align: top;
 }
 .data-table th { color: var(--muted); font-weight: 600; font-size: 11px; background: var(--surface-subtle); }
-.clickable-row { cursor: pointer; }
-.clickable-row:hover { background: var(--accent-soft); }
 .way-tags-cell { font-size: 11px; color: #334155; word-break: break-word; }
 
 /* ---------- Profile .brf Editor Modal ---------- */

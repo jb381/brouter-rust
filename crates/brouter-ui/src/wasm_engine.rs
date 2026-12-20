@@ -731,7 +731,9 @@ mod tests {
             .route_local(&[direct_start, end.clone()], &[], &[], tretvieh, &HashMap::new(), 0, None)
             .expect("direct leg route");
         assert!(direct_bundle.route.distance_m > 0);
-        assert_eq!(direct_bundle.route.cost, 0);
+        let direct_json: serde_json::Value =
+            serde_json::from_str(&direct_bundle.exports.geojson).expect("valid direct geojson");
+        assert_eq!(direct_json["features"][0]["properties"]["cost"], "0");
         assert!((direct_bundle.route.distance_m - base_dist).abs() <= 5);
 
         // Custom profile caching + resolution

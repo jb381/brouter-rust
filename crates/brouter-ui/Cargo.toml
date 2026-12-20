@@ -23,8 +23,6 @@ web-sys = { version = "0.3", features = [
     "HtmlAnchorElement",
     "HtmlElement",
     "HtmlInputElement",
-    "HtmlSelectElement",
-    "HtmlTextAreaElement",
     "MouseEvent",
     "PointerEvent",
     "KeyboardEvent",

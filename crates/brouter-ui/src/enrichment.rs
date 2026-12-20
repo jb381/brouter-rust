@@ -71,7 +71,6 @@ pub struct MapBounds {
     pub west: f64,
     pub north: f64,
     pub east: f64,
-    pub zoom: u8,
 }
 
 impl MapBounds {
@@ -204,7 +203,6 @@ pub struct WeatherCheckpoint {
 /// Aggregated weather summary for a route departure.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RouteWeatherReport {
-    pub departure_utc_secs: i64,
     pub checkpoints: Vec<WeatherCheckpoint>,
     pub min_temp_c: f64,
     pub max_temp_c: f64,
@@ -669,7 +667,7 @@ pub fn build_open_meteo_url(samples: &[WeatherSampleSpec]) -> Option<String> {
     let lats: Vec<String> = samples.iter().map(|s| format!("{:.4}", s.lat)).collect();
     let lons: Vec<String> = samples.iter().map(|s| format!("{:.4}", s.lon)).collect();
     Some(format!(
-        "https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}&hourly=temperature_2m,precipitation_probability,precipitation,weather_code,wind_speed_10m,wind_direction_10m&forecast_days=7&timeformat=unixtime&timezone=UTC",
+        "https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}&hourly=temperature_2m,precipitation_probability,weather_code,wind_speed_10m,wind_direction_10m&forecast_days=7&timeformat=unixtime&timezone=UTC",
         lats.join(","),
         lons.join(","),
     ))
@@ -679,7 +677,6 @@ pub fn build_open_meteo_url(samples: &[WeatherSampleSpec]) -> Option<String> {
 pub fn parse_open_meteo_response(
     raw: &str,
     samples: &[WeatherSampleSpec],
-    departure_utc_secs: i64,
 ) -> Result<RouteWeatherReport, String> {
     if samples.is_empty() {
         return Err("no weather samples requested".to_owned());
@@ -773,7 +770,6 @@ pub fn parse_open_meteo_response(
     let avg_wind_speed_kmh = checkpoints.iter().map(|c| c.wind_speed_kmh).sum::<f64>() / n;
 
     Ok(RouteWeatherReport {
-        departure_utc_secs,
         checkpoints,
         min_temp_c,
         max_temp_c,
@@ -811,7 +807,7 @@ pub async fn fetch_route_weather(
         .text()
         .await
         .map_err(|e| format!("Open-Meteo read error: {e}"))?;
-    parse_open_meteo_response(&text, &samples, departure_utc_secs)
+    parse_open_meteo_response(&text, &samples)
 }
 
 /// Counts POIs per category for UI chips.
@@ -838,8 +834,6 @@ mod tests {
             distance_m: 11_120,
             filtered_ascend_m: 40,
             total_time_s: 3600,
-            total_energy_j: 500_000,
-            cost: 12_000,
             coords_json: "[]".into(),
             slope_segments_json: "[]".into(),
             points,
@@ -923,7 +917,7 @@ mod tests {
             t1 = dep + 3600
         );
 
-        let report = parse_open_meteo_response(&raw, &samples, dep).unwrap();
+        let report = parse_open_meteo_response(&raw, &samples).unwrap();
         assert_eq!(report.checkpoints.len(), 2);
         assert!((report.checkpoints[0].temp_c - 16.5).abs() < 1e-6);
         assert!((report.checkpoints[1].temp_c - 20.5).abs() < 1e-6);
@@ -945,7 +939,7 @@ mod tests {
         let parse = |hourly: &serde_json::Value| {
             let loc = serde_json::json!({"hourly":hourly});
             let raw = serde_json::json!([loc,loc]).to_string();
-            parse_open_meteo_response(&raw, &samples, dep)
+            parse_open_meteo_response(&raw, &samples)
         };
         // Departure fits, arrival is just outside the last available hour.
         assert!(parse(&hourly).unwrap_err().contains("7-day"));
@@ -1045,7 +1039,7 @@ mod tests {
             }
         });
         let raw = serde_json::json!([loc_null, loc_missing]).to_string();
-        let report = parse_open_meteo_response(&raw, &samples, dep).expect("parse without precipitation");
+        let report = parse_open_meteo_response(&raw, &samples).expect("parse without precipitation");
         assert_eq!(report.checkpoints.len(), 2);
         assert_eq!(report.max_precip_prob_pct, 20);
     }

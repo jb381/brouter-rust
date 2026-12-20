@@ -32,8 +32,6 @@ pub struct ServerVersionInfo {
     pub version: String,
     #[serde(default)]
     pub git_sha: Option<String>,
-    #[serde(default)]
-    pub release_tag: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -126,8 +124,6 @@ pub struct ComputedRoute {
     pub distance_m: i32,
     pub filtered_ascend_m: i32,
     pub total_time_s: i32,
-    pub total_energy_j: i32,
-    pub cost: i32,
     pub coords_json: String,
     pub slope_segments_json: String,
     pub points: Vec<RoutePoint>,
@@ -858,8 +854,6 @@ fn parse_route_value(val: &serde_json::Value) -> Result<ComputedRoute, String> {
         distance_m,
         filtered_ascend_m: parse_i32_prop(props, "filtered ascend"),
         total_time_s: parse_i32_prop(props, "total-time"),
-        total_energy_j: parse_i32_prop(props, "total-energy"),
-        cost: parse_i32_prop(props, "cost"),
         coords_json,
         slope_segments_json,
         points,
@@ -1285,14 +1279,6 @@ pub fn find_via_insert_index(
     waypoints.len() - 1
 }
 
-/// Parses `<trkpt>`, `<rtept>`, or `<wpt>` coordinates `(lon, lat)` from GPX XML text.
-#[cfg(test)]
-pub fn parse_gpx_coords(xml: &str) -> Vec<(f64, f64)> {
-    crate::parcours::parse_gpx_track(xml, "track.gpx")
-        .map(|t| t.points.into_iter().map(|p| (p.lon, p.lat)).collect())
-        .unwrap_or_default()
-}
-
 /// Detects a missing `.rd5` datafile name from a `brouter-server` error string.
 pub fn extract_missing_segment(err: &str) -> Option<&str> {
     let marker = "datafile ";
@@ -1471,11 +1457,11 @@ mod tests {
             <trkpt lon='8.6900' lat='50.1200'/>
           </trkseg></trk>
         </gpx>"#;
-        let coords = parse_gpx_coords(gpx);
-        assert_eq!(coords.len(), 2);
-        assert!((coords[0].0 - 8.6821).abs() < 1e-6);
-        assert!((coords[0].1 - 50.1109).abs() < 1e-6);
-        assert!((coords[1].0 - 8.69).abs() < 1e-6);
+        let track = crate::parcours::parse_gpx_track(gpx, "track.gpx").unwrap();
+        assert_eq!(track.points.len(), 2);
+        assert!((track.points[0].lon - 8.6821).abs() < 1e-6);
+        assert!((track.points[0].lat - 50.1109).abs() < 1e-6);
+        assert!((track.points[1].lon - 8.69).abs() < 1e-6);
     }
 
     #[test]
@@ -1742,11 +1728,11 @@ mod tests {
                 <rtept lat="48.1400" lon="11.5900"/>
             </rte>
         </gpx>"#;
-        let coords = parse_gpx_coords(gpx);
-        assert_eq!(coords.len(), 2);
-        assert!((coords[0].0 - 11.5755).abs() < 1e-6);
-        assert!((coords[1].1 - 48.1400).abs() < 1e-6);
-        assert!(parse_gpx_coords("not xml at all").is_empty());
+        let track = crate::parcours::parse_gpx_track(gpx, "track.gpx").unwrap();
+        assert_eq!(track.points.len(), 2);
+        assert!((track.points[0].lon - 11.5755).abs() < 1e-6);
+        assert!((track.points[1].lat - 48.1400).abs() < 1e-6);
+        assert!(crate::parcours::parse_gpx_track("not xml at all", "track.gpx").is_err());
     }
 
     #[test]

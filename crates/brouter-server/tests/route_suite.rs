@@ -42,7 +42,6 @@ struct RouteCase {
     #[serde(default)]
     tags: Vec<String>,
     waypoints: usize,
-    beeline_m: u64,
     #[serde(default)]
     expected: Option<ExpectedBounds>,
 }
@@ -411,6 +410,5 @@ fn verify_single_route(
         }
     }
 
-    let _ = case.beeline_m;
     Ok(())
 }
