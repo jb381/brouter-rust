@@ -10,7 +10,7 @@ use wasm_bindgen::closure::Closure;
 
 use crate::api::{NogoCircle, NogoPolygon, SegmentInfo, WaypointPt, downsample_lon_lat};
 use crate::enrichment::{
-    MapBounds, OsmPoi, PhotoItem, PinnedPoi, RouteWeatherReport, format_hhmm_local,
+    MapBounds, OsmPoi, PinnedPoi, RouteWeatherReport, format_hhmm_local,
     wmo_weather_label,
 };
 use crate::parcours::{FreeLegKey, ParcoursSegment, SavedFreeLeg};
@@ -285,20 +285,17 @@ pub fn pan_to_zoom(lon: f64, lat: f64, min_zoom: u8) {
     call_bridge("panToZoom", &args);
 }
 
-/// Registers interactive callbacks from POI and photo map popups back into Leptos state.
-pub fn register_enrichment_callbacks<F1, F2, F3>(
+/// Registers interactive callbacks from POI map popups back into Leptos state.
+pub fn register_enrichment_callbacks<F1, F2>(
     on_poi_add_via: F1,
     on_poi_toggle_pin: F2,
-    on_photo_select: F3,
 ) where
     F1: Fn(f64, f64) + 'static,
     F2: Fn(String) + 'static,
-    F3: Fn(String) + 'static,
 {
     let args = Array::new();
     push_cb!(args, dyn Fn(f64, f64), on_poi_add_via);
     push_cb!(args, dyn Fn(String), on_poi_toggle_pin);
-    push_cb!(args, dyn Fn(String), on_photo_select);
     call_bridge("setEnrichmentCallbacks", &args);
 }
 
@@ -374,40 +371,6 @@ pub fn sync_pois(pois: &[OsmPoi], pinned: &[PinnedPoi]) {
         });
     }
     send_json("setPois", &payload);
-}
-
-#[derive(Serialize)]
-struct JsPhoto<'a> {
-    id: &'a str,
-    title: &'a str,
-    lat: f64,
-    lon: f64,
-    color: &'static str,
-    source_label: &'static str,
-    thumb_url: &'a str,
-    page_url: &'a str,
-    captured_at: Option<&'a str>,
-    route_dist_m: Option<f64>,
-}
-
-/// Renders Wikimedia Commons & Panoramax photo pins onto the Leaflet map.
-pub fn sync_photos(photos: &[PhotoItem]) {
-    let payload: Vec<JsPhoto<'_>> = photos
-        .iter()
-        .map(|ph| JsPhoto {
-            id: &ph.id,
-            title: &ph.title,
-            lat: ph.lat,
-            lon: ph.lon,
-            color: ph.source.color(),
-            source_label: ph.source.label(),
-            thumb_url: &ph.thumb_url,
-            page_url: &ph.page_url,
-            captured_at: ph.captured_at.as_deref(),
-            route_dist_m: ph.route_dist_m,
-        })
-        .collect();
-    send_json("setPhotos", &payload);
 }
 
 #[derive(Serialize)]

@@ -14,9 +14,8 @@ use crate::api::{
     parse_permalink_hash,
 };
 use crate::components::elevation_chart::ElevationChart;
-use crate::components::explore_panel::{PhotoLightboxModal, inspect_street_photo_at};
 use crate::components::icons::{
-    IconBan, IconCamera, IconCheck, IconFit, IconLayers, IconLoop, IconMapPin, IconPolygon,
+    IconBan, IconCheck, IconFit, IconLayers, IconLoop, IconMapPin, IconPolygon,
     IconRedo, IconSettings, IconShare, IconTrash, IconUndo, IconUpload,
 };
 use crate::components::parcours_panel::import_gpx_files;
@@ -72,7 +71,6 @@ fn handle_draw_click(state: UiState, lon: f64, lat: f64, on_waypoint: impl FnOnc
             state.nogos.update(|v| v.push(NogoCircle { lon, lat, radius }));
         }
         DrawMode::NogoPolygon => state.draft_polygon.update(|v| v.push((lon, lat))),
-        DrawMode::StreetPhoto => inspect_street_photo_at(state, lon, lat),
     }
 }
 
@@ -191,16 +189,6 @@ pub fn App() -> impl IntoView {
                 state.editor_open.set(false);
                 return;
             }
-            if state.selected_photo_id.get_untracked().is_some() {
-                ev.prevent_default();
-                state.selected_photo_id.set(None);
-                return;
-            }
-            if state.draw_mode.get_untracked() == DrawMode::StreetPhoto {
-                ev.prevent_default();
-                state.draw_mode.set(DrawMode::Waypoint);
-                return;
-            }
             if tools_open.get_untracked() {
                 ev.prevent_default();
                 tools_open.set(false);
@@ -212,7 +200,7 @@ pub fn App() -> impl IntoView {
                 return;
             }
         }
-        if state.editor_open.get_untracked() || state.selected_photo_id.get_untracked().is_some() {
+        if state.editor_open.get_untracked() {
             return;
         }
         // Do not hijack native undo/redo while typing in inputs or textareas
@@ -377,9 +365,6 @@ pub fn App() -> impl IntoView {
             move |poi_id| {
                 state.toggle_pin_poi_by_id(&poi_id);
             },
-            move |photo_id| {
-                state.selected_photo_id.set(Some(photo_id));
-            },
         );
     });
 
@@ -438,9 +423,6 @@ pub fn App() -> impl IntoView {
     Effect::new(move |_| {
         if state.riding() {
             tools_open.set(false);
-            map_bridge::sync_photos(&[]);
-        } else {
-            map_bridge::sync_photos(&state.photos.read());
         }
     });
     Effect::new(move |_| {
@@ -457,7 +439,6 @@ pub fn App() -> impl IntoView {
         }
         state.selected_turn.set(None);
         state.clear_pois();
-        state.clear_photos();
         state.clear_weather();
     });
 
@@ -722,7 +703,7 @@ pub fn App() -> impl IntoView {
     view! {
         <div class="app-shell">
             // Main workspace: full-bleed map + bottom elevation drawer + collapsible planner
-            <div class="workspace" inert=move || state.editor_open.get() || state.selected_photo_id.read().is_some()>
+            <div class="workspace" inert=move || state.editor_open.get()>
                 <Sidebar state=state wasm_store=wasm_store close_ref=planner_close>
                     <button class="nav-import" aria-label="Import" title="Import one or more GPX parcours files or .rd5 routing tiles"
                         on:click=move |_| {
@@ -951,15 +932,6 @@ pub fn App() -> impl IntoView {
                             }
                         })}
 
-                        // Floating street-photo inspection pill when StreetPhoto draw mode is active
-                        {move || (state.draw_mode.get() == DrawMode::StreetPhoto).then(|| view! {
-                            <div class="nogo-floating-pill">
-                                <span class="nogo-pill-icon"><IconCamera /></span>
-                                <span>"Click map or route to inspect Panoramax street photo"</span>
-                                <button on:click=move |_| state.draw_mode.set(DrawMode::Waypoint)>"Done"</button>
-                            </div>
-                        })}
-
                         // Floating Round trip Generator popover
                         {move || state.roundtrip_open.get().then(|| view! {
                             <div class="roundtrip-popover">
@@ -1157,7 +1129,6 @@ pub fn App() -> impl IntoView {
             </div>
 
             <ProfileEditorModal state=state wasm_store=wasm_store />
-            <PhotoLightboxModal state=state />
         </div>
     }
 }

@@ -2,18 +2,12 @@ import { readFile } from "node:fs/promises";
 import { test, expect } from "@playwright/test";
 import {
   TEST_ROUTE,
-  clickMapFraction,
   navTab,
   openApp,
   openPlanner,
   setupPage,
   waitForRouteSummary,
 } from "./helpers.mjs";
-
-const SAMPLE_PNG = Buffer.from(
-  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
-  "base64"
-);
 
 const MOCK_POIS = [
   {
@@ -65,8 +59,8 @@ async function openExploreOnTestRoute(page) {
 
 test.use({ timezoneId: "Europe/Berlin" });
 
-test.describe("09 · Explore Enrichment (OSM POIs, Weather, Photos & Overlays)", () => {
-  test("discovers OSM POIs, pins to GPX export, adds via-point, loads weather & photos, and exposes overlays", async ({
+test.describe("09 · Explore Enrichment (OSM POIs, Weather & Overlays)", () => {
+  test("discovers OSM POIs, pins to GPX export, adds via-point, loads weather, and exposes overlays", async ({
     page,
   }) => {
     const tracker = await setupPage(page);
@@ -103,60 +97,6 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather, Photos & Overlays)",
       }));
       await route.fulfill({ json: lats.length === 1 ? payload[0] : payload });
     });
-
-    // Deterministic Wikimedia Commons + Panoramax mocks
-    await page.route(/https:\/\/commons\.wikimedia\.org\/w\/api\.php.*/, (route) =>
-      route.fulfill({
-        json: {
-          query: {
-            pages: {
-              555: {
-                pageid: 555,
-                title: "File:Scenic_Bridge_View.jpg",
-                coordinates: [{ lat: TEST_ROUTE.mid.lat, lon: TEST_ROUTE.mid.lon }],
-                imageinfo: [
-                  {
-                    url: "https://mock-photos.example/wm-full.png",
-                    thumburl: "https://mock-photos.example/wm-thumb.png",
-                    descriptionurl: "https://commons.wikimedia.org/wiki/File:Scenic_Bridge_View.jpg",
-                    extmetadata: {
-                      Artist: { value: "OSM Photographer" },
-                      LicenseShortName: { value: "CC BY-SA 4.0" },
-                    },
-                  },
-                ],
-              },
-            },
-          },
-        },
-      })
-    );
-
-    let releasePhotos;
-    const photoGate = new Promise((resolve) => { releasePhotos = resolve; });
-    await page.route(/https:\/\/api\.panoramax\.xyz\/api\/search.*/, async (route) => {
-      await photoGate;
-      await route.fulfill({
-        json: {
-          type: "FeatureCollection",
-          features: [
-            {
-              id: "px-sample-01",
-              geometry: { type: "Point", coordinates: [TEST_ROUTE.mid.lon, TEST_ROUTE.mid.lat] },
-              properties: { datetime: "2026-06-10T10:15:00Z", "geovisio:producer": "Cycling Mapper" },
-              assets: {
-                thumb: { href: "https://mock-photos.example/px-thumb.png" },
-                sd: { href: "https://mock-photos.example/px-full.png" },
-              },
-            },
-          ],
-        },
-      });
-    });
-
-    await page.route("https://mock-photos.example/*", (route) =>
-      route.fulfill({ status: 200, contentType: "image/png", body: SAMPLE_PNG })
-    );
 
     await openApp(page, TEST_ROUTE.hash);
 
@@ -298,38 +238,8 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather, Photos & Overlays)",
     await expect(page.locator(".weather-report-wrap")).toHaveCount(0);
 
     await nav.getByRole("button", { name: "More" }).click();
-    await page.getByRole("button", { name: "Photos & street preview" }).click();
-    // 5) Fetch Wikimedia Commons & Panoramax photos, inspect lightbox & map pick mode
-    await page.getByRole("button", { name: "Wikimedia", exact: true }).click();
-    await expect(page.locator(".photo-card")).toHaveCount(1);
-    await expect(page.locator(".photo-card")).toContainText("Scenic Bridge View");
-    await expect(page.locator(".brouter-photo-icon")).toHaveCount(1);
-
-    await page.getByRole("button", { name: "Panoramax", exact: true }).click();
-    // Open the previous gallery while its replacement is still loading.
-    await page.locator(".photo-card").first().click();
-    await expect(page.locator(".photo-lightbox-card")).toBeVisible();
-    releasePhotos();
-    await expect(page.locator(".photo-lightbox-card")).toHaveCount(0);
-    await expect(page.locator(".workspace")).toHaveJSProperty("inert", false);
-    await expect(page.locator(".photo-card")).toHaveCount(1);
-    await expect(page.locator(".photo-card")).toContainText("Panoramax");
-
-    // Open & close photo lightbox modal
-    await page.locator(".photo-card").first().click();
-    await expect(page.locator(".photo-lightbox-card")).toBeVisible();
-    await expect(page.locator(".photo-lightbox-card")).toContainText("Cycling Mapper");
-    await page.keyboard.press("Escape");
-    await expect(page.locator(".photo-lightbox-card")).toHaveCount(0);
-
-    // Pick-on-map street photo mode
-    await page.getByRole("button", { name: "Pick on map" }).click();
-    await expect(page.locator(".nogo-floating-pill")).toContainText("Panoramax");
-    await clickMapFraction(page, 0.65, 0.5);
-    await expect(page.locator(".photo-lightbox-card")).toBeVisible();
-    await page.getByRole("button", { name: "Close photo preview" }).click();
-    await expect(page.locator(".photo-lightbox-card")).toHaveCount(0);
-    await page.getByRole("button", { name: "Done", exact: true }).click();
+    await expect(page.getByRole("button", { name: /Photos/i })).toHaveCount(0);
+    expect(layersText).not.toContain("Route Photos");
 
     tracker.assertNoErrors();
   });

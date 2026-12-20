@@ -81,8 +81,6 @@ pub fn ElevationChart(
         if ev.key() == "Escape"
             && !ev.default_prevented()
             && !state.editor_open.get_untracked()
-            && state.selected_photo_id.get_untracked().is_none()
-            && state.draw_mode.get_untracked() != crate::state::DrawMode::StreetPhoto
             && !tools_open.get_untracked()
             && !state.roundtrip_open.get_untracked()
         {

@@ -9,7 +9,7 @@ use crate::api::{
     ComputedRoute, NogoCircle, NogoPolygon, ProfileSummary, SegmentInfo, WaypointPt,
     find_via_insert_index,
 };
-use crate::enrichment::{OsmPoi, PhotoItem, PinnedPoi, PoiCategory, RouteWeatherReport};
+use crate::enrichment::{OsmPoi, PinnedPoi, PoiCategory, RouteWeatherReport};
 use crate::parcours::{
     FreeLegKey, ParcoursSegment, ParsedGpxTrack, SavedFreeLeg, parcours_color_for_index,
 };
@@ -21,7 +21,6 @@ pub enum DrawMode {
     Waypoint,
     Nogo,
     NogoPolygon,
-    StreetPhoto,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,7 +43,6 @@ pub enum SidebarTab {
     Parcours,
     Turns,
     More,
-    Photos,
     About,
     Data,
 }
@@ -134,7 +132,7 @@ pub struct UiState {
     pub normal_snapshot: StoredValue<Option<NormalPlannerSnapshot>, LocalStorage>,
     pub link_copied: RwSignal<bool>,
     pub gpx_dragging: RwSignal<bool>,
-    // Enrichment: OSM POIs, Panoramax/Wikimedia photos, Open-Meteo weather & daylight
+    // Enrichment: OSM POIs, Open-Meteo weather & daylight
     pub poi_categories: RwSignal<Vec<PoiCategory>>,
     pub poi_corridor_m: RwSignal<u32>,
     pub pois: RwSignal<Vec<OsmPoi>>,
@@ -143,11 +141,6 @@ pub struct UiState {
     pub poi_error: RwSignal<Option<String>>,
     pub poi_status: RwSignal<Option<String>>,
     pub poi_seq: RwSignal<u64>,
-    pub photos: RwSignal<Vec<PhotoItem>>,
-    pub selected_photo_id: RwSignal<Option<String>>,
-    pub photo_loading: RwSignal<bool>,
-    pub photo_error: RwSignal<Option<String>>,
-    pub photo_seq: RwSignal<u64>,
     pub departure_utc_secs: RwSignal<i64>,
     pub tz_offset_east_min: RwSignal<i32>,
     pub weather_report: RwSignal<Option<RouteWeatherReport>>,
@@ -242,11 +235,6 @@ impl UiState {
             poi_error: RwSignal::new(None),
             poi_status: RwSignal::new(None),
             poi_seq: RwSignal::new(0),
-            photos: RwSignal::new(Vec::new()),
-            selected_photo_id: RwSignal::new(None),
-            photo_loading: RwSignal::new(false),
-            photo_error: RwSignal::new(None),
-            photo_seq: RwSignal::new(0),
             departure_utc_secs: RwSignal::new(default_dep),
             tz_offset_east_min: RwSignal::new(default_tz),
             weather_report: RwSignal::new(None),
@@ -610,22 +598,6 @@ impl UiState {
         self.weather_loading.set(false);
         self.weather_report.set(None);
         self.weather_error.set(None);
-    }
-
-    pub fn replace_photos(&self, photos: Vec<PhotoItem>) {
-        // A preview of the previous gallery may have opened during the fetch.
-        self.selected_photo_id.set(None);
-        self.photos.set(photos);
-    }
-
-    pub fn clear_photos(&self) {
-        self.photo_seq.update(|seq| *seq += 1);
-        self.photo_loading.set(false);
-        self.photo_error.set(None);
-        if self.draw_mode.get_untracked() == DrawMode::StreetPhoto {
-            self.draw_mode.set(DrawMode::Waypoint);
-        }
-        self.replace_photos(Vec::new());
     }
 
     /// Inserts a POI coordinate as a via-point along the closest leg of the active route
