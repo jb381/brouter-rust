@@ -195,11 +195,7 @@ impl VoiceHint {
                 VoiceCmd::TurnLeft
             }
         } else if cmd_angle < -21.0 {
-            if self.cmd != VoiceCmd::KeepRight {
-                VoiceCmd::TurnSlightlyLeft
-            } else {
-                self.cmd
-            }
+            VoiceCmd::TurnSlightlyLeft
         } else if cmd_angle < -5.0 {
             if self.lower_bad_way_angle < -100.0 && self.higher_bad_way_angle < 45.0 {
                 VoiceCmd::TurnSlightlyLeft
@@ -543,4 +539,18 @@ pub fn process_voice_hints(
 
     vhl.list = final_list;
     track.voice_hints = Some(vhl);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn calc_command_resets_stale_keep_right_on_left_turn() {
+        let mut vh = VoiceHint::new(RawCoord::new(188_000_000, 140_000_000), 400, 1, MessageData::default());
+        vh.cmd = VoiceCmd::KeepRight;
+        vh.angle = -30.0;
+        vh.calc_command();
+        assert_eq!(vh.cmd, VoiceCmd::TurnSlightlyLeft);
+    }
 }

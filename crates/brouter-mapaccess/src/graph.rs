@@ -634,24 +634,31 @@ impl MicroCacheVisitor for DirectWeaveVisitor<'_> {
 
     fn on_reverse_match(&mut self, n: usize, link_coord: RawCoord, m: &mut dyn WaypointMatcher) {
         let nid = self.node_ids[n];
-        if let Some(lid) = self.arena.node(nid).first_link_id() {
-            let link = self.arena.link(lid);
-            let t = link.target(nid);
-            if self.arena.node(t).coord == link_coord
+        let src_coord = self.arena.node(nid).coord;
+        let src_selev = self.arena.node(nid).selev;
+        let mut matched_geom: Option<(&[u8], i16)> = None;
+        for (_, link, t, is_rev) in self.arena.links_of(nid) {
+            let tn = self.arena.node(t);
+            if is_rev
+                && tn.coord == link_coord
                 && let Some(geom) = self.arena.link_geometry(link)
             {
-                let _ = decode_geometry(
-                    geom,
-                    self.arena.node(nid).coord,
-                    self.arena.node(nid).selev,
-                    link_coord,
-                    self.arena.node(t).selev,
-                    true,
-                    &mut self.trans_scratch,
-                );
-                for tn in &self.trans_scratch {
-                    m.transfer_node(tn.coord.ilon, tn.coord.ilat);
-                }
+                matched_geom = Some((geom, tn.selev));
+                break;
+            }
+        }
+        if let Some((geom, tgt_selev)) = matched_geom {
+            let _ = decode_geometry(
+                geom,
+                src_coord,
+                src_selev,
+                link_coord,
+                tgt_selev,
+                true,
+                &mut self.trans_scratch,
+            );
+            for tn in &self.trans_scratch {
+                m.transfer_node(tn.coord.ilon, tn.coord.ilat);
             }
         }
     }
@@ -985,9 +992,12 @@ impl NodesCache {
     ) -> Result<()> {
         self.first_file_access_failed = false;
         self.first_file_access_name = None;
-        let center_key = (c.ilon / (1_000_000 / 32), c.ilat / (1_000_000 / 32));
+        let cell_size = 1_000_000 / 32;
+        let clon = c.ilon.rem_euclid(360_000_000);
+        let clat = c.ilat.clamp(0, 179_999_999);
+        let center_key = (clon / cell_size, clat / cell_size);
         if visited.insert(center_key) {
-            self.load_tile_for(c.ilon, c.ilat, way_eval, Some(matcher), true)?;
+            self.load_tile_for(clon, clat, way_eval, Some(matcher), true)?;
         }
         if self.first_file_access_failed {
             return Err(MapAccessError::DatafileNotFound(
@@ -997,13 +1007,15 @@ impl NodesCache {
             ));
         }
         let mut scale = 1;
-        while scale < max_scale {
+        while scale <= max_scale {
             for idx_lat in -scale..=scale {
                 for idx_lon in -scale..=scale {
                     if idx_lon != 0 || idx_lat != 0 {
-                        let lon = c.ilon + d * idx_lon;
-                        let lat = c.ilat + d * idx_lat;
-                        let key = (lon / (1_000_000 / 32), lat / (1_000_000 / 32));
+                        let lon = (i64::from(c.ilon) + i64::from(d) * i64::from(idx_lon))
+                            .rem_euclid(360_000_000) as i32;
+                        let lat = (i64::from(c.ilat) + i64::from(d) * i64::from(idx_lat))
+                            .clamp(0, 179_999_999) as i32;
+                        let key = (lon / cell_size, lat / cell_size);
                         if visited.insert(key) {
                             self.load_tile_for(lon, lat, way_eval, Some(matcher), true)?;
                         }
@@ -1023,5 +1035,64 @@ impl NodesCache {
         self.osm_files
             .get(&key)
             .map_or(3, |osmf| osmf.elevation_type)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct RecordingMatcher {
+        transfers: Vec<(i32, i32)>,
+    }
+
+    impl WaypointMatcher for RecordingMatcher {
+        fn start(&mut self, _: i32, _: i32, _: i32, _: i32, _: bool) -> bool {
+            true
+        }
+        fn transfer_node(&mut self, ilon: i32, ilat: i32) {
+            self.transfers.push((ilon, ilat));
+        }
+        fn end(&mut self) {}
+        fn has_match(&self, _: i32, _: i32) -> bool {
+            !self.transfers.is_empty()
+        }
+    }
+
+    #[test]
+    fn direct_weave_reverse_match_scans_all_links() {
+        let mut arena = GraphArena::new();
+        let c0 = RawCoord::new(188_000_000, 140_000_000);
+        let c_target = RawCoord::new(188_001_000, 140_000_000);
+        let c_other = RawCoord::new(188_000_000, 140_001_000);
+        let n0 = arena.get_or_create_hollow(c0);
+        let n_target = arena.get_or_create_hollow(c_target);
+        let n_other = arena.get_or_create_hollow(c_other);
+
+        let mut gw = ByteWriter::new();
+        // Stored forward from n_target -> n0 (so relative to c_target: -500, +250)
+        gw.write_var_i32(-500);
+        gw.write_var_i32(250);
+        gw.write_var_i32(0);
+        let geom_blob = arena.push_blob(gw.as_slice());
+
+        // First push the reverse link (n_target -> n0) with geometry, then push another link so
+        // `first_link_id()` points to `n_other` rather than `n_target`.
+        arena.push_link_blobs(n0, n_target, true, BlobRef::NONE, geom_blob);
+        arena.push_link_blobs(n0, n_other, false, BlobRef::NONE, BlobRef::NONE);
+
+        let mut visitor = DirectWeaveVisitor {
+            arena: &mut arena,
+            node_ids: vec![n0],
+            geom_writer: ByteWriter::new(),
+            trans_scratch: Vec::new(),
+            way_desc_blobs: HashMap::default(),
+            node_desc_blobs: HashMap::default(),
+        };
+        let mut matcher = RecordingMatcher {
+            transfers: Vec::new(),
+        };
+        visitor.on_reverse_match(0, c_target, &mut matcher);
+        assert_eq!(matcher.transfers, vec![(188_000_500, 140_000_250)]);
     }
 }

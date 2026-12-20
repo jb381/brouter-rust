@@ -48,19 +48,19 @@ impl RawCoord {
     #[inline]
     pub fn to_lon_lat(self) -> LonLat {
         LonLat {
-            lon: (self.ilon - Self::LON_OFFSET) as f64 * 1e-6,
-            lat: (self.ilat - Self::LAT_OFFSET) as f64 * 1e-6,
+            lon: (i64::from(self.ilon) - i64::from(Self::LON_OFFSET)) as f64 * 1e-6,
+            lat: (i64::from(self.ilat) - i64::from(Self::LAT_OFFSET)) as f64 * 1e-6,
         }
     }
 
     #[inline]
     pub fn lon_deg(self) -> f64 {
-        (self.ilon - Self::LON_OFFSET) as f64 * 1e-6
+        (i64::from(self.ilon) - i64::from(Self::LON_OFFSET)) as f64 * 1e-6
     }
 
     #[inline]
     pub fn lat_deg(self) -> f64 {
-        (self.ilat - Self::LAT_OFFSET) as f64 * 1e-6
+        (i64::from(self.ilat) - i64::from(Self::LAT_OFFSET)) as f64 * 1e-6
     }
 
     /// Packs `(ilon, ilat)` into a 64-bit node ID matching upstream `OsmNode.getIdFromPos()`.
@@ -80,7 +80,7 @@ impl RawCoord {
 
     /// Formats `ilon` or `ilat` with exact 6-decimal-place precision matching BRouter GPX/GeoJSON output.
     pub fn format_deg(raw: i32, offset: i32) -> String {
-        let v = raw - offset;
+        let v = i64::from(raw) - i64::from(offset);
         let neg = v < 0;
         let abs = v.unsigned_abs();
         let deg = abs / 1_000_000;
@@ -120,5 +120,17 @@ mod tests {
         let c = RawCoord::from_lon_lat(-0.123456, -12.000001);
         assert_eq!(c.format_lon(), "-0.123456");
         assert_eq!(c.format_lat(), "-12.000001");
+    }
+
+    #[test]
+    fn extreme_corrupt_coords_do_not_panic() {
+        let c = RawCoord::new(i32::MIN, i32::MIN);
+        assert!(c.lon_deg().is_finite());
+        assert!(c.lat_deg().is_finite());
+        let ll = c.to_lon_lat();
+        assert_eq!(ll.lon, c.lon_deg());
+        assert_eq!(ll.lat, c.lat_deg());
+        assert!(c.format_lon().starts_with('-'));
+        assert!(c.format_lat().starts_with('-'));
     }
 }

@@ -497,7 +497,8 @@ impl RoutingEngine {
                     (&matched[leg + 1], &matched[leg])
                 };
                 island_pairs.clear_temp_pairs();
-                match self.run_astar(
+                ctx.clean_nogo_list(&[s_wp.waypoint, e_wp.waypoint]);
+                let check_res = self.run_astar(
                     s_wp,
                     e_wp,
                     0.0,
@@ -511,7 +512,9 @@ impl RoutingEngine {
                     &mut way_eval,
                     &mut node_eval,
                     &mut island_pairs,
-                )? {
+                );
+                ctx.restore_nogo_list();
+                match check_res? {
                     AstarOutcome::Island => {
                         if island_pairs.freeze_count() < 5 {
                             island_pairs.freeze_temp_pairs();

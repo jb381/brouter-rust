@@ -12,7 +12,6 @@ workspace = true
 
 [dependencies]
 brouter-util.workspace = true
-brouter-codec.workspace = true
 brouter-expressions.workspace = true
 brouter-mapaccess.workspace = true
 thiserror.workspace = true
@@ -23,4 +22,5 @@ default = ["serde"]
 serde = ["dep:serde", "brouter-util/serde", "brouter-expressions/serde", "brouter-mapaccess/serde"]
 
 [dev-dependencies]
+brouter-codec.workspace = true
 serde_json.workspace = true

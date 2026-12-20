@@ -143,8 +143,9 @@ where
         }
     }
 
-    Ok(write_rd5_container(
+    Ok(write_rd5_container_with_minor(
         pf2.lookup_version,
+        pf2.lookup_minor_version,
         pf2.creation_time,
         pf2.elevation_type,
         &out_tiles,
@@ -185,6 +186,10 @@ mod tests {
     }
 
     fn build_single_tile_rd5(elev: i16) -> Vec<u8> {
+        build_single_tile_rd5_with_minor(elev, 0)
+    }
+
+    fn build_single_tile_rd5_with_minor(elev: i16, minor: i16) -> Vec<u8> {
         let lon_idx = 0;
         let lat_idx = 0;
         let divisor = 32;
@@ -224,17 +229,18 @@ mod tests {
         let mut subs = vec![None; 1024];
         subs[0] = Some(encoded);
         tiles[0] = Some(subs);
-        write_rd5_container(11, 1_700_000_000, 3, &tiles)
+        write_rd5_container_with_minor(11, minor, 1_700_000_000, 3, &tiles)
     }
 
     #[test]
     fn rd5_write_verify_and_diff_round_trip() {
         let base = build_single_tile_rd5(400);
-        let updated = build_single_tile_rd5(440);
+        let updated = build_single_tile_rd5_with_minor(440, 7);
 
         let r_base = Arc::new(MemorySegmentReader::new("base.rd5", base));
         let pf = PhysicalFile::open(Arc::clone(&r_base) as Arc<dyn SegmentReader>, Some(11)).unwrap();
         assert_eq!(pf.divisor, 32);
+        assert_eq!(pf.lookup_minor_version, 0);
         assert_eq!(pf.check_integrity().unwrap(), 2);
 
         let r_upd = Arc::new(MemorySegmentReader::new("upd.rd5", updated));
@@ -245,9 +251,12 @@ mod tests {
         .unwrap();
 
         let r_delta = Arc::new(MemorySegmentReader::new("delta.df5", delta));
+        let pf_delta = PhysicalFile::open(Arc::clone(&r_delta) as Arc<dyn SegmentReader>, Some(11)).unwrap();
+        assert_eq!(pf_delta.lookup_minor_version, 7);
         let recovered = apply_rd5_diff(r_base, r_delta).unwrap();
         let r_rec = Arc::new(MemorySegmentReader::new("rec.rd5", recovered));
         let pf_rec = PhysicalFile::open(r_rec, Some(11)).unwrap();
+        assert_eq!(pf_rec.lookup_minor_version, 7);
         assert_eq!(pf_rec.check_integrity().unwrap(), 2);
     }
 }

@@ -6,6 +6,10 @@ use std::sync::Arc;
 
 use brouter_util::{BitReader, BitWriter};
 
+use crate::error::{CodecError, Result};
+
+const MAX_TREE_DEPTH: usize = 64;
+
 /// Access classification returned by a `TagValueValidator`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
@@ -48,20 +52,42 @@ pub struct TagValueDecoder {
 impl TagValueDecoder {
     pub fn from_reader(
         reader: &mut BitReader<'_>,
-        mut validator: Option<&mut dyn TagValueValidator>,
+        validator: Option<&mut dyn TagValueValidator>,
     ) -> Self {
-        let root = Self::decode_tree(reader, &mut validator);
-        Self { root }
+        Self::try_from_reader(reader, validator).unwrap_or(Self {
+            root: DecodeNode::Leaf(None),
+        })
+    }
+
+    pub fn try_from_reader(
+        reader: &mut BitReader<'_>,
+        mut validator: Option<&mut dyn TagValueValidator>,
+    ) -> Result<Self> {
+        let max_bits = reader.data().len().saturating_mul(8);
+        let root = Self::decode_tree(reader, &mut validator, 0, max_bits)?;
+        Ok(Self { root })
     }
 
     fn decode_tree(
         reader: &mut BitReader<'_>,
         validator: &mut Option<&mut dyn TagValueValidator>,
-    ) -> DecodeNode {
+        depth: usize,
+        max_bits: usize,
+    ) -> Result<DecodeNode> {
+        if depth > MAX_TREE_DEPTH {
+            return Err(CodecError::CorruptData(
+                "tag-value Huffman tree exceeds maximum depth".into(),
+            ));
+        }
+        if reader.bit_position() > max_bits {
+            return Err(CodecError::CorruptData(
+                "truncated tag-value Huffman tree".into(),
+            ));
+        }
         if reader.decode_bit() {
-            let left = Self::decode_tree(reader, validator);
-            let right = Self::decode_tree(reader, validator);
-            return DecodeNode::Branch(Box::new(left), Box::new(right));
+            let left = Self::decode_tree(reader, validator, depth + 1, max_bits)?;
+            let right = Self::decode_tree(reader, validator, depth + 1, max_bits)?;
+            return Ok(DecodeNode::Branch(Box::new(left), Box::new(right)));
         }
 
         let mut writer = BitWriter::with_capacity(64);
@@ -70,15 +96,22 @@ impl TagValueDecoder {
         let mut has_data = false;
 
         loop {
+            if reader.bit_position() > max_bits {
+                return Err(CodecError::CorruptData(
+                    "truncated tag-value leaf".into(),
+                ));
+            }
             let delta = reader.decode_var_bits() as usize;
             if delta == 0 {
                 if !has_data {
-                    return DecodeNode::Leaf(None);
+                    return Ok(DecodeNode::Leaf(None));
                 }
                 writer.encode_var_bits(0);
                 break;
             }
-            inum += delta;
+            inum = inum.checked_add(delta).ok_or_else(|| {
+                CodecError::CorruptData("tag-value lookup index overflow".into())
+            })?;
             let data = reader.decode_var_bits();
 
             let used = match validator.as_deref() {
@@ -86,8 +119,11 @@ impl TagValueDecoder {
                 None => true,
             };
             if used {
+                let enc_delta = u32::try_from(inum - last_encoded_inum).map_err(|_| {
+                    CodecError::CorruptData("tag-value encoded delta overflow".into())
+                })?;
                 has_data = true;
-                writer.encode_var_bits((inum - last_encoded_inum) as u32);
+                writer.encode_var_bits(enc_delta);
                 writer.encode_var_bits(data);
                 last_encoded_inum = inum;
             }
@@ -104,12 +140,12 @@ impl TagValueDecoder {
         };
 
         if access_type > AccessType::Forbidden {
-            DecodeNode::Leaf(Some(TagValueWrapper {
+            Ok(DecodeNode::Leaf(Some(TagValueWrapper {
                 data: unified,
                 access_type,
-            }))
+            })))
         } else {
-            DecodeNode::Leaf(None)
+            Ok(DecodeNode::Leaf(None))
         }
     }
 
@@ -131,8 +167,7 @@ struct EncodeEntry {
     id: u32,
     data: Option<Vec<u8>>,
     frequency: u64,
-    code: u32,
-    range: u32,
+    path: Vec<bool>,
 }
 
 #[derive(Debug)]
@@ -196,8 +231,7 @@ impl TagValueEncoder {
                         id,
                         data: None,
                         frequency: 0,
-                        code: 0,
-                        range: 1,
+                        path: Vec::new(),
                     },
                 );
             }
@@ -218,7 +252,7 @@ impl TagValueEncoder {
                 let right = heap.pop().unwrap();
                 let id = self.next_id;
                 self.next_id += 1;
-                let freq = left.frequency + right.frequency;
+                let freq = left.frequency.saturating_add(right.frequency);
                 heap.push(HuffNode {
                     id,
                     frequency: freq,
@@ -230,22 +264,27 @@ impl TagValueEncoder {
             }
 
             let root = heap.pop().unwrap();
-            self.encode_tree(&root, writer, 1, 0);
+            let mut path = Vec::new();
+            self.encode_tree(&root, writer, &mut path);
         }
     }
 
-    fn encode_tree(&mut self, node: &HuffNode, writer: &mut BitWriter, range: u32, code: u32) {
+    fn encode_tree(&mut self, node: &HuffNode, writer: &mut BitWriter, path: &mut Vec<bool>) {
         match &node.kind {
             HuffKind::Branch { left, right } => {
                 writer.encode_bit(true);
-                self.encode_tree(left, writer, range << 1, code);
-                self.encode_tree(right, writer, range << 1, code + range);
+                path.push(false);
+                self.encode_tree(left, writer, path);
+                path.pop();
+                path.push(true);
+                self.encode_tree(right, writer, path);
+                path.pop();
             }
             HuffKind::Leaf { key } => {
                 writer.encode_bit(false);
                 if let Some(entry) = self.entries.get_mut(key) {
-                    entry.range = range;
-                    entry.code = code;
+                    entry.path.clear();
+                    entry.path.extend_from_slice(path);
                 }
                 match key {
                     None => writer.encode_var_bits(0),
@@ -278,15 +317,16 @@ impl TagValueEncoder {
                         id,
                         data: key,
                         frequency: 0,
-                        code: 0,
-                        range: 1,
+                        path: Vec::new(),
                     }
                 });
                 entry.frequency += 1;
             }
             3 => {
                 let entry = &self.entries[&key];
-                writer.encode_bounded(entry.range - 1, entry.code);
+                for &bit in &entry.path {
+                    writer.encode_bit(bit);
+                }
             }
             _ => {}
         }
@@ -340,6 +380,47 @@ mod tests {
         for &expected in &seq {
             let got = dec.decode_tag_value_set(&mut r).map(|w| w.data.as_ref());
             assert_eq!(got, expected);
+        }
+    }
+
+    #[test]
+    fn decode_tree_rejects_excessive_depth_without_stack_overflow() {
+        let junk = vec![0xFFu8; 16 * 1024];
+        let mut r = BitReader::new(&junk);
+        assert!(TagValueDecoder::try_from_reader(&mut r, None).is_err());
+    }
+
+    #[test]
+    fn encode_tree_handles_deep_skewed_huffman_tree() {
+        // Construct 36 distinct symbols with Fibonacci-like weights to force depth >= 34
+        let count = 36usize;
+        let tags: Vec<Vec<u8>> = (1..=count)
+            .map(|i| make_tag_bytes(&[(i as u32, 1)]))
+            .collect();
+        let mut enc = TagValueEncoder::new();
+        let mut w_pass2 = BitWriter::new();
+        enc.begin_pass(&mut w_pass2); // pass 1
+        let mut w2 = BitWriter::new();
+        enc.begin_pass(&mut w2); // pass 2
+        // Populate frequencies directly via repeated encodes for small indices and override for skew
+        for (i, t) in tags.iter().enumerate() {
+            enc.encode_tag_value_set(Some(t), &mut w2);
+            let key = Some(t.clone());
+            // Exponential weights force a completely degenerate chain of depth count - 1
+            enc.entries.get_mut(&key).unwrap().frequency = 1u64 << (i + 1);
+        }
+        let mut w3 = BitWriter::new();
+        enc.begin_pass(&mut w3); // pass 3 — must not overflow range << 1 or underflow range - 1
+        for t in &tags {
+            enc.encode_tag_value_set(Some(t), &mut w3);
+        }
+        let encoded = w3.finish();
+
+        let mut r = BitReader::new(&encoded);
+        let dec = TagValueDecoder::try_from_reader(&mut r, None).expect("deep tree decodes");
+        for t in &tags {
+            let got = dec.decode_tag_value_set(&mut r).map(|w| w.data.as_ref());
+            assert_eq!(got, Some(t.as_slice()));
         }
     }
 }

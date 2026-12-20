@@ -18,6 +18,7 @@ pub struct PhysicalFile {
     pub divisor: i32,
     pub elevation_type: u8,
     pub lookup_version: i16,
+    pub lookup_minor_version: i16,
 }
 
 impl PhysicalFile {
@@ -31,6 +32,7 @@ impl PhysicalFile {
         let mut dis = ByteReader::new(&header);
         let mut file_index = [0u64; 25];
         let mut lookup_version = -1i16;
+        let mut lookup_minor_version = 0i16;
 
         let len = reader.len();
         let mut prev_offset = 200u64;
@@ -47,6 +49,8 @@ impl PhysicalFile {
                             found: read_version,
                         });
                     }
+            } else if i == 1 {
+                lookup_minor_version = read_version;
             }
             let offset = lv & 0x0000_ffff_ffff_ffff;
             if offset < prev_offset || offset > len {
@@ -73,6 +77,7 @@ impl PhysicalFile {
                 divisor: 80,
                 elevation_type: 3,
                 lookup_version,
+                lookup_minor_version,
             });
         }
 
@@ -128,6 +133,7 @@ impl PhysicalFile {
             divisor,
             elevation_type,
             lookup_version,
+            lookup_minor_version,
         })
     }
 

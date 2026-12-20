@@ -165,11 +165,25 @@ pub fn format_gpx_with_waypoints(track: &OsmTrack, pois: &[Poi], include_turns: 
 
 fn format_iso_time(offset_secs: i64) -> String {
     let secs = offset_secs.max(0);
-    let h = (secs / 3600) % 24;
-    let m = (secs % 3600) / 60;
-    let s = secs % 60;
-    let d = 1 + (secs / 86400);
-    format!("1970-01-{d:02}T{h:02}:{m:02}:{s:02}Z")
+    let days = secs / 86_400;
+    let tod = secs % 86_400;
+    let h = tod / 3_600;
+    let m = (tod % 3_600) / 60;
+    let s = tod % 60;
+
+    // Howard Hinnant's civil_from_days algorithm (days since 1970-01-01)
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
+
+    format!("{year:04}-{month:02}-{d:02}T{h:02}:{m:02}:{s:02}Z")
 }
 
 /// Formats an `OsmTrack` as GeoJSON matching `btools.router.FormatJson` (compatible with brouter-web & bikerouter).
@@ -509,4 +523,46 @@ pub fn format_waypoints_geojson(items: &[(&str, RawCoord, i16, Option<&str>)]) -
     }
     s.push_str("  ]\n}\n");
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::track::{MessageData, PathElement};
+
+    #[test]
+    fn format_iso_time_handles_multi_month_and_leap_years() {
+        assert_eq!(format_iso_time(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_iso_time(31 * 86_400 + 3_661), "1970-02-01T01:01:01Z");
+        assert_eq!(format_iso_time(59 * 86_400), "1970-03-01T00:00:00Z");
+        assert_eq!(format_iso_time(789 * 86_400), "1972-02-29T00:00:00Z");
+        assert_eq!(format_iso_time(11_016 * 86_400), "2000-02-29T00:00:00Z");
+    }
+
+    #[test]
+    fn csv_and_geojson_sanitize_tsv_control_chars() {
+        let mut track = OsmTrack::new("t");
+        let msg = MessageData {
+            lon: RawCoord::LON_OFFSET + 8_000_000,
+            lat: RawCoord::LAT_OFFSET + 50_000_000,
+            way_key_values: Some("highway=track\tname=a\nb\rc".into()),
+            node_key_values: Some("note=x\ty\nz".into()),
+            ..Default::default()
+        };
+        track.nodes.push(PathElement::new(
+            RawCoord::new(msg.lon, msg.lat),
+            400,
+            0,
+            Some(msg),
+        ));
+
+        let csv = format_csv(&track);
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines.len(), 2, "embedded newlines must not split CSV rows: {csv:?}");
+        assert_eq!(lines[1].split('\t').count(), MESSAGES_HEADER.split('\t').count());
+
+        let json = format_geojson(&track);
+        assert!(json.contains("highway=track name=a b c"));
+        assert!(json.contains("note=x y z"));
+    }
 }
