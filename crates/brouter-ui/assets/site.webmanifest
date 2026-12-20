@@ -1,6 +1,6 @@
 {
-  "name": "BRouter.rs Route Planner",
-  "short_name": "BRouter.rs",
+  "name": "BRouter.courses Route Planner",
+  "short_name": "BRouter.courses",
   "start_url": "../",
   "scope": "../",
   "display": "standalone",

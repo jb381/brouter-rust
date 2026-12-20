@@ -6,7 +6,7 @@ use leptos::prelude::*;
 #[component]
 pub fn BrandLogo() -> impl IntoView {
     view! {
-        <img class="brand-logo" src="assets/brouter-rs.svg" width="186" height="48" alt="BRouter.rs" />
+        <img class="brand-logo" src="assets/brouter-courses.svg" width="256" height="72" alt="BRouter.courses" />
     }
 }
 

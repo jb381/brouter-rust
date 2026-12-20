@@ -44,9 +44,9 @@ pub fn format_build_tooltip(
     server: Option<&ServerVersionInfo>,
 ) -> String {
     let mut tip = if ui_sha.is_empty() {
-        format!("BRouter.rs UI v{ui_version}")
+        format!("BRouter.courses UI v{ui_version}")
     } else {
-        format!("BRouter.rs UI v{ui_version} ({ui_sha})")
+        format!("BRouter.courses UI v{ui_version} ({ui_sha})")
     };
     if let Some(sv) = server {
         tip.push_str(" · API v");
@@ -168,7 +168,7 @@ mod tests {
     fn build_tooltip_combines_ui_and_api_metadata() {
         assert_eq!(
             format_build_tooltip("0.4.0", "d6fc4f7", None),
-            "BRouter.rs UI v0.4.0 (d6fc4f7)"
+            "BRouter.courses UI v0.4.0 (d6fc4f7)"
         );
         let sv = ServerVersionInfo {
             name: "brouter-server".to_owned(),
@@ -178,7 +178,7 @@ mod tests {
         };
         assert_eq!(
             format_build_tooltip("0.4.0", "d6fc4f7", Some(&sv)),
-            "BRouter.rs UI v0.4.0 (d6fc4f7) · API v0.4.0 (d6fc4f7)"
+            "BRouter.courses UI v0.4.0 (d6fc4f7) · API v0.4.0 (d6fc4f7)"
         );
     }
 }

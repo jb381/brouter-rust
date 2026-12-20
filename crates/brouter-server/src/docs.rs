@@ -7,7 +7,7 @@ pub const API_DOCS_HTML: &str = concat!(
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>BRouter.rs · BRouter Rust API explorer</title>
+<title>BRouter.courses · BRouter Rust API explorer</title>
 <style>
   :root {
     --bg: #f5f7fb; --panel: #fff; --border: #dfe5ef;
@@ -88,8 +88,8 @@ pub const API_DOCS_HTML: &str = concat!(
 </head>
 <body>
 <header>
-  <div class="brand" role="img" aria-label="BRouter.rs">"##,
-    include_str!("../../brouter-ui/assets/brouter-rs.svg"),
+  <div class="brand">"##,
+    include_str!("../../brouter-ui/assets/brouter-courses.svg"),
     r##"</div>
   <nav>
     <a href="/">Route planner</a>
