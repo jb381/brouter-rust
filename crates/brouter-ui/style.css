@@ -142,12 +142,33 @@ select { cursor: pointer; }
 .workspace { display: flex; position: relative; flex: 1; min-height: 0; }
 .sidebar {
   flex: none;
-  width: clamp(352px, 28vw, 388px);
+  position: relative;
+  width: var(--planner-width, clamp(352px, 28vw, 388px));
   background: white;
   box-shadow: 1px 0 var(--border);
   z-index: 1050;
 }
 .sidebar:not(.sidebar-open), .mobile-backdrop { display: none; }
+.sidebar-resize {
+  position: absolute;
+  inset: 0 -6px 0 auto;
+  width: 12px;
+  display: grid;
+  place-items: center;
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+}
+.sidebar-resize::before {
+  content: "";
+  width: 4px;
+  height: 36px;
+  border-radius: 4px;
+  background: #8492a5;
+}
+.sidebar-resize:is(:hover, :focus-visible, .dragging)::before { background: var(--accent); }
+.sidebar-resize:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.ride-panel .sidebar-resize { display: none; }
 .planner-heading, .subcard-header, .section-meta, .custom-badge-row,
 .sidebar-footer, .elevation-header, .param-item, .editor-modal .card-title,
 .roundtrip-head, .free-leg-head, .active-leg-foot, .active-leg-banner,
@@ -1249,6 +1270,7 @@ button.tools-toggle[aria-expanded="true"] { color: white; background: var(--acce
   :root { --inset: 12px; --gutter: 16px; }
   .mobile-backdrop { display: block; position: absolute; inset: 0; background: #101b3847; z-index: 1020; }
   .sidebar { position: absolute; inset: 0 auto 0 0; width: min(390px, 100%); }
+  .sidebar-resize { display: none; }
   .sidebar-footer { padding: 9px 18px; }
   .planner-heading { padding-block: 6px; }
   .sidebar-close-btn svg:first-child { display: none; }
