@@ -690,8 +690,8 @@ pub fn Sidebar(
 
                     SidebarTab::More => view! {
                         <div class="tab-section more-tab">
-                            {move || (state.route.read().is_some() && !state.loading.get()).then(|| view! {
-                                <ExportPanel state=state include_gpx_turns=include_gpx_turns />
+                            {move || state.route.read().as_ref().filter(|_| !state.loading.get()).map(|r| view! {
+                                <ExportPanel state=state distance_m=r.distance_m include_gpx_turns=include_gpx_turns />
                             })}
                             <div class="more-links">
                                 <button on:click=move |_| state.sidebar_tab.set(SidebarTab::Parcours)>

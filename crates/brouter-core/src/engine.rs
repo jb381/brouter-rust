@@ -20,7 +20,7 @@ use crate::config::{
 };
 use crate::error::{Result, RoutingError};
 use crate::format::{
-    format_track, format_waypoints_geojson, format_waypoints_gpx,
+    export_filename, format_track, format_waypoints_geojson, format_waypoints_gpx,
 };
 use crate::model::{NO_PARENT, PathModel, PathState, PrePath, TraceNode, advance_link};
 use crate::track::{MessageData, OsmTrack, PathElement};
@@ -648,12 +648,24 @@ impl RoutingEngine {
 
         let track = final_track.ok_or_else(|| RoutingError::NoTrackFound("empty result".into()))?;
         let formatted = format_track(&track, req.format);
-        let file_base = req.track_name.as_deref().unwrap_or("brouter");
+        let file_name = if let Some(name) = &req.track_name {
+            format!("{name}.{}", req.format.extension())
+        } else {
+            let turns = req.format == crate::OutputFormat::Gpx
+                && cfg.turn_instruction_mode.writes_gpx_waypoints();
+            export_filename(
+                &self.profile.name,
+                track.distance,
+                alt_target as u8,
+                req.format,
+                turns.then_some("turns"),
+            )
+        };
         Ok(RouteOutput {
             track: Some(track),
             formatted,
             mime_type: req.format.mime_type(false),
-            file_name: format!("{file_base}.{}", req.format.extension()),
+            file_name,
         })
     }
 

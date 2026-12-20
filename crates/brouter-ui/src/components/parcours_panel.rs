@@ -1,5 +1,7 @@
 //! Ultra-cycling Multi-GPX Mandatory Parcours & In-Between Free-Leg Planner panel.
 
+use brouter_core::OutputFormat;
+use brouter_core::format::export_filename;
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::{JsFuture, spawn_local};
@@ -17,7 +19,6 @@ use crate::map_bridge;
 use crate::parcours::{
     FreeLegKey, SavedFreeLeg, collect_race_fit_coords_json, compute_race_totals,
     export_free_leg_gpx, export_stitched_race_gpx, natural_filename_cmp, parse_gpx_track,
-    sanitize_filename,
 };
 use crate::state::{EngineBackend, SidebarTab, UiState};
 use crate::wasm_engine::{WasmRouterStore, file_list_to_vec, resolve_or_fetch_profile_source};
@@ -399,11 +400,9 @@ pub fn ParcoursPanel(
                                     let s = state.parcours_segments.get_untracked();
                                     let l = state.free_legs.get_untracked();
                                     let gpx = export_stitched_race_gpx("Full Race Route", &s, &l);
-                                    trigger_blob_download(
-                                        "full-race-route.gpx",
-                                        "application/gpx+xml",
-                                        &gpx,
-                                    );
+                                    let distance = compute_race_totals(&s, &l).total_distance_m();
+                                    let name = export_filename("race", distance, 0, OutputFormat::Gpx, None);
+                                    trigger_blob_download(&name, "application/gpx+xml", &gpx);
                                 }
                             >
                                 <IconDownload />
@@ -535,11 +534,17 @@ pub fn ParcoursPanel(
                                                         }.into_any()
                                                     }}
                                                     {route_for_dl.map(|route_dl| {
-                                                        let fname = format!(
-                                                            "leg-{}-{}-to-{}.gpx",
-                                                            leg_num,
-                                                            sanitize_filename(&from_for_dl),
-                                                            sanitize_filename(&to_for_dl)
+                                                        let alt = if is_active {
+                                                            state.alternative_idx.get()
+                                                        } else {
+                                                            saved.as_ref().map_or(0, |leg| leg.alternative_idx)
+                                                        };
+                                                        let fname = export_filename(
+                                                            &format!("race-leg-{leg_num:02}-{from_for_dl}-to-{to_for_dl}"),
+                                                            route_dl.distance_m,
+                                                            alt,
+                                                            OutputFormat::Gpx,
+                                                            None,
                                                         );
                                                         let f_name = from_for_dl.clone();
                                                         let t_name = to_for_dl.clone();

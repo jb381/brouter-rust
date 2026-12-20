@@ -475,26 +475,6 @@ pub fn natural_filename_cmp(a: &str, b: &str) -> Ordering {
     ab.len().cmp(&bb.len()).then_with(|| a.cmp(b))
 }
 
-pub fn sanitize_filename(name: &str) -> String {
-    let mut out = String::with_capacity(name.len());
-    let mut prev_dash = false;
-    for ch in name.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-            prev_dash = false;
-        } else if !prev_dash && !out.is_empty() {
-            out.push('-');
-            prev_dash = true;
-        }
-    }
-    let trimmed = out.trim_matches('-');
-    if trimmed.is_empty() {
-        "route".to_owned()
-    } else {
-        trimmed.to_owned()
-    }
-}
-
 fn write_trkpt(out: &mut String, lat: f64, lon: f64, ele: Option<f64>) {
     match ele {
         Some(e) if e.is_finite() => {
