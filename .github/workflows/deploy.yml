@@ -55,7 +55,7 @@ jobs:
       git_sha: ${{ steps.meta.outputs.git_sha }}
       release_tag: ${{ steps.meta.outputs.release_tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - id: meta
         name: Resolve release version metadata
@@ -134,16 +134,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Authenticate to Google Cloud (WIF)
-        uses: google-github-actions/auth@v2
+        uses: google-github-actions/auth@v3
         with:
           workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
           service_account: ${{ vars.GCP_DEPLOY_SA }}
 
       - name: Set up Cloud SDK
-        uses: google-github-actions/setup-gcloud@v2
+        uses: google-github-actions/setup-gcloud@v3
         with:
           project_id: ${{ vars.GCP_PROJECT_ID }}
 
@@ -151,7 +151,7 @@ jobs:
         run: gcloud auth configure-docker "${GCP_REGION}-docker.pkg.dev" --quiet
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Compute Docker image tags
         id: docker_tags
@@ -172,7 +172,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Build and push server-runtime image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           target: server-runtime
@@ -182,8 +182,8 @@ jobs:
             BROUTER_VERSION=${{ needs.check-config.outputs.version }}
             BROUTER_GIT_SHA=${{ needs.check-config.outputs.git_sha }}
             BROUTER_RELEASE_TAG=${{ needs.check-config.outputs.release_tag }}
-          cache-from: type=gha,scope=brouter-server
-          cache-to: type=gha,mode=max,scope=brouter-server
+          cache-from: type=registry,ref=${{ env.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ env.ARTIFACT_REPO }}/${{ env.CLOUD_RUN_SERVICE }}:buildcache
+          cache-to: type=registry,ref=${{ env.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ env.ARTIFACT_REPO }}/${{ env.CLOUD_RUN_SERVICE }}:buildcache,mode=max,oci-mediatypes=true,image-manifest=true
 
       - name: Deploy Cloud Run API service
         env:
@@ -312,7 +312,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain (wasm32)
         uses: dtolnay/rust-toolchain@stable
@@ -323,9 +323,18 @@ jobs:
         with:
           workspaces: crates/brouter-ui
           shared-key: ui-release-wasm
+          save-if: ${{ github.ref_type != 'tag' }}
 
       - name: Install Trunk
         uses: taiki-e/install-action@trunk
+
+      - name: Restore Trunk helper tools cache (wasm-bindgen & wasm-opt)
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/trunk
+          key: trunk-tools-${{ runner.os }}-${{ hashFiles('crates/brouter-ui/Cargo.lock', 'crates/brouter-ui/index.html', 'crates/brouter-ui/Trunk.toml') }}
+          restore-keys: |
+            trunk-tools-${{ runner.os }}-
 
       - name: Build release Leptos WASM UI
         working-directory: crates/brouter-ui
@@ -336,7 +345,7 @@ jobs:
         run: trunk build --release --locked
 
       - name: Upload built Web UI bundle
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: brouter-ui-dist-deploy
           path: crates/brouter-ui/dist
@@ -355,27 +364,27 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Download built Web UI bundle
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: brouter-ui-dist-deploy
           path: crates/brouter-ui/dist
 
       - name: Authenticate to Google Cloud (WIF)
-        uses: google-github-actions/auth@v2
+        uses: google-github-actions/auth@v3
         with:
           workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
           service_account: ${{ vars.GCP_DEPLOY_SA }}
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "22"
 
       - name: Cache npm cache for firebase-tools
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.npm
           key: firebase-tools-13-${{ runner.os }}
@@ -409,13 +418,13 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Authenticate to Google Cloud (WIF)
-        uses: google-github-actions/auth@v2
+        uses: google-github-actions/auth@v3
         with:
           workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
           service_account: ${{ vars.GCP_DEPLOY_SA }}
 
       - name: Set up Cloud SDK
-        uses: google-github-actions/setup-gcloud@v2
+        uses: google-github-actions/setup-gcloud@v3
         with:
           project_id: ${{ vars.GCP_PROJECT_ID }}
 

@@ -17,11 +17,11 @@ env:
 
 jobs:
   static-checks:
-    name: Scripts, OpenAPI & Manifest Sync
+    name: Scripts, OpenAPI, Workflows & Manifest Sync
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Check Python scripts syntax
         run: python3 -m py_compile scripts/*.py
@@ -31,12 +31,40 @@ jobs:
           bash -n scripts/release.sh deploy/sync-europe-segments.sh
           shellcheck -S warning scripts/release.sh deploy/sync-europe-segments.sh
 
-      - name: Validate OpenAPI 3.1 YAML, local $refs & manifest versions
+      - name: Check JavaScript & Playwright E2E syntax
+        run: |
+          for file in crates/brouter-ui/map.js crates/brouter-ui/e2e/playwright.config.mjs crates/brouter-ui/e2e/tests/*.mjs; do
+            node --check "$file"
+          done
+
+      - name: Lint GitHub Actions workflows (actionlint)
+        run: |
+          set -euo pipefail
+          ACTIONLINT_VERSION="1.7.12"
+          ACTIONLINT_SHA256="8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          curl -fsSL \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" \
+            -o "${tmp_dir}/actionlint.tar.gz"
+          echo "${ACTIONLINT_SHA256}  ${tmp_dir}/actionlint.tar.gz" | sha256sum -c -
+          tar -xzf "${tmp_dir}/actionlint.tar.gz" -C "${tmp_dir}" actionlint
+          "${tmp_dir}/actionlint" -color
+
+      - name: Validate OpenAPI 3.1 YAML, JSON configs & manifest versions
         run: |
           python3 - <<'PY'
+          import json
           import pathlib
           import re
           import yaml
+
+          for json_path in (
+              "firebase.json",
+              "crates/brouter-ui/assets/site.webmanifest",
+              "crates/brouter-ui/e2e/package.json",
+          ):
+              json.loads(pathlib.Path(json_path).read_text(encoding="utf-8"))
 
           doc = yaml.safe_load(pathlib.Path("docs/openapi.yaml").read_text(encoding="utf-8"))
           assert doc["openapi"] == "3.1.0", f"unexpected openapi version: {doc.get('openapi')}"
@@ -80,7 +108,7 @@ jobs:
           print(
               f"OpenAPI {doc['openapi']} valid "
               f"({len(doc['paths'])} paths, {len(doc['components']['schemas'])} schemas); "
-              f"all manifests synced at v{ws_ver}"
+              f"JSON configs valid; all manifests synced at v{ws_ver}"
           )
           PY
 
@@ -88,8 +116,12 @@ jobs:
     name: Workspace Tests, Clippy, Docs & WASM Core
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -97,15 +129,31 @@ jobs:
           components: clippy
           targets: wasm32-unknown-unknown
 
+      - name: Install cargo-nextest & mold
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest,mold
+
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: workspace-check
+          shared-key: workspace-check-v2
 
-      - name: Run workspace tests (incl. 1,300+ route suite schema & parser checks)
-        run: cargo test --workspace --locked
+      - name: Run workspace unit & integration tests (nextest)
+        run: cargo nextest run --workspace --locked
+
+      - name: Run workspace doctests
+        run: cargo test --doc --workspace --locked
 
       - name: Clippy (native workspace)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Check core routing crates without default features
+        run: >-
+          cargo check --no-default-features --locked
+          -p brouter-util
+          -p brouter-expressions
+          -p brouter-mapaccess
+          -p brouter-core
 
       - name: Check core routing crates on wasm32
         run: >-
@@ -122,11 +170,15 @@ jobs:
         run: cargo doc --workspace --no-deps --locked
 
   ui-check:
-    name: UI Unit Tests & Clippy (Native + WASM)
+    name: UI Unit Tests, Clippy & Docs (Native + WASM)
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -134,10 +186,13 @@ jobs:
           components: clippy
           targets: wasm32-unknown-unknown
 
+      - name: Install mold
+        uses: taiki-e/install-action@mold
+
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: crates/brouter-ui
-          shared-key: ui-check
+          shared-key: ui-check-v2
 
       - name: Run UI unit tests
         run: cargo test --manifest-path crates/brouter-ui/Cargo.toml --locked
@@ -148,12 +203,17 @@ jobs:
       - name: Clippy (UI wasm32)
         run: cargo clippy --manifest-path crates/brouter-ui/Cargo.toml --target wasm32-unknown-unknown --locked -- -D warnings
 
+      - name: Check UI rustdoc (zero warnings)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --manifest-path crates/brouter-ui/Cargo.toml --no-deps --locked
+
   ui-bundle:
     name: Build Leptos WASM Bundle
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -168,12 +228,20 @@ jobs:
       - name: Install Trunk
         uses: taiki-e/install-action@trunk
 
+      - name: Cache Trunk helper tools (wasm-bindgen & wasm-opt)
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/trunk
+          key: trunk-tools-${{ runner.os }}-${{ hashFiles('crates/brouter-ui/Cargo.lock', 'crates/brouter-ui/index.html', 'crates/brouter-ui/Trunk.toml') }}
+          restore-keys: |
+            trunk-tools-${{ runner.os }}-
+
       - name: Build release Web UI
         working-directory: crates/brouter-ui
         run: trunk build --release --locked
 
       - name: Upload Web UI bundle for E2E tests
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: brouter-ui-dist
           path: crates/brouter-ui/dist
@@ -184,22 +252,28 @@ jobs:
     name: Build E2E Server & Fixture Segments
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Install mold
+        uses: taiki-e/install-action@mold
+
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: server-release
+          shared-key: server-ci
 
-      - name: Build release brouter server binary
-        run: cargo build --release --locked -p brouter-server --bin brouter
+      - name: Build fast CI brouter server binary
+        run: cargo build --profile ci --locked -p brouter-server --bin brouter
 
       - name: Compile Dreieich .rd5 test segments from fixture PBF
         run: |
-          ./target/release/brouter build-segments \
+          ./target/ci/brouter build-segments \
             --pbf fixtures/map-creator/dreieich.pbf \
             --lookups fixtures/profiles2/lookups.dat \
             --filter-profile fixtures/profiles2/all.brf \
@@ -209,11 +283,11 @@ jobs:
             --output segments
 
       - name: Upload server binary and segments for E2E tests
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: brouter-e2e-server
           path: |
-            target/release/brouter
+            target/ci/brouter
             segments
           retention-days: 1
           if-no-files-found: error
@@ -224,25 +298,25 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Download built Web UI bundle
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: brouter-ui-dist
           path: crates/brouter-ui/dist
 
       - name: Download built server binary & fixture segments
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: brouter-e2e-server
           path: .
 
       - name: Restore execute permission on brouter binary
-        run: chmod +x target/release/brouter
+        run: chmod +x target/ci/brouter
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "22"
           cache: npm
@@ -250,7 +324,7 @@ jobs:
 
       - name: Cache Playwright headless shell
         id: playwright-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/ms-playwright
           key: playwright-shell-${{ runner.os }}-${{ hashFiles('crates/brouter-ui/e2e/package-lock.json') }}
@@ -264,11 +338,11 @@ jobs:
           if [[ "$PLAYWRIGHT_CACHE_HIT" != "true" ]]; then
             npx playwright install chromium --only-shell
           fi
-          npx playwright install-deps chromium
 
       - name: Run Playwright E2E, Offline WASM & Frontend Performance suite
         working-directory: crates/brouter-ui/e2e
         env:
+          BROUTER_BIN: ${{ github.workspace }}/target/ci/brouter
           BROUTER_SEGMENTS: ${{ github.workspace }}/segments
           FRONTEND_PERF_OUT: ${{ github.workspace }}/frontend-perf.json
         run: npm test
@@ -283,7 +357,7 @@ jobs:
 
       - name: Upload Playwright report on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: playwright-report
           path: crates/brouter-ui/e2e/playwright-report

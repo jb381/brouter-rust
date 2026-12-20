@@ -50,7 +50,7 @@ const executablePath = findCachedChromium();
 const workers = process.env.PLAYWRIGHT_WORKERS
   ? Number(process.env.PLAYWRIGHT_WORKERS)
   : process.env.CI
-    ? 3
+    ? 4
     : 2;
 
 export default defineConfig({
