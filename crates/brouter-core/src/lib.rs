@@ -1,6 +1,7 @@
 //! Core BRouter routing engine: 2-pass guided A\*, standard & kinematic cost models,
 //! nogo circles/polylines/polygons, voice hints, and GPX/GeoJSON/KML/CSV formatters.
 
+pub mod climbs;
 pub mod config;
 pub mod engine;
 pub mod error;

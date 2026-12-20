@@ -1825,3 +1825,77 @@ button.tools-toggle[aria-expanded="true"] { color: white; background: var(--acce
 
 .more-tab .download-grid .btn-link { min-height: 44px; }
 .about-tab .sidebar-footer { padding-inline: 0; flex-wrap: wrap; }
+
+/* The cards and profile spans follow the route from left to right. */
+.climb-picker, .climb-list {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.climb-picker {
+  flex: none;
+  padding: 0 12px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.climb-list {
+  overflow-x: auto;
+  padding: 6px;
+  scrollbar-width: thin;
+  scroll-snap-type: x proximity;
+  scroll-padding: 6px;
+}
+.climb-card {
+  flex: none;
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 2px 6px;
+  padding: 4px 10px;
+  text-align: left;
+  font-size: 11px;
+  scroll-snap-align: start;
+}
+.climb-card[aria-pressed=true] {
+  background: #fffbeb;
+  border-color: #d97706;
+  box-shadow: inset 0 0 0 1px #d97706;
+}
+.climb-category {
+  background: var(--accent-soft);
+  color: var(--accent-hover);
+  border-radius: 4px;
+  padding: 1px 5px;
+  font-weight: 750;
+}
+.climb-card[aria-pressed=true] .climb-category { background: #fbbf24; color: var(--text); }
+.climb-start { color: var(--muted); font-weight: 500; }
+.climb-stats { grid-column: 1 / -1; }
+.climb-step { flex: none; padding: 7px; }
+.climb-step svg { transform: rotate(90deg); }
+.climb-span {
+  position: absolute;
+  bottom: 0;
+  height: 3px;
+  background: var(--accent);
+  border-radius: 2px;
+  pointer-events: none;
+}
+@media (min-width: 769px) and (min-height: 561px) {
+  .elevation-drawer:has(.climb-picker) { height: min(264px, 30dvh + 56px); }
+}
+@media (max-width: 768px), (max-height: 560px) {
+  .climb-picker { padding: 0 6px; gap: 2px; }
+  .climb-step { width: 44px; height: 44px; }
+  .climb-card { min-height: 44px; }
+  .climb-list { scrollbar-width: none; }
+}
+@container (max-width: 500px) {
+  .climb-list { flex: 1; scroll-snap-type: x mandatory; }
+  .climb-card {
+    flex-basis: 100%;
+    grid-template-columns: auto auto;
+    justify-content: center;
+    padding-inline: 3px;
+  }
+}

@@ -1,13 +1,16 @@
 //! Interactive BRouter-web style elevation profile chart with slope coloring,
 //! crisp HTML axis/tooltip overlays (zero SVG text distortion), and map hover, click and range selection.
 
+use brouter_core::climbs::{Category, Climb, detect_climbs};
 use leptos::ev;
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::{Element, PointerEvent};
 
 use crate::api::{RoutePoint, slope_color, strided_indices};
-use crate::components::icons::{IconElevation, IconMapPin, IconSun};
+use crate::components::icons::{
+    IconChevronDown, IconChevronUp, IconElevation, IconMapPin, IconSun,
+};
 use crate::components::sidebar::{format_distance, format_duration, format_thousands};
 use crate::map_bridge;
 use crate::state::{ExploreSection, RouteColorMode, SidebarTab, UiState};
@@ -51,6 +54,100 @@ fn plot_distance(ev: &PointerEvent, max_dist: f64) -> Option<(Element, f64)> {
     }
     let frac = ((f64::from(ev.client_x()) - rect.left()) / rect.width()).clamp(0.0, 1.0);
     Some((el, frac * max_dist))
+}
+
+type Selection = RwSignal<Option<(f64, f64)>>;
+
+fn category_label(category: Category) -> &'static str {
+    match category {
+        Category::Four => "Cat 4",
+        Category::Three => "Cat 3",
+        Category::Two => "Cat 2",
+        Category::One => "Cat 1",
+        Category::HorsCategorie => "HC",
+    }
+}
+
+fn climb_picker(climbs: Vec<Climb>, state: UiState, selection: Selection) -> impl IntoView {
+    let count = climbs.len();
+    let select = move |climb: Climb| {
+        let route = state.route.read_untracked();
+        let Some(route) = route.as_ref() else { return };
+        state.hovered_point_idx.set(None);
+        selection.set(Some((climb.start_m, climb.end_m)));
+        map_bridge::set_route_selection(
+            track_index(&route.points, climb.start_m),
+            track_index(&route.points, climb.end_m),
+            true,
+        );
+    };
+
+    let cards = climbs
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(i, climb)| {
+            let button = NodeRef::<leptos::html::Button>::new();
+            let active = move || selection.get() == Some((climb.start_m, climb.end_m));
+            Effect::new(move |_| {
+                if active()
+                    && let Some(el) = button.get()
+                {
+                    el.scroll_into_view();
+                }
+            });
+            let category = category_label(climb.category);
+            let start = format_distance(climb.start_m.round() as i32);
+            let stats = format!(
+                "{} · +{:.0} m · {:.1}%",
+                format_distance(climb.length_m().round() as i32),
+                climb.rise_m,
+                climb.grade_pct()
+            );
+            let label = format!(
+                "Climb {} of {count}, {category}, starts at {start}, {stats}",
+                i + 1
+            );
+            view! {
+                <button class="climb-card" node_ref=button
+                    aria-pressed=move || active().to_string()
+                    aria-label=label
+                    on:click=move |_| select(climb)>
+                    <span class="climb-category">{category}</span>
+                    <span class="climb-start">{format!("at {start}")}</span>
+                    <span class="climb-stats">{stats}</span>
+                </button>
+            }
+        })
+        .collect_view();
+
+    let climbs = StoredValue::new(climbs);
+    let step = move |forward: bool| {
+        climbs.with_value(|climbs| {
+            let current = selection.get_untracked();
+            let index = climbs
+                .iter()
+                .position(|c| current == Some((c.start_m, c.end_m)));
+            let next = if forward {
+                index.map_or(0, |i| (i + 1) % count)
+            } else {
+                index.map_or(count - 1, |i| (i + count - 1) % count)
+            };
+            select(climbs[next]);
+        });
+    };
+    view! {
+        <div class="climb-picker" role="group" aria-label="Classified climbs">
+            <strong>{if count == 1 { "1 climb".to_owned() } else { format!("{count} climbs") }}</strong>
+            <button class="climb-step" hidden=count == 1 aria-label="Previous climb" on:click=move |_| step(false)>
+                <IconChevronDown />
+            </button>
+            <div class="climb-list">{cards}</div>
+            <button class="climb-step" hidden=count == 1 aria-label="Next climb" on:click=move |_| step(true)>
+                <IconChevronUp />
+            </button>
+        </div>
+    }
 }
 
 #[component]
@@ -296,6 +393,16 @@ pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoVi
                     }
                 };
 
+                // Analyse the original profile before it is moved into the hover handler.
+                let climbs = detect_climbs(pts.iter().map(|p| (p.cum_dist_m, p.ele)));
+                let spans = climbs.iter().map(|c| view! {
+                    <div class="climb-span" style=format!(
+                        "left:{:.3}%; width:{:.3}%;",
+                        c.start_m / max_dist * 100.0,
+                        c.length_m() / max_dist * 100.0,
+                    )></div>
+                }).collect_view();
+                let picker = (!climbs.is_empty()).then(|| climb_picker(climbs, state, selection));
                 let pts_hover = pts;
                 let hover_overlay = move || {
                     let idx = state.hovered_point_idx.get()?;
@@ -359,6 +466,7 @@ pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoVi
                     .collect();
 
                 view! {
+                    {picker}
                     <div class="elevation-chart-wrap">
                         <div class="ele-yaxis">
                             <span>{format!("{max_ele:.0} m")}</span>
@@ -404,6 +512,7 @@ pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoVi
                                         />
                                     }).collect_view()}
                                 </svg>
+                                {spans}
                                 {move || selection.get().map(|(start, end)| view! {
                                     <div class="ele-selection" style=format!(
                                         "left:{:.3}%; width:{:.3}%;",
