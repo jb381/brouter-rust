@@ -196,15 +196,24 @@ test.describe("02 · Routing, Profiles, Alternatives, Direct Legs & Undo/Redo", 
       .textContent();
     expect(firstCoordsAfter).not.toBe(firstCoordsBefore);
 
-    // Undo restores original order
-    await page.getByTitle("Undo (Ctrl+Z)").click();
+    // Undo restores original order.
+    await page.keyboard.press("Control+z");
     await waitForRouteSummary(page);
     expect(await page.locator(".stops .wpt-row .mono").first().textContent()).toBe(
       firstCoordsBefore
     );
 
-    // Redo re-applies reversal
-    await page.getByTitle("Redo (Ctrl+Shift+Z)").click();
+    // Native text undo takes precedence while editing the search field.
+    const search = page.getByRole("textbox", { name: "Search places or coordinates" });
+    await search.pressSequentially("f/");
+    await expect(search).toHaveValue("f/");
+    await search.press("Control+z");
+    await expect(search).not.toHaveValue("f/");
+    await expect(page.locator(".stops .wpt-row .mono").first()).toHaveText(firstCoordsBefore);
+
+    // Redo re-applies reversal after focus leaves the search field.
+    await page.getByRole("button", { name: "Reverse" }).focus();
+    await page.keyboard.press("Control+Shift+z");
     await waitForRouteSummary(page);
     expect(await page.locator(".stops .wpt-row .mono").first().textContent()).toBe(
       firstCoordsAfter
@@ -215,10 +224,47 @@ test.describe("02 · Routing, Profiles, Alternatives, Direct Legs & Undo/Redo", 
     await expect(page.locator(".stops .wpt-row")).toHaveCount(0);
     await expect(page.locator(".route-summary")).toHaveCount(0);
 
-    await page.getByTitle("Undo (Ctrl+Z)").click();
+    await page.keyboard.press("Meta+z");
+    await expect(page.locator(".stops .wpt-row")).toHaveCount(2);
+    await page.keyboard.press("Control+y");
+    await expect(page.locator(".stops .wpt-row")).toHaveCount(0);
+    await page.keyboard.press("Control+z");
     await expect(page.locator(".stops .wpt-row")).toHaveCount(2);
     await waitForRouteSummary(page);
 
+    tracker.assertNoErrors();
+  });
+
+  test("focuses search and fits the route from the map, and cancels polygon drawing", async ({ page }) => {
+    const tracker = await setupPage(page);
+    await openApp(page, TEST_ROUTE.hash);
+    await openPlanner(page);
+    await waitForRouteSummary(page);
+
+    const map = page.getByRole("region", { name: "Route map" });
+    const search = page.getByRole("textbox", { name: "Search places or coordinates" });
+    await map.press("/");
+    await expect(search).toBeFocused();
+    await expect(search).toHaveValue("");
+
+    const startingUrl = page.url();
+    await map.press("ArrowRight");
+    await expect(page).not.toHaveURL(startingUrl);
+    await map.press("Equal");
+    await expect(page).toHaveURL(new RegExp(`#map=${TEST_ROUTE.zoom + 1}/`));
+    const zoomedUrl = page.url();
+    await map.press("f");
+    await expect(page).not.toHaveURL(zoomedUrl);
+
+    await page.getByRole("button", { name: "Tools", exact: true }).click();
+    await page.getByRole("button", { name: "Avoid a polygon" }).click();
+    await map.click({ position: { x: 650, y: 180 } });
+    const drawing = page.locator(".nogo-floating-pill");
+    await expect(drawing).toContainText("1 pts");
+    await page.keyboard.press("Escape");
+    await expect(drawing).toBeHidden();
+    await expect(page.locator(".stops .wpt-row")).toHaveCount(2);
+    expect(page.url()).not.toContain("polygons=");
     tracker.assertNoErrors();
   });
 });
