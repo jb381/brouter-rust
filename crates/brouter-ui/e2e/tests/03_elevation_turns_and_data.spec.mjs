@@ -3,7 +3,7 @@ import { TEST_ROUTE, openApp, openPlanner, parseDistanceMeters, setupPage, waitF
 
 const ROUTE_HASH = TEST_ROUTE.hash;
 
-test.describe("03 · Elevation Chart, Slope Toggle, Directions & Data Tabs", () => {
+test.describe("03 · Elevation Chart, Slope Toggle & Data Tab", () => {
   test("renders elevation chart, syncs map hover marker, toggles Slope/Blue, and collapses drawer", async ({
     page,
   }) => {
@@ -115,7 +115,7 @@ test.describe("03 · Elevation Chart, Slope Toggle, Directions & Data Tabs", () 
     tracker.assertNoErrors();
   });
 
-  test("opens directions from Ride and road segments from More", async ({
+  test("enters Ride mode and opens road segments from More", async ({
     page,
   }) => {
     const tracker = await setupPage(page);
@@ -125,18 +125,11 @@ test.describe("03 · Elevation Chart, Slope Toggle, Directions & Data Tabs", () 
 
     const nav = page.getByRole("navigation", { name: "Planner" });
 
-    // The preview and the first turn should agree on the distance from the start.
-    await nav.getByRole("button", { name: "Ride" }).click();
-    await expect(page.locator(".sidebar .planner-heading h1")).toHaveText("Directions");
-    const turnRows = page.locator(".sidebar table.data-table tbody tr.clickable-row");
-    expect(await turnRows.count()).toBeGreaterThanOrEqual(1);
-    const firstDistance = await turnRows.first().locator("td").last().innerText();
-    await expect(page.locator(".turns-table thead")).toContainText("From start");
-    await turnRows.first().click();
-    await page.getByRole("button", { name: "Start ride" }).click();
-    await expect(page.locator(".ride-cue")).toContainText(firstDistance);
+    // Ride mode hides the planner and shows GPS status without directions.
+    await page.locator(".ride-toggle").click();
+    await expect(page.locator(".ride-cue")).toContainText("Location off");
     await expect(page.locator(".sidebar")).toBeHidden();
-    await expect(page.getByRole("group", { name: "Route tools" }).getByRole("button")).toHaveCount(4);
+    await expect(page.getByRole("group", { name: "Route tools" }).getByRole("button")).toHaveCount(3);
     await page.getByText("End ride").click();
     await openPlanner(page);
 

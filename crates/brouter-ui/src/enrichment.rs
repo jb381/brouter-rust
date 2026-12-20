@@ -843,7 +843,6 @@ mod tests {
             coords_json: "[]".into(),
             slope_segments_json: "[]".into(),
             points,
-            voice_hints: Vec::new(),
             message_rows: Vec::new(),
             highway_breakdown: Vec::new(),
             surface_breakdown: Vec::new(),

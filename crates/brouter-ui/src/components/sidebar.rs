@@ -11,7 +11,7 @@ use crate::components::icons::{
     IconDatabase, IconFlag, IconFoot, IconLoop, IconPanelLeft, IconPolygon,
     IconReverse, IconRoute, IconSettings,
 };
-use crate::components::instructions::{DataTab, TurnsTab};
+use crate::components::instructions::DataTab;
 use crate::components::parcours_panel::ParcoursPanel;
 use crate::components::version_footer::VersionFooter;
 use crate::components::waypoint_list::WaypointList;
@@ -266,10 +266,7 @@ pub fn Sidebar(
             if state.sidebar_open.get_untracked()
                 && !matches!(
                     tab,
-                    SidebarTab::Waypoints
-                        | SidebarTab::Explore
-                        | SidebarTab::Turns
-                        | SidebarTab::More
+                    SidebarTab::Waypoints | SidebarTab::Explore | SidebarTab::More
                 )
                 && let Some(title) = heading.get_untracked()
             {
@@ -285,13 +282,7 @@ pub fn Sidebar(
         if state.sidebar_open.get()
             && let Some(panel) = scroll.get()
         {
-            if tab == SidebarTab::Turns
-                && let Ok(Some(row)) = panel.query_selector(".selected-turn")
-            {
-                row.scroll_into_view();
-            } else {
-                panel.set_scroll_top(0);
-            }
+            panel.set_scroll_top(0);
         }
     });
 
@@ -321,11 +312,10 @@ pub fn Sidebar(
                 {[
                     (SidebarTab::Waypoints, "Plan"),
                     (SidebarTab::Explore, "Explore"),
-                    (SidebarTab::Turns, "Ride"),
                     (SidebarTab::More, "More"),
                 ].into_iter().map(|(tab, name)| {
                     let current = move || match state.sidebar_tab.get() {
-                        SidebarTab::Waypoints | SidebarTab::Explore | SidebarTab::Turns => state.sidebar_tab.get() == tab,
+                        SidebarTab::Waypoints | SidebarTab::Explore => state.sidebar_tab.get() == tab,
                         _ => tab == SidebarTab::More,
                     };
                     view! {
@@ -344,7 +334,6 @@ pub fn Sidebar(
                     SidebarTab::Explore => "Explore",
                     SidebarTab::Parcours => "Parcours & race",
                     SidebarTab::Profile => "Advanced profile",
-                    SidebarTab::Turns => "Directions",
                     SidebarTab::Data => "Routing data",
                     SidebarTab::More => "More",
                     SidebarTab::About => "About",
@@ -728,12 +717,6 @@ pub fn Sidebar(
                     }.into_any(),
                     SidebarTab::Explore => view! { <ExplorePanel state=state /> }.into_any(),
                     SidebarTab::Parcours => view! { <ParcoursPanel state=state wasm_store=wasm_store /> }.into_any(),
-                    SidebarTab::Turns => view! {
-                        <button class="primary start-ride" hidden=move || state.route.read().is_none() || state.ride_tab.get().is_some()
-                            disabled=move || state.loading.get()
-                            on:click=move |_| state.start_ride()><IconBike />"Start ride"</button>
-                        <TurnsTab state=state />
-                    }.into_any(),
                     SidebarTab::Data => view! { <DataTab state=state wasm_store=wasm_store /> }.into_any(),
                 }}
             </div>

@@ -103,37 +103,6 @@ pub struct RoutePoint {
     pub grade_pct: f64,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct VoiceHintItem {
-    pub index_in_track: usize,
-    pub cmd_idx: u8,
-    pub exit: i32,
-}
-
-impl VoiceHintItem {
-    pub fn label(&self) -> String {
-        match self.cmd_idx {
-            1 => "Continue straight".into(),
-            2 => "Turn left".into(),
-            3 => "Turn slightly left".into(),
-            4 => "Turn sharp left".into(),
-            5 => "Turn right".into(),
-            6 => "Turn slightly right".into(),
-            7 => "Turn sharp right".into(),
-            8 => "Keep left".into(),
-            9 => "Keep right".into(),
-            10 | 11 | 15 => "Make a U-turn".into(),
-            12 => "Off route".into(),
-            13 | 14 => format!("Roundabout exit {}", self.exit.unsigned_abs()),
-            16 => "Proceed directly (beeline)".into(),
-            17 => "Exit left".into(),
-            18 => "Exit right".into(),
-            100 => "Arrive at destination".into(),
-            _ => "Proceed".into(),
-        }
-    }
-}
-
 /// Classic BRouter-web slope color ramp (green downhill -> blue flat -> yellow/orange/red climb).
 pub fn slope_color(grade_pct: f64) -> &'static str {
     if grade_pct <= -6.0 {
@@ -161,7 +130,6 @@ pub struct ComputedRoute {
     pub coords_json: String,
     pub slope_segments_json: String,
     pub points: Vec<RoutePoint>,
-    pub voice_hints: Vec<VoiceHintItem>,
     pub message_rows: Vec<Vec<String>>,
     pub highway_breakdown: Vec<TagShare>,
     pub surface_breakdown: Vec<TagShare>,
@@ -354,7 +322,7 @@ pub fn build_roundtrip_url(
         overrides,
         alternative_idx,
         "geojson",
-        3,
+        0,
     );
     url.push_str(&format!(
         "&engineMode=4&exportWaypoints=1&roundtripDistance={:.0}&roundtripDirection={:.1}&roundtripPoints={}",
@@ -861,21 +829,6 @@ fn parse_route_value(val: &serde_json::Value) -> Result<ComputedRoute, String> {
     let slope_segments_json =
         serde_json::to_string(&slope_runs).map_err(|e| format!("slope encode error: {e}"))?;
 
-    let mut voice_hints = Vec::new();
-    if let Some(vh_arr) = props.get("voicehints").and_then(|v| v.as_array()) {
-        for item in vh_arr {
-            if let Some(a) = item.as_array()
-                && a.len() >= 5
-            {
-                voice_hints.push(VoiceHintItem {
-                    index_in_track: a[0].as_u64().unwrap_or(0) as usize,
-                    cmd_idx: a[1].as_u64().unwrap_or(0) as u8,
-                    exit: a[2].as_i64().unwrap_or(0) as i32,
-                });
-            }
-        }
-    }
-
     let mut message_rows = Vec::new();
     if let Some(msgs) = props.get("messages").and_then(|v| v.as_array()) {
         for row in msgs.iter().skip(1) {
@@ -904,7 +857,6 @@ fn parse_route_value(val: &serde_json::Value) -> Result<ComputedRoute, String> {
         coords_json,
         slope_segments_json,
         points,
-        voice_hints,
         message_rows,
         highway_breakdown,
         surface_breakdown,
@@ -1435,21 +1387,6 @@ mod tests {
     }
 
     #[test]
-    fn voice_hint_labels_match_core_commands() {
-        let mk = |cmd_idx, exit| VoiceHintItem {
-            index_in_track: 0,
-            cmd_idx,
-            exit,
-        };
-        assert_eq!(mk(2, 0).label(), "Turn left");
-        assert_eq!(mk(3, 0).label(), "Turn slightly left");
-        assert_eq!(mk(5, 0).label(), "Turn right");
-        assert_eq!(mk(6, 0).label(), "Turn slightly right");
-        assert_eq!(mk(13, 2).label(), "Roundabout exit 2");
-        assert_eq!(mk(100, 0).label(), "Arrive at destination");
-    }
-
-    #[test]
     fn geojson_parser_interpolates_missing_elevation() {
         let sample = r#"{
             "type": "FeatureCollection",
@@ -1462,7 +1399,6 @@ mod tests {
                     "total-time": "40",
                     "total-energy": "5000",
                     "cost": "250",
-                    "voicehints": [[1, 5, 0, 100, 90]],
                     "messages": [["Longitude","Latitude"],["8680000","50110000"]]
                 },
                 "geometry": {
@@ -1480,8 +1416,6 @@ mod tests {
         assert_eq!(route.points.len(), 3);
         let mid_ele = route.points[1].ele.expect("interpolated mid elevation");
         assert!((mid_ele - 110.0).abs() < 1.0, "expected ~110m, got {mid_ele}");
-        assert_eq!(route.voice_hints.len(), 1);
-        assert_eq!(route.voice_hints[0].cmd_idx, 5);
     }
 
     #[test]

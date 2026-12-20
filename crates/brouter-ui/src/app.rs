@@ -437,7 +437,6 @@ pub fn App() -> impl IntoView {
         if state.draw_mode.get_untracked() == DrawMode::Ride {
             state.end_ride();
         }
-        state.selected_turn.set(None);
         state.clear_pois();
         state.clear_weather();
     });
@@ -546,7 +545,7 @@ pub fn App() -> impl IntoView {
         match backend {
             EngineBackend::Server => {
                 state.local_exports.set(None);
-                let url = build_route_url(&wpts, &nogos, &polys, &prof, &ov, alt, "geojson", 3);
+                let url = build_route_url(&wpts, &nogos, &polys, &prof, &ov, alt, "geojson", 0);
                 let controller = web_sys::AbortController::new().ok();
                 let signal = controller.as_ref().map(|c| c.signal());
                 let _ = state.route_abort.try_set_value(controller);

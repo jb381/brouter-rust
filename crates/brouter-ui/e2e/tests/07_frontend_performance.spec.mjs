@@ -61,7 +61,7 @@ test.describe("07 · Frontend Performance Benchmarks", () => {
       metrics.long_180km_route_render_ms =
         Math.round((performance.now() - tLong0) * 100) / 100;
 
-      // Verify downsampled elevation SVG & paginated Directions tab stay snappy
+      // Verify downsampled elevation SVG stays snappy
       await page.locator(".ele-collapse-btn").click();
       await expect(page.locator(".elevation-svg")).toBeVisible();
       const svgPaths = await page
@@ -69,17 +69,6 @@ test.describe("07 · Frontend Performance Benchmarks", () => {
         .count();
       metrics.long_route_elevation_svg_paths = svgPaths;
       expect(svgPaths).toBeLessThanOrEqual(500);
-
-      const tTurns0 = performance.now();
-      await page
-        .getByRole("navigation", { name: "Planner" })
-        .getByRole("button", { name: "Ride" })
-        .click();
-      await expect(
-        page.locator(".sidebar table.data-table tbody tr").first()
-      ).toBeVisible();
-      metrics.long_route_turns_tab_ms =
-        Math.round((performance.now() - tTurns0) * 100) / 100;
     }
 
     console.log("\n=== Frontend Performance Metrics ===");
@@ -102,7 +91,6 @@ test.describe("07 · Frontend Performance Benchmarks", () => {
     expect(metrics.elevation_hover_avg_ms).toBeLessThan(120);
     if (usingFullSegments) {
       expect(metrics.long_180km_route_render_ms).toBeLessThan(15_000);
-      expect(metrics.long_route_turns_tab_ms).toBeLessThan(2_000);
     }
 
     tracker.assertNoErrors();

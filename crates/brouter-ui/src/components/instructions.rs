@@ -1,13 +1,10 @@
-//! Paginated Turn-by-Turn Instructions and Road segments / Data tables
-//! (renders instantaneously even on 500+ km routes with thousands of turns).
+//! Road segments / Data tables and routing engine backend controls.
 
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
 use crate::api::SegmentInfo;
-use crate::components::icons::{IconCpu, IconDirections, TurnArrow};
-use crate::components::sidebar::format_distance;
-use crate::map_bridge;
+use crate::components::icons::IconCpu;
 use crate::state::{EngineBackend, UiState};
 use crate::wasm_engine::{WasmRouterStore, file_list_to_vec, load_rd5_files_into_wasm};
 
@@ -63,97 +60,6 @@ fn SegmentTable(
                 }).collect_view()}
             </tbody>
         </table>
-    }
-}
-
-#[component]
-pub fn TurnsTab(state: UiState) -> impl IntoView {
-    // Restore the page containing the last turn inspected, even on a long route.
-    let page_end = state.selected_turn.get_untracked().unwrap_or(0) / PAGE_SIZE + 1;
-    let visible_count = RwSignal::new(page_end * PAGE_SIZE);
-    Effect::watch(
-        move || state.route.track(),
-        move |_, _, _| visible_count.set(PAGE_SIZE),
-        false,
-    );
-
-    view! {
-        {move || {
-            let Some(route) = state.route.get() else {
-                return view! {
-                    <div class="empty-hint">
-                        <IconDirections />
-                        <strong>"No directions yet"</strong>
-                        "Add a start and destination to see each turn."
-                        <button on:click=move |_| state.sidebar_tab.set(crate::state::SidebarTab::Waypoints)>"Open planner"</button>
-                    </div>
-                }.into_any();
-            };
-
-            let total = route.voice_hints.len();
-            let limit = visible_count.get().min(total);
-            let pts = route.points;
-
-            if total == 0 {
-                return view! {
-                    <div class="empty-hint">
-                        "No turns are available for this route."
-                    </div>
-                }.into_any();
-            }
-
-            let hints = route.voice_hints.into_iter().take(limit).collect::<Vec<_>>();
-            view! {
-                <div class="tab-section">
-                    <div class="section-meta">
-                        <span>{format!("{limit} of {total} turns")}</span>
-                    </div>
-                    <table class="data-table turns-table">
-                        <thead>
-                            <tr>
-                                <th style="width:28px;">""</th>
-                                <th>"Instruction"</th>
-                                <th style="text-align:right; white-space:nowrap;">"From start"</th>
-                            </tr>
-                        </thead>
-                        <tbody>
-                            {hints.into_iter().enumerate().map(|(turn, h)| {
-                                let idx = h.index_in_track;
-                                let pt_pos = pts.get(idx).map(|p| (p.lon, p.lat));
-                                // The API hint distance runs from this turn to the next.
-                                // Show the location of this turn along the planned route.
-                                let dist_str = pts.get(idx).map_or_else(
-                                    || "—".to_owned(),
-                                    |p| format_distance(p.cum_dist_m.round() as i32),
-                                );
-                                view! {
-                                    <tr
-                                        class="clickable-row"
-                                        class:selected-turn=move || state.selected_turn.get() == Some(turn)
-                                        on:mouseenter=move |_| state.hovered_point_idx.set(Some(idx))
-                                        on:mouseleave=move |_| state.hovered_point_idx.set(None)
-                                    >
-                                        <td class="turn-icon"><TurnArrow cmd_idx=h.cmd_idx /></td>
-                                        <td>
-                                            <button class="turn-jump" on:click=move |_| {
-                                                if let Some((lon, lat)) = pt_pos {
-                                                    state.selected_turn.set(Some(turn));
-                                                    state.hovered_point_idx.set(Some(idx));
-                                                    state.reveal_map();
-                                                    map_bridge::pan_to_zoom(lon, lat, 16);
-                                                }
-                                            }>{h.label()}</button>
-                                        </td>
-                                        <td style="text-align:right; white-space:nowrap;">{dist_str}</td>
-                                    </tr>
-                                }
-                            }).collect_view()}
-                        </tbody>
-                    </table>
-                    <LoadMoreBar visible_count=visible_count limit=limit total=total />
-                </div>
-            }.into_any()
-        }}
     }
 }
 

@@ -1,11 +1,11 @@
 //! Foreground ride progress. Positions stay in memory and never become waypoints.
 
-use crate::api::{ComputedRoute, RoutePoint, VoiceHintItem};
-use crate::components::icons::{IconDirections, TurnArrow};
+use crate::api::{ComputedRoute, RoutePoint};
+use crate::components::icons::IconMapPin;
 use crate::components::sidebar::{format_distance, format_duration, format_thousands};
 use crate::enrichment::PoiCategory;
 use crate::map_bridge;
-use crate::state::{DrawMode, SidebarTab, UiState};
+use crate::state::{DrawMode, UiState};
 use leptos::prelude::*;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -110,85 +110,39 @@ pub fn register(state: UiState) {
     });
 }
 
-fn next_turn<'a>(
-    points: &[RoutePoint],
-    hints: &'a [VoiceHintItem],
-    along: f64,
-) -> Option<(usize, &'a VoiceHintItem, f64)> {
-    hints.iter().enumerate().find_map(|(i, h)| {
-        let distance = points.get(h.index_in_track)?.cum_dist_m - along;
-        (distance > 0.0).then_some((i, h, distance))
-    })
-}
-
 fn length(route: &ComputedRoute) -> f64 {
     route.points.last().map_or(0.0, |p| p.cum_dist_m)
 }
 
-pub fn open_directions(state: UiState) {
-    if let Gps::OnRoute { along, .. } = state.gps.get_untracked()
-        && let Some(route) = state.route.read_untracked().as_ref()
-    {
-        state
-            .selected_turn
-            .set(next_turn(&route.points, &route.voice_hints, along).map(|(i, _, _)| i));
-    }
-    state.open_ride_panel(SidebarTab::Turns);
-}
-
 #[component]
 pub fn RideBanner(state: UiState) -> impl IntoView {
-    let cue = move || {
+    let status = move || -> Option<(&'static str, String)> {
         let route = state.route.read();
         let route = route.as_ref()?;
-        let (along, preview) = match state.gps.get() {
-            Gps::Off => (0.0, true),
-            Gps::OnRoute { along, .. } => (along, false),
-            Gps::Waiting => return Some((None, "Finding location…".into(), "GPS".into())),
-            Gps::Denied => {
-                return Some((
-                    None,
-                    "Location blocked".into(),
-                    "Allow access in browser".into(),
-                ));
+        match state.gps.get() {
+            Gps::Off => Some(("Location off", "GPS".into())),
+            Gps::Waiting => Some(("Finding location…", "GPS".into())),
+            Gps::Denied => Some(("Location blocked", "Allow access in browser".into())),
+            Gps::Unavailable => Some(("GPS unavailable", "Try again".into())),
+            Gps::Weak => Some(("Weak GPS signal", "Waiting for a fix".into())),
+            Gps::Away(m) => Some(("Off route", format!("{} away", format_distance(m)))),
+            Gps::OnRoute { along, .. } => {
+                let left = (length(route) - along).max(0.0);
+                if left == 0.0 {
+                    Some(("Destination", "Arrived".into()))
+                } else {
+                    Some(("On route", format!("{} left", format_distance(left.round() as i32))))
+                }
             }
-            Gps::Unavailable => return Some((None, "GPS unavailable".into(), "Try again".into())),
-            Gps::Weak => return Some((None, "Weak GPS signal".into(), "Waiting for a fix".into())),
-            Gps::Away(m) => {
-                return Some((
-                    None,
-                    "Off route".into(),
-                    format!("{} away", format_distance(m)),
-                ));
-            }
-        };
-        let left = (length(route) - along).max(0.0);
-        if !preview && left == 0.0 {
-            return Some((Some(100), "Destination".into(), "Arrived".into()));
         }
-        let (cmd, instruction, meters) = next_turn(&route.points, &route.voice_hints, along)
-            .map_or((100, "Destination".to_string(), left), |(_, hint, d)| {
-                (hint.cmd_idx, hint.label(), d)
-            });
-        let dist = format_distance(meters.round() as i32);
-        Some((
-            Some(cmd),
-            instruction,
-            if preview {
-                format!("Preview · {dist}")
-            } else {
-                format!("In {dist}")
-            },
-        ))
     };
     view! {
         <div class="ride-banner">
-            <button class="ride-cue" on:click=move |_| open_directions(state)>
-                {move || cue().map(|(cmd, label, detail)| view! {
-                    {cmd.map(|cmd| view! { <TurnArrow cmd_idx=cmd /> })}
+            <div class="ride-cue">
+                {move || status().map(|(label, detail)| view! {
                     <span><small>{detail}</small><strong>{label}</strong></span>
                 })}
-            </button>
+            </div>
             <button class="gps-toggle" aria-pressed=move || state.gps.get().watching().to_string()
                 on:click=move |_| {
                     let start = !state.gps.get_untracked().watching();
@@ -287,7 +241,7 @@ pub fn NextStop(state: UiState) -> impl IntoView {
             let (d, lon, lat, offset, name) = best?;
             Some(view! {
                 <button class="next-stop" on:click=move |_| map_bridge::pan_to_zoom(lon,lat,16)>
-                    <IconDirections /> <strong>{format_distance(d.round() as i32)}</strong>
+                    <IconMapPin /> <strong>{format_distance(d.round() as i32)}</strong>
                     <span>{name}</span>
                     {(offset > 30).then(|| view! { <small>{format!("{} off route", format_distance(offset))}</small> })}
                 </button>
@@ -331,13 +285,6 @@ mod tests {
                 climb_left: 0
             }
         );
-        let hints = [1, 2].map(|index_in_track| VoiceHintItem {
-            index_in_track,
-            cmd_idx: 2,
-            exit: 0,
-        });
-        assert_eq!(next_turn(&pts, &hints, 1112.).unwrap().0, 1);
-        assert!(next_turn(&pts, &hints, 2224.).is_none());
     }
     #[test]
     fn out_and_back_uses_previous_progress_to_choose_the_return_leg() {

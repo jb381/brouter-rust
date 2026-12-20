@@ -1079,7 +1079,6 @@ h1 { font: 650 20px/1.3 var(--font); letter-spacing: -.035em; }
 .data-table th { color: var(--muted); font-weight: 600; font-size: 11px; background: var(--surface-subtle); }
 .clickable-row { cursor: pointer; }
 .clickable-row:hover { background: var(--accent-soft); }
-.turn-icon { text-align: center !important; font-size: 14px; font-weight: 700; color: var(--accent); }
 .way-tags-cell { font-size: 11px; color: #334155; word-break: break-word; }
 
 /* ---------- Profile .brf Editor Modal ---------- */
@@ -1737,7 +1736,7 @@ button.tools-toggle[aria-expanded="true"] { color: white; background: var(--acce
   .route-actions { grid-row: 1; padding: 6px 10px; gap: 6px; border-bottom: 1px solid var(--border); }
   .nav-stats { flex: 1; gap: 4px; }
   .nav-stats > span { flex: 1; font-size: clamp(13px, 3.9vw, 17px); letter-spacing: -.025em; }
-  .elevation-header-left { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 3px; padding: 5px; }
+  .elevation-header-left { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 3px; padding: 5px; }
   .elevation-header-left button { display: flex; flex-direction: column; gap: 4px; padding: 6px 0; border: none; min-height: 55px; font: 650 clamp(11px, 3vw, 13px)/1.35 var(--font); color: var(--text); }
   .elevation-header-left svg { width: 21px; height: 21px; }
   .ele-collapse-btn[aria-expanded="true"] { background: var(--accent-soft); color: var(--accent-hover); }
@@ -1761,8 +1760,6 @@ button.tools-toggle[aria-expanded="true"] { color: white; background: var(--acce
   .explore-tab .explore-btn { padding: 6px; }
   .explore-tab .weather-datetime-input, .sidebar .nav-profile-select { font-size: 16px; }
   .explore-tab .weather-controls .explore-btn { min-height: 44px; }
-  .turns-table td { height: 54px; vertical-align: middle; font-size: 14px; font-weight: 550; }
-  .turns-table .turn-svg { width: 24px; height: 24px; }
   .explore-tab .weather-cp-row { grid-template-columns: auto 1fr auto; font-size: 13px; }
   .weather-cp-row .weather-cp-cond { grid-area: 2 / 1 / 3 / 3; }
   .weather-cp-row .weather-cp-wind, .weather-cp-row .weather-cp-rain { text-align: right; }
@@ -1809,10 +1806,6 @@ button.tools-toggle[aria-expanded="true"] { color: white; background: var(--acce
 }
 
 .fit-locked { position: absolute; z-index: 800; bottom: 44px; left: var(--inset); min-height: 44px; border: none; box-shadow: var(--float); }
-.turns-table tr { position: relative; }
-.turns-table .selected-turn { background: var(--accent-soft); color: var(--accent-hover); }
-.turn-jump { border: 0; background: transparent; padding: 0; text-align: left; font: inherit; }
-.turn-jump::after { content: ""; position: absolute; inset: 0; }
 
 /* Shortcuts open just the requested information, leaving the full planner separate. */
 .ride-panel { position: absolute; inset: 0 auto 0 0; width: min(390px, 100%); }
@@ -1827,7 +1820,7 @@ button.tools-toggle[aria-expanded="true"] { color: white; background: var(--acce
 .ride-panel .back-to-map { margin-bottom: max(10px, env(safe-area-inset-bottom)); }
 .workspace:has(.ride-panel) .mobile-backdrop { display: block; position: absolute; inset: 0; background: #101b3847; z-index: 1020; }
 
-.more-tab .download-grid .btn-link, .start-ride { min-height: 44px; }
+.more-tab .download-grid .btn-link { min-height: 44px; }
 .about-tab .sidebar-footer { padding-inline: 0; flex-wrap: wrap; }
 .route-actions .ride-toggle { background: var(--accent); color: white; border: none; min-height: 44px; padding-inline: 14px; white-space: nowrap; }
 .ride-toggle:enabled:hover { background: var(--accent-hover); }
@@ -1838,8 +1831,7 @@ button.tools-toggle[aria-expanded="true"] { color: white; background: var(--acce
 .ride-guidance { position: absolute; z-index: 910; top: var(--inset); left: var(--inset); width: min(440px, calc(100% - 84px)); }
 .map-wrap:has(.leaflet-control-layers-expanded) .ride-guidance { visibility: hidden; }
 .ride-banner { display: flex; align-items: center; gap: 6px; background: var(--text); padding: 8px; border-radius: 16px; box-shadow: var(--float); }
-.ride-cue, .ride-cue:hover:enabled { flex: 1; min-width: 0; justify-content: flex-start; text-align: left; background: transparent; border: 0; padding: 0 3px; color: white; min-height: 48px; }
-.ride-cue .turn-svg { width: 34px; height: 34px; }
+.ride-cue { display: flex; align-items: center; flex: 1; min-width: 0; text-align: left; padding: 0 6px; color: white; min-height: 48px; }
 .ride-cue small { color: #bfd5ff; font-size: 13px; }
 .ride-cue strong { display: block; font: 800 clamp(15px, 4vw, 20px)/1.25 var(--font); overflow-wrap: anywhere; }
 .gps-toggle { min-height: 44px; padding: 6px 10px; border: 0; color: var(--accent-hover); }
@@ -1855,8 +1847,7 @@ button.tools-toggle[aria-expanded="true"] { color: white; background: var(--acce
   .riding .route-actions { margin-left: auto; }
 }
 @media (max-width: 440px) {
-  .ride-cue .turn-svg { width: 26px; height: 26px; }
-  .ride-cue, .ride-cue:hover:enabled { gap: 5px; padding: 0; }
+  .ride-cue { padding-inline: 2px; }
   .gps-toggle { font-size: 12px; padding: 5px 8px; width: 61px; }
   .route-actions .ride-toggle { padding-inline: 10px; }
   .exit-ride svg { display: none; }
@@ -1871,5 +1862,4 @@ button.tools-toggle[aria-expanded="true"] { color: white; background: var(--acce
   .next-stop { margin-top: 0; flex-wrap: wrap; gap: 2px 6px; padding: 5px; }
   .next-stop .ui-icon { display: none; }
   .ride-cue strong { font-size: 15px; }
-  .ride-cue .turn-svg { width: 24px; height: 24px; }
 }

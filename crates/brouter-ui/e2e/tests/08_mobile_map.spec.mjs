@@ -199,12 +199,6 @@ test("route totals and ride shortcuts stay accessible on a small phone", async (
   await panel.getByRole("button", { name: "Places", exact: true }).tap();
   await expect(distances.getByRole("radio", { name: "100 m" })).toBeChecked();
   await panel.getByText("Back to map").tap();
-  await dock.getByText("Turns").tap();
-  await panel.locator(".turns-table .clickable-row").last().tap();
-  await expect(panel).toBeHidden();
-  await dock.getByText("Turns").tap();
-  await expect(panel.locator(".turns-table .selected-turn")).toBeInViewport({ ratio: 1 });
-  await panel.getByText("Back to map").tap();
   await page.getByRole("button", { name: "Open planner" }).tap();
   await expect(panel.getByRole("heading", { name: "Route planner" })).toBeVisible();
   tracker.assertNoErrors();
@@ -219,11 +213,7 @@ test("ride mode prevents accidental map edits until the ride ends", async ({ pag
   await expect(page.locator(".map-history")).toBeHidden();
   await expect(page.locator(".map-search")).toBeHidden();
   await expect(page.locator(".tools-toggle")).toBeHidden();
-  await expect(page.locator(".ride-cue")).toContainText("Preview");
-  await page.locator(".ride-cue").tap();
-  await expect(page.locator(".tabs")).toBeHidden();
-  await expect(page.locator(".turns-table")).toBeVisible();
-  await page.getByText("Back to map").tap();
+  await expect(page.locator(".ride-cue")).toContainText("Location off");
   await expect(page.locator(".brouter-wpt-icon.leaflet-marker-draggable")).toHaveCount(0);
   await page.touchscreen.tap(88, 210);
   await expect(pins).toHaveCount(2);
@@ -304,14 +294,14 @@ test("GPS progress, stops and recentering work without sharing or editing the ro
   const fix = ([longitude, latitude], accuracy = 8) => page.evaluate(
     coords => window.watches.at(-1).fix({ coords }), { latitude, longitude, accuracy }
   );
-  await expect(cue).toContainText("Preview");
+  await expect(cue).toContainText("Location off");
   expect(await page.evaluate(() => window.watches.length)).toBe(0);
   await page.getByText("Start GPS").tap();
   await expect(cue).toContainText("Finding location");
   await fix(coords[0]);
   await expect(stats).toContainText("Remaining");
   await expect(page.locator(".location-fix")).toBeVisible();
-  await expect(cue).toContainText("In ");
+  await expect(cue).toContainText("On route");
   await page.getByText("Places", { exact: true }).tap();
   await page.getByText("Along route", { exact: true }).tap();
   await expect(page.locator(".poi-item")).toContainText("Fountain");
@@ -346,7 +336,7 @@ test("GPS progress, stops and recentering work without sharing or editing the ro
   await expect(stats).toContainText("100%");
   await expect(page.locator(".next-stop")).toHaveCount(0);
   await page.getByText("Stop GPS").tap();
-  await expect(cue).toContainText("Preview");
+  await expect(cue).toContainText("Location off");
   await page.getByText("Start GPS").tap();
   await fix(coords[0]);
   await page.getByText("End ride").tap();

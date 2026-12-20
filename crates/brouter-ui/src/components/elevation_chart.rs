@@ -7,7 +7,7 @@ use wasm_bindgen::JsCast;
 use web_sys::{Element, PointerEvent};
 
 use crate::api::{RoutePoint, slope_color, strided_indices};
-use crate::components::icons::{IconBike, IconDirections, IconElevation, IconMapPin, IconSun};
+use crate::components::icons::{IconBike, IconElevation, IconMapPin, IconSun};
 use crate::components::sidebar::format_distance;
 use crate::map_bridge;
 use crate::state::{ExploreSection, RouteColorMode, SidebarTab, UiState};
@@ -99,10 +99,6 @@ pub fn ElevationChart(
         <section hidden=move || state.route.read().is_none() class="elevation-drawer" class:elevation-collapsed=move || !state.elevation_open.get()>
             <div class="elevation-header">
                 <div class="elevation-header-left" role="group" aria-label="Route tools">
-                    <button class="ride-shortcut" aria-controls="planner" on:click=move |_| {
-                        tools_open.set(false);
-                        crate::ride::open_directions(state);
-                    }><IconDirections />"Turns"</button>
                     <button class="ride-shortcut" aria-controls="planner"
                         on:click=move |_| open_explore(ExploreSection::Places)
                     ><IconMapPin />"Places"</button>

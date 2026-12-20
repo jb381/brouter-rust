@@ -755,7 +755,6 @@ mod tests {
                     grade_pct: 0.0,
                 })
                 .collect(),
-            voice_hints: Vec::new(),
             message_rows: Vec::new(),
             highway_breakdown: Vec::new(),
             surface_breakdown: Vec::new(),

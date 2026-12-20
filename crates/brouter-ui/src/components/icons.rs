@@ -148,9 +148,6 @@ svg_icons! {
         <circle cx="18" cy="6" r="3" />
         <path d="M9 17h8a2.75 2.75 0 0 0 0-5.5H7a2.75 2.75 0 0 1 0-5.5h8" />
     },
-    IconDirections("ui-icon", "1.8") => {
-        <path d="m10.5 3-8 8a1.5 1.5 0 0 0 0 2l8.4 8.4a1.5 1.5 0 0 0 2.2 0l8.4-8.4a1.5 1.5 0 0 0 0-2L13 2.5a1.6 1.6 0 0 0-2.5.5ZM9 15v-4h7m-2.5-2.5L16 11l-2.5 2.5" />
-    },
     IconSettings("ui-icon", "1.8") => {
         <path d="M4 7h3m5 0h8M4 17h8m5 0h3" />
         <circle cx="9.5" cy="7" r="2.5" />
@@ -200,51 +197,4 @@ svg_icons! {
         <path d="M12 17v5" />
         <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
     },
-}
-
-/// Crisp vector directional icon for turn-by-turn voice instructions.
-#[component]
-pub fn TurnArrow(cmd_idx: u8) -> impl IntoView {
-    macro_rules! g {
-        ($($el:tt)*) => { view! { <g>$($el)*</g> }.into_any() };
-    }
-    let inner = match cmd_idx {
-        1 => g! { <line x1="12" y1="19" x2="12" y2="5" /><polyline points="7 10 12 5 17 10" /> },
-        2 => g! { <path d="M16 19v-7a2 2 0 0 0-2-2H6" /><polyline points="10 6 6 10 10 14" /> },
-        3 | 8 | 17 => g! { <path d="M15 19v-5l-7-7" /><polyline points="8 13 8 7 14 7" /> },
-        4 => g! { <path d="M16 19V9L7 16" /><polyline points="7 11 7 16 12 16" /> },
-        5 => g! { <path d="M8 19v-7a2 2 0 0 1 2-2h8" /><polyline points="14 6 18 10 14 14" /> },
-        6 | 9 | 18 => g! { <path d="M9 19v-5l7-7" /><polyline points="10 7 16 7 16 13" /> },
-        7 => g! { <path d="M8 19V9l9 7" /><polyline points="17 11 17 16 12 16" /> },
-        10 | 11 | 15 => g! { <path d="M16 19v-8a4 4 0 0 0-8 0v6" /><polyline points="5 14 8 17 11 14" /> },
-        13 | 14 => g! {
-            <circle cx="12" cy="12" r="4.5" />
-            <path d="M12 19v-2.5" />
-            <path d="M16.5 12H20" />
-            <polyline points="17.5 9.5 20 12 17.5 14.5" />
-        },
-        100 => g! {
-            <path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z" />
-            <circle cx="12" cy="10" r="2.5" fill="currentColor" />
-        },
-        _ => g! {
-            <line x1="6" y1="18" x2="18" y2="6" stroke-dasharray="3 2" />
-            <polyline points="12 6 18 6 18 12" />
-        },
-    };
-
-    view! {
-        <svg
-            class="turn-svg"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2.2"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            aria-hidden="true"
-        >
-            {inner}
-        </svg>
-    }
 }
