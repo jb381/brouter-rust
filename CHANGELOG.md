@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.2] - Remove photos and street preview
+
+### Removed
+- Removed the Panoramax and Wikimedia Commons photos & street preview feature from **More**, the photo gallery/lightbox, map pick mode, and the **Route Photos** Leaflet overlay (#24).
+
 ## [0.9.1] - Project-wide hardening, bug fixes, and UI polish
 
 ### Fixed
