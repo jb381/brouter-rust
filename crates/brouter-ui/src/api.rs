@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use brouter_core::climbs::{Climb, detect_climbs};
 pub use brouter_expressions::{ParamType, ProfileParamMeta};
 use gloo_net::http::Request;
 use serde::{Deserialize, Serialize};
@@ -130,6 +131,7 @@ pub struct ComputedRoute {
     pub coords_json: String,
     pub slope_segments_json: String,
     pub points: Vec<RoutePoint>,
+    pub climbs: Vec<Climb>,
     pub message_rows: Vec<Vec<String>>,
     pub highway_breakdown: Vec<TagShare>,
     pub surface_breakdown: Vec<TagShare>,
@@ -749,6 +751,10 @@ fn parse_route_value(val: &serde_json::Value) -> Result<ComputedRoute, String> {
         });
     }
 
+    // Classify once from measured elevations. The interpolated line below
+    // is for display only and must not invent climbs across data gaps.
+    let climbs = detect_climbs(points.iter().map(|p| (p.cum_dist_m, p.ele)));
+
     // Linearly interpolate missing elevations (bridges/tunnels/border nodes) so the chart has no vertical drop spikes
     let n_pts = points.len();
     let mut i = 0;
@@ -857,6 +863,7 @@ fn parse_route_value(val: &serde_json::Value) -> Result<ComputedRoute, String> {
         coords_json,
         slope_segments_json,
         points,
+        climbs,
         message_rows,
         highway_breakdown,
         surface_breakdown,
@@ -1416,6 +1423,21 @@ mod tests {
         assert_eq!(route.points.len(), 3);
         let mid_ele = route.points[1].ele.expect("interpolated mid elevation");
         assert!((mid_ele - 110.0).abs() < 1.0, "expected ~110m, got {mid_ele}");
+    }
+
+    #[test]
+    fn chart_interpolation_does_not_create_climbs_across_gaps() {
+        let route = parse_route_geojson(r#"{"features":[{
+            "properties": {},
+            "geometry": {"coordinates": [
+                [8.68, 50.10, 0], [8.68, 50.11], [8.68, 50.12, 200],
+                [8.68, 50.13, 300]
+            ]}
+        }]}"#).unwrap();
+        assert!(route.points[1].ele.is_some());
+        assert_eq!(route.climbs.len(), 1);
+        assert_eq!(route.climbs[0].start_m, route.points[2].cum_dist_m);
+        assert_eq!(route.climbs[0].rise_m, 100.0);
     }
 
     #[test]
