@@ -433,6 +433,15 @@ h1 { font: 650 20px/1.3 var(--font); letter-spacing: -.035em; }
 .main-pane { flex: 1; container-type: inline-size; }
 .map-wrap { flex: 1; position: relative; min-height: 0; isolation: isolate; overflow: hidden; }
 #brouter-map { position: absolute; inset: 0; background: #e9eee9; font-family: inherit; }
+#brouter-map:focus-visible { outline: none; }
+#brouter-map:focus-visible::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 1001;
+  border: 3px solid #6b90ff;
+  pointer-events: none;
+}
 #brouter-map .leaflet-tile-pane { filter: saturate(.62) brightness(1.025); }
 .map-history, .map-search {
   position: absolute;
