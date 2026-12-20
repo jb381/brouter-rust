@@ -509,11 +509,13 @@ h1 { font: 650 20px/1.3 var(--font); letter-spacing: -.035em; }
 .map-search {
   left: var(--inset);
   top: var(--inset);
-  width: min(400px, calc(100% - 92px));
+  width: max-content;
+  max-width: calc(100% - 92px);
   z-index: 920;
   align-items: center;
 }
 .planner-launch {
+  position: relative;
   height: 48px;
   padding: 0 14px 0 9px;
   color: var(--text);
@@ -523,16 +525,17 @@ h1 { font: 650 20px/1.3 var(--font); letter-spacing: -.035em; }
   flex: none;
 }
 .planner-launch img { width: 34px; height: auto; }
-.planner-launch:not([hidden]) + .map-search-box::before {
+.planner-launch::after {
   content: "";
   position: absolute;
   top: 12px;
+  right: -3px;
   height: 24px;
   border-left: 1px solid var(--border-strong);
 }
-.map-search:has(.planner-launch[hidden]) { max-width: 350px; }
 .map-search-box { flex: 1; min-width: 0; }
 .map-search-box .search-input-row { border-radius: var(--radius); }
+.map-search-box .search-input { width: 13ch; min-width: 0; }
 .map-search-box .search-dropdown { left: 0; }
 .search-input-row {
   display: flex;
@@ -1265,7 +1268,7 @@ button.tools-toggle[aria-expanded="true"] { color: white; background: var(--acce
   .planner-header { padding: 6px 10px 0 4px; }
   .waypoint-actions button { min-height: 44px; }
   .search-input { font-size: 16px; }
-  .map-search { width: min(426px, calc(100% - 84px)); }
+  .map-search { max-width: calc(100% - 84px); }
   .map-search .search-input-row { padding-right: 4px; }
   .search-go-btn, .search-icon-btn { width: 40px; height: 40px; }
   .elevation-header { padding: 4px 8px; }
