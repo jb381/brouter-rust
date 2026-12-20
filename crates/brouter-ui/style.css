@@ -606,7 +606,6 @@ h1 { font: 650 20px/1.3 var(--font); letter-spacing: -.035em; }
   border-radius: 8px;
   padding: 6px 10px;
 }
-.nogo-floating-pill input { width: 68px; padding: 3px 6px; font-size: 12px; }
 
 .map-loading-pill {
   position: absolute;
@@ -1221,7 +1220,9 @@ button.tools-toggle[aria-expanded="true"] { color: white; background: var(--acce
 .map-toolbar .tool-btn::after { content: attr(aria-label); }
 .map-toolbar .tool-danger { color: var(--danger); }
 .tool-divider { width: auto; height: 1px; margin: 4px; flex: none; }
-.explore-switch button { min-height: 44px; }
+.explore-switch button { min-height: 44px; font-size: 13px; font-weight: 600; }
+.explore-switch button[aria-pressed="true"]:hover { background: white; }
+.explore-switch :is(.ui-icon, .ui-icon-sm) { width: 18px; height: 18px; }
 
 /* Touch layout: the map itself adds waypoints. Keep secondary tools out of the way. */
 @media (max-width: 768px), (max-height: 560px) {
@@ -1241,7 +1242,7 @@ button.tools-toggle[aria-expanded="true"] { color: white; background: var(--acce
   .gpx-ref-pill { bottom: 100px; max-width: calc(100% - 90px); left: var(--inset); transform: none; }
   .map-search .search-dropdown { max-height: min(290px, calc(100dvh - 100px)); }
   .search-result-main, .search-add-btn { min-height: 44px; }
-  .roundtrip-fields input, .nogo-floating-pill input { font-size: 16px; }
+  .roundtrip-fields input { font-size: 16px; }
   .roundtrip-head button, .nogo-floating-pill button { min-height: 40px; min-width: 40px; }
 }
 @media (max-width: 768px) {
@@ -1521,29 +1522,50 @@ button.tools-toggle[aria-expanded="true"] { color: white; background: var(--acce
 .explore-tab { gap: 18px; }
 .explore-section-head { display: inline-flex; align-items: center; gap: 7px; }
 .explore-section-head .ui-icon, .explore-section-head .ui-icon-sm { color: var(--accent); }
-.poi-chip-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
-.poi-chip {
-  justify-content: flex-start;
-  text-align: left;
-  gap: 5px;
-  padding: 6px 8px;
-  min-height: 38px;
-  font-size: 12px;
+.stop-picker {
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+}
+.stop-toggle {
+  width: 100%;
+  min-height: 50px;
+  padding: 8px 12px;
+  border: none;
+  border-radius: inherit;
+  gap: 10px;
+  white-space: nowrap;
+}
+.stop-toggle > .ui-icon-sm { margin-left: auto; color: var(--muted); }
+.stop-toggle[aria-expanded="true"] > .ui-icon-sm { transform: rotate(180deg); }
+.stop-preview { display: flex; min-width: 0; gap: 3px; }
+.stop-preview .stop-icon { flex-shrink: 1; aspect-ratio: 1; height: auto; }
+.stop-preview:empty { display: none; }
+.stop-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border-radius: 9px;
+  background: color-mix(in srgb, currentColor 10%, white);
+}
+.stop-icon .ui-icon { width: 18px; height: 18px; }
+#stop-types { border-top: 1px solid var(--border); padding: 4px; }
+.stop-option {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 10px 6px 8px;
+  min-height: 44px;
+  border-radius: 8px;
+  font-size: 13px;
   font-weight: 500;
-  border-color: var(--border);
+  cursor: pointer;
 }
-.poi-chip.active, .poi-pinned-btn { background: var(--accent-soft); border-color: #aac5ef; color: var(--accent-hover); }
-.poi-chip .ui-icon-sm, .poi-chip-count { margin-left: auto; }
-.poi-chip:not(.active) .ui-icon-sm, .poi-chip:has(.poi-chip-count) .ui-icon-sm { display: none; }
-.poi-chip-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
-.poi-chip-count {
-  font-size: 10.5px;
-  font-weight: 700;
-  padding: 0 5px;
-  border-radius: 999px;
-  background: rgba(15, 23, 42, 0.08);
-  font-variant-numeric: tabular-nums;
-}
+.stop-option:hover, .stop-option:focus-within { background: var(--surface-subtle); }
+.stop-count { margin-left: auto; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.stop-option input { width: 17px; height: 17px; cursor: inherit; }
+.poi-pinned-btn { background: var(--accent-soft); border-color: #aac5ef; color: var(--accent-hover); }
 .explore-action-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .explore-btn { flex: 1; min-width: 0; padding: 8px 10px; font-size: 12.5px; font-weight: 600; white-space: nowrap; }
 .explore-radius { min-width: 0; margin: 0; padding: 0; border: 0; }
@@ -1590,18 +1612,6 @@ button.tools-toggle[aria-expanded="true"] { color: white; background: var(--acce
   background: transparent;
   padding: 0;
   text-align: left;
-}
-.poi-badge {
-  width: 22px;
-  height: 22px;
-  border-radius: 50%;
-  display: grid;
-  place-items: center;
-  color: #ffffff;
-  font-size: 11px;
-  font-weight: 700;
-  flex: none;
-  margin-top: 1px;
 }
 .poi-item-body { flex: 1; gap: 1px; }
 .poi-item-title-row { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; }
@@ -1744,7 +1754,7 @@ button.tools-toggle[aria-expanded="true"] { color: white; background: var(--acce
   .elevation-header-right { justify-content: center; }
   .seg-toggle button { min-width: 64px; min-height: 44px; font-size: 13px; }
   .elevation-chart-wrap { flex: none; height: clamp(88px, 16dvh, 156px); }
-  .explore-tab :is(.poi-chip, .explore-btn, .explore-radius-options label, .weather-datetime-input, .btn-compact, .icon-del, .weather-cp-row),
+  .explore-tab :is(.explore-btn, .explore-radius-options label, .weather-datetime-input, .btn-compact, .icon-del, .weather-cp-row),
   .sidebar :is(.nav-alt-btn, .wpt-jump, .icon-del, .clear-stops, .wasm-mode-toggle button) { min-height: 44px; }
   .sidebar .icon-del { min-width: 44px; }
   .wpt-move button { width: 44px; height: 44px; }
@@ -1774,8 +1784,6 @@ button.tools-toggle[aria-expanded="true"] { color: white; background: var(--acce
   .nav-stats > span { font-size: 12px; }
   .nav-stats small { font-size: 10px; }
   .planner-launch img { display: none; }
-  .explore-tab .poi-chip { font-size: 11.5px; gap: 4px; padding-inline: 5px; }
-  .explore-tab .poi-chip-count { padding: 0 2px; }
 }
 @media (max-height: 560px) {
   .planner-header { padding-block: 4px; }

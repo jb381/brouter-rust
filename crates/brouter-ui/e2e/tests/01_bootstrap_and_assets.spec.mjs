@@ -15,7 +15,7 @@ test.describe("01 · Bootstrap, Assets & Responsive Layout", () => {
     const tools = page.getByRole("button", { name: "Tools", exact: true });
     await expect(page.locator(".map-toolbar")).toBeHidden();
     await tools.click();
-    await expect(page.locator(".map-toolbar .tool-btn:visible")).toHaveCount(4);
+    await expect(page.locator(".map-toolbar .tool-btn:visible")).toHaveCount(3);
     await tools.click();
     await expect(page.getByLabel("Search places or coordinates")).toBeVisible();
 

@@ -85,14 +85,14 @@ test("tap the map, undo and reopen tools without dropping extra pins", async ({ 
   await openApp(page);
 
   const tools = page.getByRole("button", { name: "Tools", exact: true });
-  const circle = page.getByRole("button", { name: "Avoid a circle" });
+  const polygon = page.getByRole("button", { name: "Avoid a polygon" });
   const pins = page.locator(".brouter-wpt-icon");
   await expect(tools).toBeVisible();
   await expect(page.locator(".map-toolbar")).toBeHidden();
   await tools.tap();
-  await expect(circle).toBeVisible();
+  await expect(polygon).toBeVisible();
   await page.touchscreen.tap(275, 240);
-  await expect(circle).toBeHidden();
+  await expect(polygon).toBeHidden();
   await expect(pins).toHaveCount(0);
 
   await page.touchscreen.tap(160, 240);
@@ -102,9 +102,9 @@ test("tap the map, undo and reopen tools without dropping extra pins", async ({ 
   await page.getByTitle("Redo (Ctrl+Shift+Z)").tap();
   await expect(pins).toHaveCount(1);
   await tools.tap();
-  await circle.tap();
+  await polygon.tap();
   await expect(tools).toHaveAttribute("aria-expanded", "false");
-  await page.getByRole("button", { name: "Done" }).tap();
+  await page.locator(".nogo-floating-pill").getByRole("button", { name: "Cancel" }).tap();
   await tools.tap();
   await page.getByRole("button", { name: "Plan a round trip", exact: true }).tap();
   await page.getByRole("button", { name: "Close round trip" }).tap();
@@ -179,7 +179,19 @@ test("route totals and ride shortcuts stay accessible on a small phone", async (
     expect(Math.min(box.width, box.height)).toBeGreaterThanOrEqual(44);
   }
   await dock.getByText("Places").tap();
-  await expect(panel.getByText("Drinking water")).toBeVisible();
+  const picker = panel.getByRole("button", { name: /stop types/ });
+  const initialHeight = (await picker.boundingBox()).height;
+  await picker.tap();
+  const options = panel.getByRole("group", { name: "Stop types" });
+  for (const option of await options.getByRole("checkbox").all()) {
+    await option.check();
+  }
+  await expect(picker).toHaveText("7 stop types");
+  expect((await picker.boundingBox()).height).toBe(initialHeight);
+  expect(await picker.evaluate((button) => button.scrollWidth <= button.clientWidth)).toBe(true);
+  await panel.getByText("Drinking water").tap();
+  await expect(picker).toHaveText("6 stop types");
+  await picker.tap();
   const distances = panel.getByRole("group", { name: "Distance from route" });
   await expect(distances.getByRole("radio")).toHaveCount(5);
   for (const radio of await distances.getByRole("radio").all()) {

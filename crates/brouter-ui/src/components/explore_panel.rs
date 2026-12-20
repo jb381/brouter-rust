@@ -5,7 +5,10 @@
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
-use crate::components::icons::{IconCheck, IconPin, IconSun, IconWind};
+use crate::components::icons::{
+    IconBasket, IconBike, IconChevronDown, IconCoffee, IconDroplet, IconMapPin,
+    IconPin, IconShelter, IconSun, IconTent, IconTrain, IconWind,
+};
 use crate::components::sidebar::format_distance;
 use crate::enrichment::{
     PoiCategory, PoiSearchScope, count_pois_by_category, evaluate_daylight, fetch_osm_pois,
@@ -61,7 +64,24 @@ fn run_poi_search(state: UiState, scope: PoiSearchScope) {
 }
 
 #[component]
+fn StopIcon(category: PoiCategory) -> impl IntoView {
+    let icon = match category {
+        PoiCategory::Bike => IconBike().into_any(),
+        PoiCategory::Water => IconDroplet().into_any(),
+        PoiCategory::FoodShop => IconBasket().into_any(),
+        PoiCategory::Lodging => IconTent().into_any(),
+        PoiCategory::Cafe => IconCoffee().into_any(),
+        PoiCategory::Transport => IconTrain().into_any(),
+        PoiCategory::Shelter => IconShelter().into_any(),
+    };
+    view! { <span class="stop-icon" style:color=category.color()>{icon}</span> }
+}
+
+#[component]
 pub fn ExplorePanel(state: UiState) -> impl IntoView {
+    let picker_open = RwSignal::new(false);
+    let picker_button = NodeRef::<leptos::html::Button>::new();
+    let no_categories = move || state.poi_categories.read().is_empty();
     let counts = Memo::new(move |_| count_pois_by_category(&state.pois.read()));
     let route_points = move || state.route.with_untracked(|route| {
         route.as_ref().map(|route| route.points.clone())
@@ -71,6 +91,7 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
             state.poi_error.set(Some("Plan a route first to search along it.".to_owned()));
             return;
         };
+        picker_open.set(false);
         run_poi_search(state, PoiSearchScope::Corridor {
             route_points: points,
             radius_m: state.poi_corridor_m.get_untracked(),
@@ -87,6 +108,7 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
             state.poi_error.set(Some("Zoom in to search a smaller map area.".to_owned()));
             return;
         }
+        picker_open.set(false);
         run_poi_search(state, PoiSearchScope::Viewport {
             bounds,
             route_points: route_points(),
@@ -128,9 +150,16 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
                 ].into_iter().map(|(section, label)| view! {
                     <button aria-pressed=move || (state.explore_section.get() == section).to_string()
                         on:click=move |_| {
+                            picker_open.set(false);
                             state.explore_section.set(section);
                         }
-                    >{label}</button>
+                    >
+                        {match section {
+                            ExploreSection::Places => IconMapPin().into_any(),
+                            ExploreSection::Weather => IconSun().into_any(),
+                        }}
+                        {label}
+                    </button>
                 }).collect_view()}
             </div>
             // ----------------------------------------------------------------
@@ -149,28 +178,54 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
                     })}
                 </div>
 
-                <div class="poi-chip-grid" role="group" aria-label="POI categories">
-                    {PoiCategory::ALL.into_iter().map(|cat| {
-                        let dot_style = format!("background:{};", cat.color());
-                        view! {
-                            <button
-                                class="poi-chip"
-                                disabled=move || state.poi_loading.get()
-                                class:active=move || state.poi_categories.get().contains(&cat)
-                                aria-pressed=move || state.poi_categories.get().contains(&cat).to_string()
-                                on:click=move |_| state.toggle_poi_category(cat)
-                            >
-                                <span class="poi-chip-dot" style=dot_style></span>
-                                <span>{cat.label()}</span>
-                                <IconCheck />
-                                {move || {
-                                    counts.read().get(&cat).copied().filter(|&n| n > 0).map(|n| view! {
-                                        <span class="poi-chip-count">{n}</span>
-                                    })
-                                }}
-                            </button>
+                <div class="stop-picker" on:keydown=move |ev| {
+                    if ev.key() == "Escape" && picker_open.get_untracked() {
+                        ev.prevent_default();
+                        picker_open.set(false);
+                        if let Some(button) = picker_button.get_untracked() {
+                            let _ = button.focus();
                         }
-                    }).collect_view()}
+                    }
+                }>
+                    <button class="stop-toggle" node_ref=picker_button
+                        aria-expanded=move || picker_open.get().to_string()
+                        aria-controls="stop-types"
+                        title=move || {
+                            state.poi_categories.read().iter()
+                                .map(|cat| cat.label()).collect::<Vec<_>>().join(", ")
+                        }
+                        on:click=move |_| picker_open.update(|open| *open = !*open)
+                    >
+                        <span class="stop-preview">
+                            {move || {
+                                let selected = state.poi_categories.read();
+                                PoiCategory::ALL.into_iter()
+                                    .filter(|cat| selected.contains(cat))
+                                    .map(|cat| view! { <StopIcon category=cat /> })
+                                    .collect_view()
+                            }}
+                        </span>
+                        {move || match state.poi_categories.read().as_slice() {
+                            [] => "Choose stop types".to_owned(),
+                            [cat] => cat.label().to_owned(),
+                            cats => format!("{} stop types", cats.len()),
+                        }}
+                        <IconChevronDown />
+                    </button>
+                    <div id="stop-types" role="group" aria-label="Stop types" hidden=move || !picker_open.get()>
+                        {PoiCategory::ALL.into_iter().map(|cat| view! {
+                            <label class="stop-option">
+                                <StopIcon category=cat />
+                                {cat.label()}
+                                <span class="stop-count">{move || counts.read().get(&cat).copied()}</span>
+                                <input type="checkbox"
+                                    disabled=move || state.poi_loading.get()
+                                    prop:checked=move || state.poi_categories.read().contains(&cat)
+                                    on:change=move |_| state.toggle_poi_category(cat)
+                                />
+                            </label>
+                        }).collect_view()}
+                    </div>
                 </div>
 
                 <fieldset class="explore-radius" disabled=move || state.poi_loading.get() hidden=move || state.route.read().is_none()>
@@ -196,14 +251,14 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
                     <button
                         class="primary explore-btn"
                         hidden=move || state.route.read().is_none()
-                        disabled=move || state.poi_loading.get() || state.loading.get()
+                        disabled=move || no_categories() || state.poi_loading.get() || state.loading.get()
                         title="Find selected POIs along the computed route corridor"
                         on:click=search_pois_along_route
                     >"Along route"</button>
                     <button
                         class="explore-btn"
                         class:primary=move || state.route.read().is_none()
-                        disabled=move || state.poi_loading.get()
+                        disabled=move || no_categories() || state.poi_loading.get()
                         title="Search selected POIs in the current map viewport"
                         on:click=search_pois_in_area
                     >{move || if state.route.read().is_some() { "This area" } else { "Search this area" }}</button>
@@ -234,7 +289,6 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
                             <div class="pinned-pois-list">
                                 {pinned.into_iter().map(|pin| {
                                     let id_del = pin.id.clone();
-                                    let dot_style = format!("background:{};", pin.category.color());
                                     view! {
                                         <div class="pinned-poi-row">
                                             <button
@@ -245,7 +299,7 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
                                                     map_bridge::pan_to_zoom(pin.lon, pin.lat, 15);
                                                 }
                                             >
-                                                <span class="poi-chip-dot" style=dot_style></span>
+                                                <StopIcon category=pin.category />
                                                 <span class="pinned-poi-name">{pin.name}</span>
                                             </button>
                                             <button
@@ -270,7 +324,6 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
                             {pois.into_iter().map(|poi| {
                                 let is_pinned = pinned.iter().any(|p| p.id == poi.id);
                                 let poi_id_pin = poi.id.clone();
-                                let dot_style = format!("background:{};", poi.category.color());
                                 let lon = poi.lon;
                                 let lat = poi.lat;
                                 let km_tag = poi.route_dist_m.map(|d| format!("km {:.1}", d / 1000.0));
@@ -289,7 +342,7 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
                                                 map_bridge::pan_to_zoom(lon, lat, 15);
                                             }
                                         >
-                                            <span class="poi-badge" style=dot_style>{poi.category.badge_char()}</span>
+                                            <StopIcon category=poi.category />
                                             <span class="poi-item-body">
                                                 <span class="poi-item-title-row">
                                                     <span class="poi-item-name">{poi.name}</span>
