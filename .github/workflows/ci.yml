@@ -350,10 +350,12 @@ jobs:
       - name: Publish frontend performance metrics summary
         if: always() && hashFiles('frontend-perf.json') != ''
         run: |
-          echo "### Frontend Performance Metrics" >> "$GITHUB_STEP_SUMMARY"
-          echo '```json' >> "$GITHUB_STEP_SUMMARY"
-          cat frontend-perf.json >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "### Frontend Performance Metrics"
+            echo '```json'
+            cat frontend-perf.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload Playwright report on failure
         if: failure()

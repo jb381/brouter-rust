@@ -161,7 +161,7 @@ jobs:
 
       - name: Generate SHA256 checksums
         working-directory: release-assets
-        run: sha256sum *.tar.gz > SHA256SUMS.txt
+        run: sha256sum -- *.tar.gz > SHA256SUMS.txt
 
       - name: Upload assets to GitHub Release
         uses: softprops/action-gh-release@v3
