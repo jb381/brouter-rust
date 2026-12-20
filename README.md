@@ -32,6 +32,7 @@ An idiomatic, zero-`unsafe` Rust port of [`abrensch/brouter`](https://github.com
   - **No-Go Polygon Drawing & Roundtrip Loop Generator** directly on the map.
   - **Full URL Hash Permalink Parity**: encodes map view, waypoints (with `,d` direct beeline flags), circular & polygonal no-gos, active custom/built-in profile, `profile:<k>=<v>` overrides, and alternative index.
   - Slope-colored routes, address/coordinate search, click-on-route via-point insertion, 50-step Undo/Redo, `AbortController` cancellation, GPX overlay, live `.brf` editor, and self-hosted Leaflet 1.9.4 assets.
+  - **Keyboard shortcuts**. With the map focused, press `/` to search, `F` to fit the route, the arrow keys to pan, or `+` and `-` to zoom. Use `Ctrl/⌘+Z` to undo a route edit and `Ctrl/⌘+Shift+Z` or `Ctrl/⌘+Y` to redo it. Press `Esc` to cancel an unfinished polygon or dismiss an open panel.
 
 ## Workspace Layout
 

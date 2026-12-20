@@ -173,56 +173,49 @@ pub fn App() -> impl IntoView {
     // Keep the last public viewport in copied links while viewing a GPS fix.
     let permalink_view = RwSignal::new(Some((zoom, lat, lon)));
 
-    // Global keyboard shortcuts: Escape dismissal, Ctrl/Cmd+Z for Undo, Ctrl/Cmd+Shift+Z or Ctrl+Y for Redo
+    // Let focused controls handle their own keys before applying planner shortcuts.
     let keydown_handle = window_event_listener(ev::keydown, move |ev: web_sys::KeyboardEvent| {
-        if ev.key() == "Escape" && !ev.default_prevented() {
-            if state.editor_open.get_untracked() {
-                ev.prevent_default();
-                state.editor_seq.update(|s| *s += 1);
-                state.editor_open.set(false);
-                return;
-            }
-            if tools_open.get_untracked() {
-                ev.prevent_default();
-                tools_open.set(false);
-                return;
-            }
-            if state.roundtrip_open.get_untracked() {
-                ev.prevent_default();
-                state.roundtrip_open.set(false);
-                return;
-            }
-        }
-        if state.editor_open.get_untracked() {
-            return;
-        }
-        // Do not hijack native undo/redo while typing in inputs or textareas
-        if let Some(target) = ev.target()
-            && let Some(el) = target.dyn_ref::<web_sys::Element>()
-        {
-            let tag = el.tag_name();
-            if tag.eq_ignore_ascii_case("INPUT")
-                || tag.eq_ignore_ascii_case("TEXTAREA")
-                || tag.eq_ignore_ascii_case("SELECT")
-            {
-                return;
-            }
-        }
-        let mod_key = ev.ctrl_key() || ev.meta_key();
-        if !mod_key {
+        if ev.default_prevented() || ev.is_composing() || ev.alt_key() {
             return;
         }
         let key = ev.key();
-        if key.eq_ignore_ascii_case("z") {
-            ev.prevent_default();
-            if ev.shift_key() {
-                state.redo();
+        if key == "Escape" && !ev.ctrl_key() && !ev.meta_key() && !ev.shift_key() {
+            if state.editor_open.get_untracked() {
+                state.editor_seq.update(|s| *s += 1);
+                state.editor_open.set(false);
+            } else if tools_open.get_untracked() {
+                tools_open.set(false);
+            } else if state.roundtrip_open.get_untracked() {
+                state.roundtrip_open.set(false);
+            } else if state.draw_mode.get_untracked() == DrawMode::NogoPolygon
+                && state.ride_tab.get_untracked().is_none()
+            {
+                state.draw_mode.set(DrawMode::Waypoint);
             } else {
-                state.undo();
+                return;
             }
-        } else if key.eq_ignore_ascii_case("y") {
+            ev.prevent_default();
+            return;
+        }
+        if ev.ctrl_key() == ev.meta_key() || state.editor_open.get_untracked() {
+            return;
+        }
+        if let Some(target) = ev.target()
+            && let Some(el) = target.dyn_ref::<web_sys::HtmlElement>()
+            && (matches!(el.tag_name().as_str(), "INPUT" | "TEXTAREA" | "SELECT")
+                || el.is_content_editable())
+        {
+            return;
+        }
+        let z = key.eq_ignore_ascii_case("z");
+        if ((z && ev.shift_key()) || (key.eq_ignore_ascii_case("y") && !ev.shift_key()))
+            && !state.redo_stack.read_untracked().is_empty()
+        {
             ev.prevent_default();
             state.redo();
+        } else if z && !ev.shift_key() && !state.undo_stack.read_untracked().is_empty() {
+            ev.prevent_default();
+            state.undo();
         }
     });
     on_cleanup(move || keydown_handle.remove());
@@ -654,9 +647,40 @@ pub fn App() -> impl IntoView {
         }
     };
 
-    let fit_route = move |_| {
+    let fit_route = move || {
         if let Some(route) = state.route.read_untracked().as_ref() {
             map_bridge::fit_route(&route.coords_json);
+        }
+    };
+    let map_search_input = NodeRef::<leptos::html::Input>::new();
+    let map_keydown = move |ev: web_sys::KeyboardEvent| {
+        // Scope single-character shortcuts to the map itself, excluding controls within it.
+        if ev.default_prevented()
+            || ev.is_composing()
+            || ev.ctrl_key()
+            || ev.meta_key()
+            || ev.alt_key()
+            || !ev.target().is_some_and(|target| {
+                target
+                    .dyn_ref::<web_sys::Element>()
+                    .is_some_and(|el| el.id() == "brouter-map")
+            })
+        {
+            return;
+        }
+
+        match ev.key().as_str() {
+            "/" => {
+                if let Some(input) = map_search_input.get_untracked() {
+                    ev.prevent_default();
+                    let _ = input.focus();
+                }
+            }
+            "f" | "F" if state.route.read_untracked().is_some() && !ev.repeat() => {
+                ev.prevent_default();
+                fit_route();
+            }
+            _ => {}
         }
     };
     let gpx_input_ref = NodeRef::<leptos::html::Input>::new();
@@ -713,7 +737,7 @@ pub fn App() -> impl IntoView {
                             }
                         }
                     >
-                        <div id="brouter-map"></div>
+                        <div id="brouter-map" role="region" aria-label="Route map" on:keydown=map_keydown></div>
 
                         // Hidden multi-file input for GPX parcours & .rd5 import button
                         <input
@@ -742,7 +766,7 @@ pub fn App() -> impl IntoView {
                                 <img src="assets/mark.svg" width="38" height="31" alt="BRouter.courses" />
                                 "Planner"
                             </button>
-                            <SearchBox state=state />
+                            <SearchBox state=state input_ref=map_search_input />
                         </div>
 
                         <div class="map-history" role="group" aria-label="History"
@@ -751,12 +775,14 @@ pub fn App() -> impl IntoView {
                             <button
                                 class="tool-btn"
                                 title="Undo (Ctrl+Z)"
+                                aria-keyshortcuts="Control+Z Meta+Z"
                                 disabled=move || state.undo_stack.read().is_empty()
                                 on:click=move |_| state.undo()
                             ><IconUndo /></button>
                             <button
                                 class="tool-btn"
                                 title="Redo (Ctrl+Shift+Z)"
+                                aria-keyshortcuts="Control+Shift+Z Meta+Shift+Z Control+Y Meta+Y"
                                 disabled=move || state.redo_stack.read().is_empty()
                                 on:click=move |_| state.redo()
                             ><IconRedo /></button>
@@ -814,9 +840,10 @@ pub fn App() -> impl IntoView {
                             <div class="tool-divider"></div>
                             <button
                                 class="tool-btn"
-                                title="Zoom to fit route" aria-label="Zoom to fit route"
+                                title="Zoom to fit route (F with map focused)"
+                                aria-label="Zoom to fit route" aria-keyshortcuts="F"
                                 hidden=move || state.route.read().is_none()
-                                on:click=fit_route
+                                on:click=move |_| fit_route()
                             ><IconFit /></button>
                             <button
                                 class="tool-btn tool-danger"
@@ -858,10 +885,9 @@ pub fn App() -> impl IntoView {
                                             }
                                         }
                                     >"Finish"</button>
-                                    <button on:click=move |_| {
-                                        state.draft_polygon.set(Vec::new());
-                                        state.draw_mode.set(DrawMode::Waypoint);
-                                    }>"Cancel"</button>
+                                    <button title="Cancel polygon (Esc)" aria-keyshortcuts="Escape"
+                                        on:click=move |_| state.draw_mode.set(DrawMode::Waypoint)
+                                    >"Cancel"</button>
                                 </div>
                             }
                         })}
