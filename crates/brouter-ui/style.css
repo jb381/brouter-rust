@@ -1861,14 +1861,25 @@ button.tools-toggle[aria-expanded="true"] { color: white; background: var(--acce
   border-color: #d97706;
   box-shadow: inset 0 0 0 1px #d97706;
 }
+.climb-count {
+  display: grid;
+  justify-items: center;
+  font-variant-numeric: tabular-nums;
+}
+.climb-count span { color: var(--muted); font-size: 11px; }
+[data-category="Cat 4"] { --climb-color: #087775; }
+[data-category="Cat 3"] { --climb-color: #2159c6; }
+[data-category="Cat 2"] { --climb-color: #6941b7; }
+[data-category="Cat 1"] { --climb-color: #b51e53; }
+[data-category="HC"] { --climb-color: #312442; }
 .climb-category {
-  background: var(--accent-soft);
-  color: var(--accent-hover);
+  background: var(--climb-color);
+  color: white;
+  text-align: center;
   border-radius: 4px;
   padding: 1px 5px;
   font-weight: 750;
 }
-.climb-card[aria-pressed=true] .climb-category { background: #fbbf24; color: var(--text); }
 .climb-start { color: var(--muted); font-weight: 500; }
 .climb-stats { grid-column: 1 / -1; }
 .climb-step { flex: none; padding: 7px; }
@@ -1876,8 +1887,9 @@ button.tools-toggle[aria-expanded="true"] { color: white; background: var(--acce
 .climb-span {
   position: absolute;
   bottom: 0;
-  height: 3px;
-  background: var(--accent);
+  height: 4px;
+  min-width: 1px;
+  background: var(--climb-color);
   border-radius: 2px;
   pointer-events: none;
 }

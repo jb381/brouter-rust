@@ -1,13 +1,13 @@
 //! Interactive BRouter-web style elevation profile chart with slope coloring,
 //! crisp HTML axis/tooltip overlays (zero SVG text distortion), and map hover, click and range selection.
 
-use brouter_core::climbs::{Category, Climb, detect_climbs};
+use brouter_core::climbs::{Category, Climb};
 use leptos::ev;
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::{Element, PointerEvent};
 
-use crate::api::{RoutePoint, slope_color, strided_indices};
+use crate::api::{RoutePoint, slope_color};
 use crate::components::icons::{
     IconChevronDown, IconChevronUp, IconElevation, IconMapPin, IconSun,
 };
@@ -25,6 +25,35 @@ fn elevation_bounds(points: &[RoutePoint]) -> Option<(f64, f64)> {
         }
     }
     min_e.is_finite().then_some((min_e, max_e))
+}
+
+/// Keep the low and high point of each bucket in track order. A fixed
+/// stride can skip a whole summit between adjacent rendered vertices.
+fn profile_indices(points: &[RoutePoint]) -> Vec<usize> {
+    const LIMIT: usize = 450;
+    if points.len() <= LIMIT {
+        return (0..points.len()).collect();
+    }
+    let mut indices = Vec::with_capacity(LIMIT);
+    indices.push(0);
+    let last = points.len() - 1;
+    let step = (last - 1).div_ceil((LIMIT - 2) / 2);
+    for start in (1..last).step_by(step) {
+        let (mut low, mut high) = (start, start);
+        for i in start + 1..(start + step).min(last) {
+            if points[i].ele < points[low].ele {
+                low = i;
+            } else if points[i].ele > points[high].ele {
+                high = i;
+            }
+        }
+        indices.push(low.min(high));
+        if low != high {
+            indices.push(low.max(high));
+        }
+    }
+    indices.push(last);
+    indices
 }
 
 /// Keep the fractional part for precise selection even on sparse, straight legs.
@@ -56,7 +85,12 @@ fn plot_distance(ev: &PointerEvent, max_dist: f64) -> Option<(Element, f64)> {
     Some((el, frac * max_dist))
 }
 
-type Selection = RwSignal<Option<(f64, f64)>>;
+#[derive(Clone, Copy)]
+struct Selection {
+    start: f64,
+    end: f64,
+    climb: Option<usize>,
+}
 
 fn category_label(category: Category) -> &'static str {
     match category {
@@ -68,34 +102,45 @@ fn category_label(category: Category) -> &'static str {
     }
 }
 
-fn climb_picker(climbs: Vec<Climb>, state: UiState, selection: Selection) -> impl IntoView {
+fn climb_picker(
+    climbs: &[Climb],
+    state: UiState,
+    selection: RwSignal<Option<Selection>>,
+) -> impl IntoView + use<> {
     let count = climbs.len();
-    let select = move |climb: Climb| {
+    // Dragging a custom range shouldn't update every climb card on every move.
+    let active = Memo::new(move |_| selection.get().and_then(|s| s.climb));
+    let buttons = StoredValue::new(
+        (0..count)
+            .map(|_| NodeRef::<leptos::html::Button>::new())
+            .collect::<Vec<_>>(),
+    );
+    let select = move |index: usize| {
         let route = state.route.read_untracked();
         let Some(route) = route.as_ref() else { return };
+        let Some(climb) = route.climbs.get(index) else {
+            return;
+        };
         state.hovered_point_idx.set(None);
-        selection.set(Some((climb.start_m, climb.end_m)));
+        selection.set(Some(Selection {
+            start: climb.start_m,
+            end: climb.end_m,
+            climb: Some(index),
+        }));
         map_bridge::set_route_selection(
             track_index(&route.points, climb.start_m),
             track_index(&route.points, climb.end_m),
             true,
         );
+        if let Some(button) = buttons.with_value(|refs| refs[index].get_untracked()) {
+            button.scroll_into_view();
+        }
     };
-
     let cards = climbs
         .iter()
-        .copied()
         .enumerate()
         .map(|(i, climb)| {
-            let button = NodeRef::<leptos::html::Button>::new();
-            let active = move || selection.get() == Some((climb.start_m, climb.end_m));
-            Effect::new(move |_| {
-                if active()
-                    && let Some(el) = button.get()
-                {
-                    el.scroll_into_view();
-                }
-            });
+            let button = buttons.with_value(|refs| refs[i]);
             let category = category_label(climb.category);
             let start = format_distance(climb.start_m.round() as i32);
             let stats = format!(
@@ -110,9 +155,10 @@ fn climb_picker(climbs: Vec<Climb>, state: UiState, selection: Selection) -> imp
             );
             view! {
                 <button class="climb-card" node_ref=button
-                    aria-pressed=move || active().to_string()
+                    data-category=category
+                    aria-pressed=move || (active.get() == Some(i)).to_string()
                     aria-label=label
-                    on:click=move |_| select(climb)>
+                    on:click=move |_| select(i)>
                     <span class="climb-category">{category}</span>
                     <span class="climb-start">{format!("at {start}")}</span>
                     <span class="climb-stats">{stats}</span>
@@ -121,24 +167,22 @@ fn climb_picker(climbs: Vec<Climb>, state: UiState, selection: Selection) -> imp
         })
         .collect_view();
 
-    let climbs = StoredValue::new(climbs);
     let step = move |forward: bool| {
-        climbs.with_value(|climbs| {
-            let current = selection.get_untracked();
-            let index = climbs
-                .iter()
-                .position(|c| current == Some((c.start_m, c.end_m)));
-            let next = if forward {
-                index.map_or(0, |i| (i + 1) % count)
-            } else {
-                index.map_or(count - 1, |i| (i + count - 1) % count)
-            };
-            select(climbs[next]);
+        let index = active.get_untracked();
+        select(if forward {
+            index.map_or(0, |i| (i + 1) % count)
+        } else {
+            index.map_or(count - 1, |i| (i + count - 1) % count)
         });
     };
     view! {
         <div class="climb-picker" role="group" aria-label="Classified climbs">
-            <strong>{if count == 1 { "1 climb".to_owned() } else { format!("{count} climbs") }}</strong>
+            <div class="climb-count" aria-live="polite" aria-atomic="true">
+                <strong>{if count == 1 { "Climb" } else { "Climbs" }}</strong>
+                <span>{move || active.get().map_or_else(
+                    || count.to_string(), |i| format!("{} / {count}", i + 1)
+                )}</span>
+            </div>
             <button class="climb-step" hidden=count == 1 aria-label="Previous climb" on:click=move |_| step(false)>
                 <IconChevronDown />
             </button>
@@ -158,7 +202,7 @@ pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoVi
     const PAD_B: f64 = 4.0;
 
     let drag = StoredValue::new(None::<Drag>);
-    let selection = RwSignal::new(None::<(f64, f64)>);
+    let selection = RwSignal::new(None::<Selection>);
     let clear_selection = move || {
         drag.set_value(None);
         selection.set(None);
@@ -276,7 +320,8 @@ pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoVi
             </div>
 
             {move || state.elevation_open.get().then(|| {
-                let Some(route) = state.route.get() else {
+                let route = state.route.read();
+                let Some(route) = route.as_ref() else {
                     return view! {
                         <div class="elevation-empty">
                             "Click two or more points on the map to plan a route and inspect its elevation & slope profile."
@@ -284,13 +329,13 @@ pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoVi
                     }.into_any();
                 };
 
-                let pts = route.points;
+                let pts = &route.points;
                 if pts.len() < 2 {
                     return view! { <div class="elevation-empty">"Not enough trackpoints."</div> }.into_any();
                 }
 
                 let max_dist = pts.last().map_or(1.0, |p| p.cum_dist_m).max(1.0);
-                let Some((min_ele, max_ele)) = elevation_bounds(&pts) else {
+                let Some((min_ele, max_ele)) = elevation_bounds(pts) else {
                     return view! {
                         <div class="elevation-empty">"No elevation data available for this route."</div>
                     }.into_any();
@@ -301,8 +346,7 @@ pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoVi
                 let bottom_y = PAD_T + plot_h;
                 let mid_ele = (min_ele + max_ele) * 0.5;
 
-                // Downsample rendered SVG vertices to <= 450 buckets for instant 60fps rendering on 600 km routes
-                let sample_idx = strided_indices(pts.len(), 450);
+                let sample_idx = profile_indices(pts);
 
                 let mut area_pts = String::with_capacity(sample_idx.len() * 14 + 32);
                 let mut colored_runs: Vec<(&'static str, String)> = Vec::new();
@@ -376,7 +420,7 @@ pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoVi
                         state.hovered_point_idx.set(None);
                         let start = active.start_m.min(distance);
                         let end = active.start_m.max(distance);
-                        selection.set((start < end).then_some((start, end)));
+                        selection.set((start < end).then_some(Selection { start, end, climb: None }));
                         map_bridge::set_route_selection(
                             track_index(points, start), track_index(points, end), finished,
                         );
@@ -393,20 +437,23 @@ pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoVi
                     }
                 };
 
-                // Analyse the original profile before it is moved into the hover handler.
-                let climbs = detect_climbs(pts.iter().map(|p| (p.cum_dist_m, p.ele)));
+                let climbs = &route.climbs;
                 let spans = climbs.iter().map(|c| view! {
-                    <div class="climb-span" style=format!(
+                    <div class="climb-span" data-category=category_label(c.category) style=format!(
                         "left:{:.3}%; width:{:.3}%;",
                         c.start_m / max_dist * 100.0,
                         c.length_m() / max_dist * 100.0,
                     )></div>
                 }).collect_view();
                 let picker = (!climbs.is_empty()).then(|| climb_picker(climbs, state, selection));
-                let pts_hover = pts;
                 let hover_overlay = move || {
                     let idx = state.hovered_point_idx.get()?;
-                    let pt = pts_hover.get(idx)?;
+                    let route = state.route.read_untracked();
+                    let route = route.as_ref()?;
+                    let pt = route.points.get(idx)?;
+                    let i = route.climbs.partition_point(|c| c.end_m < pt.cum_dist_m);
+                    let climb = route.climbs.get(i).filter(|c| c.start_m <= pt.cum_dist_m)
+                        .map(|c| format!("Climb {} · {}", i + 1, category_label(c.category)));
                     let x_pct = (pt.cum_dist_m / max_dist * 100.0).clamp(0.0, 100.0);
                     let e = pt.ele.unwrap_or(min_ele);
                     let y_pct = ((PAD_T + (1.0 - (e - min_ele) / span) * plot_h) / H * 100.0)
@@ -446,7 +493,7 @@ pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoVi
                             <span>{ele_str}</span>
                             <span>" · "</span>
                             <span style=format!("color:{grade_col}; font-weight:700;")>{grade_str}</span>
-                            <small class="ele-drag-hint">"Drag to highlight on map"</small>
+                            <small class="ele-drag-hint">{climb.unwrap_or_else(|| "Drag to highlight on map".to_owned())}</small>
                         </div>
                     })
                 };
@@ -513,7 +560,7 @@ pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoVi
                                     }).collect_view()}
                                 </svg>
                                 {spans}
-                                {move || selection.get().map(|(start, end)| view! {
+                                {move || selection.get().map(|Selection { start, end, .. }| view! {
                                     <div class="ele-selection" style=format!(
                                         "left:{:.3}%; width:{:.3}%;",
                                         start / max_dist * 100.0,
@@ -536,7 +583,7 @@ pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoVi
                                     }
                                     on:click=move |_| clear_selection()
                                 >
-                                    {move || selection.get().map(|(start, end)| {
+                                    {move || selection.get().map(|Selection { start, end, .. }| {
                                         format_distance((end - start).round() as i32)
                                     })}
                                     " · Clear ×"
@@ -553,6 +600,27 @@ pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoVi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_profiles_keep_peaks_and_valleys_in_route_order() {
+        let mut points = vec![
+            RoutePoint {
+                lon: 0.0,
+                lat: 0.0,
+                ele: Some(200.0),
+                cum_dist_m: 0.0,
+                grade_pct: 0.0,
+            };
+            10_000
+        ];
+        points[37].ele = Some(350.0);
+        points[38].ele = Some(100.0);
+        let indices = profile_indices(&points);
+        assert!(indices.len() <= 450);
+        assert_eq!(&indices[..3], &[0, 37, 38]);
+        assert_eq!(indices.last(), Some(&9999));
+        assert!(indices.windows(2).all(|pair| pair[0] < pair[1]));
+    }
 
     #[test]
     fn selection_uses_distance_between_vertices_and_skips_duplicate_points() {

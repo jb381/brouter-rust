@@ -738,6 +738,7 @@ mod tests {
             message_rows: Vec::new(),
             highway_breakdown: Vec::new(),
             surface_breakdown: Vec::new(),
+            climbs: Vec::new(),
         }
     }
 

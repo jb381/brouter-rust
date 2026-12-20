@@ -57,6 +57,16 @@ struct Sample {
 }
 
 impl Sample {
+    // Match the profile's 35% grade limit. Reject only a sharp reversal on
+    // *both* sides, preserving real summits followed by a steep descent.
+    fn is_outlier(self, before: Self, after: Self) -> bool {
+        let incoming = self.elevation - before.elevation;
+        let outgoing = after.elevation - self.elevation;
+        incoming.abs() > 0.35 * (self.distance - before.distance)
+            && outgoing.abs() > 0.35 * (after.distance - self.distance)
+            && incoming.signum() != outgoing.signum()
+    }
+
     // Measure progress relative to a 2% incline. A flat approach then
     // moves the foot forward and a flat summit doesn't extend the climb.
     fn progress_from(self, other: Self) -> f64 {
@@ -84,31 +94,52 @@ pub fn detect_climbs(profile: impl IntoIterator<Item = (f64, Option<f64>)>) -> V
         }
     };
 
+    // Deduplicate before looking ahead so repeated vertices cannot hide
+    // an isolated spike. Keep gaps in the stream as explicit run breaks.
+    let mut last_distance = None;
+    let mut samples = profile
+        .into_iter()
+        .filter_map(|(distance, elevation)| {
+            let Some(elevation) = elevation.filter(|e| e.is_finite() && distance.is_finite())
+            else {
+                last_distance = None;
+                return Some(None);
+            };
+            if last_distance.is_some_and(|d| distance <= d) {
+                return None;
+            }
+            last_distance = Some(distance);
+            Some(Some(Sample {
+                distance,
+                elevation,
+            }))
+        })
+        .peekable();
+
     let mut run = None;
     let mut previous = None;
-    for (distance, elevation) in profile {
-        let Some(elevation) = elevation.filter(|e| e.is_finite() && distance.is_finite()) else {
+    while let Some(sample) = samples.next() {
+        let Some(point) = sample else {
             if let Some((foot, summit)) = run.take() {
                 finish(foot, summit);
             }
             previous = None;
             continue;
         };
-        if previous.is_some_and(|d| distance <= d) {
+        if let (Some(before), Some(Some(after))) = (previous, samples.peek())
+            && point.is_outlier(before, *after)
+        {
             continue;
         }
-        previous = Some(distance);
+        previous = Some(point);
 
-        let point = Sample {
-            distance,
-            elevation,
-        };
         let (foot, summit) = run.get_or_insert((point, point));
-        if point.progress_from(*summit) <= -15.0 || point.progress_from(*foot) <= 0.0 {
+        let progress = point.progress_from(*summit);
+        if progress > 0.0 {
+            *summit = point;
+        } else if progress <= -15.0 || point.progress_from(*foot) <= 0.0 {
             finish(*foot, *summit);
             *foot = point;
-            *summit = point;
-        } else if point.progress_from(*summit) > 0.0 {
             *summit = point;
         }
     }
@@ -184,6 +215,45 @@ mod tests {
                 (6500., 11500., Two)
             ]
         );
+    }
+
+    #[test]
+    fn isolated_spikes_and_pits_do_not_create_or_split_climbs() {
+        for glitch in [400., -150.] {
+            let profile = [
+                (0., 0.),
+                (980., 98.),
+                (1000., glitch),
+                (1000., glitch),
+                (1010., 101.),
+                (2000., 200.),
+            ];
+            let climbs = detect_climbs(profile.map(|(d, h)| (d, Some(h))));
+            assert_eq!(
+                climbs,
+                [Climb {
+                    start_m: 0.,
+                    end_m: 2000.,
+                    rise_m: 200.,
+                    category: Three,
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn a_real_summit_survives_irregular_sampling_and_a_sharp_descent() {
+        let sparse = [(0., 0.), (1000., 100.), (1040., 80.)];
+        let dense = [
+            (0., 0.),
+            (50., 5.),
+            (950., 95.),
+            (1000., 100.),
+            (1040., 80.),
+        ];
+        let climbs = detect_climbs(sparse.map(|(d, h)| (d, Some(h))));
+        assert_eq!(climbs.len(), 1);
+        assert_eq!(climbs, detect_climbs(dense.map(|(d, h)| (d, Some(h)))));
     }
 
     #[test]

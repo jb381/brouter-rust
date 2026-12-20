@@ -71,6 +71,9 @@ test.describe("03 · Elevation Chart, Slope Toggle & Data Tab", () => {
     await expect(cards.first()).toContainText("Cat 4");
     await expect(cards.last()).toContainText("Cat 3");
     await expect(cards.last()).toContainText("+200 m · 10.0%");
+    const plot = await page.locator(".ele-plot-area").boundingBox();
+    await page.mouse.move(plot.x + plot.width * 0.6, plot.y + 10);
+    await expect(page.locator(".ele-tooltip")).toContainText("Climb 2 · Cat 3");
     const line = page.locator(".route-selection");
     await expect(line).toHaveCount(0);
     await cards.first().click();
@@ -80,7 +83,7 @@ test.describe("03 · Elevation Chart, Slope Toggle & Data Tab", () => {
     await expect(cards.last()).toHaveAttribute("aria-pressed", "true");
     await expect(cards.last()).toBeInViewport({ ratio: 1 });
     await expect(line).toBeInViewport();
-    const plot = await page.locator(".ele-plot-area").boundingBox();
+    await expect(page.locator(".climb-count")).toContainText("2 / 2");
     const band = await page.locator(".ele-selection").boundingBox();
     expect((band.x - plot.x) / plot.width).toBeCloseTo(0.4, 2);
     expect(band.width / plot.width).toBeCloseTo(0.4, 2);
@@ -88,6 +91,13 @@ test.describe("03 · Elevation Chart, Slope Toggle & Data Tab", () => {
     await expect(cards.first()).toHaveAttribute("aria-pressed", "true");
     await page.getByRole("button", { name: "Previous climb" }).click();
     await expect(cards.last()).toHaveAttribute("aria-pressed", "true");
+    // A custom drag must clear the active card while keeping the new map range.
+    await page.mouse.move(plot.x + plot.width * 0.3, plot.y + 10);
+    await page.mouse.down();
+    await page.mouse.move(plot.x + plot.width * 0.7, plot.y + 10);
+    await page.mouse.up();
+    await expect(page.locator('.climb-card[aria-pressed="true"]')).toHaveCount(0);
+    await expect(line).toBeVisible();
     await page.keyboard.press("Escape");
     await expect(line).toHaveCount(0);
     await expect(page.locator('.climb-card[aria-pressed="true"]')).toHaveCount(0);

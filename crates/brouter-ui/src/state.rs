@@ -973,6 +973,7 @@ mod tests {
                 message_rows: Vec::new(),
                 highway_breakdown: Vec::new(),
                 surface_breakdown: Vec::new(),
+                climbs: Vec::new(),
             };
 
             state.waypoints.set(normal_wpts.clone());
@@ -1035,6 +1036,7 @@ mod tests {
             message_rows: Vec::new(),
             highway_breakdown: Vec::new(),
             surface_breakdown: Vec::new(),
+            climbs: Vec::new(),
         };
 
         for mutation in ["backend", "nogos", "polygons"] {
