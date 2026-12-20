@@ -131,13 +131,24 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather & Overlays)", () => {
     await expect(page.locator(".brouter-poi-icon")).toHaveCount(3);
 
     // A narrower search can reuse a complete result, as can restoring the selection.
-    const water = page.getByRole("group", { name: "POI categories" })
-      .getByRole("button", { name: /Drinking water/ });
-    await water.click();
+    const picker = page.getByRole("button", { name: /stop types/ });
+    await expect(picker).toHaveText("4 stop types");
+    await picker.press("Enter");
+    const options = page.getByRole("group", { name: "Stop types" });
+    await expect(options.getByRole("checkbox")).toHaveCount(7);
+    const water = options.getByRole("checkbox", { name: /Drinking water/ });
+    await expect(water).toBeChecked();
+    await water.press("Space");
+    await expect(picker).toHaveText("3 stop types");
+    await water.press("Escape");
+    await expect(picker).toBeFocused();
+    await expect(options).toBeHidden();
     await page.getByRole("button", { name: "Along route" }).click();
     await expect(page.locator(".poi-item")).toHaveCount(2);
-    await water.click();
+    await picker.click();
+    await water.check();
     await page.getByRole("button", { name: "Along route" }).click();
+    await expect(options).toBeHidden();
     await expect(page.locator(".poi-item")).toHaveCount(3);
     expect(postpassCalls).toBe(1);
 
@@ -300,6 +311,28 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather & Overlays)", () => {
     expect(postpassQueries).toHaveLength(3);
     expect(postpassQueries[2]).toContain("ST_MakeEnvelope");
     expect(postpassQueries[2]).not.toContain("ST_DWithin");
+    tracker.assertNoErrors();
+  });
+
+  test("summarizes stop choices and requires a selection for area search", async ({ page }) => {
+    const tracker = await setupPage(page);
+    await openApp(page);
+    await openPlanner(page);
+    await navTab(page, "Explore").click();
+    const picker = page.getByRole("button", { name: "4 stop types" });
+    await expect(picker).toHaveAccessibleDescription(/Drinking water/);
+    await picker.click();
+    const options = page.getByRole("group", { name: "Stop types" });
+    for (const option of await options.getByRole("checkbox").all()) {
+      await option.uncheck();
+    }
+    const search = page.getByRole("button", { name: "Search this area" });
+    await expect(search).toBeDisabled();
+    await expect(page.getByRole("button", { name: "Choose stop types" })).toBeVisible();
+    await options.getByText("Cafés & food").click();
+    await page.getByRole("button", { name: "Cafés & food" }).click();
+    await expect(options).toBeHidden();
+    await expect(search).toBeEnabled();
     tracker.assertNoErrors();
   });
 

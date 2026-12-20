@@ -544,73 +544,48 @@ pub fn Sidebar(
                                     let count = state.nogos.read().len() + state.nogo_polygons.read().len();
                                     if count > 0 { format!("Avoid areas ({count})") } else { "Avoid areas".to_owned() }
                                 }}</summary>
-                                <div class="subcard">
+                                // Keep circles from existing permalinks removable.
+                                <div class="subcard" hidden=move || state.nogos.read().is_empty()>
                                     <div class="subcard-header">
                                         <span class="subcard-title">
-                                            {move || format!("Circles ({})", state.nogos.get().len())}
+                                            {move || format!("Circles ({})", state.nogos.read().len())}
                                         </span>
                                         <button
                                             class="danger"
-                                            disabled=move || state.nogos.read().is_empty()
                                             on:click=move |_| {
                                                 state.push_history();
                                                 state.nogos.set(Vec::new());
                                             }
                                         >"Clear"</button>
                                     </div>
-                                    <div class="param-item" style="margin-bottom:6px;">
-                                        <label>"Radius (m)"</label>
-                                        <input
-                                            type="number"
-                                            min="10"
-                                            max="50000"
-                                            step="10"
-                                            prop:value=move || format!("{:.0}", state.nogo_radius_m.get())
-                                            on:change=move |ev| {
-                                                if let Ok(r) = event_target_value(&ev).parse::<f64>() {
-                                                    state.nogo_radius_m.set(r.clamp(10.0, 50_000.0));
-                                                }
-                                            }
-                                        />
-                                    </div>
-                                    {move || {
-                                        let nogos = state.nogos.get();
-                                        if nogos.is_empty() {
-                                            return view! {
-                                                <p class="hint-sub">"Use the circle tool on the map to mark an area to avoid."</p>
-                                            }.into_any();
-                                        }
-                                        view! {
-                                            <div class="wpt-list">
-                                                {nogos.into_iter().enumerate().map(|(i, n)| view! {
-                                                    <div class="wpt-row nogo-row">
-                                                        <button
-                                                            class="wpt-jump"
-                                                            on:click=move |_| {
-                                                                state.reveal_map();
-                                                                map_bridge::pan_to(n.lon, n.lat);
+                                    <div class="wpt-list">
+                                        {move || state.nogos.get().into_iter().enumerate().map(|(i, n)| view! {
+                                            <div class="wpt-row nogo-row">
+                                                <button
+                                                    class="wpt-jump"
+                                                    on:click=move |_| {
+                                                        state.reveal_map();
+                                                        map_bridge::pan_to(n.lon, n.lat);
+                                                    }
+                                                >
+                                                    <span class="nogo-row-icon"><IconBan /></span>
+                                                    <span class="mono">{format!("{:.4}, {:.4} ({:.0} m)", n.lat, n.lon, n.radius)}</span>
+                                                </button>
+                                                <button
+                                                    class="icon-del"
+                                                    title="Remove nogo"
+                                                    on:click=move |_| {
+                                                        state.push_history();
+                                                        state.nogos.update(|list| {
+                                                            if i < list.len() {
+                                                                list.remove(i);
                                                             }
-                                                        >
-                                                            <span class="nogo-row-icon"><IconBan /></span>
-                                                            <span class="mono">{format!("{:.4}, {:.4} ({:.0} m)", n.lat, n.lon, n.radius)}</span>
-                                                        </button>
-                                                        <button
-                                                            class="icon-del"
-                                                            title="Remove nogo"
-                                                            on:click=move |_| {
-                                                                state.push_history();
-                                                                state.nogos.update(|list| {
-                                                                    if i < list.len() {
-                                                                        list.remove(i);
-                                                                    }
-                                                                });
-                                                            }
-                                                        >"×"</button>
-                                                    </div>
-                                                }).collect_view()}
+                                                        });
+                                                    }
+                                                >"×"</button>
                                             </div>
-                                        }.into_any()
-                                    }}
+                                        }).collect_view()}
+                                    </div>
                                 </div>
 
                                 <div class="subcard">

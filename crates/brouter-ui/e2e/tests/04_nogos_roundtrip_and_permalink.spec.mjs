@@ -12,33 +12,22 @@ import {
 const ROUTE_HASH = TEST_ROUTE.hash;
 
 test.describe("04 · No-Go Zones, Roundtrip Generator & Permalink Persistence", () => {
-  test("draws circular and polygonal no-go zones and removes them cleanly", async ({
+  test("draws polygonal no-go zones and can remove a saved circle", async ({
     page,
   }) => {
     const tracker = await setupPage(page);
-    await openApp(page, ROUTE_HASH);
+    await openApp(page, `${ROUTE_HASH}&nogos=${TEST_ROUTE.nogoCircle}`);
     await openPlanner(page);
     await waitForRouteSummary(page);
 
-    // Switch to circular no-go mode and place a circle near map center
-    await page.getByRole("button", { name: "Tools", exact: true }).click();
-    await page.getByRole("button", { name: "Avoid a circle" }).click();
-    await expect(page.locator(".nogo-floating-pill")).toBeVisible();
-
-    const nogoReq = page.waitForResponse(
-      (r) => r.url().includes("/brouter?") && r.url().includes("nogos=")
-    );
-    await clickMapFraction(page, 0.5, 0.5);
-    expect((await nogoReq).status()).toBe(200);
-    await waitForRouteSummary(page);
-
-    // Expand Avoid areas details -> should report 1 circle
+    // Existing links can still carry circular exclusions.
     const avoidDetails = page.locator("details.avoid");
     await avoidDetails.locator("summary").click();
     await expect(avoidDetails).toContainText("Circles (1)");
 
     // Switch to polygon no-go mode, click 3 vertices, and finish polygon
     await page.getByRole("button", { name: "Tools", exact: true }).click();
+    await expect(page.getByRole("button", { name: "Avoid a circle" })).toHaveCount(0);
     await page.getByRole("button", { name: "Avoid a polygon" }).click();
     await clickMapFraction(page, 0.44, 0.42);
     await clickMapFraction(page, 0.54, 0.42);
@@ -54,7 +43,8 @@ test.describe("04 · No-Go Zones, Roundtrip Generator & Permalink Persistence", 
 
     // Remove both via delete buttons
     await avoidDetails.locator('button[title="Remove nogo"]').click();
-    await expect(avoidDetails).toContainText("Circles (0)");
+    await expect(avoidDetails.getByText(/Circles/)).toBeHidden();
+    await expect(page).not.toHaveURL(/nogos=/);
     await avoidDetails.locator('button[title="Remove polygon"]').click();
     await expect(avoidDetails).toContainText("Polygons (0)");
 

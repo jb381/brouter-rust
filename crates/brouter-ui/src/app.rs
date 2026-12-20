@@ -8,14 +8,14 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 
 use crate::api::{
-    ComputedRoute, NogoCircle, NogoPolygon, PermalinkState, ProfileSummary, WaypointPt,
+    ComputedRoute, NogoPolygon, PermalinkState, ProfileSummary, WaypointPt,
     build_roundtrip_url, build_route_url, extract_missing_segment, fetch_profiles, fetch_roundtrip,
     fetch_route, fetch_segments, find_via_insert_index, format_permalink_hash,
     parse_permalink_hash,
 };
 use crate::components::elevation_chart::ElevationChart;
 use crate::components::icons::{
-    IconBan, IconCheck, IconFit, IconLayers, IconLoop, IconMapPin, IconPolygon,
+    IconCheck, IconFit, IconLayers, IconLoop, IconMapPin, IconPolygon,
     IconRedo, IconSettings, IconShare, IconTrash, IconUndo, IconUpload,
 };
 use crate::components::parcours_panel::import_gpx_files;
@@ -63,11 +63,6 @@ fn filter_web_profiles(list: Vec<ProfileSummary>) -> Vec<ProfileSummary> {
 fn handle_draw_click(state: UiState, lon: f64, lat: f64, on_waypoint: impl FnOnce()) {
     match state.draw_mode.get_untracked() {
         DrawMode::Waypoint => on_waypoint(),
-        DrawMode::Nogo => {
-            state.push_history();
-            let radius = state.nogo_radius_m.get_untracked();
-            state.nogos.update(|v| v.push(NogoCircle { lon, lat, radius }));
-        }
         DrawMode::NogoPolygon => state.draft_polygon.update(|v| v.push((lon, lat))),
     }
 }
@@ -790,15 +785,6 @@ pub fn App() -> impl IntoView {
                             ><IconMapPin /></button>
                             <button
                                 class="tool-btn"
-                                class:tool-active=move || state.draw_mode.get() == DrawMode::Nogo
-                                aria-label="Avoid a circle"
-                                on:click=move |_| {
-                                    state.roundtrip_open.set(false);
-                                    state.draw_mode.set(DrawMode::Nogo);
-                                }
-                            ><IconBan /></button>
-                            <button
-                                class="tool-btn"
                                 class:tool-active=move || state.draw_mode.get() == DrawMode::NogoPolygon
                                 aria-label="Avoid a polygon"
                                 on:click=move |_| {
@@ -852,28 +838,6 @@ pub fn App() -> impl IntoView {
                                 }
                             ><IconTrash /></button>
                         </div>
-
-                        // Floating compact Nogo radius pill when Nogo tool is active
-                        {move || (state.draw_mode.get() == DrawMode::Nogo).then(|| view! {
-                            <div class="nogo-floating-pill">
-                                <span class="nogo-pill-icon"><IconBan /></span>
-                                <span>"Avoid radius"</span>
-                                <input
-                                    type="number"
-                                    min="10"
-                                    max="50000"
-                                    step="10"
-                                    prop:value=move || format!("{:.0}", state.nogo_radius_m.get())
-                                    on:change=move |ev| {
-                                        if let Ok(r) = event_target_value(&ev).parse::<f64>() {
-                                            state.nogo_radius_m.set(r.clamp(10.0, 50_000.0));
-                                        }
-                                    }
-                                />
-                                <span>"m"</span>
-                                <button on:click=move |_| state.draw_mode.set(DrawMode::Waypoint)>"Done"</button>
-                            </div>
-                        })}
 
                         // Floating polygon drawing pill when NogoPolygon tool is active
                         {move || (state.draw_mode.get() == DrawMode::NogoPolygon).then(|| {

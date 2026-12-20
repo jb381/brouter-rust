@@ -18,7 +18,6 @@ use crate::wasm_engine::LocalExports;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrawMode {
     Waypoint,
-    Nogo,
     NogoPolygon,
 }
 
@@ -92,7 +91,6 @@ pub struct UiState {
     pub nogos: RwSignal<Vec<NogoCircle>>,
     pub nogo_polygons: RwSignal<Vec<NogoPolygon>>,
     pub draft_polygon: RwSignal<Vec<(f64, f64)>>,
-    pub nogo_radius_m: RwSignal<f64>,
     pub draw_mode: RwSignal<DrawMode>,
     pub roundtrip_open: RwSignal<bool>,
     pub roundtrip_radius_km: RwSignal<f64>,
@@ -180,7 +178,6 @@ impl UiState {
             nogos: RwSignal::new(Vec::new()),
             nogo_polygons: RwSignal::new(Vec::new()),
             draft_polygon: RwSignal::new(Vec::new()),
-            nogo_radius_m: RwSignal::new(80.0),
             draw_mode: RwSignal::new(DrawMode::Waypoint),
             roundtrip_open: RwSignal::new(false),
             roundtrip_radius_km: RwSignal::new(5.0),

@@ -41,6 +41,26 @@ svg_icons! {
         <path d="M15 6a1 1 0 1 0 0-2 1 1 0 0 0 0 2Z" fill="currentColor" stroke="none" />
         <path d="M12 17.5V14l-3-3 4-3 2 3h2" />
     },
+    IconDroplet("ui-icon", "2") => {
+        <path d="M12 2C10 6 5 10 5 14a7 7 0 0 0 14 0c0-4-5-8-7-12Z" />
+        <path d="M9 14a3 3 0 0 0 3 3" />
+    },
+    IconBasket("ui-icon", "2") => {
+        <path d="M2 9h20l-3 11H5L2 9Zm4 0 4-6m8 6-4-6m-4 10v3m4-3v3" />
+    },
+    IconTent("ui-icon", "2") => {
+        <path d="m10 3 12 17H2L14 3M8 20l4-6 4 6" />
+    },
+    IconCoffee("ui-icon", "2") => {
+        <path d="M3 9h14v5a6 6 0 0 1-6 6H9a6 6 0 0 1-6-6Zm14 0h2a3 3 0 0 1 0 6h-2M6 3v2m4-2v2m4-2v2" />
+    },
+    IconTrain("ui-icon", "2") => {
+        <rect x="5" y="3" width="14" height="15" rx="3" />
+        <path d="M5 11h14m-7-8v8m-4 7-3 3m11-3 3 3M9 14.5h.1m5.8 0h.1" />
+    },
+    IconShelter("ui-icon", "2") => {
+        <path d="m2 10 10-7 10 7M5 8v13m14-13v13M8 15h8m-7 0v4m6-4v4" />
+    },
     IconCar("ui-icon", "2") => {
         <path d="M19 17h2c.6 0 1-.4 1-1v-3c0-.9-.7-1.7-1.5-1.9L18 10l-2-4H8L6 10l-2.5 1.1C2.7 11.3 2 12.1 2 13v3c0 .6.4 1 1 1h2" />
         <circle cx="7" cy="17" r="2" />
