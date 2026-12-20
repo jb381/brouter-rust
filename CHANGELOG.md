@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0] - Classified climbs in the elevation profile
+
+### Added
+- Open **Elevation** to see classified climbs in route order, from Cat 4 through HC. Each card shows the start distance, length, net rise and average grade. Select a card or use the arrows to highlight the climb on the graph and map. The same classification works online and offline (#27).
+
+### Changed
+- Long elevation profiles retain local peaks and valleys when the chart reduces the number of points it draws. Reopening the graph reuses the climb analysis (#27).
+
 ## [0.9.4] - BRouter.courses branding and Explore updates
 
 ### Changed
