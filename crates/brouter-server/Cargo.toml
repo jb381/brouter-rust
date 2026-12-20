@@ -13,7 +13,6 @@ path = "src/main.rs"
 
 [dependencies]
 brouter-util.workspace = true
-brouter-codec.workspace = true
 brouter-expressions = { workspace = true, features = ["serde"] }
 brouter-mapaccess.workspace = true
 brouter-core.workspace = true
@@ -23,7 +22,6 @@ axum.workspace = true
 reqwest.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
-tower.workspace = true
 tower-http.workspace = true
 clap.workspace = true
 serde.workspace = true
@@ -34,7 +32,8 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 criterion = "0.5"
-rmcp = { version = "3.12", default-features = false, features = ["base64", "server", "client", "macros", "transport-io"] }
+tower.workspace = true
+rmcp = { workspace = true, features = ["client", "transport-io"] }
 
 [[bench]]
 name = "routing_bench"

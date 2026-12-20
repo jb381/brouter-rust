@@ -67,7 +67,7 @@ pub fn VersionFooter() -> impl IntoView {
     Effect::new(move |_| {
         spawn_local(async move {
             if let Ok(info) = fetch_version().await {
-                server_version.set(Some(info));
+                server_version.try_set(Some(info));
             }
         });
     });

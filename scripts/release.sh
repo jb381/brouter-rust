@@ -80,6 +80,23 @@ if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
   exit 1
 fi
 
+if [[ ! -f CHANGELOG.md ]] || ! grep -Fq "## [${VERSION}]" CHANGELOG.md; then
+  if [[ "$DRY_RUN" == "true" ]]; then
+    echo "[dry-run] Warning: CHANGELOG.md is missing section '## [${VERSION}]'." >&2
+  else
+    echo "Error: CHANGELOG.md must contain a '## [${VERSION}]' section before releasing." >&2
+    exit 1
+  fi
+fi
+
+if git remote get-url origin >/dev/null 2>&1; then
+  remote_tag="$(git ls-remote --tags origin "refs/tags/${TAG}" 2>/dev/null || true)"
+  if [[ -n "$remote_tag" ]]; then
+    echo "Error: tag '${TAG}' already exists on remote 'origin'." >&2
+    exit 1
+  fi
+fi
+
 if [[ "$DRY_RUN" == "true" ]]; then
   echo "[dry-run] Would bump manifests to ${VERSION} and tag ${TAG} on branch '${BRANCH}':"
   echo "  - Cargo.toml ([workspace.package] version)"
@@ -90,6 +107,18 @@ if [[ "$DRY_RUN" == "true" ]]; then
   echo "[dry-run] Would commit 'chore(release): ${TAG}' and create annotated tag '${TAG}'."
   exit 0
 fi
+
+RELEASE_FILES=(Cargo.toml Cargo.lock crates/brouter-ui/Cargo.toml crates/brouter-ui/Cargo.lock docs/openapi.yaml docker-compose.yml)
+COMMIT_DONE=false
+rollback_on_error() {
+  local exit_code=$?
+  if [[ $exit_code -ne 0 && "$COMMIT_DONE" != "true" ]]; then
+    echo "Error: release failed before commit; restoring modified manifests..." >&2
+    git reset -q HEAD -- "${RELEASE_FILES[@]}" 2>/dev/null || true
+    git checkout -- "${RELEASE_FILES[@]}" 2>/dev/null || true
+  fi
+}
+trap rollback_on_error EXIT
 
 python3 - "$VERSION" <<'PY'
 import pathlib
@@ -132,12 +161,13 @@ PY
 cargo metadata --format-version 1 >/dev/null
 cargo metadata --manifest-path crates/brouter-ui/Cargo.toml --format-version 1 >/dev/null
 
-git add Cargo.toml Cargo.lock crates/brouter-ui/Cargo.toml crates/brouter-ui/Cargo.lock docs/openapi.yaml docker-compose.yml
+git add "${RELEASE_FILES[@]}"
 if git diff --cached --quiet; then
   echo "Error: manifests are already at version ${VERSION}." >&2
   exit 1
 fi
 git commit -m "chore(release): ${TAG}"
+COMMIT_DONE=true
 git tag -a "${TAG}" -m "Release ${TAG}"
 
 echo ""

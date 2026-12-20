@@ -67,10 +67,33 @@ export async function setupPage(page) {
       errors.push(`console.error: ${msg.text()}`);
     }
   });
+  let configuredOrigin = null;
+  if (process.env.BROUTER_E2E_URL) {
+    try {
+      configuredOrigin = new URL(process.env.BROUTER_E2E_URL).origin;
+    } catch {
+      configuredOrigin = null;
+    }
+  }
+
   page.on("response", (resp) => {
     const url = resp.url();
+    let isLocal = false;
+    try {
+      const respOrigin = new URL(url).origin;
+      if (configuredOrigin) {
+        isLocal = respOrigin === configuredOrigin;
+      } else {
+        const pageUrl = page.url();
+        isLocal = pageUrl.startsWith("http")
+          ? respOrigin === new URL(pageUrl).origin
+          : respOrigin.startsWith("http://127.0.0.1");
+      }
+    } catch {
+      isLocal = false;
+    }
     if (
-      url.startsWith("http://127.0.0.1") &&
+      isLocal &&
       resp.status() >= 400 &&
       !url.includes("/brouter/profile") &&
       !url.includes("/brouter?")

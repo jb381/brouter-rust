@@ -37,7 +37,32 @@
   function safeHttpUrl(url) {
     if (!url || typeof url !== "string") return "";
     const trimmed = url.trim();
-    return trimmed.startsWith("https://") || trimmed.startsWith("http://") ? trimmed : "";
+    return /^https?:\/\//i.test(trimmed) ? trimmed : "";
+  }
+
+  function safeColor(value, fallback) {
+    const trimmed = typeof value === "string" ? value.trim() : "";
+    return /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(trimmed) ? trimmed : fallback;
+  }
+
+  function safeParseJson(jsonStr, label) {
+    try {
+      return JSON.parse(jsonStr);
+    } catch (err) {
+      console.warn(`[brouter-map] Failed to parse JSON in ${label}:`, err);
+      return null;
+    }
+  }
+
+  let lastTileWarnAt = 0;
+  function attachTileErrorHandler(layer, name) {
+    layer.on("tileerror", (ev) => {
+      const now = Date.now();
+      if (now - lastTileWarnAt < 15000) return;
+      lastTileWarnAt = now;
+      console.warn(`[brouter-map] Tile load failed (${name})`, ev?.tile?.src || ev?.error || "");
+    });
+    return layer;
   }
 
   function formatDistJs(meters) {
@@ -51,7 +76,8 @@
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }
 
   // Keep snapshots and the optional ride watch mutually exclusive. Invalidate
@@ -80,7 +106,12 @@
       clearTimeout(expiry);
       marker?.remove();
       marker = null;
-      // Retain the last private center until the user moves away from it.
+      fix = null;
+    }
+    function destroy() {
+      watch(false);
+      clearTimeout(messageTimeout);
+      map.off("dragstart popupopen", pauseFollow);
     }
     function showFix(coords, center, zoom) {
       fix = L.latLng(coords.latitude, coords.longitude);
@@ -101,13 +132,13 @@
       follow = start;
       if (!start) return;
       if (!navigator.geolocation?.watchPosition) {
-        callbacks.gps("unavailable", 0, 0, 0);
+        if (callbacks.gps) callbacks.gps("unavailable", 0, 0, 0);
         return;
       }
       const weak = () => {
         if (token !== generation) return;
         clearFix();
-        callbacks.gps("weak", 0, 0, 0);
+        if (callbacks.gps) callbacks.gps("weak", 0, 0, 0);
       };
       watchId = navigator.geolocation.watchPosition(({ coords }) => {
         if (token !== generation) return;
@@ -115,12 +146,12 @@
         showFix(coords, follow, marker ? map.getZoom() : Math.max(map.getZoom(), 15));
         clearTimeout(expiry);
         expiry = setTimeout(weak, 25000);
-        callbacks.gps("fix", coords.longitude, coords.latitude, coords.accuracy);
+        if (callbacks.gps) callbacks.gps("fix", coords.longitude, coords.latitude, coords.accuracy);
       }, ({ code }) => {
         if (token !== generation) return;
         if (code !== 1) return weak();
         watch(false);
-        callbacks.gps("denied", 0, 0, 0);
+        if (callbacks.gps) callbacks.gps("denied", 0, 0, 0);
       }, options);
     }
 
@@ -128,6 +159,7 @@
       const box = L.DomUtil.create("div", "locate-control");
       L.DomEvent.disableClickPropagation(box);
       button = L.DomUtil.create("button", "locate-button", box);
+      button.type = "button";
       button.title = "Show my location";
       button.setAttribute("aria-label", button.title);
       status = L.DomUtil.create("span", "locate-status", box);
@@ -160,7 +192,7 @@
     };
     control.addTo(map);
     return {
-      watch, pauseFollow,
+      watch, pauseFollow, destroy,
       privateView: (center) => watchId !== null || (fix !== null && center.distanceTo(fix) < 1000),
     };
   }
@@ -192,11 +224,16 @@
   }
 
   function waymarkedLayer(kind) {
-    return L.tileLayer(`https://tile.waymarkedtrails.org/${kind}/{z}/{x}/{y}.png`, {
-      maxZoom: 18,
-      opacity: 0.82,
-      attribution: '&copy; <a href="https://waymarkedtrails.org">Waymarked Trails</a>',
-    });
+    return attachTileErrorHandler(
+      L.tileLayer(`https://tile.waymarkedtrails.org/${kind}/{z}/{x}/{y}.png`, {
+        maxNativeZoom: 18,
+        maxZoom: 19,
+        opacity: 0.82,
+        attribution:
+          '&copy; <a href="https://waymarkedtrails.org" target="_blank" rel="noopener noreferrer">Waymarked Trails</a>',
+      }),
+      `waymarked-${kind}`
+    );
   }
 
   function bindRightClick(layer, cbName, idx) {
@@ -232,7 +269,10 @@
 
   window.__brouterMap = {
     setGpsCallback(callback) { callbacks.gps = callback; },
-    watchLocation(start) { locationControl.watch(start); },
+    watchLocation(start) {
+      if (!locationControl) return;
+      locationControl.watch(start);
+    },
 
     init(
       containerId,
@@ -271,38 +311,61 @@
         resizeObserver.disconnect();
         resizeObserver = null;
       }
+      if (locationControl) {
+        locationControl.destroy();
+        locationControl = null;
+      }
+      routeHitLine = null;
+      selection = null;
+      pinsLocked = false;
       if (map) {
         map.remove();
         hoverMarker = null;
       }
 
-      const osmDe = L.tileLayer("https://tile.openstreetmap.de/{z}/{x}/{y}.png", {
-        maxNativeZoom: 18,
-        maxZoom: 19,
-        attribution:
-          '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors, tiles by OpenStreetMap.de',
-      });
-      const osm = L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
-        maxZoom: 19,
-        attribution: "&copy; OpenStreetMap contributors",
-      });
-      const cyclosm = L.tileLayer(
-        "https://{s}.tile-cyclosm.openstreetmap.fr/cyclosm/{z}/{x}/{y}.png",
-        {
-          maxZoom: 20,
-          attribution: "&copy; CyclOSM &amp; OpenStreetMap contributors",
-        }
-      );
-      const topo = L.tileLayer("https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png", {
-        maxZoom: 17,
-        attribution: "&copy; OpenTopoMap &amp; OpenStreetMap contributors",
-      });
-      const satellite = L.tileLayer(
-        "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
-        {
+      const osmDe = attachTileErrorHandler(
+        L.tileLayer("https://tile.openstreetmap.de/{z}/{x}/{y}.png", {
+          maxNativeZoom: 18,
           maxZoom: 19,
-          attribution: "Tiles &copy; Esri &mdash; World Imagery",
-        }
+          attribution:
+            '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap</a> contributors, tiles by OpenStreetMap.de',
+        }),
+        "osm-de"
+      );
+      const osm = attachTileErrorHandler(
+        L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+          maxZoom: 19,
+          attribution: "&copy; OpenStreetMap contributors",
+        }),
+        "osm"
+      );
+      const cyclosm = attachTileErrorHandler(
+        L.tileLayer(
+          "https://{s}.tile-cyclosm.openstreetmap.fr/cyclosm/{z}/{x}/{y}.png",
+          {
+            maxZoom: 20,
+            attribution: "&copy; CyclOSM &amp; OpenStreetMap contributors",
+          }
+        ),
+        "cyclosm"
+      );
+      const topo = attachTileErrorHandler(
+        L.tileLayer("https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png", {
+          maxNativeZoom: 17,
+          maxZoom: 19,
+          attribution: "&copy; OpenTopoMap &amp; OpenStreetMap contributors",
+        }),
+        "topo"
+      );
+      const satellite = attachTileErrorHandler(
+        L.tileLayer(
+          "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+          {
+            maxZoom: 19,
+            attribution: "Tiles &copy; Esri &mdash; World Imagery",
+          }
+        ),
+        "satellite"
       );
 
       map = L.map(container, {
@@ -384,11 +447,12 @@
     },
 
     setWaypoints(jsonStr, lockEndpoints, lockPins) {
+      if (!map || !waypointLayer) return;
       if (pinsLocked !== lockPins) map.closePopup();
       pinsLocked = lockPins;
-      if (!map || !waypointLayer) return;
+      const pts = safeParseJson(jsonStr, "setWaypoints");
+      if (!Array.isArray(pts)) return;
       waypointLayer.clearLayers();
-      const pts = JSON.parse(jsonStr);
       const locked = Boolean(lockEndpoints);
       pts.forEach((pt, idx) => {
         const isStart = idx === 0;
@@ -433,8 +497,10 @@
 
     setNogos(jsonStr) {
       if (!map || !nogoLayer) return;
+      const nogos = safeParseJson(jsonStr, "setNogos");
+      if (!Array.isArray(nogos)) return;
       nogoLayer.clearLayers();
-      JSON.parse(jsonStr).forEach((n, idx) => {
+      nogos.forEach((n, idx) => {
         const circle = L.circle([n.lat, n.lon], {
           radius: n.radius,
           color: "#dc2626",
@@ -452,8 +518,10 @@
 
     setNogoPolygons(jsonStr) {
       if (!map || !nogoPolygonLayer) return;
+      const polys = safeParseJson(jsonStr, "setNogoPolygons");
+      if (!Array.isArray(polys)) return;
       nogoPolygonLayer.clearLayers();
-      JSON.parse(jsonStr).forEach((p, idx) => {
+      polys.forEach((p, idx) => {
         if (!p.points || p.points.length < 3) return;
         const poly = L.polygon(toLatLngs(p.points), {
           color: "#b91c1c",
@@ -472,9 +540,10 @@
 
     setDraftPolygon(jsonStr) {
       if (!map || !draftPolygonLayer) return;
+      const pts = safeParseJson(jsonStr, "setDraftPolygon");
+      if (!Array.isArray(pts)) return;
       draftPolygonLayer.clearLayers();
-      const pts = JSON.parse(jsonStr);
-      if (!pts || pts.length === 0) return;
+      if (pts.length === 0) return;
       const latlngs = toLatLngs(pts);
       const draftStyle = { color: "#ea580c", weight: 2, dashArray: "4 4", interactive: false };
       if (latlngs.length >= 3) {
@@ -498,19 +567,25 @@
 
     setRoute(coordsJson, slopeJson, useSlope) {
       if (!map || !routeLayer) return;
+      const coords = safeParseJson(coordsJson, "setRoute");
+      if (coords === null) return;
       routeLayer.clearLayers();
       routeHitLine = null;
-      const coords = JSON.parse(coordsJson);
-      if (!coords || coords.length < 2) return;
+      if (!Array.isArray(coords) || coords.length < 2) {
+        selection?.group.remove();
+        selection = null;
+        return;
+      }
       const latlngs = toLatLngs(coords);
 
       // Crisp white outer casing so route stands out cleanly on OSM/CyclOSM/Topo maps
       if (useSlope && slopeJson) {
         addCasedLine(routeLayer, latlngs, { weight: 8, opacity: 0.9 }, null);
-        for (const seg of JSON.parse(slopeJson) || []) {
-          if (!seg.pts || seg.pts.length < 2) continue;
+        const slopeSegs = safeParseJson(slopeJson, "setRoute.slope");
+        for (const seg of Array.isArray(slopeSegs) ? slopeSegs : []) {
+          if (!seg || !Array.isArray(seg.pts) || seg.pts.length < 2) continue;
           L.polyline(toLatLngs(seg.pts), {
-            color: seg.color,
+            color: safeColor(seg.color, "#315bee"),
             weight: 4.8,
             opacity: 0.95,
             ...LINE_CAPS,
@@ -532,7 +607,7 @@
         () => (pinsLocked ? "Pins locked" : "Click route to insert a via-point"),
         { sticky: true, opacity: 0.9 },
         (ev) => {
-          if (callbacks.onRouteClick) callbacks.onRouteClick(ev.latlng.lng, ev.latlng.lat);
+          if (!pinsLocked && callbacks.onRouteClick) callbacks.onRouteClick(ev.latlng.lng, ev.latlng.lat);
         }
       );
       // Keep the selection visible when switching between slope and blue.
@@ -548,16 +623,30 @@
 
       // The hit line has one vertex per route point even in slope mode.
       const points = routeHitLine.getLatLngs();
+      if (!points || points.length < 2) {
+        selection?.group.remove();
+        selection = null;
+        return;
+      }
+      const maxIdx = points.length - 1;
+      const clampedStart = Math.max(0, Math.min(maxIdx, Number(start)));
+      const clampedEnd = Math.max(0, Math.min(maxIdx, Number(end)));
+      if (!(clampedStart < clampedEnd)) {
+        selection?.group.remove();
+        selection = null;
+        return;
+      }
       const at = (index) => {
         const i = Math.floor(index);
+        if (i >= maxIdx) return points[maxIdx];
         const t = index - i;
-        if (!t) return points[i];
+        if (!t || i + 1 >= points.length) return points[i];
         const a = points[i], b = points[i + 1];
         return L.latLng(a.lat + t * (b.lat - a.lat), a.lng + t * (b.lng - a.lng));
       };
-      const segment = points.slice(Math.floor(start) + 1, Math.ceil(end));
-      segment.unshift(at(start));
-      segment.push(at(end));
+      const segment = points.slice(Math.floor(clampedStart) + 1, Math.ceil(clampedEnd));
+      segment.unshift(at(clampedStart));
+      segment.push(at(clampedEnd));
       // Update the same paths while dragging, including both endpoint dots.
       if (!selection) {
         const group = L.featureGroup().addTo(map);
@@ -585,14 +674,15 @@
 
     setParcoursSegments(jsonStr) {
       if (!map || !parcoursLayer) return;
+      const segs = safeParseJson(jsonStr, "setParcoursSegments");
+      if (!Array.isArray(segs)) return;
       parcoursLayer.clearLayers();
-      const segs = JSON.parse(jsonStr);
-      if (!segs || segs.length === 0) return;
+      if (segs.length === 0) return;
 
       for (const seg of segs) {
         if (!seg.visible || !seg.coords || seg.coords.length < 2) continue;
         const latlngs = toLatLngs(seg.coords);
-        const col = seg.color || "#9333ea";
+        const col = safeColor(seg.color, "#9333ea");
         const num = seg.index + 1;
         const ascPart = seg.ascent_m > 0 ? ` · +${seg.ascent_m} m` : "";
         const statsTip = `<strong>P${num} · ${escapeHtml(seg.name)}</strong><br/>Mandatory Parcours · ${formatDistJs(seg.distance_m)}${ascPart}`;
@@ -616,12 +706,13 @@
         }).addTo(parcoursLayer);
 
         // Start & End markers for each mandatory parcours segment
+        const safeCol = escapeHtml(col);
         const endpoints = [
-          [latlngs[0], "start", `<span style="background:${col}">P${num}▸</span>`, "Start"],
+          [latlngs[0], "start", `<span style="background:${safeCol}">P${num}▸</span>`, "Start"],
           [
             latlngs[latlngs.length - 1],
             "end",
-            `<span style="border-color:${col};color:${col}">P${num}■</span>`,
+            `<span style="border-color:${safeCol};color:${safeCol}">P${num}■</span>`,
             "End",
           ],
         ];
@@ -686,8 +777,10 @@
 
     setSegments(jsonStr) {
       if (!map || !segmentLayer) return;
+      const segs = safeParseJson(jsonStr, "setSegments");
+      if (!Array.isArray(segs)) return;
       segmentLayer.clearLayers();
-      JSON.parse(jsonStr).forEach((s) => {
+      segs.forEach((s) => {
         L.rectangle(
           [
             [s.min_lat, s.min_lon],

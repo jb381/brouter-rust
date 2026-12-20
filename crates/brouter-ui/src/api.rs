@@ -418,6 +418,48 @@ pub struct SearchResult {
     pub lat: f64,
 }
 
+struct TimeoutGuard(Option<leptos::prelude::TimeoutHandle>);
+
+impl Drop for TimeoutGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.clear();
+        }
+    }
+}
+
+pub(crate) async fn get_text_with_timeout(
+    url: &str,
+    timeout_ms: u64,
+) -> Result<String, String> {
+    let controller = web_sys::AbortController::new().ok();
+    let _guard = TimeoutGuard(controller.as_ref().and_then(|c| {
+        let c = c.clone();
+        leptos::prelude::set_timeout_with_handle(
+            move || {
+                c.abort();
+            },
+            std::time::Duration::from_millis(timeout_ms),
+        )
+        .ok()
+    }));
+    let mut req = Request::get(url);
+    let sig = controller.as_ref().map(|c| c.signal());
+    if let Some(ref s) = sig {
+        req = req.abort_signal(Some(s));
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("network error: {e}"))?;
+    if !resp.ok() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    resp.text()
+        .await
+        .map_err(|e| format!("read error: {e}"))
+}
+
 /// Searches places via OSM Photon (with automatic Nominatim fallback) plus instant offline `lat, lon`.
 pub async fn search_places(query: &str) -> Result<Vec<SearchResult>, String> {
     let q = query.trim();
@@ -435,9 +477,8 @@ pub async fn search_places(query: &str) -> Result<Vec<SearchResult>, String> {
 
     let encoded = encode_uri_component(q);
     let photon_url = format!("https://photon.komoot.io/api/?q={encoded}&limit=6");
-    if let Ok(resp) = Request::get(&photon_url).send().await
-        && resp.ok()
-        && let Ok(val) = resp.json::<serde_json::Value>().await
+    if let Ok(text) = get_text_with_timeout(&photon_url, 8_000).await
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
         && let Some(feats) = val.get("features").and_then(|v| v.as_array())
     {
         let mut out = Vec::with_capacity(feats.len());
@@ -455,6 +496,9 @@ pub async fn search_places(query: &str) -> Result<Vec<SearchResult>, String> {
             ) else {
                 continue;
             };
+            if !is_valid_lon_lat(lon, lat) {
+                continue;
+            }
             let props = f.get("properties");
             let get_s = |k: &str| {
                 props
@@ -501,17 +545,17 @@ pub async fn search_places(query: &str) -> Result<Vec<SearchResult>, String> {
     let nom_url = format!(
         "https://nominatim.openstreetmap.org/search?format=jsonv2&limit=6&q={encoded}"
     );
-    let resp = Request::get(&nom_url)
-        .send()
+    let text = get_text_with_timeout(&nom_url, 8_000)
         .await
-        .map_err(|e| format!("geocoder unavailable: {e}"))?;
-    if !resp.ok() {
-        return Err(format!("geocoder HTTP {}", resp.status()));
-    }
-    let arr = resp
-        .json::<Vec<serde_json::Value>>()
-        .await
-        .map_err(|e| format!("geocoder parse error: {e}"))?;
+        .map_err(|e| {
+            if e.starts_with("HTTP ") {
+                format!("geocoder {e}")
+            } else {
+                format!("geocoder unavailable: {e}")
+            }
+        })?;
+    let arr: Vec<serde_json::Value> =
+        serde_json::from_str(&text).map_err(|e| format!("geocoder parse error: {e}"))?;
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
         let (Some(lon), Some(lat)) = (
@@ -520,6 +564,9 @@ pub async fn search_places(query: &str) -> Result<Vec<SearchResult>, String> {
         ) else {
             continue;
         };
+        if !is_valid_lon_lat(lon, lat) {
+            continue;
+        }
         let display = item
             .get("display_name")
             .and_then(|v| v.as_str())
@@ -580,9 +627,25 @@ pub async fn upload_custom_profile(body: &str) -> Result<String, String> {
         .send()
         .await
         .map_err(|e| format!("network error: {e}"))?;
-    let json: serde_json::Value = resp
-        .json()
+    let status = resp.status();
+    let ok = resp.ok();
+    let text = resp
+        .text()
         .await
+        .map_err(|e| format!("read error: {e}"))?;
+    if !ok {
+        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text)
+            && let Some(err) = json.get("error").and_then(|v| v.as_str())
+        {
+            return Err(err.to_owned());
+        }
+        let trimmed = text.trim();
+        if trimmed.is_empty() || trimmed.starts_with('<') || trimmed.len() > 200 {
+            return Err(format!("HTTP {status}"));
+        }
+        return Err(format!("HTTP {status}: {trimmed}"));
+    }
+    let json: serde_json::Value = serde_json::from_str(&text)
         .map_err(|e| format!("invalid JSON response: {e}"))?;
     if let Some(err) = json.get("error").and_then(|v| v.as_str()) {
         return Err(err.to_owned());
@@ -618,7 +681,12 @@ async fn fetch_route_text(
         .await
         .map_err(|e| format!("read error: {e}"))?;
     if !resp.ok() {
-        return Err(text.trim().to_owned());
+        let msg = text.trim();
+        return Err(if msg.is_empty() {
+            format!("HTTP {}", resp.status())
+        } else {
+            msg.to_owned()
+        });
     }
     Ok(text)
 }
@@ -937,7 +1005,8 @@ pub fn aggregate_message_tag_breakdown(
                     .find_map(|tok| tok.strip_prefix(&prefix))
             })
             .unwrap_or("unspecified");
-        *totals.entry(val.to_owned()).or_insert(0) += dist;
+        let entry = totals.entry(val.to_owned()).or_insert(0);
+        *entry = entry.saturating_add(dist);
     }
 
     let denom = track_distance_m.max(covered_dist);
@@ -946,7 +1015,8 @@ pub fn aggregate_message_tag_breakdown(
     }
     let uncovered = denom.saturating_sub(covered_dist);
     if uncovered > 0 {
-        *totals.entry("unspecified".to_owned()).or_insert(0) += uncovered;
+        let entry = totals.entry("unspecified".to_owned()).or_insert(0);
+        *entry = entry.saturating_add(uncovered);
     }
 
     let mut items: Vec<(String, i32)> = totals.into_iter().collect();

@@ -76,7 +76,7 @@ fn download_course(state: UiState, filename: &str, placement: PinPlacement) {
     if let Some(route) = state.route.read_untracked().as_ref() {
         let title = format!(
             "brouter_{}_{}",
-            state.selected_profile.get_untracked(),
+            untrack(|| state.active_profile_name()),
             state.alternative_idx.get_untracked(),
         );
         let gpx = export_course_gpx(
@@ -92,18 +92,20 @@ fn download_course(state: UiState, filename: &str, placement: PinPlacement) {
 #[component]
 pub fn ExportPanel(state: UiState, include_gpx_turns: RwSignal<bool>) -> impl IntoView {
     let pin_count = move || state.pinned_pois.read().len();
-    let local = state.engine_backend.get() == EngineBackend::LocalWasm;
-    let mode = state
-        .param_overrides
-        .read()
-        .get("turnInstructionMode")
-        .and_then(|v| v.parse().ok())
-        .map_or(
-            TurnInstructionMode::OsmAndStyle,
-            TurnInstructionMode::from_code,
-        );
-    let can_include_turns = mode.writes_gpx_waypoints();
-    let include_turns = move || can_include_turns && include_gpx_turns.get();
+    let local = move || state.engine_backend.get() == EngineBackend::LocalWasm;
+    let can_include_turns = move || {
+        state
+            .param_overrides
+            .read()
+            .get("turnInstructionMode")
+            .and_then(|v| v.parse().ok())
+            .map_or(
+                TurnInstructionMode::OsmAndStyle,
+                TurnInstructionMode::from_code,
+            )
+            .writes_gpx_waypoints()
+    };
+    let include_turns = move || can_include_turns() && include_gpx_turns.get();
     // Import shortcuts always get a clean GPX, even if the standalone download includes cues.
     let download_for_import = move |service: &str| {
         if service == "garmin" {
@@ -118,7 +120,7 @@ pub fn ExportPanel(state: UiState, include_gpx_turns: RwSignal<bool>) -> impl In
             <h2 class="subcard-title">"Export route"</h2>
             <div class="download-grid">
                 {FORMATS.into_iter().map(|(label, format)| {
-                    if local {
+                    move || if local() {
                         view! {
                             <button class="btn-link" on:click=move |_| {
                                 download_local(state, format, include_turns());
@@ -135,10 +137,10 @@ pub fn ExportPanel(state: UiState, include_gpx_turns: RwSignal<bool>) -> impl In
                 }).collect_view()}
             </div>
             <label class="gpx-turns">
-                <input type="checkbox" prop:checked=include_turns disabled=!can_include_turns
+                <input type="checkbox" prop:checked=include_turns disabled=move || !can_include_turns()
                     on:change=move |ev| include_gpx_turns.set(event_target_checked(&ev)) />
                 <span>"Include turn instructions in GPX"
-                    <small>{if can_include_turns {
+                    <small>{move || if can_include_turns() {
                         "Applies to standard GPX only."
                     } else {
                         "Turn waypoints are off in Advanced profile."

@@ -153,7 +153,7 @@ impl<'a> WaypointMatcherImpl<'a> {
         let len = waypoints.len();
         for i in 0..len {
             waypoints[i].radius = max_distance;
-            if i > 0 && waypoints[i].direction_to_next == -1.0 {
+            if i > 0 && waypoints[i - 1].direction_to_next == -1.0 {
                 let prev = waypoints[i - 1].waypoint;
                 let curr = waypoints[i].waypoint;
                 waypoints[i - 1].direction_to_next =
@@ -348,5 +348,27 @@ impl WaypointMatcher for WaypointMatcherImpl<'_> {
                 && mwp.waypoint.ilat == lat
                 && (mwp.radius < self.max_distance || mwp.crosspoint.is_some())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direction_to_next_preserves_existing_prev_direction() {
+        let mut wps = vec![
+            MatchedWaypoint::new("a", RawCoord::new(188_000_000, 140_000_000)),
+            MatchedWaypoint::new("b", RawCoord::new(188_010_000, 140_000_000)),
+            MatchedWaypoint::new("c", RawCoord::new(188_010_000, 140_010_000)),
+        ];
+        wps[0].direction_to_next = 123.0;
+        let pairs = NodePairSet::new();
+        let _matcher = WaypointMatcherImpl::new(&mut wps, 250.0, &pairs);
+        // Existing direction on wp[0] must be preserved, while unset wp[1] gets computed (north = 0°)
+        assert_eq!(wps[0].direction_to_next, 123.0);
+        assert!(wps[1].direction_to_next.abs() < 1e-6);
+        // Last waypoint points back to previous (south = 180°)
+        assert!((wps[2].direction_to_next - 180.0).abs() < 1e-6);
     }
 }

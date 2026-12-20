@@ -3,8 +3,8 @@
 //! bounded download concurrency, and per-tile singleflight.
 
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -18,6 +18,7 @@ use brouter_mcp::TempFileGuard;
 use brouter_util::crc32_update;
 use reqwest::Client;
 use thiserror::Error;
+use tokio::io::AsyncWriteExt;
 use tokio::sync::{Semaphore, oneshot};
 use tracing::{info, warn};
 
@@ -26,11 +27,15 @@ pub const DEFAULT_SEGMENTS_BASE_URL: &str = "https://brouter.de/brouter/segments
 
 const MAX_RD5_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB safety cap per 5°×5° tile
 const MAX_BBOX_TILES: usize = 64;
-const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(300);
+const NEGATIVE_CACHE_NOT_FOUND_TTL: Duration = Duration::from_secs(300);
+const NEGATIVE_CACHE_TRANSIENT_TTL: Duration = Duration::from_secs(15);
 const NEGATIVE_CACHE_MAX_ENTRIES: usize = 512;
 const MAX_CONCURRENT_AUTO_DOWNLOADS: usize = 2;
+const MAX_IN_FLIGHT_AUTO_DOWNLOADS: usize = 32;
 const AUTO_DOWNLOAD_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+const AUTO_DOWNLOAD_POLL_SLICE: Duration = Duration::from_millis(250);
 const VERIFY_BUF_SIZE: usize = 64 * 1024;
+const MAX_REDIRECT_HOPS: usize = 5;
 
 static DOWNLOAD_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -164,9 +169,21 @@ pub fn build_download_client() -> Result<Client, DownloadError> {
     Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(300))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= MAX_REDIRECT_HOPS {
+                return attempt.error("too many redirects");
+            }
+            if let Some(prev) = attempt.previous().last()
+                && prev.scheme().eq_ignore_ascii_case("https")
+                && !attempt.url().scheme().eq_ignore_ascii_case("https")
+            {
+                return attempt.error("refusing HTTPS to HTTP redirect downgrade");
+            }
+            attempt.follow()
+        }))
         .user_agent(format!(
             "brouter-rust/{} (+https://github.com/jb381/brouter-rust)",
-            env!("CARGO_PKG_VERSION")
+            env!("BROUTER_BUILD_VERSION")
         ))
         .build()
         .map_err(|e| DownloadError::Http {
@@ -186,9 +203,13 @@ pub async fn download_tile(
     force: bool,
 ) -> Result<DownloadOutcome, DownloadError> {
     let tile = validate_tile_name(tile_raw)?;
-    fs::create_dir_all(output_dir)?;
+    tokio::fs::create_dir_all(output_dir).await?;
     let final_path = output_dir.join(format!("{tile}.rd5"));
-    if !force && final_path.is_file() {
+    if !force
+        && tokio::fs::metadata(&final_path)
+            .await
+            .is_ok_and(|m| m.is_file())
+    {
         return Ok(DownloadOutcome::AlreadyExists(final_path));
     }
 
@@ -206,7 +227,7 @@ pub async fn download_tile(
         })?;
 
     let status = resp.status();
-    if status == reqwest::StatusCode::NOT_FOUND {
+    if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::GONE {
         return Err(DownloadError::NotFound { tile, url });
     }
     if !status.is_success() {
@@ -223,10 +244,11 @@ pub async fn download_tile(
 
     let seq = DOWNLOAD_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = output_dir.join(format!(".{tile}.rd5.{}.{}.tmp", std::process::id(), seq));
-    let mut file = OpenOptions::new()
+    let mut file = tokio::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&tmp_path)?;
+        .open(&tmp_path)
+        .await?;
     // Arm temp cleanup only after exclusive creation succeeds
     let mut guard = TempFileGuard::new(tmp_path.clone());
 
@@ -239,9 +261,9 @@ pub async fn download_tile(
         if total_bytes > MAX_RD5_BYTES {
             return Err(DownloadError::TooLarge { tile });
         }
-        file.write_all(&chunk)?;
+        file.write_all(&chunk).await?;
     }
-    file.sync_data()?;
+    file.sync_data().await?;
     drop(file);
 
     // Run strict streaming CRC32 verification on a dedicated OS thread so it never contends with
@@ -265,10 +287,10 @@ pub async fn download_tile(
     })??;
 
     if force {
-        fs::rename(&tmp_path, &final_path)?;
+        tokio::fs::rename(&tmp_path, &final_path).await?;
         guard.disarm();
     } else {
-        match fs::hard_link(&tmp_path, &final_path) {
+        match tokio::fs::hard_link(&tmp_path, &final_path).await {
             Ok(()) => {
                 // TempFileGuard removes the temporary link alias on drop
             }
@@ -466,8 +488,8 @@ impl DownloadOnDemandSegmentSource {
         let Ok(mut cache) = self.negative_cache.lock() else {
             return false;
         };
-        if let Some(&ts) = cache.get(tile) {
-            if ts.elapsed() < NEGATIVE_CACHE_TTL {
+        if let Some(&expires_at) = cache.get(tile) {
+            if Instant::now() < expires_at {
                 return true;
             }
             cache.remove(tile);
@@ -475,25 +497,35 @@ impl DownloadOnDemandSegmentSource {
         false
     }
 
-    fn mark_negative(cache_mtx: &Mutex<HashMap<String, Instant>>, tile: &str) {
+    fn mark_negative(cache_mtx: &Mutex<HashMap<String, Instant>>, tile: &str, ttl: Duration) {
         if let Ok(mut cache) = cache_mtx.lock() {
-            if cache.len() >= NEGATIVE_CACHE_MAX_ENTRIES {
-                cache.retain(|_, ts| ts.elapsed() < NEGATIVE_CACHE_TTL);
-                if cache.len() >= NEGATIVE_CACHE_MAX_ENTRIES {
-                    cache.clear();
+            let now = Instant::now();
+            if cache.len() >= NEGATIVE_CACHE_MAX_ENTRIES && !cache.contains_key(tile) {
+                cache.retain(|_, expires_at| now < *expires_at);
+                if cache.len() >= NEGATIVE_CACHE_MAX_ENTRIES
+                    && let Some(earliest_key) = cache
+                        .iter()
+                        .min_by_key(|(_, exp)| **exp)
+                        .map(|(k, _)| k.clone())
+                {
+                    cache.remove(&earliest_key);
                 }
             }
-            cache.insert(tile.to_owned(), Instant::now());
+            cache.insert(tile.to_owned(), now + ttl);
         }
     }
 
-    fn get_or_spawn_download(&self, tile: &str) -> TileCompletion {
+    fn get_or_spawn_download(&self, tile: &str) -> Option<TileCompletion> {
         let mut map = self
             .in_flight
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(comp) = map.get(tile) {
-            return Arc::clone(comp);
+            return Some(Arc::clone(comp));
+        }
+        if map.len() >= MAX_IN_FLIGHT_AUTO_DOWNLOADS {
+            warn!(tile = %tile, limit = MAX_IN_FLIGHT_AUTO_DOWNLOADS, "in-flight .rd5 download limit reached");
+            return None;
         }
         let comp: TileCompletion = Arc::new((Mutex::new(None), Condvar::new()));
         map.insert(tile.to_owned(), Arc::clone(&comp));
@@ -508,32 +540,89 @@ impl DownloadOnDemandSegmentSource {
         let negative_cache = Arc::clone(&self.negative_cache);
         let comp_worker = Arc::clone(&comp);
 
-        self.runtime.spawn(async move {
-            let outcome = match slots.acquire_owned().await {
-                Ok(_permit) => download_tile(&client, &base_url, &dir, &tile_owned, false)
-                    .await
-                    .map(|_| ())
-                    .map_err(|e| e.to_string()),
-                Err(_) => Err("download executor shut down".to_owned()),
-            };
-            if let Err(ref err) = outcome {
-                warn!(tile = %tile_owned, error = %err, "on-demand .rd5 download failed");
-                Self::mark_negative(&negative_cache, &tile_owned);
-            }
-            {
-                let (mtx, cvar) = &*comp_worker;
-                let mut guard = mtx
+        struct InFlightGuard {
+            tile: String,
+            in_flight: Arc<Mutex<HashMap<String, TileCompletion>>>,
+            comp: TileCompletion,
+            completed: bool,
+        }
+
+        impl InFlightGuard {
+            fn finish(mut self, result: Result<(), String>) {
+                let (mtx, cvar) = &*self.comp;
+                {
+                    let mut guard = mtx
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    *guard = Some(result);
+                    cvar.notify_all();
+                }
+                let mut map = self
+                    .in_flight
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                *guard = Some(outcome);
-                cvar.notify_all();
+                map.remove(&self.tile);
+                self.completed = true;
             }
-            if let Ok(mut map) = in_flight.lock() {
-                map.remove(&tile_owned);
+        }
+
+        impl Drop for InFlightGuard {
+            fn drop(&mut self) {
+                if self.completed {
+                    return;
+                }
+                let (mtx, cvar) = &*self.comp;
+                {
+                    let mut guard = mtx
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if guard.is_none() {
+                        *guard = Some(Err("on-demand download task aborted".to_owned()));
+                    }
+                    cvar.notify_all();
+                }
+                let mut map = self
+                    .in_flight
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                map.remove(&self.tile);
             }
+        }
+
+        let inflight_guard = InFlightGuard {
+            tile: tile_owned.clone(),
+            in_flight,
+            comp: comp_worker,
+            completed: false,
+        };
+
+        self.runtime.spawn(async move {
+            let inflight_guard = inflight_guard;
+            let outcome = match slots.acquire_owned().await {
+                Ok(_permit) => match download_tile(&client, &base_url, &dir, &tile_owned, false).await {
+                    Ok(_) => Ok(()),
+                    Err(e) => {
+                        let ttl = match e {
+                            DownloadError::NotFound { .. } => NEGATIVE_CACHE_NOT_FOUND_TTL,
+                            _ => NEGATIVE_CACHE_TRANSIENT_TTL,
+                        };
+                        Err((e.to_string(), ttl))
+                    }
+                },
+                Err(_) => Err(("download executor shut down".to_owned(), NEGATIVE_CACHE_TRANSIENT_TTL)),
+            };
+            let stored = match outcome {
+                Ok(()) => Ok(()),
+                Err((err, ttl)) => {
+                    warn!(tile = %tile_owned, error = %err, ttl_secs = ttl.as_secs(), "on-demand .rd5 download failed");
+                    Self::mark_negative(&negative_cache, &tile_owned, ttl);
+                    Err(err)
+                }
+            };
+            inflight_guard.finish(stored);
         });
 
-        comp
+        Some(comp)
     }
 
     fn ensure_tile(&self, base_name: &str) {
@@ -543,12 +632,25 @@ impl DownloadOnDemandSegmentSource {
         if self.is_negatively_cached(&tile) {
             return;
         }
-        let comp = self.get_or_spawn_download(&tile);
+        let Some(comp) = self.get_or_spawn_download(&tile) else {
+            return;
+        };
         let (mtx, cvar) = &*comp;
-        let guard = mtx
+        let deadline = Instant::now() + AUTO_DOWNLOAD_WAIT_TIMEOUT;
+        let mut guard = mtx
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _ = cvar.wait_timeout_while(guard, AUTO_DOWNLOAD_WAIT_TIMEOUT, |state| state.is_none());
+        while guard.is_none() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let slice = remaining.min(AUTO_DOWNLOAD_POLL_SLICE);
+            let (next_guard, _) = cvar
+                .wait_timeout(guard, slice)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard = next_guard;
+        }
     }
 }
 

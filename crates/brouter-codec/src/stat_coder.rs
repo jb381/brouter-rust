@@ -74,12 +74,13 @@ impl<'a> StatBitReader<'a> {
     /// Decodes an unsigned integer with `noisy_bits` least-significant noisy bits.
     #[inline]
     pub fn decode_noisy_number(&mut self, noisy_bits: u32) -> u32 {
-        let low = if noisy_bits > 0 {
-            self.inner.decode_bits(noisy_bits)
+        let nb = noisy_bits.min(31);
+        let low = if nb > 0 {
+            self.inner.decode_bits(nb)
         } else {
             0
         };
-        low | (self.inner.decode_var_bits() << noisy_bits)
+        low | (self.inner.decode_var_bits().wrapping_shl(nb))
     }
 
     /// Decodes a signed integer with `noisy_bits` least-significant noisy bits.
@@ -182,10 +183,11 @@ impl StatBitWriter {
     /// Encodes an unsigned integer with `noisy_bits` least-significant noisy bits.
     #[inline]
     pub fn encode_noisy_number(&mut self, mut value: u32, noisy_bits: u32) {
-        if noisy_bits > 0 {
-            let mask = u32::MAX >> (32 - noisy_bits);
+        let nb = noisy_bits.min(31);
+        if nb > 0 {
+            let mask = u32::MAX >> (32 - nb);
             self.inner.encode_bounded(mask, value & mask);
-            value >>= noisy_bits;
+            value >>= nb;
         }
         self.inner.encode_var_bits(value);
     }
@@ -193,11 +195,12 @@ impl StatBitWriter {
     /// Encodes a signed integer with `noisy_bits` least-significant noisy bits.
     #[inline]
     pub fn encode_noisy_diff(&mut self, mut value: i32, noisy_bits: u32) {
-        if noisy_bits > 0 {
-            value = value.wrapping_add(1i32 << (noisy_bits - 1));
-            let mask = u32::MAX >> (32 - noisy_bits);
+        let nb = noisy_bits.min(31);
+        if nb > 0 {
+            value = value.wrapping_add(1i32 << (nb - 1));
+            let mask = u32::MAX >> (32 - nb);
             self.inner.encode_bounded(mask, (value as u32) & mask);
-            value >>= noisy_bits; // arithmetic shift, matching Java `value >>= noisybits`
+            value >>= nb; // arithmetic shift, matching Java `value >>= noisybits`
         }
         self.inner.encode_var_bits(value.unsigned_abs());
         if value != 0 {
@@ -313,5 +316,20 @@ mod tests {
         let mut r = StatBitReader::new(&data);
         r.decode_sorted_array(&mut out, 29);
         assert_eq!(out, input);
+    }
+
+    #[test]
+    fn noisy_methods_clamp_large_noisy_bits() {
+        let mut w = StatBitWriter::new();
+        w.encode_noisy_number(123, 32);
+        w.encode_noisy_number(456, 64);
+        w.encode_noisy_diff(-123, 32);
+        w.encode_noisy_diff(456, 64);
+        let data = w.finish();
+        let mut r = StatBitReader::new(&data);
+        assert_eq!(r.decode_noisy_number(32), 123);
+        assert_eq!(r.decode_noisy_number(64), 456);
+        assert_eq!(r.decode_noisy_diff(32), -123);
+        assert_eq!(r.decode_noisy_diff(64), 456);
     }
 }

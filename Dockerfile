@@ -56,7 +56,7 @@ WORKDIR /data
 EXPOSE 17777
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
-    CMD curl -fsS http://127.0.0.1:17777/api/segments >/dev/null || exit 1
+    CMD curl -fsS http://127.0.0.1:17777/api/version >/dev/null || exit 1
 
 ENTRYPOINT ["/usr/local/bin/brouter"]
 CMD [ \

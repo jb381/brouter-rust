@@ -162,10 +162,8 @@ pub fn parse_pbf_reader<R: Read>(reader: &mut R, visitor: &mut impl PbfVisitor) 
     let mut via_buf: Vec<i64> = Vec::with_capacity(4);
 
     loop {
-        match reader.read_exact(&mut len_buf) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-            Err(e) => return Err(e.into()),
+        if read_len_or_eof(reader, &mut len_buf)?.is_none() {
+            break;
         }
         let header_size = u32::from_be_bytes(len_buf) as usize;
         if header_size > 64 * 1024 {
@@ -223,6 +221,11 @@ pub fn parse_pbf_reader<R: Read>(reader: &mut R, visitor: &mut impl PbfVisitor) 
             .map(|b| String::from_utf8_lossy(b).into_owned())
             .collect();
         let granularity = i64::from(block.granularity.unwrap_or(100));
+        if granularity <= 0 {
+            return Err(MapCreatorError::Pbf(format!(
+                "invalid PrimitiveBlock granularity: {granularity}"
+            )));
+        }
         let lat_offset = block.lat_offset.unwrap_or(0);
         let lon_offset = block.lon_offset.unwrap_or(0);
 
@@ -367,8 +370,28 @@ pub fn parse_pbf_reader<R: Read>(reader: &mut R, visitor: &mut impl PbfVisitor) 
 
 const MAX_RAW_BLOB_BYTES: u64 = 64 * 1024 * 1024;
 
+fn read_len_or_eof<R: Read>(reader: &mut R, buf: &mut [u8; 4]) -> Result<Option<()>> {
+    let mut read = 0usize;
+    while read < buf.len() {
+        match reader.read(&mut buf[read..]) {
+            Ok(0) => {
+                if read == 0 {
+                    return Ok(None);
+                }
+                return Err(MapCreatorError::Pbf(format!(
+                    "truncated PBF blob header length ({read} of 4 bytes)"
+                )));
+            }
+            Ok(n) => read += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(Some(()))
+}
+
 fn decompress_blob<'a>(blob: &'a Blob, raw_buf: &'a mut Vec<u8>) -> Result<&'a [u8]> {
-    let max_size = match blob.raw_size {
+    let (max_size, expected_size) = match blob.raw_size {
         Some(rs) if rs < 0 => {
             return Err(MapCreatorError::Pbf(format!("negative blob raw_size: {rs}")));
         }
@@ -377,14 +400,22 @@ fn decompress_blob<'a>(blob: &'a Blob, raw_buf: &'a mut Vec<u8>) -> Result<&'a [
                 "blob raw_size exceeds limit: {rs}"
             )));
         }
-        Some(rs) => rs as u64,
-        None => MAX_RAW_BLOB_BYTES,
+        Some(rs) => (rs as u64, if rs > 0 { Some(rs as usize) } else { None }),
+        None => (MAX_RAW_BLOB_BYTES, None),
     };
 
     raw_buf.clear();
     if let Some(raw) = blob.raw.as_deref() {
         if raw.len() as u64 > max_size {
             return Err(MapCreatorError::Pbf("raw blob exceeds declared raw_size".into()));
+        }
+        if let Some(expected) = expected_size
+            && raw.len() != expected
+        {
+            return Err(MapCreatorError::Pbf(format!(
+                "raw blob size mismatch: expected {expected} bytes, got {}",
+                raw.len()
+            )));
         }
         Ok(raw)
     } else if let Some(zdata) = blob.zlib_data.as_deref() {
@@ -394,6 +425,14 @@ fn decompress_blob<'a>(blob: &'a Blob, raw_buf: &'a mut Vec<u8>) -> Result<&'a [
             return Err(MapCreatorError::Pbf(
                 "zlib blob decompressed size exceeds limit".into(),
             ));
+        }
+        if let Some(expected) = expected_size
+            && raw_buf.len() != expected
+        {
+            return Err(MapCreatorError::Pbf(format!(
+                "zlib blob decompressed size mismatch: expected {expected} bytes, got {}",
+                raw_buf.len()
+            )));
         }
         Ok(raw_buf.as_slice())
     } else {
@@ -440,4 +479,86 @@ fn scale_coord(offset: i64, granularity: i64, raw: i64) -> Result<f64> {
         .and_then(|v| v.checked_add(offset))
         .ok_or_else(|| MapCreatorError::Pbf("coordinate scaling overflow".into()))?;
     Ok(1e-9 * (scaled as f64))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    struct NoopVisitor;
+    impl PbfVisitor for NoopVisitor {
+        fn on_node(&mut self, _: i64, _: RawCoord, _: &[(String, String)]) -> Result<()> {
+            Ok(())
+        }
+        fn on_way(&mut self, _: i64, _: &[i64], _: &[(String, String)]) -> Result<()> {
+            Ok(())
+        }
+        fn on_relation(&mut self, _: ParsedRelation<'_>) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn write_pbf_blob(r#type: &str, blob: &Blob) -> Vec<u8> {
+        let blob_bytes = blob.encode_to_vec();
+        let bh = BlobHeader {
+            r#type: r#type.to_owned(),
+            indexdata: None,
+            datasize: blob_bytes.len() as i32,
+        };
+        let bh_bytes = bh.encode_to_vec();
+        let mut out = Vec::new();
+        out.extend_from_slice(&(bh_bytes.len() as u32).to_be_bytes());
+        out.extend_from_slice(&bh_bytes);
+        out.extend_from_slice(&blob_bytes);
+        out
+    }
+
+    #[test]
+    fn distinguishes_clean_eof_from_truncated_header_length() {
+        let mut empty = Cursor::new(Vec::<u8>::new());
+        assert!(parse_pbf_reader(&mut empty, &mut NoopVisitor).is_ok());
+
+        for len in 1..=3 {
+            let mut trunc = Cursor::new(vec![0u8; len]);
+            let err = parse_pbf_reader(&mut trunc, &mut NoopVisitor)
+                .expect_err("truncated trailing bytes must error");
+            assert!(err.to_string().contains("truncated"), "unexpected err: {err}");
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_granularity_and_raw_size_mismatch() {
+        for bad_gran in [0, -10] {
+            let pb = PrimitiveBlock {
+                stringtable: StringTable { s: Vec::new() },
+                primitivegroup: Vec::new(),
+                granularity: Some(bad_gran),
+                lat_offset: None,
+                lon_offset: None,
+            };
+            let raw = pb.encode_to_vec();
+            let blob = Blob {
+                raw: Some(raw.clone()),
+                raw_size: Some(raw.len() as i32),
+                zlib_data: None,
+            };
+            let bytes = write_pbf_blob("OSMData", &blob);
+            let mut cursor = Cursor::new(bytes);
+            assert!(
+                parse_pbf_reader(&mut cursor, &mut NoopVisitor).is_err(),
+                "granularity {bad_gran} must fail"
+            );
+        }
+
+        // Declared raw_size larger than actual raw payload
+        let blob = Blob {
+            raw: Some(vec![1, 2, 3]),
+            raw_size: Some(10),
+            zlib_data: None,
+        };
+        let bytes = write_pbf_blob("OSMData", &blob);
+        let mut cursor = Cursor::new(bytes);
+        assert!(parse_pbf_reader(&mut cursor, &mut NoopVisitor).is_err());
+    }
 }

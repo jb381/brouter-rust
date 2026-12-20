@@ -212,6 +212,7 @@ impl<'a> BitReader<'a> {
         if count == 0 {
             return 0;
         }
+        count = count.min(32);
         if count <= 24 {
             self.fill_buffer();
             let mask = u32::MAX >> (32 - count);
@@ -238,6 +239,7 @@ impl<'a> BitReader<'a> {
         if count == 0 {
             return 0;
         }
+        count = count.min(32);
         let rev = &TABLES.reverse_byte;
         self.fill_buffer();
         let mut value = 0u32;
@@ -416,5 +418,19 @@ mod tests {
         for &(count, val) in &cases {
             assert_eq!(r.decode_bits_reverse(count), val);
         }
+    }
+
+    #[test]
+    fn decode_bits_clamps_counts_above_32() {
+        let data = [0xffu8; 16];
+        let mut r = BitReader::new(&data);
+        assert_eq!(r.decode_bits(32), u32::MAX);
+        assert_eq!(r.decode_bits(64), u32::MAX);
+        assert_eq!(r.decode_bits(u32::MAX), u32::MAX);
+
+        let mut r2 = BitReader::new(&data);
+        assert_eq!(r2.decode_bits_reverse(32), u32::MAX);
+        assert_eq!(r2.decode_bits_reverse(64), u32::MAX);
+        assert_eq!(r2.decode_bits_reverse(u32::MAX), u32::MAX);
     }
 }

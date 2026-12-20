@@ -104,7 +104,6 @@ dependencies = [
 name = "brouter-core"
 version = "0.9.0"
 dependencies = [
- "brouter-codec",
  "brouter-expressions",
  "brouter-mapaccess",
  "brouter-util",

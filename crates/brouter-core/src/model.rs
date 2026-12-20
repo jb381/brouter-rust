@@ -844,7 +844,7 @@ pub fn advance_link(
             m.classifiermask = classifier_mask;
             m.lon = lon2;
             m.lat = lat2;
-            m.ele = origin_ele2;
+            m.ele = if stop_at_endpoint { ele2 } else { origin_ele2 };
             m.way_key_values = way_desc_str.clone();
             if nsection == 0 {
                 d.first_section_message = Some(m.clone());
@@ -852,7 +852,10 @@ pub fn advance_link(
         }
 
         if stop_at_endpoint {
-            if nogo_cost < 0.0 || nogo_cost + f64::from(path.cost) >= 2_000_000_000.0 {
+            if !nogo_cost.is_finite()
+                || nogo_cost < 0.0
+                || nogo_cost + f64::from(path.cost) >= 2_000_000_000.0
+            {
                 return None;
             }
             path.cost += nogo_cost as i32;
@@ -860,7 +863,7 @@ pub fn advance_link(
             if let Some(d) = path.detail.as_mut() {
                 let ep_elem = PathElement::new(
                     seg.shortest_coord,
-                    origin_ele2,
+                    ele2,
                     path.cost,
                     d.message.clone(),
                 );
@@ -898,7 +901,10 @@ pub fn advance_link(
         ele1 = ele2;
     }
 
-    if nogo_cost < 0.0 || nogo_cost + f64::from(path.cost) >= 2_000_000_000.0 {
+    if !nogo_cost.is_finite()
+        || nogo_cost < 0.0
+        || nogo_cost + f64::from(path.cost) >= 2_000_000_000.0
+    {
         return None;
     }
     path.cost += nogo_cost as i32;
@@ -1052,11 +1058,14 @@ fn process_std_section(
         if *buf > cfg.elevation_penalty_buffer {
             let mut weight = 1.0f32;
             let excess = *buf - cfg.elevation_penalty_buffer;
-            let mut reduce = dist * cfg.elevation_buffer_reduce;
-            if reduce > excess {
-                weight = excess as f32 / reduce as f32;
-                reduce = excess;
-            }
+            let reduce_i64 = i64::from(dist) * i64::from(cfg.elevation_buffer_reduce);
+            let excess_i64 = i64::from(excess);
+            let mut reduce = if reduce_i64 > excess_i64 {
+                weight = excess_i64 as f32 / reduce_i64 as f32;
+                excess
+            } else {
+                reduce_i64.max(0) as i32
+            };
             reduce = reduce.max(*buf - cfg.elevation_max_buffer);
             *buf -= reduce;
             let mut ele_cost = 0.0f32;

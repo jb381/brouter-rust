@@ -383,7 +383,7 @@ fn antimeridian_polar_destination_and_graph_arena_overflow_blobs() {
         (10.0, -89.95, 180.0, 50_000.0),
     ] {
         let c = RawCoord::from_lon_lat(lon, lat);
-        let (nl, nla) = destination(c.ilon, c.ilat, bearing, dist);
+        let (nl, nla) = destination(c.ilon, c.ilat, dist, bearing);
         assert!((0..360_000_000).contains(&nl), "lon out of range: {nl}");
         assert!((0..180_000_000).contains(&nla), "lat out of range: {nla}");
     }

@@ -223,6 +223,21 @@ impl SegmentGeo {
         let y2 = f64::from(self.p2.ilat - target.ilat) * self.dlat2m;
         let r12 = x1 * x1 + y1 * y1;
         let r22 = x2 * x2 + y2 * y2;
+        if self.d == 0.0 {
+            let radius = r12.sqrt();
+            if if inclusive_perp {
+                radius > max_radius
+            } else {
+                radius >= max_radius
+            } {
+                return None;
+            }
+            return Some(SegmentProjection {
+                radius,
+                way_fraction: 0.0,
+                point: self.p1,
+            });
+        }
         let mut radius = if r12 < r22 {
             (y1 * self.dx - x1 * self.dy).abs() / self.d
         } else {
@@ -333,5 +348,31 @@ mod tests {
         // Near North Pole heading North clamps cleanly inside valid [0, 179_999_999]
         let (_, lat_n) = destination(180_000_000, 179_995_000, 5_000.0, 0.0);
         assert_eq!(lat_n, 179_999_999);
+    }
+
+    #[test]
+    fn project_point_zero_length_segment() {
+        let p = RawCoord::from_lon_lat(8.7, 50.0);
+        let [kx, ky] = lon_lat_to_meter_scales(p.ilat);
+        let seg = SegmentGeo::new(p, p, kx, ky);
+        assert_eq!(seg.d, 0.0);
+
+        // Exact hit: inclusive vs exclusive at max_radius == 0.0
+        let hit_inc = seg.project_point(p, 0.0, true).expect("inclusive exact hit");
+        assert_eq!(hit_inc.radius, 0.0);
+        assert_eq!(hit_inc.way_fraction, 0.0);
+        assert_eq!(hit_inc.point, p);
+        assert!(seg.project_point(p, 0.0, false).is_none());
+
+        // Nearby point within radius returns finite distance, never NaN
+        let near = RawCoord::new(p.ilon + 100, p.ilat);
+        let proj = seg.project_point(near, 50.0, false).expect("within radius");
+        assert!(proj.radius.is_finite() && proj.radius > 0.0 && proj.radius < 50.0);
+        assert_eq!(proj.way_fraction, 0.0);
+        assert_eq!(proj.point, p);
+
+        // Point outside radius returns None
+        assert!(seg.project_point(near, proj.radius, false).is_none());
+        assert!(seg.project_point(near, proj.radius, true).is_some());
     }
 }

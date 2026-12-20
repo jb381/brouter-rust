@@ -70,6 +70,7 @@ pub fn SearchBox(state: UiState, #[prop(optional)] stop: Option<&'static str>) -
             run_search();
         } else if ev.key() == "Escape" && open.get_untracked() {
             ev.prevent_default();
+            ev.stop_propagation();
             open.set(false);
         }
     };

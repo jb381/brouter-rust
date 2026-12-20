@@ -59,7 +59,8 @@ paths:
       description: |
         Computes a route or point query using the specified `.brf` profile and installed `.rd5`
         segment tiles. Dynamic `.brf` profile variables may be overridden with additional
-        query parameters of the form `profile:<var>=<value>`.
+        query parameters of the form `profile:<var>=<value>` (max 64 overrides; keys and values
+        max 128 bytes each).
 
         Minimum waypoint count depends on `engineMode`:
         - `0` (Routing) / `1` (Seed): at least 2 waypoints
@@ -176,13 +177,13 @@ paths:
         '413':
           $ref: '#/components/responses/PlainTextError'
         '500':
-          description: Internal worker failure
+          description: Internal storage or worker failure
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ProfileUploadError'
         '503':
-          description: Server shutting down
+          description: Server busy or shutting down
           content:
             application/json:
               schema:
@@ -195,7 +196,10 @@ paths:
       summary: Create or replace a named custom `.brf` profile by ID
       description: |
         Creates or replaces the custom profile identified by `{id}` (prefixing `custom_`
-        when omitted; final prefixed ID must be `<= 128` safe ASCII characters).
+        when omitted; final prefixed ID must be `<= 128` safe ASCII characters and cannot
+        be empty after prefixing or start with `.`). Matches upstream BRouter semantics by
+        returning HTTP 200 with `{"profileid": "custom_..."}` or `{"error": "..."}` for
+        validation, name, size, or UTF-8 errors.
       parameters:
         - name: id
           in: path
@@ -216,18 +220,16 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ProfileUploadResponse'
-        '400':
-          $ref: '#/components/responses/PlainTextError'
         '413':
           $ref: '#/components/responses/PlainTextError'
         '500':
-          description: Internal worker failure
+          description: Internal storage or worker failure
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ProfileUploadError'
         '503':
-          description: Server shutting down
+          description: Server busy or shutting down
           content:
             application/json:
               schema:
@@ -395,7 +397,7 @@ paths:
           description: JSON-RPC 2.0 response or SSE event stream
           headers:
             Mcp-Session-Id:
-              description: Assigned MCP session identifier on `initialize` responses
+              description: Assigned MCP session identifier on `initialize` responses (omitted in `--mcp-stateless` mode)
               schema:
                 type: string
           content:
@@ -411,10 +413,15 @@ paths:
           $ref: '#/components/responses/PlainTextError'
         '403':
           $ref: '#/components/responses/PlainTextError'
+        '413':
+          $ref: '#/components/responses/PlainTextError'
+        '503':
+          $ref: '#/components/responses/PlainTextError'
     get:
       tags: [Meta]
       operationId: mcpStreamableHttpGet
       summary: Open standalone Streamable HTTP MCP server-to-client SSE stream
+      description: "Returns `405 Method Not Allowed` (`Allow: POST`) when `--mcp-stateless` is enabled."
       security:
         - {}
         - McpBearerAuth: []
@@ -427,7 +434,8 @@ paths:
             example: text/event-stream
         - name: Mcp-Session-Id
           in: header
-          required: true
+          required: false
+          description: Required for legacy stateful sessions; unused in `--mcp-stateless` mode.
           schema:
             type: string
         - name: Last-Event-ID
@@ -446,17 +454,23 @@ paths:
           $ref: '#/components/responses/PlainTextError'
         '403':
           $ref: '#/components/responses/PlainTextError'
+        '405':
+          $ref: '#/components/responses/PlainTextError'
+        '503':
+          $ref: '#/components/responses/PlainTextError'
     delete:
       tags: [Meta]
       operationId: mcpStreamableHttpDelete
       summary: Terminate an active Streamable HTTP MCP session
+      description: "Returns `405 Method Not Allowed` (`Allow: POST`) when `--mcp-stateless` is enabled."
       security:
         - {}
         - McpBearerAuth: []
       parameters:
         - name: Mcp-Session-Id
           in: header
-          required: true
+          required: false
+          description: Required for legacy stateful sessions; unused in `--mcp-stateless` mode.
           schema:
             type: string
       responses:
@@ -467,6 +481,10 @@ paths:
         '401':
           $ref: '#/components/responses/PlainTextError'
         '403':
+          $ref: '#/components/responses/PlainTextError'
+        '405':
+          $ref: '#/components/responses/PlainTextError'
+        '503':
           $ref: '#/components/responses/PlainTextError'
 
   /robots.txt:
@@ -489,7 +507,7 @@ components:
       in: query
       required: true
       description: |
-        Pipe- or semicolon-separated waypoints: `lon,lat[,d|m]|lon,lat|...`.
+        Pipe- or semicolon-separated waypoints: `lon,lat[,d|m]|lon,lat|...` (max 512 waypoints).
         Optional per-waypoint flags: `d` (direct beeline outgoing leg), `m` (meeting point).
       schema:
         type: string
@@ -549,7 +567,7 @@ components:
         Turn instruction generation mode:
         `0` = none, `1` = auto, `2` = locus-style, `3` = osmand-style,
         `4` = comment-style, `5` = gpsies-style, `6` = orux-style, `7` = locus-old-style,
-        `8` = cruiser-style, `9` = gpx-routes. Unknown codes fall back to `0` (none).
+        `8` = cruiser-style, `9` = comment-style-2 (`CommentStyle2`). Unknown codes fall back to `0` (none).
       schema:
         type: integer
         minimum: 0
@@ -559,7 +577,11 @@ components:
       name: nogos
       in: query
       required: false
-      description: Pipe-separated circular no-go areas (`lon,lat,radius_m[,weight]|...`)
+      description: |
+        Pipe-separated circular no-go areas (`lon,lat,radius_m[,weight]|...`; max 256 circles,
+        max 500,000 m radius).
+        Negative finite weights are treated as strict hard no-gos (omitting `weight` also
+        creates a hard no-go). Non-finite weights (`NaN`, `inf`, `-inf`) are rejected with `400`.
       schema:
         type: string
       example: '8.722,50.000,150'
@@ -568,7 +590,10 @@ components:
       name: polylines
       in: query
       required: false
-      description: Pipe-separated no-go polylines (`lon,lat,lon,lat,...[,weight]|...`)
+      description: |
+        Pipe-separated no-go polylines (`lon,lat,lon,lat,...[,weight]|...`; max 256 polylines,
+        max 8,192 total vertices).
+        Negative finite weights are treated as strict hard no-gos; non-finite weights are rejected.
       schema:
         type: string
 
@@ -576,7 +601,10 @@ components:
       name: polygons
       in: query
       required: false
-      description: Pipe-separated closed no-go polygons (`lon,lat,lon,lat,lon,lat,...[,weight]|...`)
+      description: |
+        Pipe-separated closed no-go polygons (`lon,lat,lon,lat,lon,lat,...[,weight]|...`; max 256
+        polygons, max 8,192 total vertices).
+        Negative finite weights are treated as strict hard no-gos; non-finite weights are rejected.
       schema:
         type: string
 
@@ -584,7 +612,7 @@ components:
       name: pois
       in: query
       required: false
-      description: Pipe-separated points of interest to embed in GPX/GeoJSON (`lon,lat,name|...`)
+      description: Pipe-separated points of interest to embed in GPX/GeoJSON (`lon,lat,name|...`; max 256 POIs)
       schema:
         type: string
 
@@ -600,7 +628,7 @@ components:
       name: trackname
       in: query
       required: false
-      description: Custom track name embedded in output and attachment filename (sanitized to `[A-Za-z0-9 ._-]`)
+      description: Custom track name embedded in output and attachment filename (sanitized to `[A-Za-z0-9 ._-]` and truncated to 128 characters)
       schema:
         type: string
 
@@ -624,10 +652,12 @@ components:
       name: heading
       in: query
       required: false
-      description: Initial travel heading in degrees (finite float rounded to nearest integer degree)
+      description: Initial travel heading in degrees (finite float in `[-360, 360]`, rounded to nearest integer degree)
       schema:
         type: number
         format: float
+        minimum: -360
+        maximum: 360
 
     EngineMode:
       name: engineMode
@@ -800,7 +830,7 @@ components:
       type: array
       description: |
         Turn instruction tuple `[index, cmd, exit, dist_m, angle]` with an optional 6th
-        comment-style string element when `timode=4` (comment-style).
+        comment-style string element when `timode=4` (`CommentStyle`) or `timode=9` (`CommentStyle2`).
       prefixItems:
         - type: number
         - type: number
@@ -1017,13 +1047,13 @@ components:
           example: brouter-server
         version:
           type: string
-          example: 0.3.0
+          example: 0.9.0
         git_sha:
           type: string
           example: d6fc4f7
         release_tag:
           type: string
-          example: v0.3.0
+          example: v0.9.0
 
     ProfileUploadSuccess:
       type: object

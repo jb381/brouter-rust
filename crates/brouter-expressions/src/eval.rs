@@ -235,6 +235,7 @@ impl WayEvaluator {
             self.ptr_cache.clear();
             self.bytes_cache.clear();
             self.id_cache.clear();
+            self.unifier.clear();
             self.last_entry = None;
         }
         let key = self.unifier.unify(ab);

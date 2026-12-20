@@ -4,7 +4,7 @@
 Runs both servers against the EXACT same `.rd5` segments and `.brf` profiles directory
 with identical thread budgets, measuring:
   1. Cold-start latency (process launch -> first HTTP 200 route)
-  2. Differential parity across 28 real Central Europe routes, profiles & features
+  2. Differential parity across 32 real Central Europe routes, profiles & features
      (distance, filtered ascent, cost, time, energy, voice hints, geometry Hausdorff)
   3. Cold-tile vs. warm-cache latency (after JIT/LRU warmup)
   4. Multi-worker concurrent throughput (1, 4, 8 workers)
@@ -118,8 +118,19 @@ def pct(sorted_vals: list[float], p: float) -> float:
     return round(sorted_vals[k], 2)
 
 
+def fetch_rust_version(base: str) -> str:
+    try:
+        data, _ = fetch_json(f"{base}/api/version", timeout=5.0)
+        ver = data.get("version", "unknown")
+        sha = data.get("git_sha")
+        suffix = f" ({sha})" if sha else ""
+        return f"brouter-rust {ver}{suffix} (release, 64 MiB LRU)"
+    except Exception:
+        return "brouter-rust (release, 64 MiB LRU)"
+
+
 def geometry_metrics(coords_a: list[list[float]], coords_b: list[list[float]]) -> dict[str, float]:
-    """Sample up to 250 points along each track and compute symmetric point-to-point distances."""
+    """Sample up to 200 points along each track and compute symmetric point-to-point distances."""
     if not coords_a or not coords_b:
         return {"exact_ratio": 0.0, "median_dist_m": -1.0, "max_dist_m": -1.0}
 
@@ -139,7 +150,7 @@ def geometry_metrics(coords_a: list[list[float]], coords_b: list[list[float]]) -
     def directed(src: list[tuple[float, float]], dst: list[tuple[float, float]]) -> list[float]:
         out = []
         for lon1, lat1 in src:
-            # Fast bounding-box prefilter before exact haversine
+            # Equirectangular distance squared (accurate enough for local route comparison)
             best = float("inf")
             for lon2, lat2 in dst:
                 dlon = (lon2 - lon1) * 71000.0
@@ -604,12 +615,13 @@ def main() -> int:
             if r["median_dist_m"] > 350.0:
                 parity_failures.append(f"{r['case']}: median geometry diff {r['median_dist_m']}m > 350m")
 
+        rust_version = fetch_rust_version(harness.rust_url)
         report = {
             "meta": {
                 "threads": args.threads,
                 "segments": sorted(p.name for p in args.segments.glob("*.rd5")),
                 "java_version": "BRouter 1.7.10 (OpenJDK 21 JRE, -Xmx512m)",
-                "rust_version": "brouter-rust 0.3.0 (release, 64 MiB LRU)",
+                "rust_version": rust_version,
             },
             "cold_start_ms": {"rust": rust_cold_start, "java": java_cold_start},
             "memory_mb": {

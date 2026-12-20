@@ -107,17 +107,22 @@ pub fn decode_micro_cache<V: MicroCacheVisitor>(
     if encoded.is_empty() {
         return Err(CodecError::CorruptData("empty encoded micro-cache block".into()));
     }
+    if divisor <= 0 {
+        return Err(CodecError::CorruptData(format!(
+            "invalid micro-cache divisor: {divisor}"
+        )));
+    }
     let max_bits = encoded.len().saturating_mul(8);
     let cell_size = 1_000_000 / divisor;
-    let lon_base = lon_idx * cell_size;
-    let lat_base = lat_idx * cell_size;
+    let lon_base = lon_idx.wrapping_mul(cell_size);
+    let lat_base = lat_idx.wrapping_mul(cell_size);
 
     let mut bc = StatBitReader::new(encoded);
-    let way_tag_coder = TagValueDecoder::from_reader(
+    let way_tag_coder = TagValueDecoder::try_from_reader(
         bc.inner_mut(),
         way_validator.as_deref_mut().map(|v| v as &mut dyn TagValueValidator),
-    );
-    let node_tag_coder = TagValueDecoder::from_reader(bc.inner_mut(), None);
+    )?;
+    let node_tag_coder = TagValueDecoder::try_from_reader(bc.inner_mut(), None)?;
     let node_idx_diff = NoisyDiffDecoder::from_reader(&mut bc)?;
     let node_ele_diff = NoisyDiffDecoder::from_reader(&mut bc)?;
     let ext_lon_diff = NoisyDiffDecoder::from_reader(&mut bc)?;
@@ -142,6 +147,11 @@ pub fn decode_micro_cache<V: MicroCacheVisitor>(
 
     let mut selev: i32 = 0;
     for (n, &coord) in coords.iter().enumerate() {
+        if bc.bit_position() > max_bits {
+            return Err(CodecError::CorruptData(
+                "truncated micro-cache bit stream".into(),
+            ));
+        }
         let (ilon, ilat) = (coord.ilon, coord.ilat);
         let mut tr_exceptions: i16 = 0;
         let mut feature_id = bc.decode_var_bits();
@@ -150,6 +160,11 @@ pub fn decode_micro_cache<V: MicroCacheVisitor>(
             continue;
         }
         while feature_id != 0 {
+            if bc.bit_position() > max_bits {
+                return Err(CodecError::CorruptData(
+                    "truncated micro-cache bit stream".into(),
+                ));
+            }
             let bit_size = bc.decode_noisy_number(5);
             if feature_id == 2 {
                 tr_exceptions = bc.decode_bounded(1023) as i16;
@@ -158,13 +173,19 @@ pub fn decode_micro_cache<V: MicroCacheVisitor>(
                     n,
                     tr_exceptions,
                     bc.decode_bit(),
-                    ilon + bc.decode_noisy_diff(10),
-                    ilat + bc.decode_noisy_diff(10),
-                    ilon + bc.decode_noisy_diff(10),
-                    ilat + bc.decode_noisy_diff(10),
+                    ilon.wrapping_add(bc.decode_noisy_diff(10)),
+                    ilat.wrapping_add(bc.decode_noisy_diff(10)),
+                    ilon.wrapping_add(bc.decode_noisy_diff(10)),
+                    ilat.wrapping_add(bc.decode_noisy_diff(10)),
                 );
                 tr_exceptions = 0;
             } else {
+                let remaining_bits = max_bits.saturating_sub(bc.bit_position());
+                if (bit_size as usize) > remaining_bits {
+                    return Err(CodecError::CorruptData(
+                        "feature bit_size exceeds remaining micro-cache bits".into(),
+                    ));
+                }
                 for _ in 0..bit_size {
                     bc.decode_bit();
                 }
@@ -176,8 +197,24 @@ pub fn decode_micro_cache<V: MicroCacheVisitor>(
         let node_tags = node_tag_coder.decode_tag_value_set(bc.inner_mut());
         visitor.on_node_meta(n, selev as i16, node_tags);
 
+        if bc.bit_position() > max_bits {
+            return Err(CodecError::CorruptData(
+                "truncated micro-cache bit stream".into(),
+            ));
+        }
         let links = bc.decode_noisy_number(1);
+        let remaining_bits = max_bits.saturating_sub(bc.bit_position());
+        if (links as usize) > remaining_bits {
+            return Err(CodecError::CorruptData(format!(
+                "link count ({links}) exceeds remaining bits ({remaining_bits})"
+            )));
+        }
         for _ in 0..links {
+            if bc.bit_position() > max_bits {
+                return Err(CodecError::CorruptData(
+                    "truncated micro-cache bit stream".into(),
+                ));
+            }
             let diff = node_idx_diff.decode_signed(&mut bc);
             let target_signed = n as i64 + i64::from(diff);
             if target_signed < 0 || target_signed >= size as i64 {
@@ -188,7 +225,11 @@ pub fn decode_micro_cache<V: MicroCacheVisitor>(
             let target_idx = target_signed as usize;
 
             let (is_reverse, mut dlon_rem, mut dlat_rem) = if target_idx != n {
-                (false, coords[target_idx].ilon - ilon, coords[target_idx].ilat - ilat)
+                (
+                    false,
+                    coords[target_idx].ilon.wrapping_sub(ilon),
+                    coords[target_idx].ilat.wrapping_sub(ilat),
+                )
             } else {
                 (
                     bc.decode_bit(),
@@ -198,7 +239,7 @@ pub fn decode_micro_cache<V: MicroCacheVisitor>(
             };
 
             let way_tags = way_tag_coder.decode_tag_value_set(bc.inner_mut());
-            let link_coord = RawCoord::new(ilon + dlon_rem, ilat + dlat_rem);
+            let link_coord = RawCoord::new(ilon.wrapping_add(dlon_rem), ilat.wrapping_add(dlat_rem));
             visitor.on_link_start(n, target_idx, is_reverse, dlon_rem, dlat_rem, way_tags);
 
             let matchable = way_tags.is_some_and(|w| w.access_type >= AccessType::Normal);
@@ -214,20 +255,42 @@ pub fn decode_micro_cache<V: MicroCacheVisitor>(
                         m.start(ilon, ilat, link_coord.ilon, link_coord.ilat, use_as_start);
                 }
 
-                let trans_count = bc.decode_var_bits() as usize;
-                let mut count = (trans_count + 1) as i32;
+                let trans_count_u32 = bc.decode_var_bits();
+                if trans_count_u32 == u32::MAX {
+                    return Err(CodecError::CorruptData(
+                        "invalid transfer node count".into(),
+                    ));
+                }
+                let trans_count = trans_count_u32 as usize;
+                let remaining_bits = max_bits.saturating_sub(bc.bit_position());
+                if trans_count > remaining_bits {
+                    return Err(CodecError::CorruptData(format!(
+                        "transfer node count ({trans_count}) exceeds remaining bits ({remaining_bits})"
+                    )));
+                }
+                let mut count = i32::try_from(trans_count_u32 + 1).map_err(|_| {
+                    CodecError::CorruptData("transfer node count exceeds i32 range".into())
+                })?;
                 for _ in 0..trans_count {
+                    if bc.bit_position() > max_bits {
+                        return Err(CodecError::CorruptData(
+                            "truncated micro-cache bit stream".into(),
+                        ));
+                    }
                     let dlon = bc.decode_predicted_value(dlon_rem / count);
                     let dlat = bc.decode_predicted_value(dlat_rem / count);
-                    dlon_rem -= dlon;
-                    dlat_rem -= dlat;
+                    dlon_rem = dlon_rem.wrapping_sub(dlon);
+                    dlat_rem = dlat_rem.wrapping_sub(dlat);
                     count -= 1;
                     let ele_diff = trans_ele_diff.decode_signed(&mut bc);
                     visitor.on_transfer_node(dlon, dlat, ele_diff, way_tags);
                     if active_matcher
                         && let Some(m) = waypoint_matcher.as_deref_mut()
                     {
-                        m.transfer_node(link_coord.ilon - dlon_rem, link_coord.ilat - dlat_rem);
+                        m.transfer_node(
+                            link_coord.ilon.wrapping_sub(dlon_rem),
+                            link_coord.ilat.wrapping_sub(dlat_rem),
+                        );
                     }
                 }
                 if active_matcher
@@ -362,9 +425,9 @@ impl MicroCacheVisitor for CacheDecodeVisitor {
         dlon: i32,
         dlat: i32,
         ele_diff: i32,
-        way_tags: Option<&TagValueWrapper>,
+        _way_tags: Option<&TagValueWrapper>,
     ) {
-        if way_tags.is_some() {
+        if self.link_valid {
             self.writer.write_var_i32(dlon);
             self.writer.write_var_i32(dlat);
             self.writer.write_var_i32(ele_diff);
@@ -392,10 +455,11 @@ impl MicroCacheVisitor for CacheDecodeVisitor {
 impl MicroCache {
     /// Creates an empty micro-cache (used for cells with no OSM data).
     pub fn empty(lon_idx: i32, lat_idx: i32, divisor: i32) -> Self {
+        let divisor = divisor.max(1);
         let cell_size = 1_000_000 / divisor;
         Self {
-            lon_base: lon_idx * cell_size,
-            lat_base: lat_idx * cell_size,
+            lon_base: lon_idx.wrapping_mul(cell_size),
+            lat_base: lat_idx.wrapping_mul(cell_size),
             cell_size,
             faid: Vec::new(),
             fapos: Vec::new(),
@@ -474,9 +538,14 @@ impl MicroCache {
         way_validator: Option<&mut dyn TagValueValidator>,
         waypoint_matcher: Option<&mut dyn WaypointMatcher>,
     ) -> Result<Self> {
+        if divisor <= 0 {
+            return Err(CodecError::CorruptData(format!(
+                "invalid micro-cache divisor: {divisor}"
+            )));
+        }
         let cell_size = 1_000_000 / divisor;
-        let lon_base = lon_idx * cell_size;
-        let lat_base = lat_idx * cell_size;
+        let lon_base = lon_idx.wrapping_mul(cell_size);
+        let lat_base = lat_idx.wrapping_mul(cell_size);
         let mut visitor = CacheDecodeVisitor {
             has_validator: way_validator.is_some(),
             faid: Vec::new(),
@@ -809,8 +878,13 @@ pub struct MicroCacheBuilder {
 
 impl MicroCacheBuilder {
     pub fn new(lon_idx: i32, lat_idx: i32, divisor: i32) -> Self {
+        let divisor = divisor.max(1);
         let cell_size = 1_000_000 / divisor;
-        Self::from_frame(lon_idx * cell_size, lat_idx * cell_size, cell_size)
+        Self::from_frame(
+            lon_idx.wrapping_mul(cell_size),
+            lat_idx.wrapping_mul(cell_size),
+            cell_size,
+        )
     }
 
     pub fn from_frame(lon_base: i32, lat_base: i32, cell_size: i32) -> Self {
@@ -943,5 +1017,77 @@ mod tests {
         assert_eq!(decoded.node_slice(1), mc.node_slice(1));
         assert_eq!(decoded.get_node(n0.pack_id()), Some(mc.node_slice(0)));
         assert!(decoded.get_node(ext.pack_id()).is_none());
+    }
+
+    #[test]
+    fn micro_cache_rejects_zero_divisor_and_corrupt_streams() {
+        // Zero/negative divisor never panics
+        assert!(MicroCache::decode(&[0u8; 8], 0, 0, 0, None, None).is_err());
+        assert!(MicroCache::decode(&[0u8; 8], 0, 0, -32, None, None).is_err());
+        let empty = MicroCache::empty(0, 0, 0);
+        assert!(empty.is_empty());
+
+        // 16 KiB of 0xFF must return Err instead of stack overflow
+        let ff_16k = vec![0xFFu8; 16 * 1024];
+        assert!(MicroCache::decode(&ff_16k, 0, 0, 32, None, None).is_err());
+
+        // Craft a stream with trans_count = u32::MAX (must return Err, not div-by-zero panic)
+        let mut w = StatBitWriter::new();
+        w.inner_mut().encode_bit(false); // empty way tag tree
+        w.inner_mut().encode_var_bits(0);
+        w.inner_mut().encode_bit(false); // empty node tag tree
+        w.inner_mut().encode_var_bits(0);
+        for _ in 0..5 {
+            w.encode_var_bits(0); // noisy_bits = 0 for all 5 diff coders
+        }
+        w.encode_noisy_number(1, 5); // size = 1 node
+        w.encode_sorted_array(&[0], 0x2000_0000);
+        w.encode_noisy_number(0, 10); // net_data_size
+        w.encode_var_bits(0); // end features
+        w.encode_noisy_diff(0, 0); // node ele diff
+        // node tags: empty tree has 0-bit code
+        w.encode_noisy_number(1, 1); // 1 link
+        w.encode_noisy_diff(0, 0); // external link (diff = 0)
+        w.encode_bit(false); // !is_reverse
+        w.encode_noisy_diff(10, 0); // ext_lon_diff
+        w.encode_noisy_diff(10, 0); // ext_lat_diff
+        // way tags: empty tree has 0-bit code
+        w.encode_var_bits(0x7fff_fffe); // max decodable var_bits trans_count (exceeds remaining bits)
+        let corrupt = w.finish();
+        let err = MicroCache::decode(&corrupt, 0, 0, 32, None, None).unwrap_err();
+        assert!(err.to_string().contains("transfer node count"), "err={err}");
+    }
+
+    #[test]
+    fn micro_cache_preserves_transfer_nodes_on_untagged_links_without_validator() {
+        let divisor = 32;
+        let lon_idx = 188 * 32;
+        let lat_idx = 140 * 32;
+        let base_lon = lon_idx * (1_000_000 / divisor);
+        let base_lat = lat_idx * (1_000_000 / divisor);
+        let n0 = RawCoord::new(base_lon + 100, base_lat + 100);
+        let ext = RawCoord::new(base_lon + 40_000, base_lat + 100);
+
+        let mut builder = MicroCacheBuilder::new(lon_idx, lat_idx, divisor);
+        {
+            let w = builder.writer_mut();
+            w.write_bool(false); // no restrictions
+            w.write_i16(100); // selev
+            w.write_var_bytes(None); // no node tags
+            let ph = w.write_size_placeholder();
+            w.write_var_i32(ext.ilon - n0.ilon);
+            w.write_var_i32(ext.ilat - n0.ilat);
+            w.write_mode_and_desc(false, None); // untagged forward link!
+            w.write_var_i32(1000); // transfer node dlon
+            w.write_var_i32(500); // transfer node dlat
+            w.write_var_i32(4); // transfer node ele_diff
+            w.inject_size(ph);
+        }
+        builder.finish_node(n0.pack_id());
+
+        let mc = builder.finish();
+        let encoded = mc.encode().unwrap();
+        let decoded = MicroCache::decode(&encoded, lon_idx, lat_idx, divisor, None, None).unwrap();
+        assert_eq!(decoded.node_slice(0), mc.node_slice(0));
     }
 }

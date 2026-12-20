@@ -56,7 +56,7 @@ pub const API_DOCS_HTML: &str = concat!(
   .open .endpoint-head::after { transform: rotate(225deg); margin-bottom: -4px; }
   .badge { font: 700 12px/1.6 var(--mono); min-width: 56px; padding: 3px 8px; border-radius: 6px; text-align: center; }
   .GET { background: #e1f7ee; color: var(--green); }
-  .POST { background: #edf2ff; color: #244dc9; }
+  .POST, .PUT { background: #edf2ff; color: #244dc9; }
   .MCP { background: #f2ecff; color: #7238ad; }
   .path { font: 600 14px var(--mono); overflow-wrap: anywhere; }
   .summary { color: var(--muted); font-size: 13px; margin-left: auto; }
@@ -151,6 +151,11 @@ const ENDPOINTS = [
     contentType: "application/x-www-form-urlencoded",
     defaultBody: "lonlats=8.6821,50.1109|8.6980,50.1160&profile=trekking&format=geojson&profile:avoid_unsafe=1"
   },
+  {
+    method: "PUT", path: "/brouter", summary: "Compute route via form-urlencoded body (PUT alias)",
+    contentType: "application/x-www-form-urlencoded",
+    defaultBody: "lonlats=8.6821,50.1109|8.6980,50.1160&profile=trekking&format=geojson"
+  },
   { method: "GET", path: "/api/profiles", summary: "List installed .brf profiles and tunable %param% metadata" },
   { method: "GET", path: "/api/profiles/trekking", summary: "Fetch raw .brf source for a named profile" },
   { method: "GET", path: "/api/segments", summary: "List installed 5x5 degree .rd5 segment bounds" },
@@ -159,10 +164,17 @@ const ENDPOINTS = [
     contentType: "text/plain",
     defaultBody: "---context:global\nassign validForBikes 1\n---context:way\nassign costfactor 1.0\n---context:node\nassign initialcost 0\n"
   },
+  {
+    method: "POST", path: "/brouter/profile/my_custom", summary: "Create or replace a named custom .brf profile",
+    contentType: "text/plain",
+    defaultBody: "---context:global\nassign validForBikes 1\n---context:way\nassign costfactor 1.0\n---context:node\nassign initialcost 0\n"
+  },
+  { method: "GET", path: "/api/version", summary: "Server build version, commit SHA, and release tag" },
   { method: "GET", path: "/api/openapi.yaml", summary: "Download OpenAPI 3.1 specification" },
+  { method: "GET", path: "/robots.txt", summary: "Crawler disallow policy" },
   {
     method: "POST", badge: "MCP", path: "/mcp", isMcpInit: true,
-    summary: "Streamable HTTP MCP: initialize session & send notifications/initialized",
+    summary: "Streamable HTTP MCP: initialize session (optional in --mcp-stateless mode)",
     contentType: "application/json",
     accept: "application/json, text/event-stream",
     defaultBody: JSON.stringify({
@@ -176,7 +188,7 @@ const ENDPOINTS = [
   },
   {
     method: "POST", badge: "MCP", path: "/mcp", usesMcpSession: true,
-    summary: "Streamable HTTP MCP: list tools (uses active session)",
+    summary: "Streamable HTTP MCP: list tools (uses active session unless --mcp-stateless)",
     contentType: "application/json",
     accept: "application/json, text/event-stream",
     defaultBody: JSON.stringify({
@@ -256,7 +268,8 @@ ENDPOINTS.forEach((ep, idx) => {
     if (ep.accept) headers["Accept"] = ep.accept;
     const tokenEl = document.getElementById("mcp-bearer-token");
     const bearerToken = tokenEl ? tokenEl.value.trim() : "";
-    if (ep.path === "/mcp" && bearerToken) {
+    const urlPath = url.split("?")[0].split("#")[0];
+    if ((urlPath === "/mcp" || urlPath.startsWith("/mcp/")) && bearerToken) {
       headers["Authorization"] = "Bearer " + bearerToken;
     }
     if (ep.usesMcpSession && mcpSessionId) {

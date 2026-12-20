@@ -286,11 +286,15 @@ pub fn DataTab(
                             </thead>
                             <tbody>
                                 {rows.into_iter().map(|cols| {
-                                    let dist = cols.get(3).cloned().unwrap_or_default();
+                                    let dist = cols
+                                        .get(3)
+                                        .map(|s| s.trim())
+                                        .filter(|s| !s.is_empty())
+                                        .map_or_else(String::new, |s| format!("{s} m"));
                                     let tags = cols.get(9).cloned().unwrap_or_default();
                                     view! {
                                         <tr>
-                                            <td style="text-align:right; white-space:nowrap;">{format!("{dist} m")}</td>
+                                            <td style="text-align:right; white-space:nowrap;">{dist}</td>
                                             <td class="mono way-tags-cell">{tags}</td>
                                         </tr>
                                     }

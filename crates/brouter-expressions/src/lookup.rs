@@ -108,7 +108,7 @@ impl LookupTable {
 
     fn parse_meta_line(&mut self, line: &str) -> Result<()> {
         self.parsed_lines += 1;
-        let mut parts = line.split(' ').filter(|s| !s.is_empty());
+        let mut parts = line.split_ascii_whitespace();
         let raw_name = parts
             .next()
             .ok_or_else(|| ExprError::InvalidLookups(format!("empty line: {line}")))?;
@@ -266,7 +266,7 @@ impl LookupTable {
             if delta == 0 {
                 break;
             }
-            if inum + delta > ld.len() {
+            if delta > ld.len().saturating_sub(inum) {
                 break; // higher minor version is allowed
             }
             for _ in 1..delta {
@@ -274,7 +274,7 @@ impl LookupTable {
                 inum += 1;
             }
             let dd = r.decode_var_bits();
-            let mut d = if dd == 7 {
+            let mut d = if dd == 7 || dd >= i32::MAX as u32 {
                 1i32
             } else if dd < 7 {
                 (dd + 2) as i32
@@ -299,7 +299,7 @@ impl LookupTable {
         if val == 0 {
             return f32::NAN;
         }
-        if val < 900 {
+        if val < 1000 {
             self.values[key]
                 .get(val as usize)
                 .and_then(|v| v.primary.parse::<f32>().ok())
@@ -385,8 +385,8 @@ fn parse_numeric_wildcard(raw: &str) -> Option<i32> {
         let mut feet: f32 = ft_s.parse().ok()?;
         if !rest.is_empty() {
             let in_s = rest.split("in").next().unwrap_or(rest);
-            let inch: i32 = in_s.parse().ok()?;
-            feet += inch as f32 / 12.0;
+            let inch: f32 = in_s.parse().ok()?;
+            feet += inch / 12.0;
         }
         format_half_up_1(feet * 0.3048)
     } else if let Some((ft_s, rest)) = value.split_once('\'') {
@@ -399,19 +399,20 @@ fn parse_numeric_wildcard(raw: &str) -> Option<i32> {
                 .split('"')
                 .next()
                 .unwrap_or(rest);
-            let inch: i32 = in_s.parse().ok()?;
-            feet += inch as f32 / 12.0;
+            let inch: f32 = in_s.parse().ok()?;
+            feet += inch / 12.0;
         }
         format_half_up_1(feet * 0.3048)
-    } else if value.contains("in") || value.contains('"') {
-        let s = value
-            .split("in")
-            .next()
-            .unwrap_or(&value)
-            .split('"')
-            .next()
-            .unwrap_or(&value);
-        let inch: f32 = s.parse().ok()?;
+    } else if let Some((s, _)) = value
+        .split_once("in")
+        .filter(|(p, rest)| {
+            !p.ends_with(|c: char| c.is_ascii_alphabetic())
+                && (matches!(*rest, "" | "ch" | "ches" | ".")
+                    || !rest.starts_with(|c: char| c.is_ascii_alphabetic()))
+        })
+        .or_else(|| value.split_once('"'))
+    {
+        let inch: f32 = s.split('"').next().unwrap_or(s).parse().ok()?;
         format_half_up_1(inch * 0.0254)
     } else if value.contains("feet") || value.contains("foot") {
         let idx = value.find('f')?;
@@ -436,8 +437,10 @@ fn parse_numeric_wildcard(raw: &str) -> Option<i32> {
     } else if value.contains("kmh") || value.contains("km/h") || value.contains("kph") {
         let idx = value.find('k')?;
         value[..idx].to_owned()
-    } else if let Some(idx) = value.find('m') {
-        value[..idx].to_owned()
+    } else if let Some((num, rest)) = value.split_once('m')
+        && !rest.starts_with(|c: char| c.is_ascii_alphabetic())
+    {
+        num.to_owned()
     } else if let Some(idx) = value.find('(') {
         value[..idx].to_owned()
     } else if let Some((st_s, _)) = value.split_once("st") {
@@ -594,5 +597,61 @@ mod tests {
         assert_eq!(parse_numeric_wildcard("30 mph"), Some(1000 + (48.3f32 * 100.0) as i32));
         assert_eq!(parse_numeric_wildcard("150 cm"), Some(1150));
         assert_eq!(parse_numeric_wildcard("3500 kg"), Some(1350));
+        // Edge cases: non-matching units and fractional inches
+        assert_eq!(parse_numeric_wildcard("5min"), None);
+        assert_eq!(parse_numeric_wildcard("3.5mm"), None);
+        assert_eq!(parse_numeric_wildcard("3.5miles"), None);
+        assert_eq!(parse_numeric_wildcard("3.5max"), None);
+        assert_eq!(parse_numeric_wildcard("12in"), Some(1030));
+        assert_eq!(parse_numeric_wildcard("12inch"), Some(1030));
+        assert_eq!(parse_numeric_wildcard("5ft6.5in"), Some(1170));
+        assert_eq!(parse_numeric_wildcard("5'6.5\""), Some(1170));
+        assert_eq!(parse_numeric_wildcard("3.5m(approx)"), Some(1350));
+    }
+
+    #[test]
+    fn decode_handles_huge_delta_and_dd_without_overflow() {
+        let meta = LookupMetadata::from_file("../../fixtures/profiles2/lookups.dat").unwrap();
+        let mut w = BitWriter::with_capacity(16);
+        w.encode_var_bits(0x7fff_fffe);
+        let bytes = w.finish();
+        let mut ld = meta.way.new_lookup_data();
+        meta.way.decode(&mut ld, false, &bytes);
+        assert!(ld[1..].iter().all(|&v| v == 0));
+
+        // Large dd values must never wrap negative
+        for dd in [i32::MAX as u32 - 1, i32::MAX as u32, u32::MAX] {
+            let mut w2 = BitWriter::with_capacity(16);
+            w2.encode_var_bits(1); // delta = 1 -> slot 1
+            w2.encode_var_bits(dd);
+            w2.encode_var_bits(0);
+            let bytes2 = w2.finish();
+            let mut ld2 = meta.way.new_lookup_data();
+            meta.way.decode(&mut ld2, false, &bytes2);
+            assert!(ld2[1] >= 0, "dd={dd} wrapped negative: {}", ld2[1]);
+        }
+    }
+
+    #[test]
+    fn parse_tab_separated_lookups_and_numeric_threshold() {
+        let src = "\
+---lookupversion: 1
+---context:way
+highway\tcycleway\tbikeway
+maxspeed\t*
+---context:node
+barrier\tgate
+";
+        let meta = LookupMetadata::parse(src).expect("tab-separated lookups should parse");
+        let hw_idx = meta.way.name_idx("highway").unwrap();
+        let mut ld = meta.way.new_lookup_data();
+        meta.way.add_tag_to_data("highway", "bikeway", &mut ld);
+        assert_eq!(ld[hw_idx], meta.way.value_idx(hw_idx, "cycleway").unwrap() as i32);
+
+        // Values in 900..1000 are NOT decoded as negative offset numbers
+        ld[hw_idx] = 950;
+        assert_eq!(meta.way.lookup_numeric_value(&ld, hw_idx), 0.0);
+        ld[hw_idx] = 1250;
+        assert_eq!(meta.way.lookup_numeric_value(&ld, hw_idx), 2.5);
     }
 }

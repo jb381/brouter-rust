@@ -13,6 +13,19 @@ pub const BROUTER_VERSION: &str = "1.7.7-rs";
 pub const MESSAGES_HEADER: &str =
     "Longitude\tLatitude\tElevation\tDistance\tCostPerKm\tElevCost\tTurnCost\tNodeCost\tInitialCost\tWayTags\tNodeTags\tTime\tEnergy";
 
+fn sanitize_tsv_field(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.contains(['\t', '\n', '\r']) {
+        std::borrow::Cow::Owned(s.replace(['\t', '\n', '\r'], " "))
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    }
+}
+
+fn find_incline_token(msg: &str) -> Option<&str> {
+    msg.split_whitespace()
+        .find_map(|tok| tok.strip_prefix("incline="))
+}
+
 /// Per-section routing cost & tag telemetry (port of `btools.router.MessageData`).
 #[derive(Debug, Clone, Default)]
 pub struct MessageData {
@@ -91,8 +104,8 @@ impl MessageData {
             self.linkturncost,
             self.linknodecost,
             self.linkinitcost,
-            self.way_key_values.as_deref().unwrap_or(""),
-            self.node_key_values.as_deref().unwrap_or(""),
+            sanitize_tsv_field(self.way_key_values.as_deref().unwrap_or("")),
+            sanitize_tsv_field(self.node_key_values.as_deref().unwrap_or("")),
             self.time as i32,
             self.energy as i32,
         )
@@ -328,21 +341,22 @@ impl OsmTrack {
                         && msg != last_msg
                     {
                         let revers = msg.contains("reversedirection=yes");
-                        if let Some(pos) = msg.find("incline=") {
-                            has_incline_tags = true;
-                            let rest = &msg[pos + 8..];
-                            let tok = rest.split(' ').next().unwrap_or("");
-                            let tok = tok
+                        if let Some(rest) = find_incline_token(msg) {
+                            let tok = rest
                                 .split('%')
                                 .next()
-                                .unwrap_or(tok)
+                                .unwrap_or(rest)
                                 .split('°')
                                 .next()
-                                .unwrap_or(tok)
+                                .unwrap_or(rest)
                                 .trim();
-                            tmp_incline = tok.parse::<f64>().unwrap_or(0.0);
-                            if revers {
-                                tmp_incline = -tmp_incline;
+                            if let Ok(parsed) = tok.parse::<f64>()
+                                && parsed.is_finite()
+                            {
+                                has_incline_tags = true;
+                                tmp_incline = if revers { -parsed } else { parsed };
+                            } else {
+                                tmp_incline = 0.0;
                             }
                         } else {
                             tmp_incline = 0.0;
@@ -370,7 +384,9 @@ impl OsmTrack {
                         incline = tmp_incline;
                     }
                     selev += f64::from(tmp_dist) / 100.0 * incline;
-                    let rounded = selev as i16;
+                    let rounded = selev
+                        .round()
+                        .clamp(f64::from(i16::MIN + 1), f64::from(i16::MAX)) as i16;
                     node.selev = rounded;
                     if let Some(m) = node.message.as_mut() {
                         m.ele = rounded;
@@ -382,6 +398,9 @@ impl OsmTrack {
                 // Fill missing elevations at track start (e.g. leading beeline legs)
                 for node in &mut self.nodes[..idx] {
                     node.selev = cur_elev;
+                    if let Some(m) = node.message.as_mut() {
+                        m.ele = cur_elev;
+                    }
                 }
             } else if cur_elev == i16::MIN && idx == our_size - 1 && last_valid_elev != i16::MIN {
                 // Fill one or more consecutive missing elevations at track end (e.g. trailing beeline legs)
@@ -390,6 +409,9 @@ impl OsmTrack {
                         break;
                     }
                     node.selev = last_valid_elev;
+                    if let Some(m) = node.message.as_mut() {
+                        m.ele = last_valid_elev;
+                    }
                 }
             } else if cur_elev == i16::MIN && idx > 0 {
                 dist += self.nodes[idx].calc_distance(&self.nodes[idx - 1]);
@@ -515,5 +537,93 @@ impl OsmTrack {
             res.push(last.to_tsv_row());
         }
         res
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn post_elevation_check_ignores_max_incline_and_non_numeric_incline() {
+        let make_node = |ilat: i32, selev: i16, tags: &str| {
+            let msg = MessageData {
+                way_key_values: Some(tags.into()),
+                ele: selev,
+                ..Default::default()
+            };
+            PathElement::new(RawCoord::new(188_000_000, ilat), selev, 0, Some(msg))
+        };
+
+        let mut track = OsmTrack::new("incline_test");
+        track.nodes = vec![
+            make_node(140_000_000, i16::MIN, "leading"),
+            make_node(140_001_000, 400, "highway=road"),
+            make_node(140_002_000, i16::MIN, "max_incline=50% incline=up"),
+            make_node(140_003_000, 800, "highway=road"),
+            make_node(140_004_000, i16::MIN, "trailing"),
+        ];
+        track.post_elevation_check();
+
+        // Leading and trailing gaps update both selev and message.ele
+        assert_eq!(track.nodes[0].selev, 400);
+        assert_eq!(track.nodes[0].message.as_ref().unwrap().ele, 400);
+        assert_eq!(track.nodes[4].selev, 800);
+        assert_eq!(track.nodes[4].message.as_ref().unwrap().ele, 800);
+
+        // Middle gap must linearly interpolate (~600), not treat max_incline=50% or incline=up as 50%/0%
+        let mid = track.nodes[2].selev;
+        assert!(mid > 500 && mid < 700, "expected linear interpolation ~600, got {mid}");
+        assert_eq!(track.nodes[2].message.as_ref().unwrap().ele, mid);
+    }
+
+    #[test]
+    fn post_elevation_check_clamps_away_from_i16_min() {
+        let make_node = |ilat: i32, selev: i16, tags: &str| {
+            let msg = MessageData {
+                way_key_values: Some(tags.into()),
+                ele: selev,
+                ..Default::default()
+            };
+            PathElement::new(RawCoord::new(188_000_000, ilat), selev, 0, Some(msg))
+        };
+        let mut track = OsmTrack::new("clamp_test");
+        track.nodes = vec![
+            make_node(140_000_000, 0, "highway=road"),
+            make_node(140_010_000, i16::MIN, "incline=-99999%"),
+            make_node(140_020_000, 0, "highway=road"),
+        ];
+        track.post_elevation_check();
+        assert_ne!(track.nodes[1].selev, i16::MIN);
+        assert_eq!(track.nodes[1].selev, i16::MIN + 1);
+    }
+
+    #[test]
+    fn post_elevation_check_resets_incline_on_non_numeric_token() {
+        let make_node = |ilat: i32, selev: i16, tags: &str| {
+            let msg = MessageData {
+                way_key_values: Some(tags.into()),
+                ele: selev,
+                ..Default::default()
+            };
+            PathElement::new(RawCoord::new(188_000_000, ilat), selev, 0, Some(msg))
+        };
+        let mut track = OsmTrack::new("incline_reset_test");
+        track.nodes = vec![
+            make_node(140_000_000, 400, "highway=road"),
+            make_node(140_001_000, i16::MIN, "incline=5%"),
+            make_node(140_002_000, i16::MIN, "incline=up"),
+            make_node(140_003_000, 420, "highway=road"),
+        ];
+        track.post_elevation_check();
+        assert!(
+            track.nodes[1].selev > 400,
+            "expected incline=5% to increase elevation, got {}",
+            track.nodes[1].selev
+        );
+        assert_eq!(
+            track.nodes[2].selev, track.nodes[1].selev,
+            "expected incline=up after incline=5% to reset tmp_incline to 0.0"
+        );
     }
 }

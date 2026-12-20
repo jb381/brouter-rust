@@ -256,7 +256,6 @@ version = "0.9.0"
 dependencies = [
  "brouter-core",
  "brouter-expressions",
- "brouter-map-creator",
  "brouter-mapaccess",
  "brouter-util",
  "reqwest",
@@ -275,7 +274,6 @@ name = "brouter-server"
 version = "0.9.0"
 dependencies = [
  "axum",
- "brouter-codec",
  "brouter-core",
  "brouter-expressions",
  "brouter-map-creator",

@@ -23,7 +23,7 @@ use crate::api::{
     ComputedRoute, NogoCircle, NogoPolygon, ProfileSummary, SegmentInfo, WaypointPt,
     fetch_profile_source, parse_route_geojson,
 };
-use crate::state::{EngineBackend, UiState};
+use crate::state::{DrawMode, EngineBackend, UiState};
 
 const EMBEDDED_LOOKUPS: &str = include_str!("../../../fixtures/profiles2/lookups.dat");
 const WASM_ROUTE_TIMEOUT_MS: u64 = 15_000;
@@ -178,7 +178,7 @@ pub fn load_rd5_files_into_wasm(
     let upload_gen = state.wasm_upload_gen.get_untracked();
     let backend_gen = state.backend_user_gen.get_untracked();
     if let Some(sig) = status_out {
-        sig.set(Some(format!("Loading {} .rd5 file(s)...", rd5_files.len())));
+        sig.try_set(Some(format!("Loading {} .rd5 file(s)...", rd5_files.len())));
     }
     spawn_local(async move {
         let mut loaded = 0usize;
@@ -220,15 +220,18 @@ pub fn load_rd5_files_into_wasm(
         if loaded > 0 || status_out.is_some() {
             let segs = wasm_store.with_value(|s| s.list_segments());
             state.local_segments.set(segs);
-            if loaded > 0 && state.backend_user_gen.get_untracked() == backend_gen {
+            if loaded > 0
+                && state.backend_user_gen.get_untracked() == backend_gen
+                && state.draw_mode.get_untracked() != DrawMode::Ride
+            {
                 state.engine_backend.set(EngineBackend::LocalWasm);
             }
-            if status_out.is_none() && loaded > 0 {
+            if status_out.is_none() && loaded > 0 && last_err.is_none() {
                 state.error.set(None);
             }
         }
         if let Some(sig) = status_out {
-            sig.set(Some(match last_err {
+            sig.try_set(Some(match last_err {
                 Some(err) => format!("Loaded {loaded}; error: {err}"),
                 None => format!("Loaded {loaded} .rd5 tile(s) into browser WASM memory."),
             }));
@@ -272,10 +275,14 @@ impl WasmRouterStore {
     /// Validates header, lookup version, AND full CRC32 integrity of a `.rd5` tile buffer before
     /// inserting or replacing it in browser memory.
     pub fn insert_rd5(&mut self, filename: &str, bytes: Vec<u8>) -> Result<SegmentInfo, String> {
-        let base = filename
-            .trim()
-            .strip_suffix(".rd5")
-            .unwrap_or(filename.trim());
+        let trimmed = filename.trim();
+        let base = if trimmed.len() > 4
+            && trimmed.as_bytes()[trimmed.len() - 4..].eq_ignore_ascii_case(b".rd5")
+        {
+            &trimmed[..trimmed.len() - 4]
+        } else {
+            trimmed
+        };
         let Some((lon_min, lat_min)) = parse_segment_name(base) else {
             return Err(format!(
                 "invalid .rd5 tile name `{filename}` (expected e.g. E5_N50.rd5)"
@@ -594,6 +601,8 @@ mod tests {
         let (mut rd5, _, _, _) = build_synthetic_e5_n50_rd5();
         let info = store.insert_rd5("E5_N50.rd5", rd5.clone()).expect("valid rd5");
         assert_eq!(info.name, "E5_N50.rd5");
+        let info_upper = store.insert_rd5("E5_N50.RD5", rd5.clone()).expect("valid uppercase .RD5");
+        assert_eq!(info_upper.name, "E5_N50.rd5");
         assert_eq!((info.min_lon, info.min_lat, info.max_lon, info.max_lat), (5, 50, 10, 55));
         assert_eq!(store.list_segments().len(), 1);
 

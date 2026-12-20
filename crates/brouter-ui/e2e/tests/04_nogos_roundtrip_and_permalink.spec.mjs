@@ -118,11 +118,16 @@ test.describe("04 · No-Go Zones, Roundtrip Generator & Permalink Persistence", 
     expect(savedHash).toContain("polygons=");
 
     await page.reload({ waitUntil: "domcontentloaded" });
-    await openPlanner(page);
     await page.waitForFunction(
       () =>
         Boolean(window.__brouterMap) &&
-        document.querySelectorAll(".stops .wpt-row").length === 2,
+        Boolean(document.querySelector(".leaflet-container")) &&
+        document.querySelectorAll(".nav-profile-select option").length >= 3,
+      { timeout: 20_000 }
+    );
+    await openPlanner(page);
+    await page.waitForFunction(
+      () => document.querySelectorAll(".stops .wpt-row").length === 2,
       { timeout: 15_000 }
     );
     await waitForRouteSummary(page);

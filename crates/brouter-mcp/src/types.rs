@@ -56,7 +56,7 @@ pub struct NogoCircleInput {
     /// Center latitude in degrees (`-90.0..=90.0`).
     #[schemars(range(min = -90.0, max = 90.0))]
     pub lat: f64,
-    /// Radius in meters (`> 0` and `<= 100000`).
+    /// Radius in meters (`>= 1` and `<= 100000`).
     #[schemars(range(min = 1.0, max = 100_000.0))]
     pub radius_m: f64,
     /// Optional penalty weight (`>= 0`). Omit for a strict hard-avoid no-go area.
@@ -70,9 +70,9 @@ impl NogoCircleInput {
         if !is_valid_lon_lat(self.lon, self.lat) {
             return Err(format!("invalid nogo center ({}, {})", self.lon, self.lat));
         }
-        if !self.radius_m.is_finite() || self.radius_m <= 0.0 || self.radius_m > 100_000.0 {
+        if !self.radius_m.is_finite() || !(1.0..=100_000.0).contains(&self.radius_m) {
             return Err(format!(
-                "invalid nogo radius_m {}: must be in (0, 100000]",
+                "invalid nogo radius_m {}: must be in [1, 100000]",
                 self.radius_m
             ));
         }
@@ -668,7 +668,8 @@ fn aggregate_tag_breakdown(track: &OsmTrack, key: &str, limit: usize) -> Vec<Tag
                     .find_map(|tok| tok.strip_prefix(&prefix))
             })
             .unwrap_or("unspecified");
-        *totals.entry(val.to_owned()).or_insert(0) += msg.linkdist;
+        let entry = totals.entry(val.to_owned()).or_insert(0);
+        *entry = entry.saturating_add(msg.linkdist);
     }
 
     let denom = track.distance.max(covered_dist);
@@ -677,7 +678,8 @@ fn aggregate_tag_breakdown(track: &OsmTrack, key: &str, limit: usize) -> Vec<Tag
     }
     let uncovered = denom.saturating_sub(covered_dist);
     if uncovered > 0 {
-        *totals.entry("unspecified".to_owned()).or_insert(0) += uncovered;
+        let entry = totals.entry("unspecified".to_owned()).or_insert(0);
+        *entry = entry.saturating_add(uncovered);
     }
 
     let mut items: Vec<(String, i32)> = totals.into_iter().collect();
@@ -885,7 +887,7 @@ mod tests {
         let bad_nogo = NogoCircleInput {
             lon: 8.68,
             lat: 50.11,
-            radius_m: 0.0,
+            radius_m: 0.5,
             weight: None,
         };
         assert!(bad_nogo.validate().is_err());

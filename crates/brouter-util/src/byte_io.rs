@@ -106,16 +106,19 @@ impl<'a> ByteReader<'a> {
         Ok(v | (u32::from(b & 0x0f) << 28))
     }
 
-    /// Note: BRouter uses sign-magnitude `(v & 1) == 0 ? (v >> 1) : -(v >> 1)` with Java's
-    /// arithmetic shift on signed `i32`.
+    /// Note: BRouter uses sign-magnitude `(v & 1) == 0 ? (v >> 1) : -(v >> 1)`.
+    /// Using logical shift on `u32` supports the full `i32` range, with the
+    /// otherwise-unused `-0` encoding (`1`) representing `i32::MIN`.
     #[inline]
     pub fn read_var_i32(&mut self) -> Result<i32> {
-        let v = self.read_var_u32()? as i32;
-        let shifted = v >> 1;
+        let v = self.read_var_u32()?;
+        let shifted = (v >> 1) as i32;
         Ok(if (v & 1) == 0 {
             shifted
+        } else if shifted == 0 {
+            i32::MIN
         } else {
-            shifted.wrapping_neg()
+            -shifted
         })
     }
 
@@ -246,8 +249,10 @@ impl ByteWriter {
 
     #[inline]
     pub fn write_var_i32(&mut self, v: i32) {
-        let encoded = if v < 0 {
-            ((v.unsigned_abs()) << 1) | 1
+        let encoded = if v == i32::MIN {
+            1
+        } else if v < 0 {
+            (v.unsigned_abs() << 1) | 1
         } else {
             (v as u32) << 1
         };
@@ -441,5 +446,35 @@ mod tests {
         for &expected in &seq {
             assert_eq!(r.read_mixed().unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn var_i32_round_trips_extremes() {
+        let values = [
+            i32::MIN,
+            i32::MIN + 1,
+            -1_073_741_825,
+            -1_073_741_824,
+            -1_073_741_823,
+            -360_000_000,
+            -1,
+            0,
+            1,
+            360_000_000,
+            1_073_741_823,
+            1_073_741_824,
+            i32::MAX - 1,
+            i32::MAX,
+        ];
+        let mut w = ByteWriter::new();
+        for &v in &values {
+            w.write_var_i32(v);
+        }
+        let data = w.into_vec();
+        let mut r = ByteReader::new(&data);
+        for &expected in &values {
+            assert_eq!(r.read_var_i32().unwrap(), expected);
+        }
+        assert!(!r.has_more_data());
     }
 }

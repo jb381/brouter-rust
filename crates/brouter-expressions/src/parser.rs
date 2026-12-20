@@ -225,11 +225,12 @@ impl<'a> Tokenizer<'a> {
         let mut in_comment = false;
         let mut comment = String::new();
 
-        for c in self.chars.by_ref() {
-            if c == '\n' {
-                self.line += 1;
-            }
+        while let Some(&c) = self.chars.peek() {
             if in_comment {
+                self.chars.next();
+                if c == '\n' {
+                    self.line += 1;
+                }
                 if c == '\r' || c == '\n' {
                     in_comment = false;
                     self.comments.push(std::mem::take(&mut comment));
@@ -238,17 +239,26 @@ impl<'a> Tokenizer<'a> {
                 }
                 continue;
             }
+            if c == '#' {
+                if !sb.is_empty() {
+                    return Some(sb);
+                }
+                self.chars.next();
+                in_comment = true;
+                continue;
+            }
             if c.is_whitespace() {
                 if !sb.is_empty() {
                     return Some(sb);
                 }
+                self.chars.next();
+                if c == '\n' {
+                    self.line += 1;
+                }
                 continue;
             }
-            if c == '#' && sb.is_empty() {
-                in_comment = true;
-            } else {
-                sb.push(c);
-            }
+            self.chars.next();
+            sb.push(c);
         }
         if in_comment && !comment.is_empty() {
             self.comments.push(comment);
@@ -306,10 +316,19 @@ impl<'a, 'f> ParserState<'a, 'f> {
     }
 
     fn parse_expr(&mut self, level: usize, optional_token: Option<&str>) -> Result<Option<Expr>> {
+        self.parse_expr_inner(level, optional_token, !self.skip_const_opt)
+    }
+
+    fn parse_expr_inner(
+        &mut self,
+        level: usize,
+        optional_token: Option<&str>,
+        allow_simplify: bool,
+    ) -> Result<Option<Expr>> {
         if level > 256 {
             return Err(self.err("expression nesting depth exceeds limit (256)"));
         }
-        let Some(mut expr) = self.parse_raw(level, optional_token)? else {
+        let Some(mut expr) = self.parse_raw(level, optional_token, allow_simplify)? else {
             return Ok(None);
         };
 
@@ -321,7 +340,7 @@ impl<'a, 'f> ParserState<'a, 'f> {
                 self.last_assigned[var_idx] = Some((*value.clone(), false));
             }
             expr = Expr::Assign { var_idx, value };
-        } else if !self.skip_const_opt {
+        } else if allow_simplify {
             if let Expr::Variable(vidx) = expr {
                 if let Some((Expr::Number(n), _)) = self.last_assigned.get(vidx).and_then(|o| o.as_ref()) {
                     expr = Expr::Number(*n);
@@ -349,7 +368,12 @@ impl<'a, 'f> ParserState<'a, 'f> {
         Ok(())
     }
 
-    fn parse_raw(&mut self, level: usize, optional_token: Option<&str>) -> Result<Option<Expr>> {
+    fn parse_raw(
+        &mut self,
+        level: usize,
+        optional_token: Option<&str>,
+        allow_simplify: bool,
+    ) -> Result<Option<Expr>> {
         let mut brackets = false;
         let mut op = self.tokenizer.next_token();
         if optional_token.is_some() && op.as_deref() == optional_token {
@@ -375,9 +399,13 @@ impl<'a, 'f> ParserState<'a, 'f> {
 
         let expr = match operator.as_str() {
             "switch" => {
-                let cond = self.parse_required(level + 1, None)?;
-                let then_br = self.parse_required(level + 1, None)?;
-                let else_br = self.parse_required(level + 1, None)?;
+                let cond = self.parse_required(level + 1, None, allow_simplify)?;
+                let (opt_then, opt_else) = match cond.as_number() {
+                    Some(v) if allow_simplify => (v != 0.0, v == 0.0),
+                    _ => (allow_simplify, allow_simplify),
+                };
+                let then_br = self.parse_required(level + 1, None, opt_then)?;
+                let else_br = self.parse_required(level + 1, None, opt_else)?;
                 Expr::Switch {
                     cond: Box::new(cond),
                     then_br: Box::new(then_br),
@@ -385,11 +413,15 @@ impl<'a, 'f> ParserState<'a, 'f> {
                 }
             }
             "if" => {
-                let cond = self.parse_required(level + 1, None)?;
+                let cond = self.parse_required(level + 1, None, allow_simplify)?;
+                let (opt_then, opt_else) = match cond.as_number() {
+                    Some(v) if allow_simplify => (v != 0.0, v == 0.0),
+                    _ => (allow_simplify, allow_simplify),
+                };
                 self.check_expected("then")?;
-                let then_br = self.parse_required(level + 1, None)?;
+                let then_br = self.parse_required(level + 1, None, opt_then)?;
                 self.check_expected("else")?;
-                let else_br = self.parse_required(level + 1, None)?;
+                let else_br = self.parse_required(level + 1, None, opt_else)?;
                 Expr::Switch {
                     cond: Box::new(cond),
                     then_br: Box::new(then_br),
@@ -398,10 +430,14 @@ impl<'a, 'f> ParserState<'a, 'f> {
             }
             tok if BinOp::from_token(tok).is_some() => Expr::Binary(
                 BinOp::from_token(tok).unwrap(),
-                Box::new(self.parse_required(level + 1, None)?),
-                Box::new(self.parse_required(level + 1, None)?),
+                Box::new(self.parse_required(level + 1, None, allow_simplify)?),
+                Box::new(self.parse_required(level + 1, None, allow_simplify)?),
             ),
-            "not" => Expr::Not(Box::new(self.parse_required(level + 1, None)?)),
+            "not" => Expr::Not(Box::new(self.parse_required(
+                level + 1,
+                None,
+                allow_simplify,
+            )?)),
             "assign" => {
                 if level > 0 {
                     return Err(self.err("assign operator within expression"));
@@ -422,7 +458,7 @@ impl<'a, 'f> ParserState<'a, 'f> {
                 if var_idx < self.min_write_idx {
                     return Err(self.err(format!("cannot assign to readonly variable '{var}'")));
                 }
-                let value = self.parse_required(level + 1, Some("="))?;
+                let value = self.parse_required(level + 1, Some("="), allow_simplify)?;
                 Expr::Assign {
                     var_idx,
                     value: Box::new(value),
@@ -435,19 +471,15 @@ impl<'a, 'f> ParserState<'a, 'f> {
                         .name_idx(name)
                         .ok_or_else(|| self.err(format!("unknown lookup name: {name}")))?;
                     let mut value_indices = Vec::new();
-                    let parts: Vec<&str> = values.split('|').filter(|s| !s.is_empty()).collect();
-                    if parts.is_empty() {
-                        let vidx = self.lookups.value_idx(name_idx, "").ok_or_else(|| {
-                            self.err(format!("unknown empty lookup value for '{name}'"))
+                    for p in values.split('|') {
+                        let vidx = self.lookups.value_idx(name_idx, p).ok_or_else(|| {
+                            if p.is_empty() {
+                                self.err(format!("unknown empty lookup value for '{name}'"))
+                            } else {
+                                self.err(format!("unknown lookup value '{p}' for '{name}'"))
+                            }
                         })?;
                         value_indices.push(vidx as i32);
-                    } else {
-                        for p in parts {
-                            let vidx = self.lookups.value_idx(name_idx, p).ok_or_else(|| {
-                                self.err(format!("unknown lookup value '{p}' for '{name}'"))
-                            })?;
-                            value_indices.push(vidx as i32);
-                        }
                     }
                     Expr::Lookup {
                         name_idx,
@@ -485,8 +517,13 @@ impl<'a, 'f> ParserState<'a, 'f> {
         Ok(Some(expr))
     }
 
-    fn parse_required(&mut self, level: usize, optional_token: Option<&str>) -> Result<Expr> {
-        self.parse_expr(level, optional_token)?
+    fn parse_required(
+        &mut self,
+        level: usize,
+        optional_token: Option<&str>,
+        allow_simplify: bool,
+    ) -> Result<Expr> {
+        self.parse_expr_inner(level, optional_token, allow_simplify)?
             .ok_or_else(|| self.err("unexpected end of file"))
     }
 }
@@ -523,11 +560,19 @@ fn parse_context_with_global(
         } else if v == "false" {
             0.0
         } else {
-            v.parse().map_err(|_| ExprError::Parse {
+            let num: f32 = v.parse().map_err(|_| ExprError::Parse {
                 profile: profile_name.to_owned(),
                 line: 0,
                 message: format!("invalid override value '{v}' for '{k}'"),
-            })?
+            })?;
+            if !num.is_finite() {
+                return Err(ExprError::Parse {
+                    profile: profile_name.to_owned(),
+                    line: 0,
+                    message: format!("non-finite override value '{v}' for '{k}'"),
+                });
+            }
+            num
         };
         let var_idx = state.get_or_create_var(k, true).unwrap();
         let num_expr = Expr::Number(parsed_val);
@@ -672,7 +717,7 @@ fn extract_profile_params(source: &str, way_ctx: &CompiledContext) -> Vec<Profil
         let Some((_, comment)) = line.split_once('#') else {
             continue;
         };
-        let parts: Vec<&str> = comment.split('|').map(str::trim).collect();
+        let parts: Vec<&str> = comment.splitn(3, '|').map(str::trim).collect();
         if parts.len() < 3 {
             continue;
         }
@@ -685,21 +730,33 @@ fn extract_profile_params(source: &str, way_ctx: &CompiledContext) -> Vec<Profil
             continue;
         }
         let description = parts[1].to_owned();
-        let type_str = parts[2];
-        let param_type = if type_str.eq_ignore_ascii_case("boolean") {
-            ParamType::Boolean
-        } else if type_str.starts_with('[') && type_str.ends_with(']') {
-            let inner = &type_str[1..type_str.len() - 1];
+        let type_spec = parts[2];
+        let param_type = if let Some(rest) = type_spec.strip_prefix('[')
+            && let Some((inner, _)) = rest.split_once(']')
+        {
+            let sep = if inner.contains('|') { '|' } else { ',' };
             let options = inner
-                .split(',')
+                .split(sep)
                 .filter_map(|item| {
-                    let (k, v) = item.trim().split_once('=')?;
-                    Some((k.trim().to_owned(), v.trim().to_owned()))
+                    let item = item.trim();
+                    if item.is_empty() {
+                        return None;
+                    }
+                    if let Some((k, v)) = item.split_once('=') {
+                        Some((k.trim().to_owned(), v.trim().to_owned()))
+                    } else {
+                        Some((item.to_owned(), item.to_owned()))
+                    }
                 })
                 .collect();
             ParamType::Choice { options }
         } else {
-            ParamType::Number
+            let type_str = type_spec.split('|').next().unwrap_or("").trim();
+            if type_str.eq_ignore_ascii_case("boolean") {
+                ParamType::Boolean
+            } else {
+                ParamType::Number
+            }
         };
         let default_value = way_ctx.global_var(&name, 0.0);
         seen.insert(name.clone(), params.len());
@@ -711,4 +768,120 @@ fn extract_profile_params(source: &str, way_ctx: &CompiledContext) -> Vec<Profil
         });
     }
     params
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skating_pipe_choice_params_and_vm_forum_no_wrong_oneway() {
+        let lookups =
+            Arc::new(LookupMetadata::from_file("../../fixtures/profiles2/lookups.dat").unwrap());
+        let skating = CompiledProfile::from_file(
+            "../../fixtures/profiles2/skating.brf",
+            Arc::clone(&lookups),
+            &HashMap::new(),
+        )
+        .unwrap();
+        let ts = skating
+            .declared_params
+            .iter()
+            .find(|p| p.name == "traffic_sensitivity")
+            .expect("traffic_sensitivity param");
+        match &ts.param_type {
+            ParamType::Choice { options } => {
+                assert_eq!(options.len(), 4);
+                assert_eq!(options[0].0, "1");
+                assert_eq!(options[3].0, "4");
+            }
+            other => panic!("expected Choice, got {other:?}"),
+        }
+
+        for name in [
+            "vm-forum-liegerad-schnell.brf",
+            "vm-forum-velomobil-schnell.brf",
+        ] {
+            let prof = CompiledProfile::from_file(
+                format!("../../fixtures/profiles2/{name}"),
+                Arc::clone(&lookups),
+                &HashMap::new(),
+            )
+            .unwrap();
+            assert!(
+                prof.declared_params
+                    .iter()
+                    .any(|p| p.name == "no_wrong_oneway"),
+                "{name} should declare no_wrong_oneway"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_non_finite_overrides() {
+        let lookups =
+            Arc::new(LookupMetadata::from_file("../../fixtures/profiles2/lookups.dat").unwrap());
+        let src = "---context:global\nassign x = 1\n---context:way\nassign costfactor = x\n---context:node\nassign initialcost = 0\n";
+        for bad in ["NaN", "inf", "-inf"] {
+            let mut ov = HashMap::new();
+            ov.insert("x".to_owned(), bad.to_owned());
+            let err = CompiledProfile::compile("bad_ov", src, Arc::clone(&lookups), &ov, false)
+                .expect_err("non-finite override must be rejected");
+            assert!(err.to_string().contains("non-finite"), "unexpected err: {err}");
+        }
+    }
+
+    #[test]
+    fn tokenizer_tracks_exact_lines_and_inline_comments() {
+        let lookups =
+            Arc::new(LookupMetadata::from_file("../../fixtures/profiles2/lookups.dat").unwrap());
+        let src = "---context:way\nassign costfactor = 1#inline comment\nassign bad = unknown_tok\n";
+        let err = CompiledProfile::compile("lines", src, lookups, &HashMap::new(), false)
+            .expect_err("expected parse error");
+        match err {
+            ExprError::Parse { line, .. } => assert_eq!(line, 3, "expected line 3, got {line}"),
+            other => panic!("expected Parse error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn extract_profile_params_handles_trailing_pipe_and_commas_in_pipe_choices() {
+        let lookups =
+            Arc::new(LookupMetadata::from_file("../../fixtures/profiles2/lookups.dat").unwrap());
+        let src = "\
+---context:global
+assign flag = 0 # %flag% | desc | boolean | extra
+assign pick = 1 # %pick% | desc | [1=A, B|2=C, D] | note
+---context:way
+assign costfactor = 1
+---context:node
+assign initialcost = 0
+";
+        let prof = CompiledProfile::compile("params_edge", src, lookups, &HashMap::new(), false)
+            .expect("compile profile");
+        let flag = prof
+            .declared_params
+            .iter()
+            .find(|p| p.name == "flag")
+            .expect("flag param");
+        assert_eq!(flag.param_type, ParamType::Boolean);
+
+        let pick = prof
+            .declared_params
+            .iter()
+            .find(|p| p.name == "pick")
+            .expect("pick param");
+        match &pick.param_type {
+            ParamType::Choice { options } => {
+                assert_eq!(
+                    options,
+                    &vec![
+                        ("1".to_owned(), "A, B".to_owned()),
+                        ("2".to_owned(), "C, D".to_owned()),
+                    ]
+                );
+            }
+            other => panic!("expected Choice, got {other:?}"),
+        }
+    }
 }

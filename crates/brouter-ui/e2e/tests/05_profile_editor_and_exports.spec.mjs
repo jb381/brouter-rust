@@ -141,28 +141,33 @@ test.describe("05 · Profile Editor, Parameter Overrides, Exports & GPX Import",
     await expect(page.getByRole("link", { name: "GeoJSON" })).toHaveAttribute("href", /timode=2/);
 
     // Stub the new tabs so the test never contacts a third-party service.
-    await context.route("https://**/*", (route) => route.fulfill({ body: "Import" }));
-    for (const [name, url] of [
-      ["Garmin Connect", "https://connect.garmin.com/app/courses"],
-      ["komoot", "https://www.komoot.com/upload"],
-      ["Strava", "https://www.strava.com/maps/create"],
-    ]) {
-      const link = page.getByRole("link", { name });
-      const icon = link.locator("img");
-      await expect(icon).toHaveAttribute("src", /^assets\/export\//);
-      await expect(icon).toHaveAttribute("alt", "");
-      await expect(icon).toHaveJSProperty("naturalWidth", 96);
-      await expect(link).toHaveAttribute("rel", /noreferrer/);
-      const [file, tab] = await Promise.all([
-        page.waitForEvent("download"),
-        page.waitForEvent("popup"),
-        link.click(),
-      ]);
-      await expect(tab).toHaveURL(url);
-      await tab.close();
-      const gpx = await readFile(await file.path(), "utf8");
-      expect(gpx).toContain("<trkpt ");
-      expect(gpx).not.toContain("<wpt ");
+    const stubExternal = (route) => route.fulfill({ body: "Import" });
+    await context.route("https://**/*", stubExternal);
+    try {
+      for (const [name, url] of [
+        ["Garmin Connect", "https://connect.garmin.com/app/courses"],
+        ["komoot", "https://www.komoot.com/upload"],
+        ["Strava", "https://www.strava.com/maps/create"],
+      ]) {
+        const link = page.getByRole("link", { name });
+        const icon = link.locator("img");
+        await expect(icon).toHaveAttribute("src", /^assets\/export\//);
+        await expect(icon).toHaveAttribute("alt", "");
+        await expect(icon).toHaveJSProperty("naturalWidth", 96);
+        await expect(link).toHaveAttribute("rel", /noreferrer/);
+        const [file, tab] = await Promise.all([
+          page.waitForEvent("download"),
+          page.waitForEvent("popup"),
+          link.click(),
+        ]);
+        await expect(tab).toHaveURL(url);
+        await tab.close();
+        const gpx = await readFile(await file.path(), "utf8");
+        expect(gpx).toContain("<trkpt ");
+        expect(gpx).not.toContain("<wpt ");
+      }
+    } finally {
+      await context.unroute("https://**/*", stubExternal);
     }
     await expect(turns).toBeChecked();
     await turns.uncheck();

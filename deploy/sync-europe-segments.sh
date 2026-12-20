@@ -69,14 +69,20 @@ skipped=0
 not_found=0
 failed=0
 
-echo "Syncing segments (preset=${REGION_PRESET}, target=${SEGMENTS_DIR}, force=${FORCE_REFRESH}, max_age_days=${MAX_AGE_DAYS})"
+fs_type="$(stat -f -c %T "$SEGMENTS_DIR" 2>/dev/null || echo "")"
+is_fuse=false
+if [[ "$fs_type" == fuse* ]]; then
+  is_fuse=true
+fi
+
+echo "Syncing segments (preset=${REGION_PRESET}, target=${SEGMENTS_DIR}, fs=${fs_type:-unknown}, force=${FORCE_REFRESH}, max_age_days=${MAX_AGE_DAYS})"
 
 for tile in $TILE_LIST; do
   dest="${SEGMENTS_DIR}/${tile}.rd5"
 
   if [[ "$FORCE_REFRESH" != "1" && -s "$dest" ]]; then
     if [[ "$MAX_AGE_DAYS" -gt 0 ]]; then
-      if [[ -z "$(find "$dest" -mtime +"$MAX_AGE_DAYS" 2>/dev/null || true)" ]]; then
+      if [[ -z "$(find "$dest" -mmin +"$((MAX_AGE_DAYS * 1440))" 2>/dev/null || true)" ]]; then
         echo "FRESH: ${tile}.rd5"
         skipped=$((skipped + 1))
         continue
@@ -95,7 +101,27 @@ for tile in $TILE_LIST; do
   set -e
 
   if [[ $status -eq 0 && -s "${STAGE_DIR}/${tile}.rd5" ]]; then
-    cp "${STAGE_DIR}/${tile}.rd5" "$dest"
+    if [[ "$is_fuse" == "true" ]]; then
+      if cp "${STAGE_DIR}/${tile}.rd5" "$dest"; then
+        :
+      else
+        echo "ERROR (${tile}): failed to write ${dest}" >&2
+        rm -f "${STAGE_DIR}/${tile}.rd5"
+        failed=$((failed + 1))
+        continue
+      fi
+    else
+      tmp_dest="${dest}.tmp.$$"
+      if cp "${STAGE_DIR}/${tile}.rd5" "$tmp_dest" && mv -f "$tmp_dest" "$dest"; then
+        :
+      else
+        rm -f "$tmp_dest"
+        echo "ERROR (${tile}): failed to write ${dest}" >&2
+        rm -f "${STAGE_DIR}/${tile}.rd5"
+        failed=$((failed + 1))
+        continue
+      fi
+    fi
     rm -f "${STAGE_DIR}/${tile}.rd5"
     echo "SYNCED: ${tile}.rd5"
     downloaded=$((downloaded + 1))

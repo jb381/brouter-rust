@@ -237,7 +237,8 @@ pub fn compute_track_stats(points: &[GpxTrackPoint]) -> (i32, i32, i32) {
 
 fn strip_gpx_extension(filename: &str) -> String {
     let base = filename.rsplit(['/', '\\']).next().unwrap_or(filename);
-    let trimmed = if base.len() > 4 && base[base.len() - 4..].eq_ignore_ascii_case(".gpx") {
+    let trimmed = if base.len() > 4 && base.as_bytes()[base.len() - 4..].eq_ignore_ascii_case(b".gpx")
+    {
         &base[..base.len() - 4]
     } else {
         base
@@ -256,11 +257,46 @@ fn unescape_xml(s: &str) -> String {
         .strip_prefix("<![CDATA[")
         .and_then(|inner| inner.strip_suffix("]]>"))
         .unwrap_or(s);
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';') {
+            let entity = &after[..semi];
+            let decoded = match entity {
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "amp" => Some('&'),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    let hex = &entity[2..];
+                    (!hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+                        .then(|| u32::from_str_radix(hex, 16).ok())
+                        .flatten()
+                        .and_then(char::from_u32)
+                }
+                _ if entity.starts_with('#') => {
+                    let dec = &entity[1..];
+                    (!dec.is_empty() && dec.bytes().all(|b| b.is_ascii_digit()))
+                        .then(|| dec.parse::<u32>().ok())
+                        .flatten()
+                        .and_then(char::from_u32)
+                }
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
 fn extract_tag_text(xml: &str, open_tag: &str, close_tag: &str) -> Option<String> {
@@ -401,22 +437,28 @@ pub fn natural_filename_cmp(a: &str, b: &str) -> Ordering {
             while j < bb.len() && bb[j].is_ascii_digit() {
                 j += 1;
             }
-            let a_num = std::str::from_utf8(&ab[i0..i])
-                .ok()
-                .and_then(|s| s.parse::<u128>().ok());
-            let b_num = std::str::from_utf8(&bb[j0..j])
-                .ok()
-                .and_then(|s| s.parse::<u128>().ok());
-            if let (Some(an), Some(bn)) = (a_num, b_num) {
-                match an.cmp(&bn) {
-                    Ordering::Equal => {
-                        // Prefer shorter zero-padding deterministically if values match
-                        if (i - i0) != (j - j0) {
-                            return (i - i0).cmp(&(j - j0));
-                        }
+            let a_digits = &ab[i0..i];
+            let b_digits = &bb[j0..j];
+            let a_trim = a_digits
+                .iter()
+                .position(|&c| c != b'0')
+                .map_or(&b"0"[..], |pos| &a_digits[pos..]);
+            let b_trim = b_digits
+                .iter()
+                .position(|&c| c != b'0')
+                .map_or(&b"0"[..], |pos| &b_digits[pos..]);
+            match a_trim
+                .len()
+                .cmp(&b_trim.len())
+                .then_with(|| a_trim.cmp(b_trim))
+            {
+                Ordering::Equal => {
+                    // Prefer shorter zero-padding deterministically if values match
+                    if a_digits.len() != b_digits.len() {
+                        return a_digits.len().cmp(&b_digits.len());
                     }
-                    ord => return ord,
                 }
+                ord => return ord,
             }
         } else {
             let ca = ab[i].to_ascii_lowercase();
@@ -886,5 +928,39 @@ mod tests {
         assert!(gpx.contains("Leg 1: Start &amp; Go -&gt; Peak #1"));
         assert_eq!(gpx.matches("<trkpt ").count(), 2);
         assert_eq!(gpx.matches("<wpt ").count(), 2);
+    }
+
+    #[test]
+    fn strip_gpx_extension_handles_multibyte_utf8_without_panicking() {
+        assert_eq!(strip_gpx_extension("1_über"), "1_über");
+        assert_eq!(strip_gpx_extension("1_über.gpx"), "1_über");
+        assert_eq!(strip_gpx_extension("dir/2_café.GPX"), "2_café");
+        assert_eq!(strip_gpx_extension("ü"), "ü");
+        assert_eq!(strip_gpx_extension(".gpx"), ".gpx");
+    }
+
+    #[test]
+    fn unescape_xml_avoids_double_unescape_and_decodes_numeric_entities() {
+        assert_eq!(unescape_xml("&amp;lt;tag&amp;gt;"), "&lt;tag&gt;");
+        assert_eq!(unescape_xml("&amp;#65;"), "&#65;");
+        assert_eq!(unescape_xml("A&amp;B &lt;C&gt; &quot;D&quot; &apos;E&apos;"), "A&B <C> \"D\" 'E'");
+        assert_eq!(unescape_xml("&#65;&#x42;&#X43; &#x2013;"), "ABC –");
+        assert_eq!(unescape_xml("<![CDATA[raw &amp; text]]>"), "raw & text");
+        assert_eq!(unescape_xml("a & b; &#999999999; &unknown;"), "a & b; &#999999999; &unknown;");
+        assert_eq!(unescape_xml("&#+65; &#x+41; &#; &#x;"), "&#+65; &#x+41; &#; &#x;");
+    }
+
+    #[test]
+    fn natural_filename_cmp_handles_numbers_longer_than_u128() {
+        let a = format!("{}_a.gpx", "9".repeat(42));
+        let b = format!("1{}_b.gpx", "0".repeat(42));
+        assert_eq!(natural_filename_cmp(&a, &b), Ordering::Less);
+        assert_eq!(natural_filename_cmp(&b, &a), Ordering::Greater);
+        assert_eq!(natural_filename_cmp("01_a.gpx", "001_a.gpx"), Ordering::Less);
+        assert_eq!(natural_filename_cmp("000_a.gpx", "0_a.gpx"), Ordering::Greater);
+        assert_eq!(
+            natural_filename_cmp("00010_a.gpx", "9_a.gpx"),
+            Ordering::Greater
+        );
     }
 }
