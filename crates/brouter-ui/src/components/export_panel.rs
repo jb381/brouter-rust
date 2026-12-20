@@ -1,5 +1,6 @@
 //! Route downloads and manual GPX imports. Destinations receive no route data in the link.
 
+use brouter_core::format::export_filename;
 use brouter_core::{OutputFormat, TurnInstructionMode};
 use leptos::prelude::*;
 
@@ -60,15 +61,14 @@ fn export_url(state: UiState, format: OutputFormat, include_gpx_turns: bool) -> 
     }
 }
 
-fn download_local(state: UiState, format: OutputFormat, include_gpx_turns: bool) {
+fn download_local(state: UiState, format: OutputFormat, include_gpx_turns: bool, filename: &str) {
     if let Some(exports) = state.local_exports.read_untracked().as_ref() {
         let contents = exports.export(
             format,
             &state.pinned_pois.read_untracked(),
             include_gpx_turns,
         );
-        let filename = format!("route.{}", format.extension());
-        trigger_blob_download(&filename, format.mime_type(true), &contents);
+        trigger_blob_download(filename, format.mime_type(true), &contents);
     }
 }
 
@@ -90,7 +90,11 @@ fn download_course(state: UiState, filename: &str, placement: PinPlacement) {
 }
 
 #[component]
-pub fn ExportPanel(state: UiState, include_gpx_turns: RwSignal<bool>) -> impl IntoView {
+pub fn ExportPanel(
+    state: UiState,
+    distance_m: i32,
+    include_gpx_turns: RwSignal<bool>,
+) -> impl IntoView {
     let pin_count = move || state.pinned_pois.read().len();
     let local = move || state.engine_backend.get() == EngineBackend::LocalWasm;
     let can_include_turns = move || {
@@ -106,13 +110,24 @@ pub fn ExportPanel(state: UiState, include_gpx_turns: RwSignal<bool>) -> impl In
             .writes_gpx_waypoints()
     };
     let include_turns = move || can_include_turns() && include_gpx_turns.get();
-    // Import shortcuts always get a clean GPX, even if the standalone download includes cues.
-    let download_for_import = move |service: &str| {
-        if service == "garmin" {
-            download_course(state, "route-garmin.gpx", PinPlacement::OnRoute);
-        } else {
-            download_course(state, "route.gpx", PinPlacement::Original);
-        }
+    let filename = move |format, variant: Option<&str>| {
+        let profile = state.active_profile_name();
+        export_filename(
+            profile.strip_suffix(".brf").unwrap_or(&profile),
+            distance_m,
+            state.alternative_idx.get(),
+            format,
+            variant,
+        )
+    };
+    let standard_filename = move |format| {
+        let turns = format == OutputFormat::Gpx && include_turns();
+        filename(format, turns.then_some("turns"))
+    };
+    // These courses always omit turn cues, even when the standalone GPX includes them.
+    let course = move |variant: &str, placement| {
+        let name = untrack(|| filename(OutputFormat::Gpx, Some(variant)));
+        download_course(state, &name, placement);
     };
 
     view! {
@@ -123,14 +138,15 @@ pub fn ExportPanel(state: UiState, include_gpx_turns: RwSignal<bool>) -> impl In
                     move || if local() {
                         view! {
                             <button class="btn-link" on:click=move |_| {
-                                download_local(state, format, include_turns());
+                                let name = untrack(|| standard_filename(format));
+                                download_local(state, format, include_turns(), &name);
                             }><IconDownload />{label}</button>
                         }.into_any()
                     } else {
                         view! {
                             <a class="btn-link"
                                 href=move || export_url(state, format, format == OutputFormat::Gpx && include_turns())
-                                download=format!("route.{}", format.extension())
+                                download=move || standard_filename(format)
                             ><IconDownload />{label}</a>
                         }.into_any()
                     }
@@ -149,7 +165,7 @@ pub fn ExportPanel(state: UiState, include_gpx_turns: RwSignal<bool>) -> impl In
             </label>
             <button class="on-route-gpx" disabled=move || pin_count() == 0
                 aria-describedby="on-route-gpx-hint"
-                on:click=move |_| download_course(state, "route-with-pins.gpx", PinPlacement::OnRoute)>
+                on:click=move |_| course("pins", PinPlacement::OnRoute)>
                 <IconMapPin />
                 "GPX with pins on route"
                 <IconDownload />
@@ -168,7 +184,14 @@ pub fn ExportPanel(state: UiState, include_gpx_turns: RwSignal<bool>) -> impl In
             <div class="export-destinations">
                 {IMPORTS.into_iter().map(|(service, name, step, url)| view! {
                     <a class="app-export" href=url target="_blank" rel="noopener noreferrer"
-                        on:click=move |_| download_for_import(service)>
+                        on:click=move |_| {
+                            let placement = if service == "garmin" {
+                                PinPlacement::OnRoute
+                            } else {
+                                PinPlacement::Original
+                            };
+                            course(service, placement);
+                        }>
                         <img src=format!("assets/export/{service}.png") alt="" width="40" height="40" />
                         <span>{name}<small>{step}</small></span>
                         <IconExternalLink />

@@ -8,6 +8,47 @@ use brouter_util::{RawCoord, escape_json, escape_xml10};
 use crate::config::{OutputFormat, Poi, TurnInstructionMode};
 use crate::track::{BROUTER_VERSION, MESSAGES_HEADER, OsmTrack};
 
+/// Keep generated download names portable even for user-supplied profile and GPX names.
+fn filename_component(name: &str) -> String {
+    let mut out = String::new();
+    for ch in name.chars() {
+        if out.len() == 96 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    out.truncate(out.trim_end_matches('-').len());
+    if out.is_empty() { "route".into() } else { out }
+}
+
+/// Shared default for server attachments and in-browser exports. Keep the track title separate.
+pub fn export_filename(
+    label: &str,
+    distance_m: i32,
+    alternative_idx: u8,
+    format: OutputFormat,
+    variant: Option<&str>,
+) -> String {
+    let mut name = format!("brouter-{}-", filename_component(label));
+    if distance_m < 1000 {
+        let _ = write!(name, "{distance_m}m");
+    } else {
+        let _ = write!(name, "{:.1}km", f64::from(distance_m) / 1000.0);
+    }
+    if alternative_idx > 0 {
+        let _ = write!(name, "-alt-{alternative_idx}");
+    }
+    if let Some(variant) = variant {
+        name.push('-');
+        name.push_str(&filename_component(variant));
+    }
+    format!("{name}.{}", format.extension())
+}
+
 pub fn format_track(track: &OsmTrack, format: OutputFormat) -> String {
     match format {
         OutputFormat::Gpx => format_gpx(track),
@@ -529,6 +570,25 @@ pub fn format_waypoints_geojson(items: &[(&str, RawCoord, i16, Option<&str>)]) -
 mod tests {
     use super::*;
     use crate::track::{MessageData, PathElement};
+
+    #[test]
+    fn download_names_distinguish_routes_and_variants() {
+        assert_eq!(
+            export_filename("Gravel_Bike", 42_321, 2, OutputFormat::Gpx, Some("turns")),
+            "brouter-gravel-bike-42.3km-alt-2-turns.gpx"
+        );
+        assert_eq!(
+            export_filename(" ../Road & Trail! ", 980, 0, OutputFormat::GeoJson, None),
+            "brouter-road-trail-980m.geojson"
+        );
+        assert_eq!(
+            export_filename("...", 1000, 0, OutputFormat::Csv, None),
+            "brouter-route-1.0km.csv"
+        );
+        let long = export_filename(&"a".repeat(300), 1500, 0, OutputFormat::Gpx, Some("pins"));
+        assert!(long.len() < 255);
+        assert!(long.ends_with("-1.5km-pins.gpx"));
+    }
 
     #[test]
     fn format_iso_time_handles_multi_month_and_leap_years() {

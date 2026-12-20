@@ -718,8 +718,10 @@ components:
         Content-Disposition:
           description: |
             Present when `format` is explicitly supplied (`attachment; filename="<name>.<ext>"`),
-            where `<name>` is sanitized `trackname` or default (`brouter` for routes, `getinfo`
-            for `GetElev`/`GetInfo`).
+            where `<name>` is the sanitized `trackname` if supplied. Routes default to
+            `brouter-<profile>-<distance>` with optional `-alt-<index>` and GPX `-turns`
+            suffixes (e.g. `brouter-tretvieh-42.3km-alt-1-turns.gpx`).
+            `GetElev` and `GetInfo` default to `getinfo`.
           schema:
             type: string
       content:

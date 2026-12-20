@@ -74,6 +74,8 @@ test.describe("06 · Offline In-Browser WASM Routing Mode", () => {
       page.waitForEvent("download"),
       page.getByRole("button", { name: "GPX", exact: true }).click(),
     ]);
+    expect(download.suggestedFilename()).toMatch(/^brouter-vibepacking-(?:\d+m|\d+\.\dkm)\.gpx$/);
+    const stem = download.suggestedFilename().slice(0, -4);
     const gpx = fs.readFileSync(await download.path(), "utf8");
     expect(gpx).toContain("<trkpt ");
     expect(gpx).not.toContain("<wpt ");
@@ -84,6 +86,7 @@ test.describe("06 · Offline In-Browser WASM Routing Mode", () => {
       page.waitForEvent("download"),
       page.getByRole("button", { name: "GPX", exact: true }).click(),
     ]);
+    expect(withTurns.suggestedFilename()).toBe(`${stem}-turns.gpx`);
     const withCues = fs.readFileSync(await withTurns.path(), "utf8");
     expect(withCues).toContain("<wpt ");
     expect(withCues.split("<trk>")[1]).toEqual(gpx.split("<trk>")[1]);
@@ -95,6 +98,7 @@ test.describe("06 · Offline In-Browser WASM Routing Mode", () => {
       page.getByRole("link", { name: /Garmin Connect/ }).click(),
     ]);
     await tab.close();
+    expect(garmin.suggestedFilename()).toBe(`${stem}-garmin.gpx`);
     const course = fs.readFileSync(await garmin.path(), "utf8");
     expect(course.match(/<trkpt /g)).toHaveLength(gpx.match(/<trkpt /g).length);
     expect(course).not.toContain("<wpt ");

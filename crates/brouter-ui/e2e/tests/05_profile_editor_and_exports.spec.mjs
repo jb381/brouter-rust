@@ -107,18 +107,24 @@ test.describe("05 · Profile Editor, Parameter Overrides, Exports & GPX Import",
       { label: "CSV", marker: "Longitude\tLatitude" },
     ];
 
+    const stem = (await links.first().getAttribute("download")).replace(/\.gpx$/, "");
+    expect(stem).toMatch(/^brouter-tretvieh-(?:\d+m|\d+\.\dkm)$/);
     for (const { label, marker } of checks) {
-      const href = await page
-        .locator(".download-grid a.btn-link", { hasText: label })
-        .getAttribute("href");
+      const link = links.filter({ hasText: label });
+      const filename = `${stem}.${label.toLowerCase()}`;
+      await expect(link).toHaveAttribute("download", filename);
+      const href = await link.getAttribute("href");
       expect(href).toBeTruthy();
       const resp = await request.get(href);
       expect(resp.status()).toBe(200);
+      expect(resp.headers()["content-disposition"]).toBe(`attachment; filename="${filename}"`);
       const body = await resp.text();
       expect(body).toContain(marker);
       if (label === "GPX") {
         expect(href).toContain("timode=0");
         expect(body).not.toContain("<wpt ");
+        const custom = await request.get(href + "&trackname=My+Ride");
+        expect(custom.headers()["content-disposition"]).toBe('attachment; filename="My Ride.gpx"');
       }
     }
 
