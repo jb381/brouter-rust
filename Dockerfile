@@ -1,13 +1,63 @@
 # syntax=docker/dockerfile:1
 
 # ---------------------------------------------------------------------------
+# Stage 0: Version-normalized workspace manifests for Docker dependency cache
+# Normalizing workspace package versions to 0.0.0 keeps the external crate
+# build layer 100% cached across release tags (v0.X.Y -> v0.X.Z) whenever
+# third-party dependencies in Cargo.lock do not change.
+# ---------------------------------------------------------------------------
+FROM debian:bookworm-slim AS server-dep-manifests
+
+WORKDIR /in
+
+COPY Cargo.toml Cargo.lock ./
+COPY crates/brouter-util/Cargo.toml crates/brouter-util/Cargo.toml
+COPY crates/brouter-codec/Cargo.toml crates/brouter-codec/Cargo.toml
+COPY crates/brouter-expressions/Cargo.toml crates/brouter-expressions/Cargo.toml
+COPY crates/brouter-mapaccess/Cargo.toml crates/brouter-mapaccess/Cargo.toml
+COPY crates/brouter-core/Cargo.toml crates/brouter-core/Cargo.toml
+COPY crates/brouter-map-creator/Cargo.toml crates/brouter-map-creator/Cargo.toml
+COPY crates/brouter-mcp/Cargo.toml crates/brouter-mcp/Cargo.toml
+COPY crates/brouter-server/Cargo.toml crates/brouter-server/Cargo.toml
+
+RUN mkdir -p /out/crates/brouter-server/benches \
+    && awk ' \
+        /^\[workspace\.package\]/ { in_ws = 1 } \
+        /^\[/ && !/^\[workspace\.package\]/ { in_ws = 0 } \
+        in_ws && /^version = "/ { print "version = \"0.0.0\""; next } \
+        { print } \
+      ' Cargo.toml > /out/Cargo.toml \
+    && awk ' \
+        /^name = "brouter-/ { is_ws = 1; print; next } \
+        is_ws && /^version = "/ { print "version = \"0.0.0\""; is_ws = 0; next } \
+        { is_ws = 0; print } \
+      ' Cargo.lock > /out/Cargo.lock \
+    && for crate in brouter-util brouter-codec brouter-expressions brouter-mapaccess brouter-core brouter-map-creator brouter-mcp brouter-server; do \
+        mkdir -p "/out/crates/${crate}/src"; \
+        cp "crates/${crate}/Cargo.toml" "/out/crates/${crate}/Cargo.toml"; \
+        : > "/out/crates/${crate}/src/lib.rs"; \
+      done \
+    && printf 'fn main() {}\n' > /out/crates/brouter-server/src/main.rs \
+    && printf 'fn main() {}\n' > /out/crates/brouter-server/benches/routing_bench.rs \
+    && find /out -exec touch -d '1970-01-01T00:00:00Z' {} +
+
+# ---------------------------------------------------------------------------
 # Stage 1: Native Rust server & CLI binary (used by both Cloud Run and Docker)
 # ---------------------------------------------------------------------------
 FROM rust:1-bookworm AS server-builder
 
 WORKDIR /src
 
-# Copy workspace manifests, sources, and bundled profile/map fixtures
+# Pre-compile third-party dependencies into a cacheable layer (registry + target)
+COPY --from=server-dep-manifests /out/ ./
+RUN cargo build --release --locked -p brouter-server --bin brouter \
+    && rm -rf \
+       /src/target/release/brouter* \
+       /src/target/release/deps/libbrouter_* \
+       /src/target/release/deps/brouter_* \
+       /src/target/release/.fingerprint/brouter-*
+
+# Copy real workspace manifests, sources, and bundled profile/map fixtures
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY docs/openapi.yaml ./docs/openapi.yaml
@@ -20,12 +70,11 @@ ENV BROUTER_VERSION=${BROUTER_VERSION} \
     BROUTER_GIT_SHA=${BROUTER_GIT_SHA} \
     BROUTER_RELEASE_TAG=${BROUTER_RELEASE_TAG}
 
-# Build release native binary (zero-unsafe, rustls-only TLS) with BuildKit caches
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/usr/local/cargo/git \
-    --mount=type=cache,target=/src/target \
-    cargo build --release --locked -p brouter-server --bin brouter \
-    && cp /src/target/release/brouter /tmp/brouter
+# Build release native binary (zero-unsafe, rustls-only TLS) reusing cached deps
+# Remove /src/target afterward so BuildKit cache export stays small.
+RUN cargo build --release --locked --offline -p brouter-server --bin brouter \
+    && cp /src/target/release/brouter /tmp/brouter \
+    && rm -rf /src/target
 
 # ---------------------------------------------------------------------------
 # Stage 2: Slim server-only runtime (target for Cloud Run + Cloud Run Jobs)

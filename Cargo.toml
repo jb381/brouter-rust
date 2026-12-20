@@ -53,3 +53,9 @@ missing_debug_implementations = "warn"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+# Fast optimized profile for CI E2E server builds (~4x faster workspace rebuilds than --release).
+[profile.ci]
+inherits = "release"
+opt-level = 1
+codegen-units = 256
