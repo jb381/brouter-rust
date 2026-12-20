@@ -81,10 +81,21 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-/// Sanitizes `trackname` matching `ServerHandler.getTrackName`.
+const MAX_WAYPOINTS: usize = 512;
+const MAX_NOGOS: usize = 256;
+const MAX_NOGO_RADIUS_M: f64 = 500_000.0;
+const MAX_NOGO_SHAPES: usize = 256;
+const MAX_TOTAL_SHAPE_VERTICES: usize = 8192;
+const MAX_POIS: usize = 256;
+const MAX_PROFILE_OVERRIDES: usize = 64;
+const MAX_OVERRIDE_KV_LEN: usize = 128;
+const MAX_TRACKNAME_LEN: usize = 128;
+
+/// Sanitizes `trackname` matching `ServerHandler.getTrackName`, capped at `MAX_TRACKNAME_LEN`.
 pub fn sanitize_track_name(raw: &str) -> String {
     raw.chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '.' | '_' | '-'))
+        .take(MAX_TRACKNAME_LEN)
         .collect()
 }
 
@@ -152,6 +163,12 @@ fn parse_coord_pair(
 pub fn parse_lonlats(raw: &str) -> Result<Vec<WaypointInput>, ParamError> {
     let mut waypoints = Vec::new();
     for (idx, part) in raw.split(['|', ';']).filter(|s| !s.trim().is_empty()).enumerate() {
+        if waypoints.len() >= MAX_WAYPOINTS {
+            return Err(ParamError::Invalid {
+                name: "lonlats",
+                message: format!("too many waypoints (max {MAX_WAYPOINTS})"),
+            });
+        }
         let mut fields = part.split(',').map(str::trim);
         let lon_str = fields.next().ok_or_else(|| ParamError::Invalid {
             name: "lonlats",
@@ -191,6 +208,12 @@ pub fn parse_lonlats(raw: &str) -> Result<Vec<WaypointInput>, ParamError> {
 pub fn parse_nogos(raw: &str) -> Result<Vec<NogoArea>, ParamError> {
     let mut nogos = Vec::new();
     for (idx, part) in raw.split('|').filter(|s| !s.trim().is_empty()).enumerate() {
+        if nogos.len() >= MAX_NOGOS {
+            return Err(ParamError::Invalid {
+                name: "nogos",
+                message: format!("too many nogo circles (max {MAX_NOGOS})"),
+            });
+        }
         let fields: Vec<&str> = part.split(',').map(str::trim).collect();
         if fields.len() < 3 {
             return Err(ParamError::Invalid {
@@ -203,10 +226,10 @@ pub fn parse_nogos(raw: &str) -> Result<Vec<NogoArea>, ParamError> {
             name: "nogos",
             message: format!("invalid radius in `{part}`"),
         })?;
-        if !radius.is_finite() || radius < 0.0 {
+        if !radius.is_finite() || !(0.0..=MAX_NOGO_RADIUS_M).contains(&radius) {
             return Err(ParamError::Invalid {
                 name: "nogos",
-                message: format!("invalid radius in `{part}`"),
+                message: format!("invalid radius in `{part}` (must be in [0, {MAX_NOGO_RADIUS_M}])"),
             });
         }
         let weight = if fields.len() >= 4 && !fields[3].is_empty() {
@@ -214,7 +237,13 @@ pub fn parse_nogos(raw: &str) -> Result<Vec<NogoArea>, ParamError> {
                 name: "nogos",
                 message: format!("invalid weight in `{part}`"),
             })?;
-            if w < 0.0 || w.is_nan() {
+            if !w.is_finite() {
+                return Err(ParamError::Invalid {
+                    name: "nogos",
+                    message: format!("non-finite weight in `{part}`"),
+                });
+            }
+            if w < 0.0 {
                 None
             } else {
                 Some(w)
@@ -236,7 +265,14 @@ pub fn parse_nogos(raw: &str) -> Result<Vec<NogoArea>, ParamError> {
 pub fn parse_nogo_shapes(raw: &str, closed: bool) -> Result<Vec<NogoArea>, ParamError> {
     let name_key = if closed { "polygons" } else { "polylines" };
     let mut nogos = Vec::new();
+    let mut total_vertices = 0usize;
     for (idx, part) in raw.split('|').filter(|s| !s.trim().is_empty()).enumerate() {
+        if nogos.len() >= MAX_NOGO_SHAPES {
+            return Err(ParamError::Invalid {
+                name: name_key,
+                message: format!("too many {name_key} (max {MAX_NOGO_SHAPES})"),
+            });
+        }
         let nums: Vec<f64> = part
             .split(',')
             .map(str::trim)
@@ -257,19 +293,33 @@ pub fn parse_nogo_shapes(raw: &str, closed: bool) -> Result<Vec<NogoArea>, Param
         };
         let weight = if has_weight {
             let w = *nums.last().unwrap();
-            if w < 0.0 || w.is_nan() { None } else { Some(w) }
+            if !w.is_finite() {
+                return Err(ParamError::Invalid {
+                    name: name_key,
+                    message: format!("non-finite weight `{w}`"),
+                });
+            }
+            if w < 0.0 { None } else { Some(w) }
         } else {
             None
         };
 
         let min_points = if closed { 3 } else { 2 };
-        if coord_nums.len() / 2 < min_points {
+        let vertex_count = coord_nums.len() / 2;
+        if vertex_count < min_points {
             return Err(ParamError::Invalid {
                 name: name_key,
                 message: format!("need at least {min_points} coordinate pairs"),
             });
         }
-        let mut points = Vec::with_capacity(coord_nums.len() / 2);
+        total_vertices = total_vertices.saturating_add(vertex_count);
+        if total_vertices > MAX_TOTAL_SHAPE_VERTICES {
+            return Err(ParamError::Invalid {
+                name: name_key,
+                message: format!("too many total {name_key} vertices (max {MAX_TOTAL_SHAPE_VERTICES})"),
+            });
+        }
+        let mut points = Vec::with_capacity(vertex_count);
         for pair in coord_nums.as_chunks::<2>().0 {
             check_lon_lat(name_key, pair[0], pair[1])?;
             points.push(RawCoord::from_lon_lat(pair[0], pair[1]));
@@ -288,6 +338,12 @@ pub fn parse_nogo_shapes(raw: &str, closed: bool) -> Result<Vec<NogoArea>, Param
 pub fn parse_pois(raw: &str) -> Result<Vec<Poi>, ParamError> {
     let mut pois = Vec::new();
     for part in raw.split('|').filter(|s| !s.trim().is_empty()) {
+        if pois.len() >= MAX_POIS {
+            return Err(ParamError::Invalid {
+                name: "pois",
+                message: format!("too many POIs (max {MAX_POIS})"),
+            });
+        }
         let mut fields = part.splitn(3, ',');
         let (lon, lat) = parse_coord_pair(
             "pois",
@@ -367,10 +423,10 @@ pub fn parse_route_params(params: &HashMap<String, String>) -> Result<ParsedRout
     }
 
     if let Some(deg) = parse_opt_param::<f32>(params, "heading", "float")? {
-        if !deg.is_finite() {
+        if !deg.is_finite() || !(-360.0..=360.0).contains(&deg) {
             return Err(ParamError::Invalid {
                 name: "heading",
-                message: format!("non-finite heading `{deg}`"),
+                message: format!("must be finite and in [-360, 360], got `{deg}`"),
             });
         }
         request.heading = Some(deg.round() as i32);
@@ -416,9 +472,24 @@ pub fn parse_route_params(params: &HashMap<String, String>) -> Result<ParsedRout
     let mut profile_overrides = HashMap::new();
     for (k, v) in params {
         if let Some(key) = k.strip_prefix("profile:")
-            && !key.is_empty() {
-                profile_overrides.insert(key.to_owned(), v.clone());
+            && !key.is_empty()
+        {
+            if profile_overrides.len() >= MAX_PROFILE_OVERRIDES {
+                return Err(ParamError::Invalid {
+                    name: "profile:",
+                    message: format!("too many profile overrides (max {MAX_PROFILE_OVERRIDES})"),
+                });
             }
+            if key.len() > MAX_OVERRIDE_KV_LEN || v.len() > MAX_OVERRIDE_KV_LEN {
+                return Err(ParamError::Invalid {
+                    name: "profile:",
+                    message: format!(
+                        "override key and value must be at most {MAX_OVERRIDE_KV_LEN} bytes"
+                    ),
+                });
+            }
+            profile_overrides.insert(key.to_owned(), v.clone());
+        }
     }
 
     Ok(ParsedRouteParams {
@@ -535,5 +606,118 @@ mod tests {
             ("roundtripPoints", "99"),
         ]);
         assert!(parse_route_params(&bad).is_err());
+    }
+
+    #[test]
+    fn rejects_non_finite_nogo_weights_and_allows_negative_hard_nogo() {
+        for bad_w in ["inf", "-inf", "NaN", "infinity"] {
+            assert!(
+                parse_nogos(&format!("8.5,50.1,100,{bad_w}")).is_err(),
+                "expected parse_nogos to reject weight={bad_w}"
+            );
+            assert!(
+                parse_nogo_shapes(&format!("8.5,50.1,8.6,50.1,{bad_w}"), false).is_err(),
+                "expected parse_nogo_shapes polyline to reject weight={bad_w}"
+            );
+            assert!(
+                parse_nogo_shapes(&format!("8.5,50.1,8.6,50.1,8.6,50.2,{bad_w}"), true).is_err(),
+                "expected parse_nogo_shapes polygon to reject weight={bad_w}"
+            );
+        }
+
+        let hard_circle = parse_nogos("8.5,50.1,100,-1").expect("negative finite weight is hard nogo");
+        assert_eq!(hard_circle[0].weight, None);
+
+        let hard_poly =
+            parse_nogo_shapes("8.5,50.1,8.6,50.1,8.6,50.2,-5", true).expect("hard polygon");
+        assert_eq!(hard_poly[0].weight, None);
+
+        let soft_circle = parse_nogos("8.5,50.1,100,250.5").expect("soft circle");
+        assert_eq!(soft_circle[0].weight, Some(250.5));
+    }
+
+    #[test]
+    fn enforces_dos_bounds_and_heading_range() {
+        // Waypoint cap
+        let many_wpts = (0..=MAX_WAYPOINTS)
+            .map(|i| format!("{:.4},50.0", 8.0 + (i as f64) * 0.0001))
+            .collect::<Vec<_>>()
+            .join("|");
+        assert!(parse_lonlats(&many_wpts).is_err());
+
+        // Nogo circle cap & radius cap
+        let many_nogos = (0..=MAX_NOGOS)
+            .map(|i| format!("{:.4},50.0,10", 8.0 + (i as f64) * 0.0001))
+            .collect::<Vec<_>>()
+            .join("|");
+        assert!(parse_nogos(&many_nogos).is_err());
+        assert!(parse_nogos(&format!("8.5,50.1,{}", MAX_NOGO_RADIUS_M + 1.0)).is_err());
+
+        // Nogo shape count cap & total vertex cap
+        let many_shapes = (0..=MAX_NOGO_SHAPES)
+            .map(|_| "8.5,50.1,8.6,50.1")
+            .collect::<Vec<_>>()
+            .join("|");
+        assert!(parse_nogo_shapes(&many_shapes, false).is_err());
+
+        let too_many_verts = (0..=(MAX_TOTAL_SHAPE_VERTICES))
+            .map(|_| "8.5,50.1")
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(parse_nogo_shapes(&too_many_verts, false).is_err());
+
+        // POI cap
+        let many_pois = (0..=MAX_POIS)
+            .map(|i| format!("8.5,50.1,p{i}"))
+            .collect::<Vec<_>>()
+            .join("|");
+        assert!(parse_pois(&many_pois).is_err());
+
+        // Override count & length caps
+        let mut too_many_ov = params_from(&[
+            ("lonlats", "8.6,50.1|8.7,50.1"),
+            ("profile", "trekking"),
+        ]);
+        for i in 0..=MAX_PROFILE_OVERRIDES {
+            too_many_ov.insert(format!("profile:k{i}"), "1".to_owned());
+        }
+        assert!(parse_route_params(&too_many_ov).is_err());
+
+        let long_val = "x".repeat(MAX_OVERRIDE_KV_LEN + 1);
+        let long_ov = params_from(&[
+            ("lonlats", "8.6,50.1|8.7,50.1"),
+            ("profile", "trekking"),
+            ("profile:k", &long_val),
+        ]);
+        assert!(parse_route_params(&long_ov).is_err());
+
+        // Trackname truncation
+        let long_tn = "a".repeat(MAX_TRACKNAME_LEN + 50);
+        let tn_params = params_from(&[
+            ("lonlats", "8.6,50.1|8.7,50.1"),
+            ("profile", "trekking"),
+            ("trackname", &long_tn),
+        ]);
+        let parsed = parse_route_params(&tn_params).expect("long trackname truncated");
+        assert_eq!(parsed.request.track_name.unwrap().len(), MAX_TRACKNAME_LEN);
+
+        // Heading range check
+        for bad_h in ["-360.1", "360.1", "999", "inf"] {
+            let map = params_from(&[
+                ("lonlats", "8.6,50.1|8.7,50.1"),
+                ("profile", "trekking"),
+                ("heading", bad_h),
+            ]);
+            assert!(
+                parse_route_params(&map).is_err(),
+                "expected heading={bad_h} to be rejected"
+            );
+        }
+        let ok_h = params_from(&[
+            ("lonlats", "8.6,50.1|8.7,50.1"),
+            ("profile", "trekking"),
+            ("heading", "-360"),
+        ]);
+        assert_eq!(parse_route_params(&ok_h).unwrap().request.heading, Some(-360));
     }
 }

@@ -8,10 +8,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::Router;
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::header::{
-    ACCEPT, AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, WWW_AUTHENTICATE,
+    ACCEPT, AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE,
+    REFERRER_POLICY, WWW_AUTHENTICATE, X_CONTENT_TYPE_OPTIONS,
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
@@ -115,10 +116,49 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+const MAX_MCP_BODY_BYTES: usize = 1_000_000;
+const MAX_QUEUE_WAIT: Duration = Duration::from_secs(15);
+
+fn queue_wait_timeout(max_running_time: Duration) -> Duration {
+    max_running_time.min(MAX_QUEUE_WAIT)
+}
+
+/// Case-insensitive RFC 6750 `Bearer <token>` prefix parser.
+fn strip_bearer_prefix(header: &str) -> Option<&str> {
+    let (scheme, rest) = header.split_once(' ')?;
+    scheme.eq_ignore_ascii_case("bearer").then_some(rest)
+}
+
+async fn security_headers_middleware(req: Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers.entry(X_CONTENT_TYPE_OPTIONS).or_insert_with(|| {
+        HeaderValue::from_static("nosniff")
+    });
+    headers.entry(REFERRER_POLICY).or_insert_with(|| {
+        HeaderValue::from_static("strict-origin-when-cross-origin")
+    });
+    resp
+}
+
 #[derive(Clone)]
 struct McpGuardState {
     bearer_token: Option<Arc<String>>,
     shutdown_ct: CancellationToken,
+}
+
+fn is_length_limit_error(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if e.to_string()
+            .to_ascii_lowercase()
+            .contains("length limit exceeded")
+        {
+            return true;
+        }
+        cur = e.source();
+    }
+    false
 }
 
 async fn mcp_guard_middleware(
@@ -137,7 +177,7 @@ async fn mcp_guard_middleware(
             .headers()
             .get(AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.strip_prefix("Bearer "));
+            .and_then(strip_bearer_prefix);
         let ok = provided.is_some_and(|tok| constant_time_eq(tok.as_bytes(), expected.as_bytes()));
         if !ok {
             return (
@@ -148,6 +188,40 @@ async fn mcp_guard_middleware(
                 .into_response();
         }
     }
+
+    // Reject oversized MCP request bodies before passing to the raw StreamableHttpService
+    if let Some(len) = req
+        .headers()
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<usize>().ok())
+        && len > MAX_MCP_BODY_BYTES
+    {
+        return (StatusCode::PAYLOAD_TOO_LARGE, "MCP request body too large\n").into_response();
+    }
+    let req = if req.method() == Method::POST {
+        let (parts, body) = req.into_parts();
+        let bytes = tokio::select! {
+            biased;
+            () = guard.shutdown_ct.cancelled() => {
+                return (StatusCode::SERVICE_UNAVAILABLE, "server shutting down\n").into_response();
+            }
+            res = axum::body::to_bytes(body, MAX_MCP_BODY_BYTES) => match res {
+                Ok(bytes) => bytes,
+                Err(err) if is_length_limit_error(&err) => {
+                    return (StatusCode::PAYLOAD_TOO_LARGE, "MCP request body too large\n")
+                        .into_response();
+                }
+                Err(_) => {
+                    return (StatusCode::BAD_REQUEST, "failed reading MCP request body\n")
+                        .into_response();
+                }
+            },
+        };
+        Request::from_parts(parts, Body::from(bytes))
+    } else {
+        req
+    };
 
     tokio::select! {
         biased;
@@ -307,7 +381,8 @@ pub fn build_router(state: AppState) -> Router {
         app = app.merge(mcp_router);
     }
 
-    app.layer(TraceLayer::new_for_http())
+    app.layer(middleware::from_fn(security_headers_middleware))
+        .layer(TraceLayer::new_for_http())
 }
 
 async fn handle_version() -> Response {
@@ -375,12 +450,24 @@ async fn execute_route(state: AppState, raw_params: HashMap<String, String>) -> 
     let log_nogos = parsed.request.nogos.len();
     let log_alt = parsed.request.alternative_idx;
 
-    let permit = match state.concurrency.clone().acquire_owned().await {
-        Ok(p) => p,
-        Err(_) => {
+    let permit = match tokio::time::timeout(
+        queue_wait_timeout(state.max_running_time),
+        state.concurrency.clone().acquire_owned(),
+    )
+    .await
+    {
+        Ok(Ok(p)) => p,
+        Ok(Err(_)) => {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "server shutting down\n",
+            )
+                .into_response();
+        }
+        Err(_) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "server busy, try again shortly\n",
             )
                 .into_response();
         }
@@ -392,11 +479,17 @@ async fn execute_route(state: AppState, raw_params: HashMap<String, String>) -> 
 
     let profiles = Arc::clone(&state.profiles);
     let segments = Arc::clone(&state.segments);
-    let req = parsed.request;
+    let mut req = parsed.request;
+    req.timeout_ms = Some(state.max_running_time.as_millis().min(u64::MAX as u128) as u64);
     let profile_name = parsed.profile;
     let overrides = parsed.profile_overrides;
     let use_rfc_mime = state.use_rfc_mime_type;
     let explicit_format = parsed.explicit_format;
+
+    enum ExecuteRouteError {
+        ProfileIo,
+        Route(RoutingError),
+    }
 
     let mut handle = tokio::task::spawn_blocking(move || {
         // Hold permit until blocking work actually completes (even on timeout/disconnect)
@@ -404,15 +497,27 @@ async fn execute_route(state: AppState, raw_params: HashMap<String, String>) -> 
         let profile = match profiles.get_compiled(&profile_name, &overrides) {
             Ok(p) => p,
             Err(ProfileStoreError::NotFound(name)) => {
-                return Err(RoutingError::InvalidRequest(format!("profile {name} not found")));
+                return Err(ExecuteRouteError::Route(RoutingError::InvalidRequest(
+                    format!("profile {name} not found"),
+                )));
             }
-            Err(e) => return Err(RoutingError::InvalidRequest(e.to_string())),
+            Err(ProfileStoreError::Io(e)) => {
+                tracing::error!(profile = %profile_name, error = %e, "I/O error loading profile");
+                return Err(ExecuteRouteError::ProfileIo);
+            }
+            Err(e) => {
+                return Err(ExecuteRouteError::Route(RoutingError::InvalidRequest(
+                    e.to_string(),
+                )));
+            }
         };
         if worker_cancel.load(Ordering::Relaxed) {
-            return Err(RoutingError::Cancelled);
+            return Err(ExecuteRouteError::Route(RoutingError::Cancelled));
         }
         let engine = RoutingEngine::new(segments, profile);
-        engine.route_with_cancel(&req, worker_cancel)
+        engine
+            .route_with_cancel(&req, worker_cancel)
+            .map_err(ExecuteRouteError::Route)
     });
 
     let res = tokio::select! {
@@ -457,11 +562,14 @@ async fn execute_route(state: AppState, raw_params: HashMap<String, String>) -> 
                 }
             (StatusCode::OK, headers, output.formatted).into_response()
         }
-        Ok(Err(RoutingError::Cancelled)) => {
+        Ok(Err(ExecuteRouteError::ProfileIo)) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal storage error\n").into_response()
+        }
+        Ok(Err(ExecuteRouteError::Route(RoutingError::Cancelled))) => {
             tracing::warn!(profile = %log_profile, elapsed_ms = started.elapsed().as_millis() as u64, "routing cancelled");
             (StatusCode::REQUEST_TIMEOUT, "routing cancelled\n").into_response()
         }
-        Ok(Err(RoutingError::Timeout(ms))) => {
+        Ok(Err(ExecuteRouteError::Route(RoutingError::Timeout(ms)))) => {
             tracing::warn!(profile = %log_profile, timeout_ms = ms, "routing timed out");
             (
                 StatusCode::REQUEST_TIMEOUT,
@@ -469,7 +577,18 @@ async fn execute_route(state: AppState, raw_params: HashMap<String, String>) -> 
             )
                 .into_response()
         }
-        Ok(Err(e)) => {
+        Ok(Err(ExecuteRouteError::Route(RoutingError::MapAccess(e)))) => {
+            tracing::error!(
+                profile = %log_profile,
+                waypoints = log_wpts,
+                nogos = log_nogos,
+                error = %e,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "internal map/storage error during routing"
+            );
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal map access error\n").into_response()
+        }
+        Ok(Err(ExecuteRouteError::Route(e))) => {
             tracing::warn!(
                 profile = %log_profile,
                 waypoints = log_wpts,
@@ -480,11 +599,14 @@ async fn execute_route(state: AppState, raw_params: HashMap<String, String>) -> 
             );
             (StatusCode::BAD_REQUEST, format!("{e}\n")).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("internal routing task failure: {e}\n"),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!(profile = %log_profile, error = %e, "routing task join failure");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal routing task failure\n",
+            )
+                .into_response()
+        }
     }
 }
 
@@ -506,9 +628,21 @@ async fn upload_profile_inner(
     body: Bytes,
 ) -> Response {
     const JSON_CT: [(HeaderName, &str); 1] = [(CONTENT_TYPE, "application/json; charset=utf-8")];
-    let permit = match state.concurrency.clone().acquire_owned().await {
-        Ok(p) => p,
+    let text = match std::str::from_utf8(&body) {
+        Ok(s) => s.to_owned(),
         Err(_) => {
+            let payload = serde_json::json!({ "error": "profile must be valid UTF-8" }).to_string();
+            return (StatusCode::OK, JSON_CT, payload).into_response();
+        }
+    };
+    let permit = match tokio::time::timeout(
+        queue_wait_timeout(state.max_running_time),
+        state.concurrency.clone().acquire_owned(),
+    )
+    .await
+    {
+        Ok(Ok(p)) => p,
+        Ok(Err(_)) => {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
                 JSON_CT,
@@ -516,8 +650,15 @@ async fn upload_profile_inner(
             )
                 .into_response();
         }
+        Err(_) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                JSON_CT,
+                "{\"error\":\"server busy, try again shortly\"}",
+            )
+                .into_response();
+        }
     };
-    let text = String::from_utf8_lossy(&body).into_owned();
     let profiles = Arc::clone(&state.profiles);
     let res = tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -530,12 +671,18 @@ async fn upload_profile_inner(
             let payload = serde_json::json!({ "profileid": profile_id }).to_string();
             (StatusCode::OK, JSON_CT, payload).into_response()
         }
+        Ok(Err(ProfileStoreError::Io(e))) => {
+            tracing::error!(error = %e, "I/O error saving custom profile");
+            let payload = serde_json::json!({ "error": "internal storage error" }).to_string();
+            (StatusCode::INTERNAL_SERVER_ERROR, JSON_CT, payload).into_response()
+        }
         Ok(Err(e)) => {
             let payload = serde_json::json!({ "error": e.to_string() }).to_string();
             (StatusCode::OK, JSON_CT, payload).into_response()
         }
         Err(e) => {
-            let payload = serde_json::json!({ "error": format!("internal error: {e}") }).to_string();
+            tracing::error!(error = %e, "profile upload task join failure");
+            let payload = serde_json::json!({ "error": "internal server error" }).to_string();
             (StatusCode::INTERNAL_SERVER_ERROR, JSON_CT, payload).into_response()
         }
     }
@@ -545,8 +692,18 @@ async fn handle_list_profiles(State(state): State<AppState>) -> Response {
     let profiles = Arc::clone(&state.profiles);
     match tokio::task::spawn_blocking(move || profiles.list_profiles()).await {
         Ok(Ok(list)) => axum::Json(list).into_response(),
-        Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Ok(Err(ProfileStoreError::Io(e))) => {
+            tracing::error!(error = %e, "I/O error listing profiles");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal storage error").into_response()
+        }
+        Ok(Err(e)) => {
+            tracing::error!(error = %e, "failed listing profiles");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "list_profiles task join failure");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
     }
 }
 
@@ -565,8 +722,15 @@ async fn handle_get_profile_source(
         Ok(Err(ProfileStoreError::NotFound(n))) => {
             (StatusCode::NOT_FOUND, format!("profile {n} not found")).into_response()
         }
+        Ok(Err(ProfileStoreError::Io(e))) => {
+            tracing::error!(error = %e, "I/O error reading profile source");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal storage error").into_response()
+        }
         Ok(Err(e)) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "get_profile_source task join failure");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
     }
 }
 
@@ -577,7 +741,10 @@ async fn handle_list_segments(State(state): State<AppState>) -> Response {
             let json_list: Vec<SegmentTileInfo> = list.into_iter().map(Into::into).collect();
             axum::Json(json_list).into_response()
         }
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "list_segments task join failure");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
     }
 }
 
@@ -594,5 +761,14 @@ mod tests {
         let json = serde_json::to_value(&info).expect("serialize version info");
         assert_eq!(json["name"], "brouter-server");
         assert_eq!(json["version"], BUILD_VERSION);
+    }
+
+    #[test]
+    fn bearer_prefix_matching_is_case_insensitive() {
+        assert_eq!(strip_bearer_prefix("Bearer secret"), Some("secret"));
+        assert_eq!(strip_bearer_prefix("bearer secret"), Some("secret"));
+        assert_eq!(strip_bearer_prefix("BEARER secret"), Some("secret"));
+        assert_eq!(strip_bearer_prefix("Basic secret"), None);
+        assert_eq!(strip_bearer_prefix("Bearer"), None);
     }
 }

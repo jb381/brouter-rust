@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -343,16 +343,16 @@ pub async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
 
-                let effective_ui_url = runtime.ui_url.or_else(|| {
-                    ui_dir.as_ref().map(|_| {
-                        let host = if bind.ip().is_unspecified() {
-                            "127.0.0.1".to_owned()
-                        } else {
-                            bind.ip().to_string()
-                        };
-                        format!("http://{host}:{}", bind.port())
-                    })
-                });
+                if !bind.ip().is_loopback() && bearer_token.is_none() {
+                    tracing::warn!(
+                        %bind,
+                        "binding /mcp on non-loopback address without --mcp-bearer-token (Host allowlist remains loopback-only unless --mcp-allowed-host and --mcp-bearer-token are set; pass --no-mcp to disable /mcp)"
+                    );
+                }
+
+                let effective_ui_url = runtime
+                    .ui_url
+                    .or_else(|| ui_dir.as_ref().map(|_| format_ui_base_url(bind)));
                 Some(McpHttpConfig {
                     allowed_hosts,
                     allowed_origins,
@@ -599,6 +599,17 @@ pub async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Formats a loopback-safe HTTP base URL for a bound `SocketAddr`, wrapping IPv6 addresses in brackets.
+pub fn format_ui_base_url(bind: SocketAddr) -> String {
+    let host = match bind.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => "127.0.0.1".to_owned(),
+        IpAddr::V6(ip) if ip.is_unspecified() => "[::1]".to_owned(),
+        IpAddr::V4(ip) => ip.to_string(),
+        IpAddr::V6(ip) => format!("[{ip}]"),
+    };
+    format!("http://{host}:{}", bind.port())
+}
+
 async fn shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
@@ -617,5 +628,34 @@ async fn shutdown_signal() {
     tokio::select! {
         () = ctrl_c => {},
         () = terminate => {},
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_ui_base_url_handles_ipv4_and_ipv6_brackets() {
+        assert_eq!(
+            format_ui_base_url("127.0.0.1:17777".parse().unwrap()),
+            "http://127.0.0.1:17777"
+        );
+        assert_eq!(
+            format_ui_base_url("0.0.0.0:17777".parse().unwrap()),
+            "http://127.0.0.1:17777"
+        );
+        assert_eq!(
+            format_ui_base_url("[::1]:17777".parse().unwrap()),
+            "http://[::1]:17777"
+        );
+        assert_eq!(
+            format_ui_base_url("[::]:17777".parse().unwrap()),
+            "http://[::1]:17777"
+        );
+        assert_eq!(
+            format_ui_base_url("[2001:db8::1]:8080".parse().unwrap()),
+            "http://[2001:db8::1]:8080"
+        );
     }
 }

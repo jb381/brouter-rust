@@ -201,7 +201,7 @@ In GitHub, open **Settings → Secrets and variables → Actions → Variables**
 
 ## 4. First Deploy, Releasing New Versions & Populate Europe `.rd5` Tiles
 
-1. Cut and push a version tag (e.g. `./scripts/release.sh 0.4.0 && git push origin main --follow-tags`), or manually run **Actions → Deploy (GCP Cloud Run + Firebase Hosting) → Run workflow** for the initial bootstrap.
+1. Cut and push a version tag (e.g. `./scripts/release.sh 0.9.0 && git push origin main --follow-tags`), or manually run **Actions → Deploy (GCP Cloud Run + Firebase Hosting) → Run workflow** for the initial bootstrap.
    - Pushing a `v*` tag triggers both [`.github/workflows/release.yml`](../.github/workflows/release.yml) (GitHub Release + binaries) and [`.github/workflows/deploy.yml`](../.github/workflows/deploy.yml) (production deploy).
    - `deploy-backend` deploys `brouter-api` first (with `BROUTER_MCP_TOKEN` wired from Secret Manager, `--mcp-stateless` enabled, and release version metadata baked in), then `deploy-frontend` publishes the WASM UI & `/brouter`, `/api/**`, `/mcp` rewrites to Firebase Hosting.
    - Verify the deployed version at `https://brouter.courses/api/version` and in the Web UI sidebar footer.

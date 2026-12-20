@@ -25,6 +25,9 @@ pub enum ProfileRepoError {
 
     #[error("I/O error: {0}")]
     Io(String),
+
+    #[error("operation cancelled")]
+    Cancelled,
 }
 
 /// Public profile summary exposed via MCP tools and resources.
@@ -106,4 +109,16 @@ pub trait ProfileRepository: Send + Sync + std::fmt::Debug {
         existing_id: Option<&str>,
         source: &str,
     ) -> Result<(String, ProfileInfo), ProfileRepoError>;
+
+    /// Compiles and validates `source`, invokes `before_commit` immediately before mutating
+    /// disk/memory state, and commits only if `before_commit` succeeds.
+    fn upload_custom_with_hook(
+        &self,
+        existing_id: Option<&str>,
+        source: &str,
+        before_commit: &mut dyn FnMut() -> Result<(), ProfileRepoError>,
+    ) -> Result<(String, ProfileInfo), ProfileRepoError> {
+        before_commit()?;
+        self.upload_custom(existing_id, source)
+    }
 }

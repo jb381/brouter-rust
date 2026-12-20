@@ -110,14 +110,14 @@ All operations are exposed via the single `brouter` binary (`./target/release/br
 
 | Subcommand | Description |
 |---|---|
-| `serve` | Run the Axum HTTP server + `/mcp` + `/api/docs` + optional Web UI (`--segments`, `--profiles`, `--custom-profiles`, `--export-dir`, `--ui-dir`, `--bind`, `--threads`, `--timeout-secs`, `--tile-cache-mb`, `--auto-download`, `--offline`, `--no-mcp`, `--mcp-allowed-host`, `--mcp-allowed-origin`, `--mcp-bearer-token`) |
+| `serve` | Run the Axum HTTP server + `/mcp` + `/api/docs` + optional Web UI (`--segments`, `--profiles`, `--lookups`, `--custom-profiles`, `--shared-profiles`, `--ui-url`, `--export-dir`, `--ui-dir`, `--bind`, `--threads`, `--timeout-secs`, `--tile-cache-mb`, `--rfc-mime-type`, `--auto-download`, `--segments-base-url`, `--allow-nominatim-fallback`, `--offline`, `--no-mcp`, `--mcp-stateless`, `--mcp-allowed-host`, `--mcp-allowed-origin`, `--mcp-bearer-token`) |
 | `download` | Download and strictly CRC32-verify 5°×5° `.rd5` tiles (`--output`, `--bbox min_lon,min_lat,max_lon,max_lat`, `--base-url`, `--force`, `[TILES...]`) |
-| `route` | Compute a single route on the CLI (`--segments`, `--profile`, `--lonlats`, `--format gpx\|geojson\|kml\|csv`, `--alternative-idx`, `--timode`, `--param key=val`, `-o`) |
+| `route` | Compute a single route on the CLI (`--segments`, `--profile`, `--lookups`, `--lonlats`, `--format gpx\|geojson\|kml\|csv`, `--alternative-idx`, `--timode`, `--param key=val`, `-o`) |
 | `check <path>` | Verify CRC32 checksums and container structure for a `.rd5` file or directory |
 | `build-segments` | Compile an OSM `.pbf` + optional `.bef`/`.hgt` DEM tiles into `.rd5` segments |
 | `diff <old> <new> <out.df5>` | Generate a `.df5` delta patch between two `.rd5` segment files |
 | `patch <base> <patch.df5> <out.rd5>` | Apply a `.df5` delta patch to a base `.rd5` file |
-| `mcp` | Run the Model Context Protocol (MCP) server over stdio (`--segments`, `--profiles`, `--custom-profiles`, `--export-dir`, `--ui-url`, `--offline`, `--auto-download`, `--threads`, `--timeout-secs`, `--tile-cache-mb`) |
+| `mcp` | Run the Model Context Protocol (MCP) server over stdio (`--segments`, `--profiles`, `--lookups`, `--custom-profiles`, `--shared-profiles`, `--export-dir`, `--ui-url`, `--allow-nominatim-fallback`, `--offline`, `--auto-download`, `--segments-base-url`, `--threads`, `--timeout-secs`, `--tile-cache-mb`) |
 
 ## HTTP API
 
@@ -129,9 +129,11 @@ All operations are exposed via the single `brouter` binary (`./target/release/br
 | `GET /api/profiles` | List available profiles with parsed `%param%` UI metadata |
 | `GET /api/profiles/{name}` | Fetch raw `.brf` source for a profile |
 | `GET /api/segments` | List installed `.rd5` tiles with bounding boxes and file sizes |
+| `GET /api/version` | Server build version, short git commit SHA, and optional release tag |
 | `GET /api/openapi.yaml` | OpenAPI 3.1 YAML specification ([`docs/openapi.yaml`](docs/openapi.yaml)) |
 | `GET /api/docs` | Self-contained offline-capable Interactive API Explorer & MCP tester |
-| `POST / GET / DELETE /mcp` | Streamable HTTP Model Context Protocol endpoint (loopback Host/Origin allowlisted by default; optional Bearer auth) |
+| `GET /robots.txt` | Crawler disallow policy (`Disallow: /`) |
+| `POST / GET / DELETE /mcp` | Streamable HTTP Model Context Protocol endpoint (loopback Host/Origin allowlisted by default; optional Bearer auth and `--mcp-stateless`) |
 
 ## Model Context Protocol (MCP) Server
 
@@ -180,4 +182,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for contributor guidelines and [CHANGELOG
 
 - Licensed under the [MIT License](LICENSE), matching upstream [`abrensch/brouter`](https://github.com/abrensch/brouter).
 - Routing data formats, profiles (`fixtures/profiles2`), and algorithms are ported from Arndt Brenschede and the BRouter contributors.
-- Web UI bundles [Leaflet 1.9.4](crates/brouter-ui/vendor/leaflet/LICENSE) (BSD-2-Clause), displays map tiles from OpenStreetMap, CyclOSM, and OpenTopoMap, and optionally queries OSM Photon / Nominatim for address search.
+- Web UI bundles [Leaflet 1.9.4](crates/brouter-ui/vendor/leaflet/LICENSE) (BSD-2-Clause), displays map tiles from OpenStreetMap, OpenStreetMap.de, CyclOSM, OpenTopoMap, Esri World Imagery, and Waymarked Trails overlays, and optionally queries third-party services for address search (OSM Photon / Nominatim), places (Geofabrik Postpass / Overpass instances `ovp.dresel.systems` and `overpass.private.coffee`), weather (Open-Meteo), and geotagged photos (Panoramax and Wikimedia Commons).

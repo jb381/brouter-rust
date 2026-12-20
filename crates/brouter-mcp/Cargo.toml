@@ -23,8 +23,7 @@ tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-rmcp = { version = "3.12", default-features = false, features = ["base64", "server", "client", "macros", "transport-io"] }
-brouter-map-creator.workspace = true
+rmcp = { workspace = true, features = ["client", "transport-io"] }
 
 [lints]
 workspace = true
