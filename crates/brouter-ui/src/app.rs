@@ -739,7 +739,7 @@ pub fn App() -> impl IntoView {
                                 hidden=move || state.sidebar_open.get()
                                 on:click=move |_| state.sidebar_open.set(true)
                             >
-                                <img src="assets/mark.svg" width="38" height="31" alt="BRouter.rs" />
+                                <img src="assets/mark.svg" width="38" height="31" alt="BRouter.courses" />
                                 "Planner"
                             </button>
                             <SearchBox state=state />
