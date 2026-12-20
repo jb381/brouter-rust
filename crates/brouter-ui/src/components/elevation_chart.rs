@@ -7,8 +7,8 @@ use wasm_bindgen::JsCast;
 use web_sys::{Element, PointerEvent};
 
 use crate::api::{RoutePoint, slope_color, strided_indices};
-use crate::components::icons::{IconBike, IconDirections, IconElevation, IconMapPin, IconSun};
-use crate::components::sidebar::format_distance;
+use crate::components::icons::{IconElevation, IconMapPin, IconSun};
+use crate::components::sidebar::{format_distance, format_duration, format_thousands};
 use crate::map_bridge;
 use crate::state::{ExploreSection, RouteColorMode, SidebarTab, UiState};
 
@@ -54,11 +54,7 @@ fn plot_distance(ev: &PointerEvent, max_dist: f64) -> Option<(Element, f64)> {
 }
 
 #[component]
-pub fn ElevationChart(
-    state: UiState,
-    tools_open: RwSignal<bool>,
-    children: Children,
-) -> impl IntoView {
+pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoView {
     const W: f64 = 1000.0;
     const H: f64 = 120.0;
     const PAD_T: f64 = 8.0;
@@ -99,10 +95,6 @@ pub fn ElevationChart(
         <section hidden=move || state.route.read().is_none() class="elevation-drawer" class:elevation-collapsed=move || !state.elevation_open.get()>
             <div class="elevation-header">
                 <div class="elevation-header-left" role="group" aria-label="Route tools">
-                    <button class="ride-shortcut" aria-controls="planner" on:click=move |_| {
-                        tools_open.set(false);
-                        crate::ride::open_directions(state);
-                    }><IconDirections />"Turns"</button>
                     <button class="ride-shortcut" aria-controls="planner"
                         on:click=move |_| open_explore(ExploreSection::Places)
                     ><IconMapPin />"Places"</button>
@@ -167,14 +159,22 @@ pub fn ElevationChart(
                     </div>
                 </div>
                 <div class="route-actions">
-                    {children()}
-                    <button class="ride-toggle" class:exit-ride=move || state.riding()
-                        disabled=move || state.loading.get() && !state.riding()
-                        on:click=move |_| {
-                            tools_open.set(false);
-                            if state.riding() { state.end_ride(); } else { state.start_ride(); }
-                        }
-                    ><IconBike />{move || if state.riding() { "End ride" } else { "Ride" }}</button>
+                    {move || state.route.read().as_ref().map(|route| view! {
+                        <div class="nav-stats">
+                            <span>
+                                <small>"Distance"</small>
+                                <strong class="nav-stat-strong">{format_distance(route.distance_m)}</strong>
+                            </span>
+                            <span class="nav-duration">
+                                <small>"Est. time"</small>
+                                {format_duration(route.total_time_s)}
+                            </span>
+                            <span class="nav-ascent">
+                                <small>"Ascent"</small>
+                                {format!("+{} m", format_thousands(route.filtered_ascend_m))}
+                            </span>
+                        </div>
+                    })}
                 </div>
             </div>
 

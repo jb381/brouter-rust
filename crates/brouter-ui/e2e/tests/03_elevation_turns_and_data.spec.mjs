@@ -3,7 +3,7 @@ import { TEST_ROUTE, openApp, openPlanner, parseDistanceMeters, setupPage, waitF
 
 const ROUTE_HASH = TEST_ROUTE.hash;
 
-test.describe("03 · Elevation Chart, Slope Toggle, Directions & Data Tabs", () => {
+test.describe("03 · Elevation Chart, Slope Toggle & Data Tab", () => {
   test("renders elevation chart, syncs map hover marker, toggles Slope/Blue, and collapses drawer", async ({
     page,
   }) => {
@@ -115,7 +115,7 @@ test.describe("03 · Elevation Chart, Slope Toggle, Directions & Data Tabs", () 
     tracker.assertNoErrors();
   });
 
-  test("opens directions from Ride and road segments from More", async ({
+  test("opens road segments from More", async ({
     page,
   }) => {
     const tracker = await setupPage(page);
@@ -124,21 +124,6 @@ test.describe("03 · Elevation Chart, Slope Toggle, Directions & Data Tabs", () 
     await waitForRouteSummary(page);
 
     const nav = page.getByRole("navigation", { name: "Planner" });
-
-    // The preview and the first turn should agree on the distance from the start.
-    await nav.getByRole("button", { name: "Ride" }).click();
-    await expect(page.locator(".sidebar .planner-heading h1")).toHaveText("Directions");
-    const turnRows = page.locator(".sidebar table.data-table tbody tr.clickable-row");
-    expect(await turnRows.count()).toBeGreaterThanOrEqual(1);
-    const firstDistance = await turnRows.first().locator("td").last().innerText();
-    await expect(page.locator(".turns-table thead")).toContainText("From start");
-    await turnRows.first().click();
-    await page.getByRole("button", { name: "Start ride" }).click();
-    await expect(page.locator(".ride-cue")).toContainText(firstDistance);
-    await expect(page.locator(".sidebar")).toBeHidden();
-    await expect(page.getByRole("group", { name: "Route tools" }).getByRole("button")).toHaveCount(4);
-    await page.getByText("End ride").click();
-    await openPlanner(page);
 
     // Data tab shows engine toggle, installed segments, and route message rows
     await nav.getByRole("button", { name: "More" }).click();

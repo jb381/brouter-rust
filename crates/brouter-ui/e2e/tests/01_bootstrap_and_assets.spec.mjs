@@ -21,7 +21,7 @@ test.describe("01 · Bootstrap, Assets & Responsive Layout", () => {
 
     await openPlanner(page);
     const nav = page.getByRole("navigation", { name: "Planner" });
-    await expect(nav.getByRole("button")).toHaveText(["Plan", "Explore", "Ride", "More"]);
+    await expect(nav.getByRole("button")).toHaveText(["Plan", "Explore", "More"]);
 
     // Leaflet map initialized and sized
     const mapBox = await page.locator("#brouter-map").boundingBox();
@@ -90,7 +90,6 @@ test.describe("01 · Bootstrap, Assets & Responsive Layout", () => {
     await page.setViewportSize({ width: 360, height: 740 });
     await openApp(page, TEST_ROUTE.hash);
     await expect(page.locator(".nav-stat-strong")).toContainText(/km|m/);
-    await expect(page.locator(".ride-toggle")).toBeVisible();
     await expect(page.locator("aside.sidebar")).toBeHidden();
     await expect(page.locator(".elevation-svg")).toHaveCount(0);
     await page.getByRole("button", { name: "Elevation", exact: true }).click();

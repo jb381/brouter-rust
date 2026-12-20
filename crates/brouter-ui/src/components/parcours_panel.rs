@@ -152,7 +152,7 @@ pub fn ParcoursPanel(
                             &leg.param_overrides,
                             leg.alternative_idx,
                             "geojson",
-                            3,
+                            0,
                         );
                         let controller = web_sys::AbortController::new().ok();
                         let signal = controller.as_ref().map(|c| c.signal());

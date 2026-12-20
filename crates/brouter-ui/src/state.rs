@@ -17,7 +17,6 @@ use crate::wasm_engine::LocalExports;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrawMode {
-    Ride,
     Waypoint,
     Nogo,
     NogoPolygon,
@@ -41,7 +40,6 @@ pub enum SidebarTab {
     Waypoints,
     Explore,
     Parcours,
-    Turns,
     More,
     About,
     Data,
@@ -101,7 +99,6 @@ pub struct UiState {
     pub roundtrip_dir_deg: RwSignal<f64>,
     pub roundtrip_points: RwSignal<usize>,
     pub explore_section: RwSignal<ExploreSection>,
-    pub gps: RwSignal<crate::ride::Gps>,
     pub ride_tab: RwSignal<Option<SidebarTab>>,
     pub sidebar_tab: RwSignal<SidebarTab>,
     pub sidebar_open: RwSignal<bool>,
@@ -112,7 +109,6 @@ pub struct UiState {
     pub error: RwSignal<Option<String>>,
     pub route_request_seq: RwSignal<u64>,
     pub route_abort: StoredValue<Option<web_sys::AbortController>, LocalStorage>,
-    pub selected_turn: RwSignal<Option<usize>>,
     pub hovered_point_idx: RwSignal<Option<usize>>,
     pub editor_open: RwSignal<bool>,
     pub editor_source: RwSignal<String>,
@@ -191,7 +187,6 @@ impl UiState {
             roundtrip_dir_deg: RwSignal::new(45.0),
             roundtrip_points: RwSignal::new(5),
             explore_section: RwSignal::new(ExploreSection::Places),
-            gps: RwSignal::new(crate::ride::Gps::Off),
             ride_tab: RwSignal::new(None),
             sidebar_tab: RwSignal::new(SidebarTab::Waypoints),
             sidebar_open: RwSignal::new(false),
@@ -202,7 +197,6 @@ impl UiState {
             error: RwSignal::new(None),
             route_request_seq: RwSignal::new(0),
             route_abort: StoredValue::new_local(None),
-            selected_turn: RwSignal::new(None),
             hovered_point_idx: RwSignal::new(None),
             editor_open: RwSignal::new(false),
             editor_source: RwSignal::new(String::new()),
@@ -242,28 +236,6 @@ impl UiState {
             weather_error: RwSignal::new(None),
             weather_seq: RwSignal::new(0),
         }
-    }
-
-    pub fn riding(&self) -> bool {
-        self.draw_mode.get() == DrawMode::Ride
-    }
-
-    pub fn start_ride(&self) {
-        if self.route.read_untracked().is_none() || self.loading.get_untracked() {
-            return;
-        }
-        self.roundtrip_open.set(false);
-        self.sidebar_open.set(false);
-        self.hovered_point_idx.set(None);
-        self.draw_mode.set(DrawMode::Ride);
-    }
-
-    pub fn end_ride(&self) {
-        crate::map_bridge::watch_location(false);
-        self.gps.set(crate::ride::Gps::Off);
-        self.draw_mode.set(DrawMode::Waypoint);
-        self.hovered_point_idx.set(None);
-        self.sidebar_tab.set(SidebarTab::Waypoints);
     }
 
     pub fn open_ride_panel(&self, tab: SidebarTab) {
@@ -1001,7 +973,6 @@ mod tests {
                 coords_json: "[[8.68,50.11],[8.80,50.20]]".into(),
                 slope_segments_json: "[]".into(),
                 points: Vec::new(),
-                voice_hints: Vec::new(),
                 message_rows: Vec::new(),
                 highway_breakdown: Vec::new(),
                 surface_breakdown: Vec::new(),
@@ -1064,7 +1035,6 @@ mod tests {
             coords_json: "[[8.68,50.11],[8.80,50.20]]".into(),
             slope_segments_json: "[]".into(),
             points: Vec::new(),
-            voice_hints: Vec::new(),
             message_rows: Vec::new(),
             highway_breakdown: Vec::new(),
             surface_breakdown: Vec::new(),

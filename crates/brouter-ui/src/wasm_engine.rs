@@ -23,7 +23,7 @@ use crate::api::{
     ComputedRoute, NogoCircle, NogoPolygon, ProfileSummary, SegmentInfo, WaypointPt,
     fetch_profile_source, parse_route_geojson,
 };
-use crate::state::{DrawMode, EngineBackend, UiState};
+use crate::state::{EngineBackend, UiState};
 
 const EMBEDDED_LOOKUPS: &str = include_str!("../../../fixtures/profiles2/lookups.dat");
 const WASM_ROUTE_TIMEOUT_MS: u64 = 15_000;
@@ -222,7 +222,6 @@ pub fn load_rd5_files_into_wasm(
             state.local_segments.set(segs);
             if loaded > 0
                 && state.backend_user_gen.get_untracked() == backend_gen
-                && state.draw_mode.get_untracked() != DrawMode::Ride
             {
                 state.engine_backend.set(EngineBackend::LocalWasm);
             }
