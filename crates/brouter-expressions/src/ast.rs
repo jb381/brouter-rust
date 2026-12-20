@@ -167,17 +167,37 @@ impl Expr {
         }
     }
 
+    /// Returns true if this expression is guaranteed to evaluate to `0.0` or `1.0`.
+    fn is_boolean(&self) -> bool {
+        match self {
+            Expr::Lookup { .. } | Expr::Not(_) => true,
+            Expr::Binary(
+                BinOp::Or | BinOp::Xor | BinOp::And | BinOp::Eq | BinOp::Gt | BinOp::Lt,
+                _,
+                _,
+            ) => true,
+            Expr::Number(v) => *v == 0.0 || *v == 1.0,
+            Expr::Switch {
+                then_br, else_br, ..
+            } => then_br.is_boolean() && else_br.is_boolean(),
+            _ => false,
+        }
+    }
+
     /// Constant-collapsing pass matching `BExpression.tryCollapse` + `tryEvaluateConstant`.
     pub fn simplify(self) -> Result<Self> {
         let collapsed = match self {
             Expr::Binary(BinOp::Or, a, b) => match (a.as_number(), b.as_number()) {
-                (Some(v), _) => if v != 0.0 { Expr::Number(v) } else { *b },
-                (_, Some(v)) => if v != 0.0 { Expr::Number(v) } else { *a },
+                (Some(v), _) if v != 0.0 => Expr::Number(1.0),
+                (_, Some(v)) if v != 0.0 => Expr::Number(1.0),
+                (Some(v), _) if v == 0.0 && b.is_boolean() => *b,
+                (_, Some(v)) if v == 0.0 && a.is_boolean() => *a,
                 _ => Expr::Binary(BinOp::Or, a, b),
             },
             Expr::Binary(BinOp::And, a, b) => match (a.as_number(), b.as_number()) {
-                (Some(v), _) => if v == 0.0 { Expr::Number(0.0) } else { *b },
-                (_, Some(v)) => if v == 0.0 { Expr::Number(0.0) } else { *a },
+                (Some(0.0), _) | (_, Some(0.0)) => Expr::Number(0.0),
+                (Some(v), _) if v != 0.0 && b.is_boolean() => *b,
+                (_, Some(v)) if v != 0.0 && a.is_boolean() => *a,
                 _ => Expr::Binary(BinOp::And, a, b),
             },
             Expr::Binary(BinOp::Add, a, b) => match (a.as_number(), b.as_number()) {

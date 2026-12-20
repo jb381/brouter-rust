@@ -25,51 +25,56 @@ pub fn dp_filter(points: &mut [DpPoint]) {
         last -= 1;
     }
     if last - first > 1 {
-        dp_recurse(points, first, last);
+        dp_iterative(points, first, last);
     }
 }
 
-fn dp_recurse(points: &mut [DpPoint], first: usize, last: usize) {
-    let mut max_sq_dist = -1.0f64;
-    let mut index: Option<usize> = None;
+fn dp_iterative(points: &mut [DpPoint], first: usize, last: usize) {
+    let mut stack = vec![(first, last)];
+    while let Some((lo, hi)) = stack.pop() {
+        let mut max_sq_dist = -1.0f64;
+        let mut index: Option<usize> = None;
 
-    let p1 = points[first];
-    let p2 = points[last];
+        let p1 = points[lo];
+        let p2 = points[hi];
 
-    let [dlon2m, dlat2m] = lon_lat_to_meter_scales((p1.ilat + p2.ilat) >> 1);
-    let dx = f64::from(p2.ilon - p1.ilon) * dlon2m;
-    let dy = f64::from(p2.ilat - p1.ilat) * dlat2m;
-    let d2 = dx * dx + dy * dy;
+        let [dlon2m, dlat2m] = lon_lat_to_meter_scales((p1.ilat + p2.ilat) >> 1);
+        let dx = f64::from(p2.ilon - p1.ilon) * dlon2m;
+        let dy = f64::from(p2.ilat - p1.ilat) * dlat2m;
+        let d2 = dx * dx + dy * dy;
 
-    for (i, p) in points.iter().enumerate().take(last).skip(first + 1) {
-        let t = if d2 != 0.0 {
-            ((f64::from(p.ilon - p1.ilon) * dlon2m * dx
-                + f64::from(p.ilat - p1.ilat) * dlat2m * dy)
-                / d2)
-                .clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let dx2 = (f64::from(p.ilon) - (f64::from(p1.ilon) + t * f64::from(p2.ilon - p1.ilon)))
-            * dlon2m;
-        let dy2 = (f64::from(p.ilat) - (f64::from(p1.ilat) + t * f64::from(p2.ilat - p1.ilat)))
-            * dlat2m;
-        let sq_dist = dx2 * dx2 + dy2 * dy2;
-        if sq_dist > max_sq_dist {
-            index = Some(i);
-            max_sq_dist = sq_dist;
+        for (i, p) in points.iter().enumerate().take(hi).skip(lo + 1) {
+            let t = if d2 != 0.0 {
+                ((f64::from(p.ilon - p1.ilon) * dlon2m * dx
+                    + f64::from(p.ilat - p1.ilat) * dlat2m * dy)
+                    / d2)
+                    .clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let dx2 = (f64::from(p.ilon)
+                - (f64::from(p1.ilon) + t * f64::from(p2.ilon - p1.ilon)))
+                * dlon2m;
+            let dy2 = (f64::from(p.ilat)
+                - (f64::from(p1.ilat) + t * f64::from(p2.ilat - p1.ilat)))
+                * dlat2m;
+            let sq_dist = dx2 * dx2 + dy2 * dy2;
+            if sq_dist > max_sq_dist {
+                index = Some(i);
+                max_sq_dist = sq_dist;
+            }
         }
-    }
 
-    if let Some(idx) = index {
-        if idx - first > 1 {
-            dp_recurse(points, first, idx);
-        }
-        if max_sq_dist >= 0.16 {
+        if let Some(idx) = index
+            && max_sq_dist >= 0.16
+        {
             points[idx].survivor = true;
-        }
-        if last - idx > 1 {
-            dp_recurse(points, idx, last);
+            if hi - idx > 1 {
+                stack.push((idx, hi));
+            }
+            if idx - lo > 1 {
+                stack.push((lo, idx));
+            }
         }
     }
 }
@@ -89,5 +94,18 @@ mod tests {
         dp_filter(&mut pts);
         assert!(!pts[1].survivor);
         assert!(pts[2].survivor);
+    }
+
+    #[test]
+    fn dp_filter_prunes_long_collinear_chain_without_stack_overflow() {
+        let mut pts: Vec<DpPoint> = (0..20_000)
+            .map(|i| DpPoint {
+                ilon: 188_700_000 + i * 10,
+                ilat: 140_000_000,
+                survivor: false,
+            })
+            .collect();
+        dp_filter(&mut pts);
+        assert!(pts.iter().all(|p| !p.survivor));
     }
 }

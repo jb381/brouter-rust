@@ -232,3 +232,164 @@ fn malformed_profiles_fail_cleanly_without_panicking() {
         let _ = CompiledProfile::compile("malformed", src, Arc::clone(&lookups), &HashMap::new(), false);
     }
 }
+
+#[test]
+fn boolean_optimizer_matches_eval_for_non_binary_and_nan_values() {
+    let lookups = Arc::new(
+        LookupMetadata::from_file("../../fixtures/profiles2/lookups.dat").expect("lookups"),
+    );
+
+    let cases = [
+        "or 2 0",
+        "or 0 2",
+        "or 2 highway=cycleway",
+        "or highway=cycleway 2",
+        "or 0 v:maxspeed",
+        "or v:maxspeed 0",
+        "or 0 v:missing_lookup_tag",
+        "or v:missing_lookup_tag 0",
+        "or 1 v:missing_lookup_tag",
+        "or v:missing_lookup_tag 1",
+        "or 0 maxspeed_val",
+        "or maxspeed_val 0",
+        "and 2 3",
+        "and 2 highway=cycleway",
+        "and highway=cycleway 2",
+        "and 2 v:maxspeed",
+        "and 0 v:maxspeed",
+        "and 1 v:missing_lookup_tag",
+        "and v:missing_lookup_tag 1",
+        "and 0 v:missing_lookup_tag",
+        "and 2 maxspeed_val",
+        "and maxspeed_val 2",
+        "or 0 ( switch highway=cycleway 2.5 0 )",
+        "and 1 ( switch highway=cycleway 2.5 0 )",
+    ];
+
+    let mut ways = Vec::new();
+    for (hw, ms) in [
+        ("cycleway", None),
+        ("primary", Some("50")),
+        ("residential", Some("0")),
+    ] {
+        let mut ld = lookups.way.new_lookup_data();
+        lookups.way.add_tag_to_data("highway", hw, &mut ld);
+        if let Some(m) = ms {
+            lookups.way.add_tag_to_data("maxspeed", m, &mut ld);
+        }
+        ways.push(lookups.way.encode(&ld).unwrap());
+    }
+
+    for expr in cases {
+        let src = format!(
+            "\
+---context:global
+assign validForBikes = true
+
+---context:way
+assign maxspeed_val = switch highway=primary 5.0 0.0
+assign costfactor = {expr}
+
+---context:node
+assign initialcost = 0
+"
+        );
+        let opt = Arc::new(
+            CompiledProfile::compile("bool_opt", &src, Arc::clone(&lookups), &HashMap::new(), false)
+                .unwrap_or_else(|e| panic!("opt failed for `{expr}`: {e}")),
+        );
+        let unopt = Arc::new(
+            CompiledProfile::compile("bool_opt", &src, Arc::clone(&lookups), &HashMap::new(), true)
+                .unwrap_or_else(|e| panic!("unopt failed for `{expr}`: {e}")),
+        );
+        let mut eo = WayEvaluator::new(opt);
+        let mut eu = WayEvaluator::new(unopt);
+        for enc in &ways {
+            let a = eo.evaluate(false, enc).cost_factor;
+            let b = eu.evaluate(false, enc).cost_factor;
+            assert!(
+                (a == b) || (a.is_nan() && b.is_nan()),
+                "mismatch for `{expr}`: opt={a} unopt={b}"
+            );
+            assert!(
+                a == 0.0 || a == 1.0,
+                "expected boolean 0.0/1.0 for `{expr}`, got {a}"
+            );
+        }
+    }
+}
+
+#[test]
+fn switch_skips_dead_branch_constant_division_by_zero() {
+    let lookups = Arc::new(
+        LookupMetadata::from_file("../../fixtures/profiles2/lookups.dat").expect("lookups"),
+    );
+    let src = "\
+---context:global
+assign flag = 0
+
+---context:way
+assign a = switch 0 ( divide 1 0 ) 1
+assign b = switch 1 2 ( divide 1 0 )
+assign c = switch flag ( switch 1 ( divide 1 0 ) 0 ) 3
+assign costfactor = add a add b c
+
+---context:node
+assign initialcost = 0
+";
+    let profile = Arc::new(
+        CompiledProfile::compile("dead_div0", src, Arc::clone(&lookups), &HashMap::new(), false)
+            .expect("dead switch branch div-by-zero must not fail compilation"),
+    );
+    let mut ld = lookups.way.new_lookup_data();
+    lookups.way.add_tag_to_data("highway", "cycleway", &mut ld);
+    let ab = lookups.way.encode(&ld).unwrap();
+    let mut eval = WayEvaluator::new(profile);
+    assert_eq!(eval.evaluate(false, &ab).cost_factor, 6.0);
+}
+
+#[test]
+fn lookup_preserves_empty_pipe_alternatives() {
+    let lookups = Arc::new(
+        LookupMetadata::from_file("../../fixtures/profiles2/lookups.dat").expect("lookups"),
+    );
+    let src = "\
+---context:global
+assign validForBikes = true
+
+---context:way
+assign tc_low = estimated_traffic_class=|1|2
+assign surf_ok = surface=asphalt|
+assign costfactor = add ( switch tc_low 1 10 ) ( switch surf_ok 1 100 )
+
+---context:node
+assign initialcost = 0
+";
+    let profile = Arc::new(
+        CompiledProfile::compile("empty_pipe", src, Arc::clone(&lookups), &HashMap::new(), false)
+            .unwrap(),
+    );
+    let mut eval = WayEvaluator::new(profile);
+
+    // Unset estimated_traffic_class & unset surface -> both match empty alternative
+    let mut ld_unset = lookups.way.new_lookup_data();
+    lookups.way.add_tag_to_data("highway", "residential", &mut ld_unset);
+    let ab_unset = lookups.way.encode(&ld_unset).unwrap();
+    assert_eq!(eval.evaluate(false, &ab_unset).cost_factor, 2.0);
+
+    // estimated_traffic_class=1 & surface=asphalt -> both match
+    let mut ld_match = lookups.way.new_lookup_data();
+    lookups.way.add_tag_to_data("highway", "residential", &mut ld_match);
+    lookups.way.add_tag_to_data("estimated_traffic_class", "1", &mut ld_match);
+    lookups.way.add_tag_to_data("surface", "asphalt", &mut ld_match);
+    let ab_match = lookups.way.encode(&ld_match).unwrap();
+    assert_eq!(eval.evaluate(false, &ab_match).cost_factor, 2.0);
+
+    // estimated_traffic_class=6 & surface=gravel -> neither matches
+    let mut ld_miss = lookups.way.new_lookup_data();
+    lookups.way.add_tag_to_data("highway", "residential", &mut ld_miss);
+    lookups.way.add_tag_to_data("estimated_traffic_class", "6", &mut ld_miss);
+    lookups.way.add_tag_to_data("surface", "gravel", &mut ld_miss);
+    let ab_miss = lookups.way.encode(&ld_miss).unwrap();
+    assert_eq!(eval.evaluate(false, &ab_miss).cost_factor, 110.0);
+}

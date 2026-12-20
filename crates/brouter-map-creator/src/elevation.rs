@@ -1,11 +1,12 @@
 //! DEM elevation raster decoders for BRouter `.bef` (SRTM/LiDAR MixCoder) and `.hgt` files
 //! matching `ElevationRaster`, `ElevationRasterCoder`, `HgtReader`, and `PosUnifier`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 
 use brouter_util::MixReader;
+use tracing::warn;
 
 use crate::error::{MapCreatorError, Result};
 
@@ -43,6 +44,11 @@ impl ElevationRaster {
                 "invalid .bef dimensions {ncols}x{nrows}"
             )));
         }
+        if !cellsize.is_finite() || cellsize <= 0.0 {
+            return Err(MapCreatorError::InvalidData(format!(
+                "invalid .bef cellsize: {cellsize}"
+            )));
+        }
         let n_cols = ncols as usize;
         let n_rows = nrows as usize;
         let total = n_cols
@@ -68,9 +74,27 @@ impl ElevationRaster {
                 let val = if code == -1 {
                     i16::MIN
                 } else if code < 0 {
-                    (code + 1) as i16
+                    let adjusted = code.checked_add(1).ok_or_else(|| {
+                        MapCreatorError::InvalidData(format!(
+                            ".bef sample code out of i16 range: {code}"
+                        ))
+                    })?;
+                    if adjusted == i32::from(i16::MIN) {
+                        return Err(MapCreatorError::InvalidData(format!(
+                            ".bef sample code out of i16 range: {code}"
+                        )));
+                    }
+                    i16::try_from(adjusted).map_err(|_| {
+                        MapCreatorError::InvalidData(format!(
+                            ".bef sample code out of i16 range: {code}"
+                        ))
+                    })?
                 } else {
-                    code as i16
+                    i16::try_from(code).map_err(|_| {
+                        MapCreatorError::InvalidData(format!(
+                            ".bef sample code out of i16 range: {code}"
+                        ))
+                    })?
                 };
                 eval_array[row_off + col] = val;
                 col += col_step;
@@ -86,6 +110,9 @@ impl ElevationRaster {
                         i16::MIN
                     };
                     col += 2;
+                }
+                if n_cols.is_multiple_of(2) && n_cols >= 2 {
+                    eval_array[row_off + n_cols - 1] = eval_array[row_off + n_cols - 2];
                 }
             }
         }
@@ -194,12 +221,15 @@ impl ElevationRaster {
     }
 }
 
+const MAX_CACHED_RASTERS: usize = 8;
+
 /// Caching DEM provider supporting `.bef` (primary + fallback dirs) and `.hgt` tiles.
 #[derive(Debug)]
 pub struct ElevationProvider {
     primary_dir: Option<PathBuf>,
     fallback_dir: Option<PathBuf>,
     cache: HashMap<String, Option<ElevationRaster>>,
+    loaded_order: VecDeque<String>,
     last_key: Option<(i32, i32)>,
     last_name: Option<String>,
     /// Last resolved resolution type (`1` for 1-arcsec `nrows > 6001`, `3` for 3-arcsec).
@@ -212,10 +242,23 @@ impl ElevationProvider {
             primary_dir,
             fallback_dir,
             cache: HashMap::new(),
+            loaded_order: VecDeque::new(),
             last_key: None,
             last_name: None,
             last_elevation_type: 3,
         }
+    }
+
+    fn insert_cache(&mut self, name: String, raster: Option<ElevationRaster>) {
+        if raster.is_some() {
+            while self.loaded_order.len() >= MAX_CACHED_RASTERS {
+                if let Some(old) = self.loaded_order.pop_front() {
+                    self.cache.remove(&old);
+                }
+            }
+            self.loaded_order.push_back(name.clone());
+        }
+        self.cache.insert(name, raster);
     }
 
     /// Generates `srtm_XX_YY` filename matching `PosUnifier.srtmForNode`.
@@ -264,7 +307,7 @@ impl ElevationProvider {
             if let Some(r) = &raster {
                 self.last_elevation_type = if r.nrows > 6001 { 1 } else { 3 };
             }
-            self.cache.insert(name.clone(), raster);
+            self.insert_cache(name.clone(), raster);
         }
 
         if let Some(Some(r)) = self.cache.get(&name) {
@@ -276,7 +319,7 @@ impl ElevationProvider {
         let (hgt_name, lat_deg, lon_deg) = Self::hgt_filename(ilon, ilat);
         if !self.cache.contains_key(&hgt_name) {
             let raster = self.load_hgt(&hgt_name, lat_deg, lon_deg);
-            self.cache.insert(hgt_name.clone(), raster);
+            self.insert_cache(hgt_name.clone(), raster);
         }
         if let Some(Some(r)) = self.cache.get(&hgt_name) {
             self.last_elevation_type = if r.nrows >= 3601 { 1 } else { 3 };
@@ -296,11 +339,19 @@ impl ElevationProvider {
             .flatten()
         {
             let path = dir.join(filename);
-            if path.is_file()
-                && let Ok(bytes) = fs::read(&path)
-                && let Ok(raster) = decode(&bytes)
-            {
-                return Some(raster);
+            if !path.is_file() {
+                continue;
+            }
+            match fs::read(&path) {
+                Ok(bytes) => match decode(&bytes) {
+                    Ok(raster) => return Some(raster),
+                    Err(e) => {
+                        warn!(file = %path.display(), error = %e, "failed to decode DEM raster");
+                    }
+                },
+                Err(e) => {
+                    warn!(file = %path.display(), error = %e, "failed to read DEM raster");
+                }
             }
         }
         None
@@ -340,5 +391,64 @@ mod tests {
         let m2 = f64::from(e2) / 4.0;
         assert!((120.0..=220.0).contains(&m1), "unexpected elev m1={m1}");
         assert!((120.0..=220.0).contains(&m2), "unexpected elev m2={m2}");
+    }
+
+    fn make_bef_header(ncols: i32, nrows: i32, halfcol: bool, cellsize: f64) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(64);
+        bytes.extend_from_slice(&ncols.to_be_bytes());
+        bytes.extend_from_slice(&nrows.to_be_bytes());
+        bytes.push(u8::from(halfcol));
+        bytes.extend_from_slice(&0.0f64.to_be_bytes()); // xllcorner
+        bytes.extend_from_slice(&0.0f64.to_be_bytes()); // yllcorner
+        bytes.extend_from_slice(&cellsize.to_be_bytes());
+        bytes.extend_from_slice(&i16::MIN.to_be_bytes());
+        bytes
+    }
+
+    #[test]
+    fn decode_bef_rejects_invalid_cellsize() {
+        for bad in [0.0, -0.001, f64::NAN, f64::INFINITY] {
+            let bytes = make_bef_header(2, 2, false, bad);
+            assert!(
+                ElevationRaster::decode_bef(&bytes).is_err(),
+                "expected error for cellsize={bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn decode_bef_halfcol_even_ncols_populates_last_column() {
+        // Encode constant sample value 100 repeated 4 times (2 rows x 2 sampled cols for ncols=4, halfcol=true)
+        let mut w = brouter_util::BitWriter::with_capacity(16);
+        w.encode_bit(false); // positive sign
+        w.encode_var_bits(100); // d = 100
+        w.encode_var_bits(3); // rep_count = 3 + 1 = 4
+        let mut bytes = make_bef_header(4, 2, true, 0.001);
+        bytes.extend_from_slice(&w.finish());
+
+        let raster = ElevationRaster::decode_bef(&bytes).expect("decode halfcol even ncols");
+        assert_eq!(raster.eval_array, vec![100; 8]);
+    }
+
+    #[test]
+    fn decode_bef_rejects_out_of_i16_sample() {
+        let mut w = brouter_util::BitWriter::with_capacity(16);
+        w.encode_bit(false); // positive sign
+        w.encode_var_bits(40_000); // > i16::MAX
+        w.encode_var_bits(0); // rep_count = 1
+        let mut bytes = make_bef_header(1, 1, false, 0.001);
+        bytes.extend_from_slice(&w.finish());
+        assert!(ElevationRaster::decode_bef(&bytes).is_err());
+    }
+
+    #[test]
+    fn decode_bef_rejects_negative_sentinel_collision() {
+        let mut w = brouter_util::BitWriter::with_capacity(16);
+        w.encode_bit(true); // negative sign
+        w.encode_var_bits(32_769); // code == -32_769 -> adjusted == i16::MIN (nodata sentinel)
+        w.encode_var_bits(0); // rep_count = 1
+        let mut bytes = make_bef_header(1, 1, false, 0.001);
+        bytes.extend_from_slice(&w.finish());
+        assert!(ElevationRaster::decode_bef(&bytes).is_err());
     }
 }

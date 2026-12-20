@@ -12,7 +12,7 @@ use brouter_expressions::{CompiledProfile, LookupMetadata, WayEvaluator};
 use brouter_mapaccess::rd5_diff::write_rd5_container_with_minor;
 use brouter_mapaccess::segment_base_name;
 use brouter_util::{ByteArrayUnifier, ByteWriter, RawCoord};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::dp_filter::{DpPoint, dp_filter};
 use crate::elevation::ElevationProvider;
@@ -182,7 +182,7 @@ fn generate_pseudo_tags(tags: &[(String, String)], out: &mut Vec<(String, String
 }
 
 fn except_bit(tag: &str, bitpos: u8, s: &str) -> i16 {
-    if s.contains(tag) {
+    if s.split(';').map(str::trim).any(|part| part == tag) {
         1i16 << bitpos
     } else {
         0
@@ -333,7 +333,7 @@ impl PbfVisitor for CutCollector {
                 && rel.to_wids.len() == 1;
 
             for (k, v) in rel.tags {
-                if !(k == "restriction" || k.starts_with("restriction:")) {
+                if k != "restriction" {
                     continue;
                 }
                 if single_via {
@@ -412,6 +412,11 @@ impl PositionUnifier {
                 }
             }
         }
+        warn!(
+            ilon = *ilon,
+            ilat = *ilat,
+            "PositionUnifier saturated after 100 steps; node position not disambiguated"
+        );
     }
 }
 
@@ -541,12 +546,17 @@ pub fn build_segments(config: &MapCreatorConfig) -> Result<BuildStats> {
             }
             let mut ok = true;
             if let Some(re) = report_eval.as_mut() {
-                let r = re.evaluate(false, &way.description);
-                if r.cost_factor >= 10_000.0
-                    && let Some(ce) = check_eval.as_mut() {
-                        let c = ce.evaluate(false, &way.description);
-                        ok = c.cost_factor < 10_000.0;
-                    }
+                let r_fwd = re.evaluate(false, &way.description);
+                let r_rev = re.evaluate(true, &way.description);
+                if r_fwd.cost_factor >= 10_000.0 && r_rev.cost_factor >= 10_000.0 {
+                    ok = if let Some(ce) = check_eval.as_mut() {
+                        let c_fwd = ce.evaluate(false, &way.description);
+                        let c_rev = ce.evaluate(true, &way.description);
+                        c_fwd.cost_factor < 10_000.0 || c_rev.cost_factor < 10_000.0
+                    } else {
+                        false
+                    };
+                }
             }
             if !ok {
                 continue;
@@ -1263,5 +1273,13 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn except_bit_matches_semicolon_delimited_tokens_only() {
+        assert_eq!(except_bit("bicycle", 0, "no_bicycle"), 0);
+        assert_eq!(except_bit("bicycle", 0, "motorbicycle"), 0);
+        assert_eq!(except_bit("bicycle", 0, "motorcar; bicycle"), 1);
+        assert_eq!(except_bit("motorcar", 1, "motorcar; bicycle"), 2);
     }
 }
