@@ -2,9 +2,11 @@
 
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
+use wasm_bindgen_futures::spawn_local;
 
 use crate::api::SegmentInfo;
 use crate::components::icons::IconCpu;
+use crate::enrichment::{fetch_poi_index_status, format_relative_age};
 use crate::state::{EngineBackend, UiState};
 use crate::wasm_engine::{WasmRouterStore, file_list_to_vec, load_rd5_files_into_wasm};
 
@@ -70,7 +72,26 @@ pub fn DataTab(
 ) -> impl IntoView {
     let visible_rows = RwSignal::new(PAGE_SIZE);
     let wasm_status = RwSignal::new(None::<String>);
+    let poi_status_loading = RwSignal::new(false);
+    let poi_status_err = RwSignal::new(None::<String>);
     let rd5_input_ref = NodeRef::<leptos::html::Input>::new();
+
+    // Lazily inspect `/api/pois/status` only when the user actually opens the Data tab
+    // (never on initial page load so scale-to-zero Cloud Run instances are not woken unnecessarily).
+    let refresh_poi_status = move || {
+        poi_status_loading.set(true);
+        poi_status_err.set(None);
+        spawn_local(async move {
+            match fetch_poi_index_status().await {
+                Ok(status) => state.poi_index_status.set(Some(status)),
+                Err(e) => poi_status_err.set(Some(e)),
+            }
+            poi_status_loading.set(false);
+        });
+    };
+    if state.poi_index_status.get_untracked().is_none() {
+        refresh_poi_status();
+    }
 
     Effect::new(move |_| {
         let _ = state.route.get();
@@ -154,6 +175,64 @@ pub fn DataTab(
                     <p class="hint-sub" style="margin-top:6px;">{msg}</p>
                 })}
                 <SegmentTable name_heading="Local WASM Tile" segments=state.local_segments margin_top=true />
+            </div>
+
+            <div class="subcard" style="margin-top:10px;">
+                <div class="subcard-header">
+                    <span class="subcard-title">"Server POI index"</span>
+                    <button
+                        class="btn-compact"
+                        disabled=move || poi_status_loading.get()
+                        on:click=move |_| refresh_poi_status()
+                    >{move || if poi_status_loading.get() { "Checking…" } else { "Refresh" }}</button>
+                </div>
+                {move || {
+                    if let Some(err) = poi_status_err.get() {
+                        return view! {
+                            <p class="hint-sub">{format!("Server POI index unavailable ({err}). Explore Places uses live OpenStreetMap APIs.")}</p>
+                        }.into_any();
+                    }
+                    let Some(st) = state.poi_index_status.get() else {
+                        return view! {
+                            <p class="hint-sub">"Checking server POI index…"</p>
+                        }.into_any();
+                    };
+                    if st.enabled && st.available {
+                        let now_secs = (js_sys::Date::now() / 1000.0).floor().max(0.0) as u64;
+                        let age = st
+                            .source_timestamp
+                            .or(st.built_at)
+                            .map(|ts| format_relative_age(ts, now_secs))
+                            .unwrap_or_else(|| "unknown".to_owned());
+                        let rel = st.release.unwrap_or_else(|| "active".to_owned());
+                        view! {
+                            <div class="poi-index-summary">
+                                <div class="poi-provenance-row">
+                                    <span>"Status"</span>
+                                    <span class="poi-index-active">"Active (hybrid fallback enabled)"</span>
+                                </div>
+                                <div class="poi-provenance-row">
+                                    <span>"Release"</span>
+                                    <span>{format!("{rel} · updated {age}")}</span>
+                                </div>
+                                <div class="poi-provenance-row">
+                                    <span>"Indexed tiles"</span>
+                                    <span>{format!("{} ({} with POIs, {} verified empty)", st.tile_count, st.present_tile_count, st.empty_tile_count)}</span>
+                                </div>
+                                <div class="poi-provenance-row">
+                                    <span>"Indexed places"</span>
+                                    <span>{st.total_records.to_string()}</span>
+                                </div>
+                            </div>
+                        }.into_any()
+                    } else {
+                        view! {
+                            <p class="hint-sub">
+                                "No local POI release installed on this server yet. Explore Places automatically queries live OpenStreetMap (Postpass / Overpass)."
+                            </p>
+                        }.into_any()
+                    }
+                }}
             </div>
 
             <div class="subcard" style="margin-top:10px;">

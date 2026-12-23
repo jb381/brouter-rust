@@ -219,6 +219,20 @@ gcloud run jobs execute brouter-sync-segments \
 
 Verify the live tiles at `https://<PROJECT_ID>.web.app/api/segments`.
 
+### Optional: Populate & Refresh the Local `.bpoi` POI Index
+
+`brouter-api` mounts `--pois=/data/segments/pois` from the same GCS bucket and serves hybrid POI queries at `POST /api/pois/query` (falling back seamlessly to live Postpass/Overpass wherever local tiles are absent or partial).
+
+To populate a fast pilot release (Luxembourg, Saarland, Hessen) via the deployed Cloud Run Job:
+
+```bash
+gcloud run jobs execute brouter-sync-pois \
+  --region="$REGION" \
+  --update-env-vars="POI_REGION_PRESET=pilot"
+```
+
+Verify the active POI index at `https://brouter.courses/api/pois/status` or under **More → Offline maps & data** in the Web UI. See [`docs/poi-index.md`](./poi-index.md) for full `.bpoi` v1 architecture, CLI workflows (`brouter pois sync|build|download|check`), and Cloud Batch sizing for full-Europe builds.
+
 ### Optional: Weekly Automatic Segment Refresh
 
 Keep your European `.rd5` maps up to date automatically every Sunday at 03:00 UTC:

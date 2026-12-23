@@ -28,8 +28,8 @@ jobs:
 
       - name: Check shell scripts syntax & ShellCheck
         run: |
-          bash -n scripts/release.sh deploy/sync-europe-segments.sh
-          shellcheck -S warning scripts/release.sh deploy/sync-europe-segments.sh
+          bash -n scripts/release.sh deploy/sync-europe-segments.sh deploy/sync-pois.sh
+          shellcheck -S warning scripts/release.sh deploy/sync-europe-segments.sh deploy/sync-pois.sh
 
       - name: Check JavaScript & Playwright E2E syntax
         run: |
@@ -154,6 +154,7 @@ jobs:
           -p brouter-expressions
           -p brouter-mapaccess
           -p brouter-core
+          -p brouter-pois
 
       - name: Check core routing crates on wasm32
         run: >-
@@ -163,6 +164,7 @@ jobs:
           -p brouter-expressions
           -p brouter-mapaccess
           -p brouter-core
+          -p brouter-pois
 
       - name: Check rustdoc (zero warnings)
         env:

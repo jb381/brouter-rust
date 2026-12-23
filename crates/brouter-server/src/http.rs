@@ -34,6 +34,7 @@ use tower_http::trace::TraceLayer;
 
 use crate::docs::API_DOCS_HTML;
 use crate::params::{parse_form_urlencoded, parse_route_params};
+use crate::pois::{PoiService, handle_poi_query, handle_poi_status};
 use crate::profiles::{ProfileStore, ProfileStoreError};
 
 /// Embedded OpenAPI 3.1 YAML specification served at `GET /api/openapi.yaml`.
@@ -242,6 +243,7 @@ pub struct AppState {
     pub use_rfc_mime_type: bool,
     pub ui_dist_dir: Option<PathBuf>,
     pub mcp: Option<McpHttpConfig>,
+    pub pois: Option<Arc<PoiService>>,
 }
 
 /// Build-time version metadata exposed by `GET /api/version`.
@@ -298,6 +300,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/profiles", get(handle_list_profiles))
         .route("/api/profiles/{name}", get(handle_get_profile_source))
         .route("/api/segments", get(handle_list_segments))
+        .route("/api/pois/status", get(handle_poi_status))
+        .route(
+            "/api/pois/query",
+            post(handle_poi_query).layer(DefaultBodyLimit::max(1_048_576)),
+        )
         .route("/api/version", get(handle_version))
         .route("/api/openapi.yaml", get(handle_openapi_yaml))
         .route("/api/docs", get(handle_api_docs))

@@ -16,6 +16,7 @@ COPY crates/brouter-codec/Cargo.toml crates/brouter-codec/Cargo.toml
 COPY crates/brouter-expressions/Cargo.toml crates/brouter-expressions/Cargo.toml
 COPY crates/brouter-mapaccess/Cargo.toml crates/brouter-mapaccess/Cargo.toml
 COPY crates/brouter-core/Cargo.toml crates/brouter-core/Cargo.toml
+COPY crates/brouter-pois/Cargo.toml crates/brouter-pois/Cargo.toml
 COPY crates/brouter-map-creator/Cargo.toml crates/brouter-map-creator/Cargo.toml
 COPY crates/brouter-mcp/Cargo.toml crates/brouter-mcp/Cargo.toml
 COPY crates/brouter-server/Cargo.toml crates/brouter-server/Cargo.toml
@@ -32,7 +33,7 @@ RUN mkdir -p /out/crates/brouter-server/benches \
         is_ws && /^version = "/ { print "version = \"0.0.0\""; is_ws = 0; next } \
         { is_ws = 0; print } \
       ' Cargo.lock > /out/Cargo.lock \
-    && for crate in brouter-util brouter-codec brouter-expressions brouter-mapaccess brouter-core brouter-map-creator brouter-mcp brouter-server; do \
+    && for crate in brouter-util brouter-codec brouter-expressions brouter-mapaccess brouter-core brouter-pois brouter-map-creator brouter-mcp brouter-server; do \
         mkdir -p "/out/crates/${crate}/src"; \
         cp "crates/${crate}/Cargo.toml" "/out/crates/${crate}/Cargo.toml"; \
         : > "/out/crates/${crate}/src/lib.rs"; \
@@ -92,12 +93,13 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --create-home --shell /usr/sbin/nologin brouter \
-    && mkdir -p /app/profiles /app/ui /data/segments /data/custom-profiles /data/exports \
+    && mkdir -p /app/profiles /app/ui /data/segments /data/pois /data/custom-profiles /data/exports \
     && chown -R brouter:brouter /app /data
 
 COPY --from=server-builder /tmp/brouter /usr/local/bin/brouter
 COPY --from=server-builder /src/fixtures/profiles2 /app/profiles
 COPY --chmod=0755 deploy/sync-europe-segments.sh /usr/local/bin/sync-europe-segments.sh
+COPY --chmod=0755 deploy/sync-pois.sh /usr/local/bin/sync-pois.sh
 
 USER brouter
 WORKDIR /data

@@ -34,6 +34,15 @@ struct Blob {
 struct HeaderBlock {
     #[prost(string, repeated, tag = "4")]
     required_features: Vec<String>,
+    #[prost(int64, optional, tag = "32")]
+    osmosis_replication_timestamp: Option<i64>,
+}
+
+/// Metadata decoded from an OSM `.pbf` `OSMHeader` block.
+#[derive(Debug, Clone, Default)]
+pub struct PbfHeaderMeta {
+    pub has_historical_information: bool,
+    pub replication_timestamp: Option<u64>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -122,7 +131,7 @@ struct PbfRelation {
     types: Vec<i32>,
 }
 
-/// Decoded OSM relation members relevant to BRouter (route ways + turn restriction members).
+/// Decoded OSM relation members relevant to BRouter (route ways, turn restrictions, and multipolygons).
 #[derive(Debug, Clone)]
 pub struct ParsedRelation<'a> {
     pub id: i64,
@@ -131,10 +140,15 @@ pub struct ParsedRelation<'a> {
     pub from_wids: &'a [i64],
     pub to_wids: &'a [i64],
     pub via_nids: &'a [i64],
+    pub outer_wids: &'a [i64],
+    pub inner_wids: &'a [i64],
 }
 
 /// Visitor trait invoked while streaming an OSM `.pbf` file.
 pub trait PbfVisitor {
+    fn on_header(&mut self, _header: PbfHeaderMeta) -> Result<()> {
+        Ok(())
+    }
     fn on_node(&mut self, id: i64, coord: RawCoord, tags: &[(String, String)]) -> Result<()>;
     fn on_way(&mut self, id: i64, node_ids: &[i64], tags: &[(String, String)]) -> Result<()>;
     fn on_relation(&mut self, rel: ParsedRelation<'_>) -> Result<()>;
@@ -160,6 +174,8 @@ pub fn parse_pbf_reader<R: Read>(reader: &mut R, visitor: &mut impl PbfVisitor) 
     let mut from_buf: Vec<i64> = Vec::with_capacity(4);
     let mut to_buf: Vec<i64> = Vec::with_capacity(4);
     let mut via_buf: Vec<i64> = Vec::with_capacity(4);
+    let mut outer_buf: Vec<i64> = Vec::with_capacity(8);
+    let mut inner_buf: Vec<i64> = Vec::with_capacity(4);
 
     loop {
         if read_len_or_eof(reader, &mut len_buf)?.is_none() {
@@ -191,7 +207,11 @@ pub fn parse_pbf_reader<R: Read>(reader: &mut R, visitor: &mut impl PbfVisitor) 
             let payload = decompress_blob(&blob, &mut raw_buf)?;
             let hb = HeaderBlock::decode(payload)
                 .map_err(|e| MapCreatorError::Pbf(e.to_string()))?;
+            let mut has_historical_information = false;
             for feat in &hb.required_features {
+                if feat == "HistoricalInformation" {
+                    has_historical_information = true;
+                }
                 if !matches!(
                     feat.as_str(),
                     "OsmSchema-V0.6" | "DenseNodes" | "HistoricalInformation"
@@ -201,6 +221,14 @@ pub fn parse_pbf_reader<R: Read>(reader: &mut R, visitor: &mut impl PbfVisitor) 
                     )));
                 }
             }
+            let replication_timestamp = hb
+                .osmosis_replication_timestamp
+                .and_then(|ts| u64::try_from(ts).ok())
+                .filter(|&ts| ts > 0);
+            visitor.on_header(PbfHeaderMeta {
+                has_historical_information,
+                replication_timestamp,
+            })?;
             continue;
         }
         if bh.r#type != "OSMData" {
@@ -318,6 +346,8 @@ pub fn parse_pbf_reader<R: Read>(reader: &mut R, visitor: &mut impl PbfVisitor) 
                 from_buf.clear();
                 to_buf.clear();
                 via_buf.clear();
+                outer_buf.clear();
+                inner_buf.clear();
 
                 let mut ref_id = 0i64;
                 for ((&dm, &role_sid), &mtype) in r
@@ -347,6 +377,10 @@ pub fn parse_pbf_reader<R: Read>(reader: &mut R, visitor: &mut impl PbfVisitor) 
                                 from_buf.push(ref_id);
                             } else if role == "to" {
                                 to_buf.push(ref_id);
+                            } else if role == "inner" {
+                                inner_buf.push(ref_id);
+                            } else if role == "outer" || role.is_empty() {
+                                outer_buf.push(ref_id);
                             }
                         }
                         _ => {}
@@ -360,6 +394,8 @@ pub fn parse_pbf_reader<R: Read>(reader: &mut R, visitor: &mut impl PbfVisitor) 
                     from_wids: &from_buf,
                     to_wids: &to_buf,
                     via_nids: &via_buf,
+                    outer_wids: &outer_buf,
+                    inner_wids: &inner_buf,
                 })?;
             }
         }

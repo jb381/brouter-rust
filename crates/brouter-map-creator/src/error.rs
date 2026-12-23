@@ -19,6 +19,9 @@ pub enum MapCreatorError {
     #[error("mapaccess error: {0}")]
     MapAccess(#[from] brouter_mapaccess::MapAccessError),
 
+    #[error("POI error: {0}")]
+    Poi(#[from] brouter_pois::PoiError),
+
     #[error("invalid map data: {0}")]
     InvalidData(String),
 }

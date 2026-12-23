@@ -5,9 +5,11 @@ pub mod docs;
 pub mod download;
 pub mod http;
 pub mod params;
+pub mod pois;
 pub mod profiles;
 
 pub use http::{AppState, McpHttpConfig, build_router};
+pub use pois::{FilePoiStore, PoiService};
 pub use profiles::ProfileStore;
 
 #[cfg(test)]
@@ -109,6 +111,7 @@ mod tests {
             use_rfc_mime_type: false,
             ui_dist_dir: None,
             mcp: Some(McpHttpConfig::default()),
+            pois: None,
         });
 
         // 1. GET /api/profiles
@@ -276,6 +279,7 @@ mod tests {
                 bearer_token: Some("secret-token-123".to_owned()),
                 ..McpHttpConfig::default()
             }),
+            pois: None,
         });
         let unauth = post_mcp_init(&auth_app, &init_req, None, None).await;
         assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);

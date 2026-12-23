@@ -1,0 +1,24 @@
+[package]
+name = "brouter-pois"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Shared OSM POI domain model, classification, spatial coverage masks, .bpoi v1 binary codec, and hybrid query engine"
+
+[features]
+default = ["codec"]
+codec = ["dep:flate2"]
+
+[dependencies]
+brouter-util.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+flate2 = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

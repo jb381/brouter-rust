@@ -32,6 +32,7 @@ async fn concurrency_cancellation_storm_and_atomic_tile_hotswap() {
         use_rfc_mime_type: false,
         ui_dist_dir: None,
         mcp: Some(McpHttpConfig::default()),
+        pois: None,
     });
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -299,6 +299,44 @@ paths:
         '500':
           $ref: '#/components/responses/PlainTextError'
 
+  /api/pois/status:
+    get:
+      tags: [POIs]
+      operationId: getPoiIndexStatus
+      summary: Report local `.bpoi` v1 POI index availability, release metadata, and tile counts
+      responses:
+        '200':
+          description: "Local POI index status (returns enabled=false when --pois is not configured)"
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PoiStatusResponse'
+
+  /api/pois/query:
+    post:
+      tags: [POIs]
+      operationId: queryLocalPois
+      summary: Query locally indexed OSM POIs in a bounding box or route corridor with explicit coverage reporting
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PoiQueryRequest'
+      responses:
+        '200':
+          description: Local POI query result with explicit `coverage` (`complete`, `partial`, or `uncovered`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PoiQueryResponse'
+        '400':
+          description: Invalid query parameters
+        '422':
+          description: Query exceeded DoS guard limits (clients may fall back to live OSM providers)
+        '503':
+          description: POI query worker pool busy
+
   /api/version:
     get:
       tags: [Meta]
@@ -1076,3 +1114,86 @@ components:
       oneOf:
         - $ref: '#/components/schemas/ProfileUploadSuccess'
         - $ref: '#/components/schemas/ProfileUploadError'
+
+    PoiStatusResponse:
+      type: object
+      required: [enabled, available, schema, schema_fingerprint, tile_count, present_tile_count, empty_tile_count, total_records, categories]
+      properties:
+        enabled:
+          type: boolean
+        available:
+          type: boolean
+        release:
+          type: string
+        schema:
+          type: integer
+        schema_fingerprint:
+          type: string
+        built_at:
+          type: integer
+          format: int64
+        source_timestamp:
+          type: integer
+          format: int64
+        tile_count:
+          type: integer
+        present_tile_count:
+          type: integer
+        empty_tile_count:
+          type: integer
+        total_records:
+          type: integer
+          format: int64
+        categories:
+          type: array
+          items:
+            type: string
+            enum: [bike, water, food_shop, lodging, cafe, transport, shelter]
+
+    PoiQueryRequest:
+      type: object
+      required: [scope, categories]
+      properties:
+        scope:
+          type: object
+          description: "Either bbox bounds [west, south, east, north] or corridor points [[lon, lat, cum_dist_m], ...] with radius_m"
+        categories:
+          type: array
+          items:
+            type: string
+            enum: [bike, water, food_shop, lodging, cafe, transport, shelter]
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 300
+
+    PoiQueryResponse:
+      type: object
+      required: [source, coverage, required_cells, covered_cells, tiles_read, truncated, pois]
+      properties:
+        source:
+          type: string
+          enum: [local_index, hybrid, live_osm]
+        release:
+          type: string
+        built_at:
+          type: integer
+          format: int64
+        source_timestamp:
+          type: integer
+          format: int64
+        coverage:
+          type: string
+          enum: [complete, partial, uncovered]
+        required_cells:
+          type: integer
+        covered_cells:
+          type: integer
+        tiles_read:
+          type: integer
+        truncated:
+          type: boolean
+        pois:
+          type: array
+          items:
+            type: object

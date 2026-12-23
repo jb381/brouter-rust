@@ -133,6 +133,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "brouter-pois"
+version = "0.11.0"
+dependencies = [
+ "brouter-util",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "brouter-ui"
 version = "0.11.0"
 dependencies = [
@@ -140,6 +149,7 @@ dependencies = [
  "brouter-core",
  "brouter-expressions",
  "brouter-mapaccess",
+ "brouter-pois",
  "brouter-util",
  "console_error_panic_hook",
  "gloo-net",

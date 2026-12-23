@@ -10,7 +10,7 @@ use wasm_bindgen::closure::Closure;
 
 use crate::api::{NogoCircle, NogoPolygon, SegmentInfo, WaypointPt, downsample_lon_lat};
 use crate::enrichment::{
-    MapBounds, OsmPoi, PinnedPoi, RouteWeatherReport, format_hhmm_local,
+    MapBounds, OsmPoi, PinnedPoi, PoiCategoryUiExt, RouteWeatherReport, format_hhmm_local,
     wmo_weather_label,
 };
 use crate::parcours::{FreeLegKey, ParcoursSegment, SavedFreeLeg};

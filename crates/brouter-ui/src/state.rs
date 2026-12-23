@@ -9,7 +9,9 @@ use crate::api::{
     ComputedRoute, NogoCircle, NogoPolygon, ProfileSummary, SegmentInfo, WaypointPt,
     find_via_insert_index,
 };
-use crate::enrichment::{OsmPoi, PinnedPoi, PoiCategory, RouteWeatherReport};
+use crate::enrichment::{
+    OsmPoi, PinnedPoi, PoiCategory, PoiSearchMeta, PoiStatusResponse, RouteWeatherReport,
+};
 use crate::parcours::{
     FreeLegKey, ParcoursSegment, ParsedGpxTrack, SavedFreeLeg, parcours_color_for_index,
 };
@@ -134,6 +136,8 @@ pub struct UiState {
     pub poi_loading: RwSignal<bool>,
     pub poi_error: RwSignal<Option<String>>,
     pub poi_status: RwSignal<Option<String>>,
+    pub poi_meta: RwSignal<Option<PoiSearchMeta>>,
+    pub poi_index_status: RwSignal<Option<PoiStatusResponse>>,
     pub poi_seq: RwSignal<u64>,
     pub departure_utc_secs: RwSignal<i64>,
     pub tz_offset_east_min: RwSignal<i32>,
@@ -225,6 +229,8 @@ impl UiState {
             poi_loading: RwSignal::new(false),
             poi_error: RwSignal::new(None),
             poi_status: RwSignal::new(None),
+            poi_meta: RwSignal::new(None),
+            poi_index_status: RwSignal::new(None),
             poi_seq: RwSignal::new(0),
             departure_utc_secs: RwSignal::new(default_dep),
             tz_offset_east_min: RwSignal::new(default_tz),
@@ -558,6 +564,7 @@ impl UiState {
         self.poi_loading.set(false);
         self.pois.set(Vec::new());
         self.poi_status.set(None);
+        self.poi_meta.set(None);
         self.poi_error.set(None);
     }
 

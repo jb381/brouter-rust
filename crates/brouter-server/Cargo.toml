@@ -16,6 +16,7 @@ brouter-util.workspace = true
 brouter-expressions.workspace = true
 brouter-mapaccess.workspace = true
 brouter-core.workspace = true
+brouter-pois.workspace = true
 brouter-map-creator.workspace = true
 brouter-mcp.workspace = true
 axum.workspace = true
