@@ -409,4 +409,79 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather & Overlays)", () => {
     await expect(page.locator(".weather-report-wrap, .brouter-weather-icon")).toHaveCount(0);
     tracker.assertNoErrors();
   });
+
+  test("prefers complete local POI index without third-party requests and blends partial coverage", async ({
+    page,
+  }) => {
+    const tracker = await setupPage(page);
+    let postpassHits = 0;
+    await page.route("https://postpass.geofabrik.de/api/interpreter", async (route) => {
+      postpassHits += 1;
+      await route.fulfill({
+        json: {
+          type: "FeatureCollection",
+          features: [
+            {
+              type: "Feature",
+              geometry: { type: "Point", coordinates: [TEST_ROUTE.b.lon, TEST_ROUTE.b.lat] },
+              properties: {
+                osm_id: 9002,
+                osm_type: "N",
+                tags: { name: "Live Border Bakery", shop: "bakery" },
+              },
+            },
+          ],
+        },
+      });
+    });
+
+    // 1) Complete local coverage -> zero third-party requests, Local index badge
+    let mode = "complete";
+    await page.route("**/api/pois/query", async (route) => {
+      await route.fulfill({
+        json: {
+          source: "local_index",
+          release: "20261223-pilot",
+          built_at: Math.floor(Date.now() / 1000) - 3600,
+          source_timestamp: Math.floor(Date.now() / 1000) - 7200,
+          coverage: mode,
+          required_cells: 12,
+          covered_cells: mode === "complete" ? 12 : 6,
+          tiles_read: 1,
+          truncated: false,
+          pois: [
+            {
+              id: "node/9001",
+              category: "bike",
+              name: "Indexed Bike Stop",
+              lat: TEST_ROUTE.mid.lat,
+              lon: TEST_ROUTE.mid.lon,
+              detail: "bicycle",
+              osm_url: "https://www.openstreetmap.org/node/9001",
+              route_dist_m: 1500,
+              off_route_m: 20,
+            },
+          ],
+        },
+      });
+    });
+
+    await openExploreOnTestRoute(page);
+    await page.getByRole("button", { name: "Along route" }).click();
+    await expect(page.locator(".poi-item")).toHaveCount(1);
+    await expect(page.locator(".poi-item")).toContainText("Indexed Bike Stop");
+    await expect(page.locator(".poi-provenance")).toContainText("Local index");
+    expect(postpassHits).toBe(0);
+
+    // 2) Partial local coverage (widen radius to bypass 500 m cache) -> blends with live OSM
+    mode = "partial";
+    await page.getByRole("radio", { name: "1 km", exact: true }).check();
+    await page.getByRole("button", { name: "Along route" }).click();
+    await expect(page.locator(".poi-item")).toHaveCount(2);
+    await expect(page.locator(".poi-results-list")).toContainText("Indexed Bike Stop");
+    await expect(page.locator(".poi-results-list")).toContainText("Live Border Bakery");
+    await expect(page.locator(".poi-provenance")).toContainText("Local + live OSM");
+    expect(postpassHits).toBe(1);
+    tracker.assertNoErrors();
+  });
 });

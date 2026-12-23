@@ -25,6 +25,7 @@ use crate::download::{
 };
 use crate::http::{AppState, McpHttpConfig, OPENAPI_YAML, build_router};
 use crate::params::parse_lonlats;
+use crate::pois::{FilePoiStore, PoiService, PoisSubcommand, run_pois_cli};
 use crate::profiles::ProfileStore;
 
 #[derive(Debug, Parser)]
@@ -83,6 +84,12 @@ pub struct CommonRuntimeArgs {
     /// Base URL for `--auto-download` `.rd5` segment mirror
     #[arg(long, default_value = DEFAULT_SEGMENTS_BASE_URL)]
     pub segments_base_url: String,
+    /// Optional directory containing a `.bpoi` v1 local POI release (`<dir>/v1/current.json`)
+    #[arg(long)]
+    pub pois: Option<PathBuf>,
+    /// Decoded `.bpoi` tile LRU cache budget in MiB (`0` disables caching)
+    #[arg(long, default_value_t = 64)]
+    pub poi_cache_mb: usize,
 }
 
 #[derive(Debug, Subcommand)]
@@ -217,6 +224,12 @@ pub enum Commands {
         out_rd5: PathBuf,
     },
 
+    /// Manage locally indexed `.bpoi` v1 POI datasets (`fetch`, `build`, `sync`, `download`, `check`, `status`)
+    Pois {
+        #[command(subcommand)]
+        command: PoisSubcommand,
+    },
+
     /// Start the Model Context Protocol (MCP) server over stdio
     Mcp {
         #[command(flatten)]
@@ -234,6 +247,7 @@ fn read_segment_file(path: &Path) -> std::io::Result<Arc<dyn SegmentReader>> {
 struct RuntimeResources {
     profiles: Arc<ProfileStore>,
     segments: Arc<dyn SegmentSource>,
+    pois: Option<Arc<PoiService>>,
 }
 
 fn init_runtime(
@@ -265,7 +279,18 @@ fn init_runtime(
     } else {
         file_source
     };
-    Ok(RuntimeResources { profiles, segments })
+    let pois = runtime.pois.as_ref().map(|dir| {
+        let store = Arc::new(FilePoiStore::open(
+            dir,
+            runtime.poi_cache_mb.saturating_mul(1024 * 1024),
+        ));
+        Arc::new(PoiService::from_file_store(store))
+    });
+    Ok(RuntimeResources {
+        profiles,
+        segments,
+        pois,
+    })
 }
 
 pub async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
@@ -284,6 +309,7 @@ pub async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let RuntimeResources {
                 profiles: store,
                 segments: seg_source,
+                pois: poi_service,
             } = init_runtime(&runtime)?;
 
             let mcp_ct = CancellationToken::new();
@@ -375,6 +401,7 @@ pub async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 use_rfc_mime_type: rfc_mime_type,
                 ui_dist_dir: ui_dir,
                 mcp,
+                pois: poi_service,
             };
             let app = build_router(state);
             let listener = tokio::net::TcpListener::bind(bind).await?;
@@ -567,10 +594,15 @@ pub async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             println!("Wrote {} bytes to {}", patched.len(), out_rd5.display());
         }
 
+        Commands::Pois { command } => {
+            run_pois_cli(command).await?;
+        }
+
         Commands::Mcp { runtime } => {
             let RuntimeResources {
                 profiles: store,
                 segments: seg_source,
+                pois: _,
             } = init_runtime(&runtime)?;
             let server = BrouterMcpServer::new(
                 seg_source,

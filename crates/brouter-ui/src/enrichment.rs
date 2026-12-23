@@ -1,108 +1,55 @@
 //! Client-side data enrichment modules for BRouter Web UI:
-//! - OpenStreetMap POIs via Geofabrik Postpass (primary) with continent-aware Overpass fallback & caching
+//! - Hybrid OpenStreetMap POIs: local server `.bpoi` index (`POST /api/pois/query`) with seamless
+//!   Geofabrik Postpass & continent-aware Overpass fallback, hybrid merging, and caching
 //! - Route weather & headwind/tailwind analysis via Open-Meteo Forecast API
 //! - Pure-Rust offline NOAA solar sunrise/sunset calculator for daylight warnings
 
 use std::collections::HashMap;
 
+pub use brouter_pois::{
+    MapBounds, OsmPoi, PoiCategory, PoiCoverage, PoiResultSource, PoiStatusResponse,
+    RouteProjection, RouteSample,
+};
 use gloo_net::http::Request;
 use serde::{Deserialize, Serialize};
 
-use crate::api::{ComputedRoute, RoutePoint, haversine_m};
+use crate::api::{ComputedRoute, RoutePoint};
 
 mod places;
-pub use places::{PoiSearchScope, fetch_osm_pois};
+pub use places::{
+    PoiSearchMeta, PoiSearchScope, fetch_osm_pois, fetch_poi_index_status, format_relative_age,
+};
 
-struct PoiCategoryMeta {
-    id: &'static str,
-    label: &'static str,
-    short_label: &'static str,
-    color: &'static str,
-    badge_char: &'static str,
+/// UI-only visual metadata (colors & map pin badges) for [`PoiCategory`].
+pub trait PoiCategoryUiExt {
+    fn color(self) -> &'static str;
+    fn badge_char(self) -> &'static str;
 }
 
-/// Curated OpenStreetMap POI categories tailored to cycling, bikepacking, and hiking.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PoiCategory {
-    Bike,
-    Water,
-    FoodShop,
-    Lodging,
-    Cafe,
-    Transport,
-    Shelter,
-}
-
-impl PoiCategory {
-    pub const ALL: [Self; 7] = [
-        Self::Bike,
-        Self::Water,
-        Self::FoodShop,
-        Self::Lodging,
-        Self::Cafe,
-        Self::Transport,
-        Self::Shelter,
-    ];
-
-    const fn meta(self) -> PoiCategoryMeta {
+impl PoiCategoryUiExt for PoiCategory {
+    fn color(self) -> &'static str {
         match self {
-            Self::Bike => PoiCategoryMeta { id: "bike", label: "Bike & repair", short_label: "Bike", color: "#2563eb", badge_char: "B" },
-            Self::Water => PoiCategoryMeta { id: "water", label: "Drinking water", short_label: "Water", color: "#0369a1", badge_char: "W" },
-            Self::FoodShop => PoiCategoryMeta { id: "food_shop", label: "Shops & bakeries", short_label: "Shop", color: "#15803d", badge_char: "S" },
-            Self::Lodging => PoiCategoryMeta { id: "lodging", label: "Hotels & camp", short_label: "Stay", color: "#7c3aed", badge_char: "H" },
-            Self::Cafe => PoiCategoryMeta { id: "cafe", label: "Cafés & food", short_label: "Café", color: "#b45309", badge_char: "C" },
-            Self::Transport => PoiCategoryMeta { id: "transport", label: "Train stations", short_label: "Rail", color: "#475569", badge_char: "T" },
-            Self::Shelter => PoiCategoryMeta { id: "shelter", label: "Toilets & shelter", short_label: "Rest", color: "#0f766e", badge_char: "R" },
+            Self::Bike => "#2563eb",
+            Self::Water => "#0369a1",
+            Self::FoodShop => "#15803d",
+            Self::Lodging => "#7c3aed",
+            Self::Cafe => "#b45309",
+            Self::Transport => "#475569",
+            Self::Shelter => "#0f766e",
         }
     }
 
-    pub const fn id(self) -> &'static str { self.meta().id }
-    pub const fn label(self) -> &'static str { self.meta().label }
-    pub const fn short_label(self) -> &'static str { self.meta().short_label }
-    pub const fn color(self) -> &'static str { self.meta().color }
-    pub const fn badge_char(self) -> &'static str { self.meta().badge_char }
-}
-
-/// Geographic bounding box (`south <= north`, `west <= east`).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct MapBounds {
-    pub south: f64,
-    pub west: f64,
-    pub north: f64,
-    pub east: f64,
-}
-
-impl MapBounds {
-    pub fn is_valid(&self) -> bool {
-        self.south.is_finite()
-            && self.west.is_finite()
-            && self.north.is_finite()
-            && self.east.is_finite()
-            && self.south < self.north
-            && self.west < self.east
+    fn badge_char(self) -> &'static str {
+        match self {
+            Self::Bike => "B",
+            Self::Water => "W",
+            Self::FoodShop => "S",
+            Self::Lodging => "H",
+            Self::Cafe => "C",
+            Self::Transport => "T",
+            Self::Shelter => "R",
+        }
     }
-
-    pub fn area_deg_sq(&self) -> f64 {
-        ((self.north - self.south).max(0.0)) * ((self.east - self.west).max(0.0))
-    }
-}
-
-/// Enriched OpenStreetMap Point of Interest.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct OsmPoi {
-    pub id: String,
-    pub category: PoiCategory,
-    pub name: String,
-    pub lat: f64,
-    pub lon: f64,
-    pub detail: Option<String>,
-    pub opening_hours: Option<String>,
-    pub website: Option<String>,
-    pub phone: Option<String>,
-    pub osm_url: String,
-    pub route_dist_m: Option<f64>,
-    pub off_route_m: Option<f64>,
 }
 
 /// User-pinned POI included on the map and exported via `/brouter?pois=...` and Offline WASM GPX/GeoJSON/KML.
@@ -320,64 +267,20 @@ pub const fn wmo_weather_label(code: u16) -> &'static str {
     }
 }
 
-/// Closest position on the course, including distances along and away from it.
-pub struct RouteProjection {
-    pub lon: f64,
-    pub lat: f64,
-    pub cum_dist_m: f64,
-    pub off_route_m: f64,
+pub fn route_samples(points: &[RoutePoint]) -> Vec<RouteSample> {
+    points
+        .iter()
+        .map(|p| RouteSample {
+            lon: p.lon,
+            lat: p.lat,
+            cum_dist_m: p.cum_dist_m,
+        })
+        .collect()
 }
 
 pub fn project_onto_route(points: &[RoutePoint], lon: f64, lat: f64) -> Option<RouteProjection> {
-    let first = points.first()?;
-    let mut best = RouteProjection {
-        lon: first.lon,
-        lat: first.lat,
-        cum_dist_m: first.cum_dist_m,
-        off_route_m: haversine_m(lon, lat, first.lon, first.lat),
-    };
-    if points.len() == 1 {
-        return Some(best);
-    }
-    const METERS_PER_DEG: f64 = 111_320.0;
-    let m_per_lon = METERS_PER_DEG * lat.to_radians().cos().abs().max(0.01);
-    let wrap = |degrees: f64| {
-        if degrees > 180.0 {
-            degrees - 360.0
-        } else if degrees < -180.0 {
-            degrees + 360.0
-        } else {
-            degrees
-        }
-    };
-    let mut best_d_sq = f64::INFINITY;
-    for pair in points.windows(2) {
-        let a = &pair[0];
-        let b = &pair[1];
-        // Unwrap each segment locally so a date-line crossing stays a short segment.
-        let delta_lon = wrap(b.lon - a.lon);
-        let ax = wrap(a.lon - lon) * m_per_lon;
-        let ay = (a.lat - lat) * METERS_PER_DEG;
-        let dx = delta_lon * m_per_lon;
-        let dy = (b.lat - a.lat) * METERS_PER_DEG;
-        let len_sq = dx * dx + dy * dy;
-        let t = if len_sq > 1e-6 {
-            (-(ax * dx + ay * dy) / len_sq).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let px = ax + t * dx;
-        let py = ay + t * dy;
-        let d_sq = px * px + py * py;
-        if d_sq < best_d_sq {
-            best_d_sq = d_sq;
-            best.lon = wrap(a.lon + t * delta_lon);
-            best.lat = a.lat + t * (b.lat - a.lat);
-            best.cum_dist_m = a.cum_dist_m + t * (b.cum_dist_m - a.cum_dist_m);
-        }
-    }
-    best.off_route_m = best_d_sq.sqrt();
-    Some(best)
+    let samples = route_samples(points);
+    brouter_pois::project_onto_route(&samples, lon, lat)
 }
 
 // ---------------------------------------------------------------------------

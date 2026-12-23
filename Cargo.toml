@@ -6,6 +6,7 @@ members = [
     "crates/brouter-expressions",
     "crates/brouter-mapaccess",
     "crates/brouter-core",
+    "crates/brouter-pois",
     "crates/brouter-map-creator",
     "crates/brouter-mcp",
     "crates/brouter-server",
@@ -27,6 +28,7 @@ brouter-codec = { path = "crates/brouter-codec" }
 brouter-expressions = { path = "crates/brouter-expressions" }
 brouter-mapaccess = { path = "crates/brouter-mapaccess" }
 brouter-core = { path = "crates/brouter-core" }
+brouter-pois = { path = "crates/brouter-pois" }
 brouter-map-creator = { path = "crates/brouter-map-creator" }
 brouter-mcp = { path = "crates/brouter-mcp" }
 

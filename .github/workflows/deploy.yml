@@ -26,6 +26,18 @@ on:
           - central-europe
           - dach
         default: europe
+      trigger_poi_sync:
+        description: "Kick off the Cloud Run POI index sync job after deploy"
+        type: boolean
+        default: false
+      poi_region_preset:
+        description: "POI region preset for 8 GiB Cloud Run Job (pilot | dach | central-europe; full europe runs via Cloud Batch)"
+        type: choice
+        options:
+          - pilot
+          - dach
+          - central-europe
+        default: pilot
 
 concurrency:
   group: deploy-gcp-prod
@@ -40,6 +52,7 @@ env:
   ARTIFACT_REPO: ${{ vars.GCP_ARTIFACT_REPO || 'brouter' }}
   CLOUD_RUN_SERVICE: ${{ vars.CLOUD_RUN_SERVICE || 'brouter-api' }}
   SYNC_JOB_NAME: ${{ vars.SYNC_JOB_NAME || 'brouter-sync-segments' }}
+  POI_SYNC_JOB_NAME: ${{ vars.POI_SYNC_JOB_NAME || 'brouter-sync-pois' }}
   PUBLIC_DOMAIN: ${{ vars.PUBLIC_DOMAIN || 'brouter.courses' }}
   MCP_TOKEN_SECRET: ${{ vars.GCP_MCP_TOKEN_SECRET || 'brouter-mcp-token' }}
   CARGO_TERM_COLOR: always
@@ -217,6 +230,8 @@ jobs:
             local args=(
               serve
               --segments=/data/segments
+              --pois=/data/segments/pois
+              --poi-cache-mb=64
               --profiles=/app/profiles
               --custom-profiles=/data/custom-profiles
               --bind=0.0.0.0:17777
@@ -303,6 +318,31 @@ jobs:
             --add-volume="name=segments,type=cloud-storage,bucket=${GCS_SEGMENTS_BUCKET}" \
             --add-volume-mount="volume=segments,mount-path=/data/segments" \
             --set-env-vars="REGION_PRESET=europe,MAX_AGE_DAYS=7" \
+            "${sa_flag[@]}"
+
+      - name: Update Cloud Run POI-sync job
+        env:
+          IMAGE: ${{ env.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ env.ARTIFACT_REPO }}/${{ env.CLOUD_RUN_SERVICE }}:${{ github.sha }}
+          RUNTIME_SA: ${{ vars.GCP_RUNTIME_SA }}
+          GCS_SEGMENTS_BUCKET: ${{ vars.GCS_SEGMENTS_BUCKET }}
+        run: |
+          sa_flag=()
+          if [[ -n "$RUNTIME_SA" ]]; then
+            sa_flag=(--service-account="$RUNTIME_SA")
+          fi
+          gcloud run jobs deploy "${POI_SYNC_JOB_NAME}" \
+            --image="${IMAGE}" \
+            --region="${GCP_REGION}" \
+            --command="/usr/local/bin/sync-pois.sh" \
+            --cpu=2 \
+            --memory=8Gi \
+            --task-timeout=3600s \
+            --max-retries=1 \
+            --clear-volumes \
+            --clear-volume-mounts \
+            --add-volume="name=segments,type=cloud-storage,bucket=${GCS_SEGMENTS_BUCKET},mount-options=uid=10001;gid=10001" \
+            --add-volume-mount="volume=segments,mount-path=/data/segments" \
+            --set-env-vars="POIS_DIR=/data/segments/pois,POI_REGION_PRESET=pilot,POI_MAX_AGE_DAYS=7,POI_MAX_PBF_MB=2048" \
             "${sa_flag[@]}"
 
   build-frontend:
@@ -437,4 +477,36 @@ jobs:
           gcloud run jobs execute "${SYNC_JOB_NAME}" \
             --region="${GCP_REGION}" \
             --update-env-vars="REGION_PRESET=${REGION_PRESET}" \
+            --async
+
+  sync-pois:
+    name: Trigger POI Index Sync Job
+    needs: [check-config, deploy-backend]
+    if: >-
+      always() &&
+      needs.check-config.outputs.configured == 'true' &&
+      (needs.deploy-backend.result == 'success' || needs.deploy-backend.result == 'skipped') &&
+      github.event_name == 'workflow_dispatch' &&
+      inputs.trigger_poi_sync
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Authenticate to Google Cloud (WIF)
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SA }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v3
+        with:
+          project_id: ${{ vars.GCP_PROJECT_ID }}
+
+      - name: Start Cloud Run POI sync job (async)
+        env:
+          POI_REGION_PRESET: ${{ inputs.poi_region_preset }}
+        run: |
+          gcloud run jobs execute "${POI_SYNC_JOB_NAME}" \
+            --region="${GCP_REGION}" \
+            --update-env-vars="POI_REGION_PRESET=${POI_REGION_PRESET}" \
             --async

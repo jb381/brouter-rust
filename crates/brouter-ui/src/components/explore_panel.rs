@@ -11,8 +11,9 @@ use crate::components::icons::{
 };
 use crate::components::sidebar::format_distance;
 use crate::enrichment::{
-    PoiCategory, PoiSearchScope, count_pois_by_category, evaluate_daylight, fetch_osm_pois,
-    fetch_route_weather, format_datetime_local_input, format_hhmm_local,
+    PoiCategory, PoiCategoryUiExt, PoiCoverage, PoiResultSource, PoiSearchScope,
+    count_pois_by_category, evaluate_daylight, fetch_osm_pois, fetch_route_weather,
+    format_datetime_local_input, format_hhmm_local, format_relative_age,
     parse_datetime_local_input, wmo_weather_label,
 };
 use crate::map_bridge;
@@ -30,15 +31,18 @@ fn run_poi_search(state: UiState, scope: PoiSearchScope) {
     state.poi_seq.set(seq);
     state.poi_loading.set(true);
     state.poi_error.set(None);
+    state.poi_meta.set(None);
     state.poi_status.set(Some(format!("Searching for places {area}…")));
 
     spawn_local(async move {
-        let res = fetch_osm_pois(&scope, &cats, || {
+        let res = fetch_osm_pois(&scope, &cats, |msg| {
             // A route edit or Clear can invalidate the search between providers.
             if state.poi_seq.get_untracked() != seq {
                 return false;
             }
-            state.poi_status.set(Some("Trying another OpenStreetMap server…".to_owned()));
+            if let Some(text) = msg {
+                state.poi_status.set(Some(text.to_owned()));
+            }
             true
         }).await;
         if state.poi_seq.get_untracked() != seq {
@@ -47,8 +51,9 @@ fn run_poi_search(state: UiState, scope: PoiSearchScope) {
         state.poi_loading.set(false);
         match res {
             Ok(found) => {
-                let count = found.len();
-                state.pois.set(found);
+                let count = found.pois.len();
+                state.pois.set(found.pois);
+                state.poi_meta.set(Some(found.meta));
                 state.poi_status.set(Some(match count {
                     0 => format!("No matching places {area}."),
                     1 => format!("Found 1 place {area}."),
@@ -57,6 +62,7 @@ fn run_poi_search(state: UiState, scope: PoiSearchScope) {
             }
             Err(e) => {
                 state.poi_status.set(None);
+                state.poi_meta.set(None);
                 state.poi_error.set(Some(e));
             }
         }
@@ -269,6 +275,86 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
                 })}
                 {move || state.poi_status.get().map(|msg| view! {
                     <div class="explore-notice" role="status">{msg}</div>
+                })}
+                {move || state.poi_meta.get().map(|meta| {
+                    let now_secs = (js_sys::Date::now() / 1000.0).floor().max(0.0) as u64;
+                    let age = meta
+                        .source_timestamp
+                        .or(meta.built_at)
+                        .map(|ts| format_relative_age(ts, now_secs));
+                    let (tone_class, badge_dot, summary_label) = if meta.warning.is_some()
+                        || meta.coverage == PoiCoverage::Partial
+                    {
+                        (
+                            "poi-provenance poi-provenance-warn",
+                            "⚠",
+                            "Partial local results · Live OSM unavailable".to_owned(),
+                        )
+                    } else {
+                        match meta.source {
+                            PoiResultSource::LocalIndex => {
+                                let suffix = age
+                                    .as_ref()
+                                    .map(|a| format!(" · Updated {a}"))
+                                    .unwrap_or_default();
+                                (
+                                    "poi-provenance poi-provenance-local",
+                                    "●",
+                                    format!("Local index{suffix}"),
+                                )
+                            }
+                            PoiResultSource::Hybrid => (
+                                "poi-provenance poi-provenance-hybrid",
+                                "◐",
+                                "Local + live OSM · Partial local coverage".to_owned(),
+                            ),
+                            PoiResultSource::LiveOsm => (
+                                "poi-provenance poi-provenance-live",
+                                "○",
+                                "Live OpenStreetMap".to_owned(),
+                            ),
+                        }
+                    };
+                    let release = meta.release.clone();
+                    let live_provider = meta.live_provider.clone();
+                    let warning = meta.warning.clone();
+                    let truncated = meta.truncated;
+                    let tiles_read = meta.tiles_read;
+                    let covered_cells = meta.covered_cells;
+                    let required_cells = meta.required_cells;
+                    view! {
+                        <details class=tone_class>
+                            <summary class="poi-provenance-summary">
+                                <span class="poi-provenance-dot" aria-hidden="true">{badge_dot}</span>
+                                <span>{summary_label}</span>
+                                {truncated.then(|| view! {
+                                    <span class="poi-provenance-cap">"Top 300"</span>
+                                })}
+                            </summary>
+                            <div class="poi-provenance-body">
+                                {warning.map(|w| view! {
+                                    <p class="poi-provenance-warn-text">{w}</p>
+                                })}
+                                {release.map(|rel| view! {
+                                    <div class="poi-provenance-row">
+                                        <span>"Server index"</span>
+                                        <span>{format!("Release {rel} ({tiles_read} tile{}, {covered_cells}/{required_cells} cells)", if tiles_read == 1 { "" } else { "s" })}</span>
+                                    </div>
+                                })}
+                                {live_provider.map(|prov| view! {
+                                    <div class="poi-provenance-row">
+                                        <span>"Live provider"</span>
+                                        <span>{prov}</span>
+                                    </div>
+                                })}
+                                {truncated.then(|| view! {
+                                    <p class="poi-provenance-note">
+                                        "Results were capped at 300 places. Zoom in or narrow categories to see every stop."
+                                    </p>
+                                })}
+                            </div>
+                        </details>
+                    }
                 })}
 
                 // Pinned POIs for GPX / GeoJSON / KML export

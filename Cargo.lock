@@ -232,9 +232,11 @@ dependencies = [
  "brouter-core",
  "brouter-expressions",
  "brouter-mapaccess",
+ "brouter-pois",
  "brouter-util",
  "flate2",
  "prost",
+ "serde_json",
  "thiserror",
  "tracing",
 ]
@@ -270,6 +272,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "brouter-pois"
+version = "0.11.0"
+dependencies = [
+ "brouter-util",
+ "flate2",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "brouter-server"
 version = "0.11.0"
 dependencies = [
@@ -279,6 +292,7 @@ dependencies = [
  "brouter-map-creator",
  "brouter-mapaccess",
  "brouter-mcp",
+ "brouter-pois",
  "brouter-util",
  "clap",
  "criterion",
