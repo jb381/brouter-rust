@@ -57,6 +57,12 @@ async fn download_file_bounded(
             .await
             .map(|m| m.len())
             .unwrap_or(0);
+        if len > max_bytes {
+            return Err(format!(
+                "cached file {} ({len} bytes) exceeds configured limit ({max_bytes} bytes)",
+                dest.display()
+            ));
+        }
         return Ok((len, true));
     }
 

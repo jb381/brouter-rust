@@ -340,7 +340,7 @@ jobs:
             --max-retries=1 \
             --clear-volumes \
             --clear-volume-mounts \
-            --add-volume="name=segments,type=cloud-storage,bucket=${GCS_SEGMENTS_BUCKET}" \
+            --add-volume="name=segments,type=cloud-storage,bucket=${GCS_SEGMENTS_BUCKET},mount-options=uid=10001;gid=10001" \
             --add-volume-mount="volume=segments,mount-path=/data/segments" \
             --set-env-vars="POIS_DIR=/data/segments/pois,POI_REGION_PRESET=pilot,POI_MAX_AGE_DAYS=7,POI_MAX_PBF_MB=2048" \
             "${sa_flag[@]}"

@@ -30,15 +30,15 @@ pub fn polyline_midpoint(coords: &[(f64, f64)]) -> Option<(f64, f64)> {
 }
 
 /// Stitches unordered OSM member way node-ID sequences into closed rings (matching endpoints,
-/// reversing member ways when required). Unclosed fragments are returned as-is if no closed ring
-/// can be formed.
-pub fn stitch_way_rings(ways: &[Vec<i64>]) -> Vec<Vec<i64>> {
+/// reversing member ways when required). Returns `None` if any member way has fewer than 2 nodes
+/// or cannot be closed into a complete ring.
+pub fn stitch_way_rings(ways: &[Vec<i64>]) -> Option<Vec<Vec<i64>>> {
     let mut closed = Vec::new();
     let mut open: Vec<VecDeque<i64>> = Vec::new();
 
     for way in ways {
         if way.len() < 2 {
-            continue;
+            return None;
         }
         if way.len() >= 4 && way.first() == way.last() {
             closed.push(way.clone());
@@ -91,10 +91,12 @@ pub fn stitch_way_rings(ways: &[Vec<i64>]) -> Vec<Vec<i64>> {
         }
         if chain.len() >= 4 && chain.front() == chain.back() {
             closed.push(chain.into_iter().collect());
+        } else {
+            return None;
         }
     }
 
-    closed
+    Some(closed)
 }
 
 /// Computes a representative interior point `(lon, lat)` (equivalent to PostGIS `ST_PointOnSurface`)
@@ -263,9 +265,11 @@ mod tests {
     #[test]
     fn stitches_reversed_open_ways_into_closed_ring() {
         let ways = vec![vec![1, 2, 3], vec![5, 4, 3], vec![5, 1]];
-        let rings = stitch_way_rings(&ways);
+        let rings = stitch_way_rings(&ways).unwrap();
         assert_eq!(rings.len(), 1);
         assert_eq!(rings[0].first(), rings[0].last());
         assert_eq!(rings[0].len(), 6);
+        // Unclosed fragment must return None rather than silently dropping
+        assert!(stitch_way_rings(&[vec![1, 2, 3], vec![10, 11]]).is_none());
     }
 }

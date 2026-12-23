@@ -378,17 +378,19 @@ pub fn extract_pois_from_pbf(cfg: &PoiExtractConfig) -> Result<ExtractedPoiShard
     let mut records = pass1.node_records;
     let mut stats = pass1.stats;
 
-    if !required_node_ids.is_empty() {
+    if !pass1.pending_ways.is_empty() || !pass1.pending_relations.is_empty() {
         let mut resolver = Pass2NodeResolver::new(required_node_ids);
         stats.required_node_refs = resolver.required_ids.len() as u64;
-        info!(
-            source = %cfg.source_id,
-            ways = pass1.pending_ways.len(),
-            relations = pass1.pending_relations.len(),
-            unique_nodes = resolver.required_ids.len(),
-            "POI Pass 2: resolving way and multipolygon coordinates"
-        );
-        parse_pbf_file(&cfg.pbf_path, &mut resolver)?;
+        if !resolver.required_ids.is_empty() {
+            info!(
+                source = %cfg.source_id,
+                ways = pass1.pending_ways.len(),
+                relations = pass1.pending_relations.len(),
+                unique_nodes = resolver.required_ids.len(),
+                "POI Pass 2: resolving way and multipolygon coordinates"
+            );
+            parse_pbf_file(&cfg.pbf_path, &mut resolver)?;
+        }
 
         for w in pass1.pending_ways {
             let coords: Vec<(f64, f64)> = w
@@ -396,6 +398,16 @@ pub fn extract_pois_from_pbf(cfg: &PoiExtractConfig) -> Result<ExtractedPoiShard
                 .iter()
                 .filter_map(|&nid| resolver.lookup(nid))
                 .collect();
+            if coords.len() != w.node_ids.len() {
+                stats.unresolved_ways += 1;
+                warn!(
+                    osm_id = %w.osm_id,
+                    resolved = coords.len(),
+                    expected = w.node_ids.len(),
+                    "skipping POI way with incomplete node references"
+                );
+                continue;
+            }
             let is_closed = w.node_ids.len() >= 4 && w.node_ids.first() == w.node_ids.last();
             let pt = if is_closed && coords.len() >= 4 {
                 let mut ring = coords;
@@ -418,7 +430,7 @@ pub fn extract_pois_from_pbf(cfg: &PoiExtractConfig) -> Result<ExtractedPoiShard
                 stats.way_pois += 1;
             } else {
                 stats.unresolved_ways += 1;
-                warn!(osm_id = %w.osm_id, "skipping POI way with unresolved node coordinates");
+                warn!(osm_id = %w.osm_id, "skipping POI way with degenerate geometry");
             }
         }
 
@@ -433,13 +445,18 @@ pub fn extract_pois_from_pbf(cfg: &PoiExtractConfig) -> Result<ExtractedPoiShard
                 .iter()
                 .filter_map(|wid| rel_way_nodes.get(wid).cloned())
                 .collect();
+            if outer_ways.len() != rel.outer_wids.len() || inner_ways.len() != rel.inner_wids.len() {
+                stats.unresolved_relations += 1;
+                warn!(osm_id = %rel.osm_id, "skipping multipolygon POI relation with missing member ways");
+                continue;
+            }
 
             let resolve_ring = |node_ring: &[i64]| -> Option<Vec<(f64, f64)>> {
                 let mut pts: Vec<(f64, f64)> = node_ring
                     .iter()
                     .filter_map(|&nid| resolver.lookup(nid))
                     .collect();
-                if pts.len() < 3 {
+                if pts.len() != node_ring.len() || pts.len() < 3 {
                     return None;
                 }
                 if pts.first() != pts.last() {
@@ -448,16 +465,21 @@ pub fn extract_pois_from_pbf(cfg: &PoiExtractConfig) -> Result<ExtractedPoiShard
                 Some(pts)
             };
 
-            let outers: Vec<Vec<(f64, f64)>> = stitch_way_rings(&outer_ways)
-                .iter()
-                .filter_map(|r| resolve_ring(r))
-                .collect();
-            let holes: Vec<Vec<(f64, f64)>> = stitch_way_rings(&inner_ways)
-                .iter()
-                .filter_map(|r| resolve_ring(r))
-                .collect();
+            let (Some(outer_rings), Some(inner_rings)) =
+                (stitch_way_rings(&outer_ways), stitch_way_rings(&inner_ways))
+            else {
+                stats.unresolved_relations += 1;
+                warn!(osm_id = %rel.osm_id, "skipping multipolygon POI relation with unclosed member ways");
+                continue;
+            };
+            let outers: Option<Vec<Vec<(f64, f64)>>> =
+                outer_rings.iter().map(|r| resolve_ring(r)).collect();
+            let holes: Option<Vec<Vec<(f64, f64)>>> =
+                inner_rings.iter().map(|r| resolve_ring(r)).collect();
 
-            if let Some((lon, lat)) = polygon_interior_point(&outers, &holes) {
+            if let (Some(outers), Some(holes)) = (outers, holes)
+                && let Some((lon, lat)) = polygon_interior_point(&outers, &holes)
+            {
                 let mut rec = rel.record_template;
                 rec.lon_micro = (lon * 1_000_000.0)
                     .round()
@@ -474,6 +496,20 @@ pub fn extract_pois_from_pbf(cfg: &PoiExtractConfig) -> Result<ExtractedPoiShard
         }
     }
 
+    // If any matching POI way or relation had missing references, withhold authoritative coverage
+    // polygons for this shard so partial/truncated extracts can never suppress live fallback.
+    let coverage_polygons = if stats.unresolved_ways > 0 || stats.unresolved_relations > 0 {
+        warn!(
+            source = %cfg.source_id,
+            unresolved_ways = stats.unresolved_ways,
+            unresolved_relations = stats.unresolved_relations,
+            "withholding authoritative coverage polygons due to incomplete POI geometries"
+        );
+        Vec::new()
+    } else {
+        cfg.coverage_polygons.clone()
+    };
+
     let source = PoiSourceExtractMeta {
         id: cfg.source_id.clone(),
         url: cfg.source_url.clone(),
@@ -485,7 +521,7 @@ pub fn extract_pois_from_pbf(cfg: &PoiExtractConfig) -> Result<ExtractedPoiShard
 
     Ok(ExtractedPoiShard {
         source,
-        coverage_polygons: cfg.coverage_polygons.clone(),
+        coverage_polygons,
         include_relations: cfg.include_relations,
         records,
         stats,

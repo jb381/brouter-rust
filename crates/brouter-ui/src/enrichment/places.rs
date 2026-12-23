@@ -11,10 +11,11 @@ use std::collections::{BTreeMap, HashSet, VecDeque, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
 
 use brouter_pois::{
-    DEFAULT_POI_QUERY_LIMIT, OsmElementType, OsmId, PoiCoverage, PoiQueryRequest, PoiQueryResponse,
-    PoiQueryScope, PoiResultSource, PoiStatusResponse, RouteSample, TagLookup, extract_poi_record,
-    materialize_osm_poi, merge_hybrid_pois, needs_potable_tag, route_bounds_padded,
-    simplify_route_for_corridor, sort_osm_pois, tags_for,
+    DEFAULT_POI_QUERY_LIMIT, OsmElementType, OsmId, PoiCoverage, PoiQueryLimits, PoiQueryRequest,
+    PoiQueryResponse, PoiQueryScope, PoiResultSource, PoiStatusResponse, RouteSample, TagLookup,
+    extract_poi_record, materialize_osm_poi, merge_hybrid_pois, needs_potable_tag,
+    project_onto_route, route_bounds_padded, route_length_m, simplify_route_for_corridor,
+    sort_osm_pois, tags_for,
 };
 use gloo_net::http::Request;
 
@@ -303,7 +304,7 @@ fn build_overpass_bbox_query(categories: &[PoiCategory], bounds: MapBounds) -> O
         bounds.south, bounds.west, bounds.north, bounds.east
     );
     for clause in clauses {
-        body.push_str(&format!("  nw{clause};\n"));
+        body.push_str(&format!("  nwr{clause};\n"));
     }
     body.push_str(&format!(");\nout tags center qt {POI_QUERY_LIMIT};"));
     Some(body)
@@ -333,7 +334,7 @@ fn build_overpass_corridor_query(
     for b in boxes {
         let bbox = format!("{:.5},{:.5},{:.5},{:.5}", b.south, b.west, b.north, b.east);
         for clause in &clauses {
-            body.push_str(&format!("  nw{clause}({bbox});\n"));
+            body.push_str(&format!("  nwr{clause}({bbox});\n"));
         }
     }
     body.push_str(&format!(");\nout tags center qt {POI_QUERY_LIMIT};"));
@@ -627,10 +628,19 @@ fn scope_cache_key(scope: &PoiSearchScope) -> (PoiGeoKey, Option<u32>) {
     }
 }
 
+fn route_fits_server_limits(pts: &[RoutePoint]) -> bool {
+    let limits = PoiQueryLimits::default();
+    if pts.len() < 2 || pts.len() > limits.max_route_vertices {
+        return false;
+    }
+    route_length_m(&route_samples(pts)) <= limits.max_route_length_m
+}
+
 fn build_local_query_request(
     scope: &PoiSearchScope,
     requested_categories: &[PoiCategory],
-) -> PoiQueryRequest {
+) -> (PoiQueryRequest, bool) {
+    let mut needs_client_projection = false;
     let api_scope = match scope {
         PoiSearchScope::Corridor {
             route_points,
@@ -645,27 +655,43 @@ fn build_local_query_request(
         PoiSearchScope::Viewport {
             bounds,
             route_points,
-        } => PoiQueryScope::Bbox {
-            bounds: [bounds.west, bounds.south, bounds.east, bounds.north],
-            route_points: route_points.as_ref().map(|pts| {
-                pts.iter()
-                    .map(|p| [p.lon, p.lat, p.cum_dist_m])
-                    .collect()
-            }),
-        },
+        } => {
+            // Preserve server-side along-route ranking before the 300-result cap whenever the
+            // active route fits server limits; fall back to client-side WASM projection only for
+            // oversized routes so viewport searches never 422.
+            let server_route_pts = match route_points {
+                Some(pts) if pts.len() >= 2 && route_fits_server_limits(pts) => Some(
+                    pts.iter()
+                        .map(|p| [p.lon, p.lat, p.cum_dist_m])
+                        .collect(),
+                ),
+                Some(pts) if pts.len() >= 2 => {
+                    needs_client_projection = true;
+                    None
+                }
+                _ => None,
+            };
+            PoiQueryScope::Bbox {
+                bounds: [bounds.west, bounds.south, bounds.east, bounds.north],
+                route_points: server_route_pts,
+            }
+        }
     };
-    PoiQueryRequest {
-        scope: api_scope,
-        categories: requested_categories.to_vec(),
-        limit: Some(POI_QUERY_LIMIT),
-    }
+    (
+        PoiQueryRequest {
+            scope: api_scope,
+            categories: requested_categories.to_vec(),
+            limit: Some(POI_QUERY_LIMIT),
+        },
+        needs_client_projection,
+    )
 }
 
 async fn try_local_server_pois(
     scope: &PoiSearchScope,
     requested_categories: &[PoiCategory],
-) -> Option<PoiQueryResponse> {
-    let payload = build_local_query_request(scope, requested_categories);
+) -> Option<(PoiQueryResponse, bool)> {
+    let (payload, needs_client_projection) = build_local_query_request(scope, requested_categories);
     let signal = web_sys::AbortSignal::timeout_with_u32(3_500);
     let req = Request::post(LOCAL_POI_QUERY_ENDPOINT)
         .abort_signal(Some(&signal))
@@ -675,7 +701,8 @@ async fn try_local_server_pois(
     if !resp.ok() {
         return None;
     }
-    resp.json::<PoiQueryResponse>().await.ok()
+    let parsed = resp.json::<PoiQueryResponse>().await.ok()?;
+    Some((parsed, needs_client_projection))
 }
 
 struct LiveQueryOutcome {
@@ -802,7 +829,23 @@ pub async fn fetch_osm_pois(
 
     // Step 1: Attempt local server `.bpoi` index first (fast, zero rate limits)
     let local_resp = try_local_server_pois(scope, requested_categories).await;
-    if let Some(local) = local_resp {
+    if let Some((mut local, needs_client_projection)) = local_resp {
+        if needs_client_projection
+            && let PoiSearchScope::Viewport {
+                route_points: Some(pts),
+                ..
+            } = scope
+            && pts.len() >= 2
+        {
+            let samples = route_samples(pts);
+            for poi in &mut local.pois {
+                if let Some(proj) = project_onto_route(&samples, poi.lon, poi.lat) {
+                    poi.route_dist_m = Some(proj.cum_dist_m);
+                    poi.off_route_m = Some(proj.off_route_m);
+                }
+            }
+            sort_osm_pois(&mut local.pois);
+        }
         match local.coverage {
             PoiCoverage::Complete => {
                 let result = PoiSearchResult {
@@ -1012,18 +1055,17 @@ mod tests {
         };
         let ql = build_overpass_bbox_query(&[PoiCategory::Bike, PoiCategory::Water], bbox).unwrap();
         assert!(ql.contains("[bbox:50.00000,8.60000,50.10000,8.80000]"));
-        assert!(ql.contains(r#"nw["shop"="bicycle"];"#));
+        assert!(ql.contains(r#"nwr["shop"="bicycle"];"#));
         assert!(ql.contains(
-            r#"nw["amenity"~"^(bicycle_repair_station|compressed_air|drinking_water)$"];"#
+            r#"nwr["amenity"~"^(bicycle_repair_station|compressed_air|drinking_water)$"];"#
         ));
         assert!(ql.contains("out tags center qt 300;"));
-        assert!(!ql.contains("nwr["));
 
         let samples = route_samples(&sample_route().points);
         let cql =
             build_overpass_corridor_query(&[PoiCategory::Lodging], &samples, 500).unwrap();
         assert!(cql.contains(
-            r#"nw["tourism"~"^(hotel|guest_house|hostel|motel|camp_site|alpine_hut|wilderness_hut)$"]"#
+            r#"nwr["tourism"~"^(hotel|guest_house|hostel|motel|camp_site|alpine_hut|wilderness_hut)$"]"#
         ));
         assert!(!cql.contains("around:"));
         assert!(build_overpass_bbox_query(&[], bbox).is_none());

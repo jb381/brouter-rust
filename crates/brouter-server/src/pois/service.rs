@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use brouter_pois::{
     CLASSIFICATION_SCHEMA_VERSION, PoiCategory, PoiError, PoiQueryLimits, PoiQueryRequest,
-    PoiQueryResponse, PoiSource, PoiStatusResponse, execute_poi_query, schema_fingerprint_hex,
+    PoiQueryResponse, PoiStatusResponse, execute_poi_query, schema_fingerprint_hex,
 };
 use thiserror::Error;
 use tokio::sync::Semaphore;
@@ -30,11 +30,10 @@ pub enum PoiServiceError {
     Internal(String),
 }
 
-/// Shared POI service attached to `AppState` (and injectable into `BrouterMcpServer`).
+/// Shared POI service attached to `AppState`.
 #[derive(Debug)]
 pub struct PoiService {
-    source: Arc<dyn PoiSource>,
-    file_store: Option<Arc<FilePoiStore>>,
+    store: Arc<FilePoiStore>,
     concurrency: Arc<Semaphore>,
     deadline: Duration,
     limits: PoiQueryLimits,
@@ -42,64 +41,16 @@ pub struct PoiService {
 
 impl PoiService {
     pub fn from_file_store(store: Arc<FilePoiStore>) -> Self {
-        let source: Arc<dyn PoiSource> = store.clone();
         Self {
-            source,
-            file_store: Some(store),
+            store,
             concurrency: Arc::new(Semaphore::new(DEFAULT_POI_CONCURRENCY)),
             deadline: DEFAULT_POI_DEADLINE,
             limits: PoiQueryLimits::default(),
         }
-    }
-
-    pub fn from_source(source: Arc<dyn PoiSource>) -> Self {
-        Self {
-            source,
-            file_store: None,
-            concurrency: Arc::new(Semaphore::new(DEFAULT_POI_CONCURRENCY)),
-            deadline: DEFAULT_POI_DEADLINE,
-            limits: PoiQueryLimits::default(),
-        }
-    }
-
-    pub fn source(&self) -> Arc<dyn PoiSource> {
-        Arc::clone(&self.source)
     }
 
     pub fn status(&self) -> PoiStatusResponse {
-        if let Some(fs) = &self.file_store {
-            return fs.status();
-        }
-        match self.source.current_snapshot() {
-            Some(snap) => PoiStatusResponse {
-                enabled: true,
-                available: true,
-                release: Some(snap.manifest.release.clone()),
-                schema: snap.manifest.schema_version,
-                schema_fingerprint: snap.manifest.schema_fingerprint.clone(),
-                built_at: Some(snap.manifest.built_at),
-                source_timestamp: snap.manifest.source_timestamp,
-                tile_count: snap.tiles.len(),
-                present_tile_count: snap.present_tile_count,
-                empty_tile_count: snap.empty_tile_count,
-                total_records: snap.total_records,
-                categories: snap.manifest.categories.clone(),
-            },
-            None => PoiStatusResponse {
-                enabled: true,
-                available: false,
-                release: None,
-                schema: CLASSIFICATION_SCHEMA_VERSION,
-                schema_fingerprint: schema_fingerprint_hex(),
-                built_at: None,
-                source_timestamp: None,
-                tile_count: 0,
-                present_tile_count: 0,
-                empty_tile_count: 0,
-                total_records: 0,
-                categories: PoiCategory::ALL.to_vec(),
-            },
-        }
+        self.store.status()
     }
 
     /// Executes a POI query on `spawn_blocking` while holding a dedicated concurrency permit
@@ -116,11 +67,11 @@ impl PoiService {
         .map_err(|_| PoiServiceError::Busy)?
         .map_err(|_| PoiServiceError::Busy)?;
 
-        let source = Arc::clone(&self.source);
+        let store = Arc::clone(&self.store);
         let limits = self.limits;
         let handle = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            execute_poi_query(source.as_ref(), &request, &limits)
+            execute_poi_query(store.as_ref(), &request, &limits)
         });
 
         match tokio::time::timeout(self.deadline, handle).await {
