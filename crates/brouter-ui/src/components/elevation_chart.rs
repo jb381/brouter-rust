@@ -417,8 +417,8 @@ pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoVi
                     let (start_m, end_m) = window.unwrap_or((0.0, max_dist));
                     let width_m = end_m - start_m;
                     let fraction = move |m| (m - start_m) / width_m;
-                    let points = window.map_or_else(
-                        || Cow::Borrowed(route.points.as_slice()),
+                    let points = window.map_or(
+                        Cow::Borrowed(route.points.as_slice()),
                         |(start, end)| Cow::Owned(visible_profile(&route.points, start, end)),
                     );
                     let (min_ele, max_ele) = window.and_then(|_| elevation_bounds(&points)).unwrap_or(bounds);
