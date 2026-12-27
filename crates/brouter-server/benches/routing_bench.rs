@@ -91,6 +91,47 @@ fn bench_routing(c: &mut Criterion) {
         });
     });
 
+    for alt_idx in 1u8..=3 {
+        let mut alt_req = req.clone();
+        alt_req.alternative_idx = alt_idx;
+
+        c.bench_function(
+            &format!("route_dreieich_trekking_alt{alt_idx}_cached_tiles"),
+            |b| {
+                b.iter(|| {
+                    let engine =
+                        RoutingEngine::new(Arc::clone(&cached_source), Arc::clone(&trekking));
+                    let out = engine.route(&alt_req).expect("route ok");
+                    std::hint::black_box(out.track.unwrap().distance)
+                });
+            },
+        );
+
+        c.bench_function(
+            &format!("route_dreieich_trekking_alt{alt_idx}_uncached_tiles"),
+            |b| {
+                b.iter(|| {
+                    let engine =
+                        RoutingEngine::new(Arc::clone(&uncached_source), Arc::clone(&trekking));
+                    let out = engine.route(&alt_req).expect("route ok");
+                    std::hint::black_box(out.track.unwrap().distance)
+                });
+            },
+        );
+
+        c.bench_function(
+            &format!("route_dreieich_car_vario_alt{alt_idx}_cached"),
+            |b| {
+                b.iter(|| {
+                    let engine =
+                        RoutingEngine::new(Arc::clone(&cached_source), Arc::clone(&car_vario));
+                    let out = engine.route(&alt_req).expect("route ok");
+                    std::hint::black_box(out.track.unwrap().distance)
+                });
+            },
+        );
+    }
+
     let _ = fs::remove_dir_all(&tmp);
 }
 
