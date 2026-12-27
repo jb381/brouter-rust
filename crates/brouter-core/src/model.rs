@@ -1,6 +1,8 @@
 //! Path cost models (`StdModel`, `KinematicModel`, `KinematicNoCostModel`) and
 //! `advance_link` matching `OsmPath`, `StdPath`, and `KinematicPath`.
 
+use std::sync::Arc;
+
 use brouter_expressions::{CompiledProfile, NodeEvaluator, WayEvaluator};
 use brouter_mapaccess::{GraphArena, LinkId, NodeId, TransferNode, decode_geometry, is_turn_forbidden};
 use brouter_util::{RawCoord, calc_angle, lon_lat_to_meter_scales};
@@ -510,11 +512,13 @@ pub fn advance_link(
     let mut nogo_cost = 0.0f64;
 
     let n_sections = transfer_buf.len() + 1;
-    let way_desc_str = record_detail.then(|| {
-        ctx.profile
-            .lookups
-            .way
-            .key_value_description(ctx.inverse_direction ^ is_reverse, desc)
+    let way_desc_str: Option<Arc<str>> = record_detail.then(|| {
+        Arc::from(
+            ctx.profile
+                .lookups
+                .way
+                .key_value_description(ctx.inverse_direction ^ is_reverse, desc),
+        )
     });
 
     for nsection in 0..n_sections {
@@ -835,12 +839,12 @@ pub fn advance_link(
         }
         if let Some(m) = section_msg.as_mut() {
             m.linknodecost += nb.initial_cost as i32;
-            m.node_key_values = Some(
+            m.node_key_values = Some(Arc::from(
                 ctx.profile
                     .lookups
                     .node
                     .key_value_description(node_access_granted, node_desc),
-            );
+            ));
         }
         path.cost += nb.initial_cost as i32;
     }

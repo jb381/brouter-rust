@@ -19,4 +19,4 @@ pub use geo::{
     AngleResult, SegmentGeo, SegmentProjection, calc_angle, destination, direction, direction_diff,
     distance, lon_lat_to_meter_scales, normalize_angle,
 };
-pub use xml::{escape_json, escape_xml10};
+pub use xml::{escape_json, escape_xml10, write_escape_json, write_escape_xml10};

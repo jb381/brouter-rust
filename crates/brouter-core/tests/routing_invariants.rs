@@ -283,7 +283,7 @@ fn post_elevation_check_handles_incline_tags_and_endpoints() {
     let mut track = OsmTrack::new("incline");
     let make_elem = |ilon: i32, selev: i16, tags: Option<&str>| {
         let msg = tags.map(|t| MessageData {
-            way_key_values: Some(t.to_owned()),
+            way_key_values: Some(t.into()),
             ele: selev,
             ..Default::default()
         });
