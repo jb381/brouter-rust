@@ -33,8 +33,18 @@ impl Hasher for FastHasher {
     }
 
     #[inline]
+    fn write_i32(&mut self, i: i32) {
+        self.write_u32(i as u32);
+    }
+
+    #[inline]
     fn write_u64(&mut self, i: u64) {
         self.0 = (self.0 ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_i64(&mut self, i: i64) {
+        self.write_u64(i as u64);
     }
 
     #[inline]
