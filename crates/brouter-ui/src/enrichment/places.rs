@@ -1,11 +1,17 @@
 //! Place searches use Postpass for spatial queries and Overpass for failover.
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BinaryHeap, HashSet, VecDeque, hash_map::DefaultHasher};
+use std::fmt;
 use std::hash::{Hash, Hasher};
+use std::rc::Rc;
 
-use super::{MapBounds, OsmPoi, PoiCategory, project_onto_route};
-use crate::api::{RoutePoint, encode_uri_component};
+use brouter_util::FastBuildHasher;
 use gloo_net::http::Request;
+use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::Deserialize;
+
+use super::{MapBounds, OsmPoi, PoiCategory, RouteProjectionIndex};
+use crate::api::{RoutePoint, encode_uri_component};
 
 const POSTPASS_ENDPOINT: &str = "https://postpass.geofabrik.de/api/interpreter";
 const OVERPASS_DRESEL_EUROPE: &str = "https://ovp.dresel.systems/api/interpreter";
@@ -301,12 +307,13 @@ fn build_postpass_corridor_query(
     let wkt = format!("LINESTRING({})", wkt_coords.join(","));
 
     Some(format!(
-        "WITH r AS (\n\
-           SELECT ST_GeomFromText('{wkt}', 4326) AS line\n\
+        "WITH r AS MATERIALIZED (\n\
+           SELECT line, ST_Length(line) > 0 AS has_len\n\
+           FROM (SELECT ST_GeomFromText('{wkt}', 4326) AS line) AS g\n\
          ),\n\
          hits AS (\n\
            SELECT p.osm_id, p.osm_type, p.tags, ST_PointOnSurface(p.geom) AS pt,\n\
-                  CASE WHEN ST_Length(r.line) > 0 THEN LEAST(19, floor(ST_LineLocatePoint(r.line, ST_PointOnSurface(p.geom)) * 20)) ELSE 0 END AS bucket,\n\
+                  CASE WHEN r.has_len THEN LEAST(19, floor(ST_LineLocatePoint(r.line, ST_PointOnSurface(p.geom)) * 20)) ELSE 0 END AS bucket,\n\
                   ST_Distance(p.geom, r.line) AS dist\n\
            FROM postpass_pointpolygon p, r\n\
            WHERE p.geom && ST_MakeEnvelope({:.5},{:.5},{:.5},{:.5},4326)\n\
@@ -379,11 +386,130 @@ fn build_overpass_corridor_query(
     Some(body)
 }
 
-fn classify_osm_tags(
-    tags: &serde_json::Map<String, serde_json::Value>,
-    allowed: &[PoiCategory],
-) -> Option<PoiCategory> {
-    let get = |k: &str| tags.get(k).and_then(|v| v.as_str()).unwrap_or("");
+/// Deserializes a JSON string into `Some(String)` and silently ignores non-string values
+/// (numbers, booleans, nulls, nested structures) so stray OSM tags never abort a 300-POI batch.
+fn de_opt_string<'de, D: Deserializer<'de>>(de: D) -> Result<Option<String>, D::Error> {
+    struct LenientStr;
+    impl<'de> Visitor<'de> for LenientStr {
+        type Value = Option<String>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("optional string")
+        }
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Some(v.to_owned()))
+        }
+        fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+    }
+    de.deserialize_any(LenientStr)
+}
+
+/// Typed subset of OSM tags actually inspected for POI classification and popup metadata.
+/// Unknown tags (e.g. `addr:*`, `wikidata`, `check_date`) are skipped directly during JSON parsing.
+#[derive(Debug, Default, Deserialize)]
+struct OsmTags {
+    #[serde(default, deserialize_with = "de_opt_string")]
+    shop: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    amenity: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    man_made: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    natural: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    tourism: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    railway: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    drinking_water: Option<String>,
+    #[serde(default, rename = "service:bicycle:pump", deserialize_with = "de_opt_string")]
+    service_bicycle_pump: Option<String>,
+    #[serde(default, rename = "service:bicycle:tools", deserialize_with = "de_opt_string")]
+    service_bicycle_tools: Option<String>,
+    #[serde(default, rename = "service:bicycle:repair", deserialize_with = "de_opt_string")]
+    service_bicycle_repair: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    fee: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    name: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    brand: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    operator: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    website: Option<String>,
+    #[serde(default, rename = "contact:website", deserialize_with = "de_opt_string")]
+    contact_website: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    phone: Option<String>,
+    #[serde(default, rename = "contact:phone", deserialize_with = "de_opt_string")]
+    contact_phone: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    opening_hours: Option<String>,
+}
+
+impl OsmTags {
+    #[inline]
+    fn get(&self, key: &str) -> Option<&str> {
+        match key {
+            "shop" => self.shop.as_deref(),
+            "amenity" => self.amenity.as_deref(),
+            "man_made" => self.man_made.as_deref(),
+            "natural" => self.natural.as_deref(),
+            "tourism" => self.tourism.as_deref(),
+            "railway" => self.railway.as_deref(),
+            "drinking_water" => self.drinking_water.as_deref(),
+            "service:bicycle:pump" => self.service_bicycle_pump.as_deref(),
+            "service:bicycle:tools" => self.service_bicycle_tools.as_deref(),
+            "service:bicycle:repair" => self.service_bicycle_repair.as_deref(),
+            "fee" => self.fee.as_deref(),
+            "name" => self.name.as_deref(),
+            "brand" => self.brand.as_deref(),
+            "operator" => self.operator.as_deref(),
+            "website" => self.website.as_deref(),
+            "contact:website" => self.contact_website.as_deref(),
+            "phone" => self.phone.as_deref(),
+            "contact:phone" => self.contact_phone.as_deref(),
+            "opening_hours" => self.opening_hours.as_deref(),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn trimmed(&self, key: &str) -> Option<&str> {
+        self.get(key).map(str::trim).filter(|s| !s.is_empty())
+    }
+}
+
+fn classify_osm_tags(tags: &OsmTags, allowed: &[PoiCategory]) -> Option<PoiCategory> {
+    let get = |k: &str| tags.get(k).unwrap_or("");
     let candidate = PoiCategory::ALL.into_iter().find(|&cat| {
         tags_for(cat).iter().any(|&(key, value)| {
             get(key) == value
@@ -397,27 +523,23 @@ fn classify_osm_tags(
     (allowed.is_empty() || allowed.contains(&candidate)).then_some(candidate)
 }
 
-fn extract_poi_detail(tags: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
-    let get = |k: &str| {
-        tags.get(k)
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    };
+fn extract_poi_detail(tags: &OsmTags) -> Option<String> {
     let mut parts = Vec::new();
     for key in ["shop", "tourism", "amenity", "railway", "man_made"] {
-        if let Some(val) = get(key) {
+        if let Some(val) = tags.trimmed(key) {
             parts.push(val.replace('_', " "));
             break;
         }
     }
-    if get("service:bicycle:pump") == Some("yes") {
+    if tags.trimmed("service:bicycle:pump") == Some("yes") {
         parts.push("pump".to_owned());
     }
-    if get("service:bicycle:tools") == Some("yes") || get("service:bicycle:repair") == Some("yes") {
+    if tags.trimmed("service:bicycle:tools") == Some("yes")
+        || tags.trimmed("service:bicycle:repair") == Some("yes")
+    {
         parts.push("repair".to_owned());
     }
-    if get("fee") == Some("no") {
+    if tags.trimmed("fee") == Some("no") {
         parts.push("free".to_owned());
     }
     if parts.is_empty() {
@@ -460,31 +582,33 @@ pub(super) fn sanitize_http_url(raw: &str) -> Option<String> {
     }
 }
 
+#[inline]
+fn osm_element_code(el_type: &str) -> Option<(u8, &'static str)> {
+    match el_type {
+        "N" | "n" | "node" => Some((0, "node")),
+        "W" | "w" | "way" => Some((1, "way")),
+        "R" | "r" | "relation" => Some((2, "relation")),
+        _ => None,
+    }
+}
+
 fn build_osm_poi(
-    el_type: &str,
-    el_id: u64,
+    (el_code, el_type, el_id): (u8, &'static str, u64),
     (lat, lon): (f64, f64),
-    tags: &serde_json::Map<String, serde_json::Value>,
+    tags: &OsmTags,
     requested_categories: &[PoiCategory],
-    route_points: Option<&[RoutePoint]>,
-    seen: &mut HashSet<String>,
+    route_index: Option<&RouteProjectionIndex<'_>>,
+    seen: &mut HashSet<(u8, u64), FastBuildHasher>,
 ) -> Option<OsmPoi> {
     if !lat.is_finite() || !lon.is_finite() {
         return None;
     }
-    let key = format!("{el_type}/{el_id}");
-    if !seen.insert(key.clone()) {
+    if !seen.insert((el_code, el_id)) {
         return None;
     }
     let category = classify_osm_tags(tags, requested_categories)?;
 
-    let get_tag = |k: &str| {
-        tags.get(k)
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-    };
+    let get_tag = |k: &str| tags.trimmed(k).map(ToOwned::to_owned);
     let detail = extract_poi_detail(tags);
     let name = get_tag("name")
         .or_else(|| get_tag("brand"))
@@ -499,19 +623,21 @@ fn build_osm_poi(
         })
         .unwrap_or_else(|| category.label().to_owned());
 
-    let website = get_tag("website")
-        .or_else(|| get_tag("contact:website"))
-        .and_then(|u| sanitize_http_url(&u));
+    let website = tags
+        .trimmed("website")
+        .or_else(|| tags.trimmed("contact:website"))
+        .and_then(sanitize_http_url);
     let phone = get_tag("phone").or_else(|| get_tag("contact:phone"));
     let opening_hours = get_tag("opening_hours");
+    let id = format!("{el_type}/{el_id}");
     let osm_url = format!("https://www.openstreetmap.org/{el_type}/{el_id}");
 
-    let (route_dist_m, off_route_m) = route_points
-        .and_then(|pts| project_onto_route(pts, lon, lat))
+    let (route_dist_m, off_route_m) = route_index
+        .and_then(|idx| idx.project(lon, lat))
         .map_or((None, None), |p| (Some(p.cum_dist_m), Some(p.off_route_m)));
 
     Some(OsmPoi {
-        id: key,
+        id,
         category,
         name,
         lat,
@@ -540,62 +666,110 @@ fn sort_osm_pois(pois: &mut [OsmPoi]) {
     });
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum OsmId {
+    Unsigned(u64),
+    Signed(i64),
+    Other(IgnoredAny),
+}
+
+impl OsmId {
+    fn as_u64(&self) -> Option<u64> {
+        match *self {
+            Self::Unsigned(v) => Some(v),
+            Self::Signed(v) => Some(v.unsigned_abs()),
+            Self::Other(_) => None,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PostpassCoords {
+    Point2(f64, f64),
+    Point3(f64, f64, #[allow(dead_code)] f64),
+    Other(IgnoredAny),
+}
+
+impl PostpassCoords {
+    fn as_lon_lat(&self) -> Option<(f64, f64)> {
+        match *self {
+            Self::Point2(lon, lat) | Self::Point3(lon, lat, _) => Some((lon, lat)),
+            Self::Other(_) => None,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct PostpassGeometry {
+    coordinates: Option<PostpassCoords>,
+}
+
+#[derive(Deserialize)]
+struct PostpassProperties {
+    osm_id: Option<OsmId>,
+    osm_type: Option<String>,
+    tags: Option<OsmTags>,
+}
+
+#[derive(Deserialize)]
+struct PostpassFeature {
+    properties: Option<PostpassProperties>,
+    geometry: Option<PostpassGeometry>,
+}
+
+#[derive(Deserialize)]
+struct PostpassResponse {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    features: Option<Vec<PostpassFeature>>,
+}
+
 fn parse_postpass_response(
     raw: &str,
     requested_categories: &[PoiCategory],
     route_points: Option<&[RoutePoint]>,
 ) -> Result<(Vec<OsmPoi>, usize), String> {
-    let val: serde_json::Value =
+    let parsed: PostpassResponse =
         serde_json::from_str(raw).map_err(|e| format!("Postpass JSON parse error: {e}"))?;
-    if val.get("type").and_then(|v| v.as_str()) != Some("FeatureCollection") {
+    if parsed.kind.as_deref() != Some("FeatureCollection") {
         return Err("Postpass response is not a GeoJSON FeatureCollection".to_owned());
     }
-    let features = val
-        .get("features")
-        .and_then(|v| v.as_array())
+    let features = parsed
+        .features
         .ok_or_else(|| "Postpass response missing features array".to_owned())?;
 
-    let mut seen = HashSet::new();
+    let route_index = route_points.map(RouteProjectionIndex::new);
+    let mut seen = HashSet::with_capacity_and_hasher(features.len(), FastBuildHasher);
     let mut pois = Vec::with_capacity(features.len());
-    for feat in features {
-        let Some(props) = feat.get("properties").and_then(|v| v.as_object()) else {
+    for feat in &features {
+        let Some(props) = feat.properties.as_ref() else {
             continue;
         };
-        let el_type = match props.get("osm_type").and_then(|v| v.as_str()).unwrap_or("") {
-            "N" | "n" | "node" => "node",
-            "W" | "w" | "way" => "way",
-            "R" | "r" | "relation" => "relation",
-            _ => continue,
+        let Some((el_code, el_type)) = props.osm_type.as_deref().and_then(osm_element_code) else {
+            continue;
         };
-        let Some(el_id) = props
-            .get("osm_id")
-            .and_then(|v| v.as_u64().or_else(|| v.as_i64().map(i64::unsigned_abs)))
+        let Some(el_id) = props.osm_id.as_ref().and_then(OsmId::as_u64) else {
+            continue;
+        };
+        let Some((lon, lat)) = feat
+            .geometry
+            .as_ref()
+            .and_then(|g| g.coordinates.as_ref())
+            .and_then(PostpassCoords::as_lon_lat)
         else {
             continue;
         };
-        let Some(coords) = feat
-            .get("geometry")
-            .and_then(|g| g.get("coordinates"))
-            .and_then(|c| c.as_array())
-        else {
-            continue;
-        };
-        let (Some(lon), Some(lat)) = (
-            coords.first().and_then(|v| v.as_f64()),
-            coords.get(1).and_then(|v| v.as_f64()),
-        ) else {
-            continue;
-        };
-        let Some(tags) = props.get("tags").and_then(|v| v.as_object()) else {
+        let Some(tags) = props.tags.as_ref() else {
             continue;
         };
         if let Some(poi) = build_osm_poi(
-            el_type,
-            el_id,
+            (el_code, el_type, el_id),
             (lat, lon),
             tags,
             requested_categories,
-            route_points,
+            route_index.as_ref(),
             &mut seen,
         ) {
             pois.push(poi);
@@ -609,50 +783,71 @@ fn parse_postpass_response(
     Ok((pois, features.len()))
 }
 
+#[derive(Deserialize)]
+struct OverpassCenter {
+    lat: Option<f64>,
+    lon: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct OverpassElement {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    id: Option<u64>,
+    lat: Option<f64>,
+    lon: Option<f64>,
+    center: Option<OverpassCenter>,
+    tags: Option<OsmTags>,
+}
+
+#[derive(Deserialize)]
+struct OverpassResponse {
+    remark: Option<String>,
+    elements: Option<Vec<OverpassElement>>,
+}
+
 fn parse_overpass_response(
     raw: &str,
     requested_categories: &[PoiCategory],
     route_points: Option<&[RoutePoint]>,
 ) -> Result<(Vec<OsmPoi>, usize), String> {
-    let val: serde_json::Value =
+    let parsed: OverpassResponse =
         serde_json::from_str(raw).map_err(|e| format!("Overpass JSON parse error: {e}"))?;
     // Overpass can return HTTP 200 and a partial or empty result on timeout.
-    if val
-        .get("remark")
-        .and_then(|v| v.as_str())
-        .is_some_and(|s| !s.is_empty())
-    {
+    if parsed.remark.as_deref().is_some_and(|s| !s.is_empty()) {
         return Err("Incomplete Overpass response".to_owned());
     }
-    let elements = val
-        .get("elements")
-        .and_then(|v| v.as_array())
+    let elements = parsed
+        .elements
         .ok_or_else(|| "Overpass response missing elements array".to_owned())?;
 
-    let mut seen = HashSet::new();
+    let route_index = route_points.map(RouteProjectionIndex::new);
+    let mut seen = HashSet::with_capacity_and_hasher(elements.len(), FastBuildHasher);
     let mut pois = Vec::with_capacity(elements.len());
-    for el in elements {
-        let Some(el_type) = el.get("type").and_then(|v| v.as_str()) else {
+    for el in &elements {
+        let Some((el_code, el_type)) = el.kind.as_deref().and_then(osm_element_code) else {
             continue;
         };
-        let Some(el_id) = el.get("id").and_then(|v| v.as_u64()) else {
+        let Some(el_id) = el.id else {
             continue;
         };
-        let lat_lon =
-            |obj: &serde_json::Value| Some((obj.get("lat")?.as_f64()?, obj.get("lon")?.as_f64()?));
-        let Some((lat, lon)) = lat_lon(el).or_else(|| el.get("center").and_then(lat_lon)) else {
+        let coords = el.lat.zip(el.lon).or_else(|| {
+            el.center
+                .as_ref()
+                .and_then(|c| c.lat.zip(c.lon))
+        });
+        let Some((lat, lon)) = coords else {
             continue;
         };
-        let Some(tags) = el.get("tags").and_then(|v| v.as_object()) else {
+        let Some(tags) = el.tags.as_ref() else {
             continue;
         };
         if let Some(poi) = build_osm_poi(
-            el_type,
-            el_id,
+            (el_code, el_type, el_id),
             (lat, lon),
             tags,
             requested_categories,
-            route_points,
+            route_index.as_ref(),
             &mut seen,
         ) {
             pois.push(poi);
@@ -674,7 +869,7 @@ fn parse_overpass_response(
 enum PoiGeoKey {
     Corridor(u64),
     Viewport {
-        bounds: [u64; 4],
+        bounds: [i32; 4],
         route: Option<u64>,
     },
 }
@@ -690,7 +885,7 @@ struct PoiCacheEntry {
     categories: HashSet<PoiCategory>,
     was_capped: bool,
     stored_at_ms: f64,
-    pois: Vec<OsmPoi>,
+    pois: Rc<[OsmPoi]>,
 }
 
 #[derive(Default)]
@@ -705,17 +900,19 @@ impl PoiCache {
         radius_m: Option<u32>,
         categories: &[PoiCategory],
         now_ms: f64,
-    ) -> Option<Vec<OsmPoi>> {
-        self.entries
-            .retain(|e| now_ms - e.stored_at_ms <= POI_CACHE_TTL_MS);
+    ) -> Option<Rc<[OsmPoi]>> {
+        self.entries.retain(|e| {
+            let age = now_ms - e.stored_at_ms;
+            (0.0..=POI_CACHE_TTL_MS).contains(&age)
+        });
         let req_set: HashSet<PoiCategory> = categories.iter().copied().collect();
         if req_set.is_empty() {
             return None;
         }
-        // 1. Exact match (valid even when capped)
+        // 1. Exact match (valid even when capped) — O(1) Rc clone, zero POI cloning
         for entry in self.entries.iter().rev() {
             if entry.geo == *geo && entry.radius_m == radius_m && entry.categories == req_set {
-                return Some(entry.pois.clone());
+                return Some(Rc::clone(&entry.pois));
             }
         }
         // 2. Non-capped superset match: same route/viewport, superset of categories, radius >= requested
@@ -729,13 +926,13 @@ impl PoiCache {
             if entry.radius_m < radius_m {
                 continue;
             }
-            let filtered = entry
+            let filtered: Vec<OsmPoi> = entry
                 .pois
                 .iter()
                 .filter(|p| req_set.contains(&p.category) && within_radius(p, radius_m))
                 .cloned()
                 .collect();
-            return Some(filtered);
+            return Some(Rc::from(filtered));
         }
         None
     }
@@ -747,7 +944,7 @@ impl PoiCache {
         categories: &[PoiCategory],
         was_capped: bool,
         now_ms: f64,
-        pois: Vec<OsmPoi>,
+        pois: Rc<[OsmPoi]>,
     ) {
         let cat_set: HashSet<PoiCategory> = categories.iter().copied().collect();
         self.entries
@@ -794,7 +991,9 @@ fn scope_cache_key(scope: &PoiSearchScope) -> (PoiGeoKey, Option<u32>) {
             route_points,
         } => (
             PoiGeoKey::Viewport {
-                bounds: [bounds.south, bounds.west, bounds.north, bounds.east].map(f64::to_bits),
+                // Quantize to 1e-5 deg (~1.1 m), matching Postpass/Overpass {:.5} formatting.
+                bounds: [bounds.south, bounds.west, bounds.north, bounds.east]
+                    .map(|d| (d * 1e5).round() as i32),
                 route: route_points.as_deref().map(route_fingerprint),
             },
             None,
@@ -808,7 +1007,7 @@ pub async fn fetch_osm_pois(
     scope: &PoiSearchScope,
     requested_categories: &[PoiCategory],
     on_fallback: impl Fn() -> bool,
-) -> Result<Vec<OsmPoi>, String> {
+) -> Result<Rc<[OsmPoi]>, String> {
     if requested_categories.is_empty() {
         return Err("Select at least one POI category first.".to_owned());
     }
@@ -895,6 +1094,7 @@ pub async fn fetch_osm_pois(
             // A truncated box or an extract outside its coverage cannot prove absence.
             continue;
         }
+        let pois_rc: Rc<[OsmPoi]> = Rc::from(pois);
         POI_CACHE.with(|c| {
             c.borrow_mut().insert(
                 geo_key,
@@ -902,10 +1102,10 @@ pub async fn fetch_osm_pois(
                 requested_categories,
                 capped,
                 js_sys::Date::now(),
-                pois.clone(),
+                Rc::clone(&pois_rc),
             )
         });
-        return Ok(pois);
+        return Ok(pois_rc);
     }
 
     if rate_limited {
@@ -1202,7 +1402,7 @@ mod tests {
             &[PoiCategory::Bike, PoiCategory::Water],
             false,
             1_000.0,
-            sample_pois.clone(),
+            Rc::from(sample_pois.clone()),
         );
 
         // Narrowing categories & radius on a non-capped entry hits cache and filters locally
@@ -1243,7 +1443,7 @@ mod tests {
             &[PoiCategory::Bike, PoiCategory::Water],
             true,
             10_000.0,
-            sample_pois,
+            Rc::from(sample_pois),
         );
         assert!(
             cache
@@ -1340,7 +1540,8 @@ mod tests {
             (json!({"amenity":"drinking_water"}), true),
             (json!({"natural":"spring","drinking_water":"yes"}), true),
         ] {
-            let category = classify_osm_tags(tags.as_object().unwrap(), &[PoiCategory::Water]);
+            let parsed: OsmTags = serde_json::from_value(tags.clone()).unwrap();
+            let category = classify_osm_tags(&parsed, &[PoiCategory::Water]);
             assert_eq!(category.is_some(), potable, "{tags}");
         }
         let query =

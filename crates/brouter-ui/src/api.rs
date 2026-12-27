@@ -103,20 +103,31 @@ pub struct RoutePoint {
 }
 
 /// Classic BRouter-web slope color ramp (green downhill -> blue flat -> yellow/orange/red climb).
-pub fn slope_color(grade_pct: f64) -> &'static str {
+pub const SLOPE_PALETTE: [&str; 6] = [
+    "#15803d", "#22c55e", "#2563eb", "#eab308", "#f97316", "#dc2626",
+];
+
+/// Returns the palette index (`0..6`) in [`SLOPE_PALETTE`] for `grade_pct`.
+#[inline]
+pub fn slope_color_idx(grade_pct: f64) -> u8 {
     if grade_pct <= -6.0 {
-        "#15803d"
+        0
     } else if grade_pct <= -2.0 {
-        "#22c55e"
+        1
     } else if grade_pct < 2.0 {
-        "#2563eb"
+        2
     } else if grade_pct < 5.0 {
-        "#eab308"
+        3
     } else if grade_pct < 8.0 {
-        "#f97316"
+        4
     } else {
-        "#dc2626"
+        5
     }
+}
+
+/// Classic BRouter-web slope color ramp (green downhill -> blue flat -> yellow/orange/red climb).
+pub fn slope_color(grade_pct: f64) -> &'static str {
+    SLOPE_PALETTE[slope_color_idx(grade_pct) as usize]
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -124,13 +135,39 @@ pub struct ComputedRoute {
     pub distance_m: i32,
     pub filtered_ascend_m: i32,
     pub total_time_s: i32,
-    pub coords_json: String,
-    pub slope_segments_json: String,
+    /// Geographic bounding box `(west, south, east, north)` for `fitGeoBounds`.
+    pub bounds: Option<(f64, f64, f64, f64)>,
+    /// Flat `[lat0, lon0, lat1, lon1, ...]` vertices for downsampled slope runs (zero-JSON JS transfer).
+    pub slope_lat_lon: Vec<f64>,
+    /// Palette index (`0..6` in [`SLOPE_PALETTE`]) per contiguous slope run.
+    pub slope_run_colors: Vec<u8>,
+    /// Vertex count per contiguous slope run (sums to `slope_lat_lon.len() / 2`).
+    pub slope_run_counts: Vec<u32>,
     pub points: Vec<RoutePoint>,
     pub climbs: Vec<Climb>,
     pub message_rows: Vec<Vec<String>>,
     pub highway_breakdown: Vec<TagShare>,
     pub surface_breakdown: Vec<TagShare>,
+}
+
+impl ComputedRoute {
+    /// Returns the route's geographic bounds `(west, south, east, north)`.
+    pub fn geo_bounds(&self) -> Option<(f64, f64, f64, f64)> {
+        self.bounds.or_else(|| {
+            if self.points.len() < 2 {
+                return None;
+            }
+            let (mut west, mut east) = (f64::INFINITY, f64::NEG_INFINITY);
+            let (mut south, mut north) = (f64::INFINITY, f64::NEG_INFINITY);
+            for p in &self.points {
+                west = west.min(p.lon);
+                east = east.max(p.lon);
+                south = south.min(p.lat);
+                north = north.max(p.lat);
+            }
+            Some((west, south, east, north))
+        })
+    }
 }
 
 pub(crate) fn is_valid_lon_lat(lon: f64, lat: f64) -> bool {
@@ -154,16 +191,21 @@ pub(crate) fn strided_indices(len: usize, max_samples: usize) -> Vec<usize> {
     out
 }
 
-/// Downsamples a slice into `[lon, lat]` pairs via [`strided_indices`].
-pub(crate) fn downsample_lon_lat<T>(
+/// Downsamples a slice into flat `[lat0, lon0, lat1, lon1, ...]` pairs via [`strided_indices`]
+/// for zero-JSON `Float64Array` transfer to Leaflet.
+pub(crate) fn downsample_flat_lat_lon<T>(
     items: &[T],
     max_samples: usize,
-    mut coord: impl FnMut(&T) -> [f64; 2],
-) -> Vec<[f64; 2]> {
-    strided_indices(items.len(), max_samples)
-        .into_iter()
-        .map(|i| coord(&items[i]))
-        .collect()
+    mut coord: impl FnMut(&T) -> (f64, f64),
+) -> Vec<f64> {
+    let indices = strided_indices(items.len(), max_samples);
+    let mut out = Vec::with_capacity(indices.len() * 2);
+    for i in indices {
+        let (lat, lon) = coord(&items[i]);
+        out.push(lat);
+        out.push(lon);
+    }
+    out
 }
 
 pub(crate) fn encode_uri_component(s: &str) -> String {
@@ -717,8 +759,9 @@ fn parse_route_value(val: &serde_json::Value) -> Result<ComputedRoute, String> {
         .ok_or_else(|| "coordinates is not an array".to_owned())?;
 
     let mut points = Vec::with_capacity(coords_arr.len());
-    let mut clean_coords: Vec<[f64; 2]> = Vec::with_capacity(coords_arr.len());
     let mut cum_dist = 0.0f64;
+    let (mut west, mut east) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut south, mut north) = (f64::INFINITY, f64::NEG_INFINITY);
     for (i, c) in coords_arr.iter().enumerate() {
         let arr = c.as_array().ok_or_else(|| "invalid coord".to_owned())?;
         let lon = arr
@@ -737,7 +780,10 @@ fn parse_route_value(val: &serde_json::Value) -> Result<ComputedRoute, String> {
             let prev: &RoutePoint = &points[i - 1];
             cum_dist += haversine_m(prev.lon, prev.lat, lon, lat);
         }
-        clean_coords.push([lon, lat]);
+        west = west.min(lon);
+        east = east.max(lon);
+        south = south.min(lat);
+        north = north.max(lat);
         points.push(RoutePoint {
             lon,
             lat,
@@ -746,6 +792,7 @@ fn parse_route_value(val: &serde_json::Value) -> Result<ComputedRoute, String> {
             grade_pct: 0.0,
         });
     }
+    let bounds = (points.len() >= 2).then_some((west, south, east, north));
 
     // Classify once from measured elevations. The interpolated line below
     // is for display only and must not invent climbs across data gaps.
@@ -802,34 +849,30 @@ fn parse_route_value(val: &serde_json::Value) -> Result<ComputedRoute, String> {
         }
     }
 
-    // Group contiguous slope-colored polyline runs (downsampling on very long tracks to keep Leaflet crisp)
-    #[derive(Serialize)]
-    struct SlopeRun {
-        color: &'static str,
-        pts: Vec<[f64; 2]>,
-    }
-    let mut slope_runs: Vec<SlopeRun> = Vec::new();
+    // Group contiguous slope-colored polyline runs into packed flat arrays (zero-JSON JS transfer)
     let sampled_indices = strided_indices(n_pts, 2500);
+    let mut slope_lat_lon: Vec<f64> = Vec::with_capacity(sampled_indices.len() * 2);
+    let mut slope_run_colors: Vec<u8> = Vec::new();
+    let mut slope_run_counts: Vec<u32> = Vec::new();
     for pair in sampled_indices.windows(2) {
         let a = &points[pair[0]];
         let b = &points[pair[1]];
-        let col = slope_color((a.grade_pct + b.grade_pct) * 0.5);
-        if let Some(last) = slope_runs.last_mut()
-            && last.color == col
+        let col_idx = slope_color_idx((a.grade_pct + b.grade_pct) * 0.5);
+        if slope_run_colors.last().copied() == Some(col_idx)
+            && let Some(count) = slope_run_counts.last_mut()
         {
-            last.pts.push([b.lon, b.lat]);
+            slope_lat_lon.push(b.lat);
+            slope_lat_lon.push(b.lon);
+            *count += 1;
         } else {
-            slope_runs.push(SlopeRun {
-                color: col,
-                pts: vec![[a.lon, a.lat], [b.lon, b.lat]],
-            });
+            slope_run_colors.push(col_idx);
+            slope_run_counts.push(2);
+            slope_lat_lon.push(a.lat);
+            slope_lat_lon.push(a.lon);
+            slope_lat_lon.push(b.lat);
+            slope_lat_lon.push(b.lon);
         }
     }
-
-    let coords_json =
-        serde_json::to_string(&clean_coords).map_err(|e| format!("coord encode error: {e}"))?;
-    let slope_segments_json =
-        serde_json::to_string(&slope_runs).map_err(|e| format!("slope encode error: {e}"))?;
 
     let mut message_rows = Vec::new();
     if let Some(msgs) = props.get("messages").and_then(|v| v.as_array()) {
@@ -854,8 +897,10 @@ fn parse_route_value(val: &serde_json::Value) -> Result<ComputedRoute, String> {
         distance_m,
         filtered_ascend_m: parse_i32_prop(props, "filtered ascend"),
         total_time_s: parse_i32_prop(props, "total-time"),
-        coords_json,
-        slope_segments_json,
+        bounds,
+        slope_lat_lon,
+        slope_run_colors,
+        slope_run_counts,
         points,
         climbs,
         message_rows,

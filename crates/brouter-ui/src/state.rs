@@ -2,6 +2,7 @@
 //! for the BRouter Web UI.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use leptos::prelude::*;
 
@@ -133,7 +134,7 @@ pub struct UiState {
     // Enrichment: OSM POIs, Open-Meteo weather & daylight
     pub poi_categories: RwSignal<Vec<PoiCategory>>,
     pub poi_corridor_m: RwSignal<u32>,
-    pub pois: RwSignal<Vec<OsmPoi>>,
+    pub pois: RwSignal<Rc<[OsmPoi]>, LocalStorage>,
     pub pinned_pois: RwSignal<Vec<PinnedPoi>>,
     pub poi_loading: RwSignal<bool>,
     pub poi_error: RwSignal<Option<String>>,
@@ -233,7 +234,7 @@ impl UiState {
                 PoiCategory::Lodging,
             ]),
             poi_corridor_m: RwSignal::new(500),
-            pois: RwSignal::new(Vec::new()),
+            pois: RwSignal::new_local(Rc::from([])),
             pinned_pois: RwSignal::new(Vec::new()),
             poi_loading: RwSignal::new(false),
             poi_error: RwSignal::new(None),
@@ -577,7 +578,7 @@ impl UiState {
     pub fn clear_pois(&self) {
         self.poi_seq.update(|seq| *seq += 1);
         self.poi_loading.set(false);
-        self.pois.set(Vec::new());
+        self.pois.set(Rc::from([]));
         self.poi_status.set(None);
         self.poi_error.set(None);
     }
@@ -630,8 +631,11 @@ impl UiState {
             self.pinned_pois.update(|list| list.retain(|p| p.id != id));
             return;
         }
-        if let Some(found) = self.pois.get_untracked().into_iter().find(|p| p.id == id) {
-            self.pinned_pois.update(|list| list.push(PinnedPoi::from_osm(&found)));
+        let found = self
+            .pois
+            .with_untracked(|list| list.iter().find(|p| p.id == id).map(PinnedPoi::from_osm));
+        if let Some(pin) = found {
+            self.pinned_pois.update(|list| list.push(pin));
         }
     }
 
@@ -947,7 +951,7 @@ mod tests {
             assert!(state.poi_categories.get_untracked().contains(&PoiCategory::Cafe));
 
             // Pinning & unpinning a discovered POI
-            state.pois.set(vec![OsmPoi {
+            state.pois.set(Rc::from([OsmPoi {
                 id: "node/42".into(),
                 category: PoiCategory::Bike,
                 name: "Cycle Lab".into(),
@@ -960,7 +964,7 @@ mod tests {
                 osm_url: "https://www.openstreetmap.org/node/42".into(),
                 route_dist_m: Some(1500.0),
                 off_route_m: Some(40.0),
-            }]);
+            }]));
             state.toggle_pin_poi_by_id("node/42");
             assert_eq!(state.pinned_pois.get_untracked().len(), 1);
             assert_eq!(state.pinned_pois.get_untracked()[0].name, "Cycle Lab");
@@ -985,8 +989,10 @@ mod tests {
                 distance_m: 15_000,
                 filtered_ascend_m: 120,
                 total_time_s: 3600,
-                coords_json: "[[8.68,50.11],[8.80,50.20]]".into(),
-                slope_segments_json: "[]".into(),
+                bounds: Some((8.68, 50.11, 8.80, 50.20)),
+                slope_lat_lon: Vec::new(),
+                slope_run_colors: Vec::new(),
+                slope_run_counts: Vec::new(),
                 points: Vec::new(),
                 message_rows: Vec::new(),
                 highway_breakdown: Vec::new(),
@@ -1046,8 +1052,10 @@ mod tests {
             distance_m: 15_000,
             filtered_ascend_m: 120,
             total_time_s: 3600,
-            coords_json: "[[8.68,50.11],[8.80,50.20]]".into(),
-            slope_segments_json: "[]".into(),
+            bounds: Some((8.68, 50.11, 8.80, 50.20)),
+            slope_lat_lon: Vec::new(),
+            slope_run_colors: Vec::new(),
+            slope_run_counts: Vec::new(),
             points: Vec::new(),
             message_rows: Vec::new(),
             highway_breakdown: Vec::new(),

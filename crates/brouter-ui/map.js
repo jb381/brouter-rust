@@ -1,19 +1,25 @@
 (function () {
   let map = null;
+  let vectorRenderer = null;
+  let svgRenderer = null;
   let waypointLayer = null;
+  let waypointMarkers = [];
   let nogoLayer = null;
   let nogoPolygonLayer = null;
   let draftPolygonLayer = null;
   let routeLayer = null;
   let routeHitLine = null;
+  let routeCache = null;
   let selection = null;
+  let selRaf = null;
+  let pendingSelection = null;
   let parcoursLayer = null;
   let savedLegsLayer = null;
   let segmentLayer = null;
   let poiLayer = null;
   let weatherLayer = null;
   let hoverMarker = null;
-  let locationControl;
+  let locationControl = null;
   let callbacks = {
     onMapClick: null,
     onWaypointDrag: null,
@@ -27,9 +33,26 @@
     onPoiTogglePin: null,
   };
   let resizeObserver = null;
+  let resizeRaf = null;
 
   const LINE_CAPS = { lineJoin: "round", lineCap: "round", interactive: false };
+  const SLOPE_PALETTE = [
+    "#15803d",
+    "#22c55e",
+    "#2563eb",
+    "#eab308",
+    "#f97316",
+    "#dc2626",
+  ];
   const toLatLngs = (coords) => coords.map((c) => [c[1], c[0]]);
+  function flatToLatLngs(flat, startPair = 0, pairCount = flat ? flat.length >> 1 : 0) {
+    const out = new Array(pairCount);
+    let j = startPair * 2;
+    for (let i = 0; i < pairCount; i++, j += 2) {
+      out[i] = L.latLng(flat[j], flat[j + 1]);
+    }
+    return out;
+  }
 
   function safeHttpUrl(url) {
     if (!url || typeof url !== "string") return "";
@@ -199,9 +222,18 @@
   }
 
   function addCasedLine(layer, latlngs, casingOpts, mainOpts) {
-    L.polyline(latlngs, { color: "#ffffff", ...LINE_CAPS, ...casingOpts }).addTo(layer);
+    L.polyline(latlngs, {
+      color: "#ffffff",
+      renderer: vectorRenderer,
+      ...LINE_CAPS,
+      ...casingOpts,
+    }).addTo(layer);
     if (mainOpts) {
-      return L.polyline(latlngs, { ...LINE_CAPS, ...mainOpts }).addTo(layer);
+      return L.polyline(latlngs, {
+        renderer: vectorRenderer,
+        ...LINE_CAPS,
+        ...mainOpts,
+      }).addTo(layer);
     }
     return null;
   }
@@ -212,6 +244,7 @@
       weight: 14,
       opacity: 0.001,
       interactive: true,
+      renderer: vectorRenderer,
     }).addTo(layer);
     hit.bindTooltip(tooltip, tooltipOpts);
     hit.on("click", (ev) => {
@@ -293,63 +326,129 @@
     const maxTile = 2 ** zoom;
     if (routeOnly) {
       if (!show_route_new || !route?.keys.size) return;
-      ctx.fillStyle = `rgba(5, 194, 131, ${Math.min(.85, opacity * 1.4)})`;
-      ctx.strokeStyle = "#00855e";
-      ctx.lineWidth = 2;
+      const routePts = [];
       forEachCell(route, x0, y0, count, (x, y) => {
-        paintedRoutes.add(ctx.canvas);
-        const px = x * size - left, py = y * size - top;
-        ctx.fillRect(px, py, size, size);
-        if (size >= 4) ctx.strokeRect(px + 1, py + 1, size - 2, size - 2);
+        routePts.push(x * size - left, y * size - top);
       });
+      if (routePts.length === 0) return;
+      paintedRoutes.add(ctx.canvas);
+      ctx.fillStyle = `rgba(5, 194, 131, ${Math.min(.85, opacity * 1.4)})`;
+      ctx.beginPath();
+      for (let i = 0; i < routePts.length; i += 2) {
+        ctx.rect(routePts[i], routePts[i + 1], size, size);
+      }
+      ctx.fill();
+      if (size >= 4) {
+        ctx.strokeStyle = "#00855e";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        for (let i = 0; i < routePts.length; i += 2) {
+          ctx.rect(routePts[i] + 1, routePts[i + 1] + 1, size - 2, size - 2);
+        }
+        ctx.stroke();
+      }
       return;
     }
     ctx.save();
     if (show_grid && size >= 8) {
       ctx.fillStyle = "rgba(54, 60, 92, 0.19)";
+      ctx.beginPath();
       // Above the native zoom a cell spans several Leaflet canvases.
       if (left % size === 0) {
-        for (let x = 0; x < 256; x += size) ctx.fillRect(x, 0, 1, 256);
+        for (let x = 0; x < 256; x += size) ctx.rect(x, 0, 1, 256);
       }
       if (top % size === 0) {
-        for (let y = 0; y < 256; y += size) ctx.fillRect(0, y, 256, 1);
+        for (let y = 0; y < 256; y += size) ctx.rect(0, y, 256, 1);
       }
+      ctx.fill();
     }
-    ctx.strokeStyle = "rgba(169, 45, 80, 0.26)";
-    ctx.lineWidth = 1;
-    const coral = `rgba(239, 89, 107, ${opacity})`;
-    const berry = `rgba(156, 74, 166, ${opacity * 1.12})`;
+
+    // Batch visited cell fills, borders, and Yard perimeter edges into one path per color.
+    const coralPts = [];
+    const yardCells = [];
     forEachCell(visited, x0, y0, count, (x, y, key) => {
       const px = x * size - left, py = y * size - top;
-      const inYard = show_yard && yard.has(key);
-      ctx.fillStyle = inYard ? berry : coral;
-      ctx.fillRect(px, py, size, size);
-      if (size >= 6) ctx.strokeRect(px + .5, py + .5, size - 1, size - 1);
-      if (!inYard) return;
+      if (show_yard && yard.has(key)) {
+        yardCells.push(px, py, x, y, key);
+      } else {
+        coralPts.push(px, py);
+      }
+    });
+
+    if (coralPts.length > 0) {
+      ctx.fillStyle = `rgba(239, 89, 107, ${opacity})`;
+      ctx.beginPath();
+      for (let i = 0; i < coralPts.length; i += 2) {
+        ctx.rect(coralPts[i], coralPts[i + 1], size, size);
+      }
+      ctx.fill();
+    }
+    if (yardCells.length > 0) {
+      ctx.fillStyle = `rgba(156, 74, 166, ${opacity * 1.12})`;
+      ctx.beginPath();
+      for (let i = 0; i < yardCells.length; i += 5) {
+        ctx.rect(yardCells[i], yardCells[i + 1], size, size);
+      }
+      ctx.fill();
+    }
+    if (size >= 6 && (coralPts.length > 0 || yardCells.length > 0)) {
+      ctx.strokeStyle = "rgba(169, 45, 80, 0.26)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      for (let i = 0; i < coralPts.length; i += 2) {
+        ctx.rect(coralPts[i] + .5, coralPts[i + 1] + .5, size - 1, size - 1);
+      }
+      for (let i = 0; i < yardCells.length; i += 5) {
+        ctx.rect(yardCells[i] + .5, yardCells[i + 1] + .5, size - 1, size - 1);
+      }
+      ctx.stroke();
+    }
+    if (yardCells.length > 0) {
       // Keep edges inside their cell so clipping at Leaflet tile seams
       // never cuts the perimeter in half, even above the native zoom.
       const w = Math.min(2, size / 3);
       ctx.fillStyle = "#673993";
-      const westX = (x + maxTile - 1) % maxTile;
-      const eastX = (x + 1) % maxTile;
-      if (!yard.has(tileKey(westX, y))) ctx.fillRect(px, py, w, size);
-      if (!yard.has(tileKey(eastX, y))) ctx.fillRect(px + size - w, py, w, size);
-      if (!y || !yard.has(key - 1)) ctx.fillRect(px, py, size, w);
-      if (y === maxTile - 1 || !yard.has(key + 1)) ctx.fillRect(px, py + size - w, size, w);
-    });
+      ctx.beginPath();
+      for (let i = 0; i < yardCells.length; i += 5) {
+        const px = yardCells[i];
+        const py = yardCells[i + 1];
+        const x = yardCells[i + 2];
+        const y = yardCells[i + 3];
+        const key = yardCells[i + 4];
+        const westX = (x + maxTile - 1) % maxTile;
+        const eastX = (x + 1) % maxTile;
+        if (!yard.has(tileKey(westX, y))) ctx.rect(px, py, w, size);
+        if (!yard.has(tileKey(eastX, y))) ctx.rect(px + size - w, py, w, size);
+        if (!y || !yard.has(key - 1)) ctx.rect(px, py, size, w);
+        if (y === maxTile - 1 || !yard.has(key + 1)) ctx.rect(px, py + size - w, size, w);
+      }
+      ctx.fill();
+    }
 
     if (show_targets && size >= 8) {
-      ctx.strokeStyle = ctx.fillStyle = "#bb6505";
-      ctx.setLineDash([4, 3]);
-      ctx.lineWidth = 1.5;
+      const targetPts = [];
       forEachCell(targets, x0, y0, count, (x, y) => {
-        const px = x * size - left + 1, py = y * size - top + 1;
-        ctx.strokeRect(px, py, size - 2, size - 2);
-        const arm = Math.min(9, size / 3);
-        ctx.fillRect(px, py, arm, 3);
-        ctx.fillRect(px, py, 3, arm);
+        targetPts.push(x * size - left + 1, y * size - top + 1);
       });
-      ctx.setLineDash([]);
+      if (targetPts.length > 0) {
+        ctx.strokeStyle = ctx.fillStyle = "#bb6505";
+        ctx.setLineDash([4, 3]);
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        for (let i = 0; i < targetPts.length; i += 2) {
+          ctx.rect(targetPts[i], targetPts[i + 1], size - 2, size - 2);
+        }
+        ctx.stroke();
+        ctx.setLineDash([]);
+        const arm = Math.min(9, size / 3);
+        ctx.beginPath();
+        for (let i = 0; i < targetPts.length; i += 2) {
+          const px = targetPts[i], py = targetPts[i + 1];
+          ctx.rect(px, py, arm, 3);
+          ctx.rect(px, py, 3, arm);
+        }
+        ctx.fill();
+      }
     }
     if (show_uber && uber && uber.size > 0) {
       const span = size * uber.size;
@@ -461,7 +560,185 @@
     }
   }
 
+  function buildPoiPopup(poi, marker) {
+    const bg = poi.color || "#2563eb";
+    const linkEls = [
+      extLink(poi.website, "Website"),
+      extLink(poi.osm_url, "OSM"),
+    ].filter(Boolean);
+
+    return el(
+      "div",
+      { class: "poi-popup" },
+      el(
+        "div",
+        { class: "poi-popup-head" },
+        el("span", { class: "poi-popup-cat", style: { background: bg } }, poi.category_label || "POI"),
+        typeof poi.route_dist_m === "number" &&
+          el("span", { class: "poi-popup-km" }, `km ${(poi.route_dist_m / 1000).toFixed(1)}`)
+      ),
+      el("div", { class: "poi-popup-title" }, poi.name || "Point of interest"),
+      poi.detail && el("div", { class: "poi-popup-meta" }, poi.detail),
+      poi.opening_hours && el("div", { class: "poi-popup-meta" }, `Hours: ${poi.opening_hours}`),
+      poi.phone && el("div", { class: "poi-popup-meta" }, `Tel: ${poi.phone}`),
+      linkEls.length > 0 && el("div", { class: "poi-popup-links" }, linkEls),
+      el(
+        "div",
+        { class: "poi-popup-actions" },
+        el(
+          "button",
+          {
+            type: "button",
+            class: "poi-popup-btn poi-popup-btn-primary",
+            onClick: (ev) => {
+              ev.stopPropagation();
+              if (callbacks.onPoiAddVia) callbacks.onPoiAddVia(poi.lon, poi.lat);
+              marker.closePopup();
+            },
+          },
+          "+ Via-point"
+        ),
+        el(
+          "button",
+          {
+            type: "button",
+            class: "poi-popup-btn",
+            onClick: (ev) => {
+              ev.stopPropagation();
+              if (callbacks.onPoiTogglePin) callbacks.onPoiTogglePin(poi.id);
+              marker.closePopup();
+            },
+          },
+          poi.pinned ? "Unpin GPX" : "Pin to GPX"
+        )
+      )
+    );
+  }
+
+  function applyRouteSelection(start, end, reveal) {
+    if (!routeHitLine || !(start < end)) {
+      selection?.group.remove();
+      selection = null;
+      return;
+    }
+
+    // The hit line has one vertex per route point even in slope mode.
+    const points = routeHitLine.getLatLngs();
+    if (!points || points.length < 2) {
+      selection?.group.remove();
+      selection = null;
+      return;
+    }
+    const maxIdx = points.length - 1;
+    const clampedStart = Math.max(0, Math.min(maxIdx, Number(start)));
+    const clampedEnd = Math.max(0, Math.min(maxIdx, Number(end)));
+    if (!(clampedStart < clampedEnd)) {
+      selection?.group.remove();
+      selection = null;
+      return;
+    }
+    const at = (index) => {
+      const i = Math.floor(index);
+      if (i >= maxIdx) return points[maxIdx];
+      const t = index - i;
+      if (!t || i + 1 >= points.length) return points[i];
+      const a = points[i], b = points[i + 1];
+      return L.latLng(a.lat + t * (b.lat - a.lat), a.lng + t * (b.lng - a.lng));
+    };
+    const segment = points.slice(Math.floor(clampedStart) + 1, Math.ceil(clampedEnd));
+    segment.unshift(at(clampedStart));
+    segment.push(at(clampedEnd));
+    // Update the same SVG paths while dragging, including both endpoint dots.
+    if (!selection) {
+      const group = L.featureGroup().addTo(map);
+      const casing = L.polyline([], {
+        ...LINE_CAPS, weight: 11, color: "#1e293b", renderer: svgRenderer,
+      }).addTo(group);
+      const line = L.polyline([], {
+        ...LINE_CAPS, weight: 7, color: "#fbbf24", className: "route-selection", renderer: svgRenderer,
+      }).addTo(group);
+      const dot = (pt) => L.circleMarker(pt, {
+        radius: 6, color: "#1e293b", weight: 3, fillColor: "#fbbf24",
+        fillOpacity: 1, interactive: false, renderer: svgRenderer,
+      }).addTo(group);
+      selection = { group, casing, line, first: dot(segment[0]), last: dot(segment.at(-1)) };
+    }
+    selection.casing.setLatLngs(segment);
+    selection.line.setLatLngs(segment);
+    selection.first.setLatLng(segment[0]);
+    selection.last.setLatLng(segment.at(-1));
+
+    const bounds = selection.line.getBounds();
+    if (reveal && !map.getBounds().contains(bounds)) {
+      map.fitBounds(bounds, { padding: [36, 36], maxZoom: map.getZoom() });
+    }
+  }
+
+  function buildSlopeGroup(slopeFlat, slopeColors, slopeCounts) {
+    const group = L.layerGroup();
+    if (!slopeFlat || !slopeColors || !slopeCounts) return group;
+    let pairOffset = 0;
+    const totalPairs = slopeFlat.length >> 1;
+    const nRuns = Math.min(slopeColors.length, slopeCounts.length);
+    for (let r = 0; r < nRuns; r++) {
+      const count = slopeCounts[r];
+      if (count >= 2 && pairOffset + count <= totalPairs) {
+        const col = SLOPE_PALETTE[slopeColors[r]] || "#315bee";
+        L.polyline(flatToLatLngs(slopeFlat, pairOffset, count), {
+          color: col,
+          weight: 4.8,
+          opacity: 0.95,
+          renderer: vectorRenderer,
+          ...LINE_CAPS,
+        }).addTo(group);
+      }
+      pairOffset += count;
+    }
+    return group;
+  }
+
+  function teardownMap() {
+    if (resizeRaf !== null) {
+      cancelAnimationFrame(resizeRaf);
+      resizeRaf = null;
+    }
+    if (selRaf !== null) {
+      cancelAnimationFrame(selRaf);
+      selRaf = null;
+    }
+    if (sqFrame !== null) {
+      cancelAnimationFrame(sqFrame);
+      sqFrame = null;
+    }
+    pendingSelection = null;
+    if (resizeObserver) {
+      resizeObserver.disconnect();
+      resizeObserver = null;
+    }
+    if (locationControl) {
+      locationControl.destroy();
+      locationControl = null;
+    }
+    routeHitLine = null;
+    routeCache = null;
+    selection = null;
+    waypointMarkers = [];
+    vectorRenderer = null;
+    svgRenderer = null;
+    if (map) {
+      map.remove();
+      map = null;
+      hoverMarker = null;
+    }
+  }
+
   window.__brouterMap = {
+    destroy() {
+      for (const k of Object.keys(callbacks)) callbacks[k] = null;
+      onSquadratsVisible = null;
+      teardownMap();
+    },
+
     fitGeoBounds(west, south, east, north) {
       map?.fitBounds([[south, west], [north, east]], { padding: [40, 40] });
     },
@@ -572,20 +849,7 @@
         container.style.color = "#b91c1c";
         return;
       }
-      if (resizeObserver) {
-        resizeObserver.disconnect();
-        resizeObserver = null;
-      }
-      if (locationControl) {
-        locationControl.destroy();
-        locationControl = null;
-      }
-      routeHitLine = null;
-      selection = null;
-      if (map) {
-        map.remove();
-        hoverMarker = null;
-      }
+      teardownMap();
 
       const osmDe = attachTileErrorHandler(
         L.tileLayer("https://tile.openstreetmap.de/{z}/{x}/{y}.png", {
@@ -638,6 +902,10 @@
         layers: [osmDe],
         zoomControl: false,
       });
+      // Mount shared Canvas renderer before SVG renderer inside overlayPane so
+      // SVG route-selection highlights always paint above Canvas route polylines.
+      vectorRenderer = L.canvas({ padding: 0.5 }).addTo(map);
+      svgRenderer = L.svg().addTo(map);
 
       // Segments overlay is optional via Layer Control so dashed boxes don't clutter the map
       squadratsLayer = createSquadratsLayer();
@@ -707,7 +975,11 @@
 
       if (typeof ResizeObserver !== "undefined") {
         resizeObserver = new ResizeObserver(() => {
-          if (map) map.invalidateSize(false);
+          if (resizeRaf !== null) return;
+          resizeRaf = requestAnimationFrame(() => {
+            resizeRaf = null;
+            if (map) map.invalidateSize(false);
+          });
         });
         resizeObserver.observe(container);
       }
@@ -727,26 +999,24 @@
       if (!map || !waypointLayer) return;
       const pts = safeParseJson(jsonStr, "setWaypoints");
       if (!Array.isArray(pts)) return;
-      waypointLayer.clearLayers();
       const locked = Boolean(lockEndpoints);
-      pts.forEach((pt, idx) => {
+      const count = pts.length;
+
+      // Remove surplus markers if the waypoint list shrank
+      while (waypointMarkers.length > count) {
+        const rec = waypointMarkers.pop();
+        waypointLayer.removeLayer(rec.marker);
+      }
+
+      // Diff existing markers in place and append only newly added waypoints
+      for (let idx = 0; idx < count; idx++) {
+        const pt = pts[idx];
         const isStart = idx === 0;
-        const isEnd = idx === pts.length - 1;
+        const isEnd = idx === count - 1;
         const isLockedEnd = locked && (isStart || isEnd);
         const label = isStart ? "A" : isEnd ? "B" : String(idx);
         const baseCls = isStart ? "wpt-start" : isEnd ? "wpt-end" : "wpt-via";
         const cls = isLockedEnd ? `${baseCls} wpt-locked` : baseCls;
-        const icon = L.divIcon({
-          className: `brouter-wpt-icon ${cls}`,
-          html: `<span>${label}</span>`,
-          iconSize: [32, 32],
-          iconAnchor: [16, 16],
-        });
-        const marker = L.marker([pt.lat, pt.lon], {
-          draggable: !isLockedEnd,
-          zIndexOffset: 1000,
-          icon,
-        }).addTo(waypointLayer);
         const tip = isLockedEnd
           ? isStart
             ? "Leg Start (anchored to parcours end)"
@@ -756,15 +1026,75 @@
           : isEnd
           ? "Destination (drag to move, right-click to remove)"
           : `Via ${idx} (drag to move, right-click to remove)`;
-        marker.bindTooltip(tip, { direction: "top", offset: [0, -17] });
-        if (!isLockedEnd) {
-          marker.on("dragend", (ev) => {
-            const ll = ev.target.getLatLng();
-            if (callbacks.onWaypointDrag) callbacks.onWaypointDrag(idx, ll.lng, ll.lat);
+
+        if (idx < waypointMarkers.length) {
+          const rec = waypointMarkers[idx];
+          const marker = rec.marker;
+          marker._wptIdx = idx;
+          marker._wptLocked = isLockedEnd;
+          if (rec.lat !== pt.lat || rec.lon !== pt.lon) {
+            marker.setLatLng([pt.lat, pt.lon]);
+            rec.lat = pt.lat;
+            rec.lon = pt.lon;
+          }
+          if (rec.cls !== cls || rec.label !== label) {
+            marker.setIcon(
+              L.divIcon({
+                className: `brouter-wpt-icon ${cls}`,
+                html: `<span>${label}</span>`,
+                iconSize: [32, 32],
+                iconAnchor: [16, 16],
+              })
+            );
+            rec.cls = cls;
+            rec.label = label;
+          }
+          if (rec.tip !== tip) {
+            marker.setTooltipContent(tip);
+            rec.tip = tip;
+          }
+          if (rec.locked !== isLockedEnd) {
+            if (isLockedEnd) marker.dragging?.disable();
+            else marker.dragging?.enable();
+            rec.locked = isLockedEnd;
+          }
+        } else {
+          const icon = L.divIcon({
+            className: `brouter-wpt-icon ${cls}`,
+            html: `<span>${label}</span>`,
+            iconSize: [32, 32],
+            iconAnchor: [16, 16],
           });
-          bindRightClick(marker, "onWaypointRightClick", idx);
+          const marker = L.marker([pt.lat, pt.lon], {
+            draggable: !isLockedEnd,
+            zIndexOffset: 1000,
+            icon,
+          }).addTo(waypointLayer);
+          marker._wptIdx = idx;
+          marker._wptLocked = isLockedEnd;
+          marker.bindTooltip(tip, { direction: "top", offset: [0, -17] });
+          marker.on("dragend", (ev) => {
+            if (marker._wptLocked) return;
+            const ll = ev.target.getLatLng();
+            if (callbacks.onWaypointDrag) callbacks.onWaypointDrag(marker._wptIdx, ll.lng, ll.lat);
+          });
+          marker.on("contextmenu", (ev) => {
+            if (marker._wptLocked) return;
+            L.DomEvent.preventDefault(ev);
+            L.DomEvent.stopPropagation(ev);
+            if (callbacks.onWaypointRightClick) callbacks.onWaypointRightClick(marker._wptIdx);
+          });
+          waypointMarkers.push({
+            marker,
+            lat: pt.lat,
+            lon: pt.lon,
+            cls,
+            label,
+            tip,
+            locked: isLockedEnd,
+          });
         }
-      });
+      }
     },
 
     setNogos(jsonStr) {
@@ -780,6 +1110,7 @@
           fillOpacity: 0.24,
           weight: 2,
           dashArray: "6 4",
+          renderer: vectorRenderer,
         }).addTo(nogoLayer);
         circle.bindTooltip(`Nogo ${Math.round(n.radius)} m (right-click to remove)`, {
           sticky: true,
@@ -801,6 +1132,7 @@
           fillOpacity: 0.24,
           weight: 2,
           dashArray: "6 4",
+          renderer: vectorRenderer,
         }).addTo(nogoPolygonLayer);
         poly.bindTooltip(
           `Nogo polygon (${p.points.length} vertices — right-click to remove)`,
@@ -817,7 +1149,13 @@
       draftPolygonLayer.clearLayers();
       if (pts.length === 0) return;
       const latlngs = toLatLngs(pts);
-      const draftStyle = { color: "#ea580c", weight: 2, dashArray: "4 4", interactive: false };
+      const draftStyle = {
+        color: "#ea580c",
+        weight: 2,
+        dashArray: "4 4",
+        interactive: false,
+        renderer: vectorRenderer,
+      };
       if (latlngs.length >= 3) {
         L.polygon(latlngs, { ...draftStyle, fillColor: "#fb923c", fillOpacity: 0.18 }).addTo(
           draftPolygonLayer
@@ -833,43 +1171,50 @@
           fillColor: "#ea580c",
           fillOpacity: 1,
           interactive: false,
+          renderer: vectorRenderer,
         }).addTo(draftPolygonLayer);
       });
     },
 
-    setRoute(coordsJson, slopeJson, useSlope) {
+    setRouteBinary(coordsFlat, slopeFlat, slopeColors, slopeCounts, useSlope) {
       if (!map || !routeLayer) return;
-      const coords = safeParseJson(coordsJson, "setRoute");
-      if (coords === null) return;
+      if (selRaf !== null) {
+        cancelAnimationFrame(selRaf);
+        selRaf = null;
+      }
+      pendingSelection = null;
       routeLayer.clearLayers();
       routeHitLine = null;
-      if (!Array.isArray(coords) || coords.length < 2) {
+      routeCache = null;
+      if (!coordsFlat || coordsFlat.length < 4) {
         selection?.group.remove();
         selection = null;
         return;
       }
-      const latlngs = toLatLngs(coords);
 
+      const latlngs = flatToLatLngs(coordsFlat, 0, coordsFlat.length >> 1);
       // Crisp white outer casing so route stands out cleanly on OSM/CyclOSM/Topo maps
-      if (useSlope && slopeJson) {
-        addCasedLine(routeLayer, latlngs, { weight: 8, opacity: 0.9 }, null);
-        const slopeSegs = safeParseJson(slopeJson, "setRoute.slope");
-        for (const seg of Array.isArray(slopeSegs) ? slopeSegs : []) {
-          if (!seg || !Array.isArray(seg.pts) || seg.pts.length < 2) continue;
-          L.polyline(toLatLngs(seg.pts), {
-            color: safeColor(seg.color, "#315bee"),
-            weight: 4.8,
-            opacity: 0.95,
-            ...LINE_CAPS,
-          }).addTo(routeLayer);
-        }
+      const casing = L.polyline(latlngs, {
+        color: "#ffffff",
+        weight: 8,
+        opacity: 0.9,
+        renderer: vectorRenderer,
+        ...LINE_CAPS,
+      }).addTo(routeLayer);
+
+      const showingSlope = Boolean(useSlope);
+      let classicLine = null;
+      let slopeGroup = null;
+      if (showingSlope) {
+        slopeGroup = buildSlopeGroup(slopeFlat, slopeColors, slopeCounts).addTo(routeLayer);
       } else {
-        addCasedLine(
-          routeLayer,
-          latlngs,
-          { weight: 8, opacity: 0.9 },
-          { color: "#315bee", weight: 4.8, opacity: 0.95 }
-        );
+        classicLine = L.polyline(latlngs, {
+          color: "#315bee",
+          weight: 4.8,
+          opacity: 0.95,
+          renderer: vectorRenderer,
+          ...LINE_CAPS,
+        }).addTo(routeLayer);
       }
 
       // Transparent wider hit target on top so clicking anywhere along the route inserts a via-point
@@ -882,77 +1227,89 @@
           if (callbacks.onRouteClick) callbacks.onRouteClick(ev.latlng.lng, ev.latlng.lat);
         }
       );
-      // Keep the selection visible when switching between slope and blue.
+
+      routeCache = {
+        latlngs,
+        casing,
+        classicLine,
+        slopeGroup,
+        slopeFlat,
+        slopeColors,
+        slopeCounts,
+        showingSlope,
+      };
+      // Keep any active selection and hover marker stacked above the route.
       selection?.group.bringToFront();
+      hoverMarker?.bringToFront();
+    },
+
+    setRouteColorMode(useSlope) {
+      if (!map || !routeLayer || !routeCache) return;
+      const wantSlope = Boolean(useSlope);
+      if (routeCache.showingSlope === wantSlope) return;
+
+      if (wantSlope) {
+        if (routeCache.classicLine) routeLayer.removeLayer(routeCache.classicLine);
+        if (!routeCache.slopeGroup) {
+          routeCache.slopeGroup = buildSlopeGroup(
+            routeCache.slopeFlat,
+            routeCache.slopeColors,
+            routeCache.slopeCounts
+          );
+        }
+        routeCache.slopeGroup.addTo(routeLayer);
+      } else {
+        if (routeCache.slopeGroup) routeLayer.removeLayer(routeCache.slopeGroup);
+        if (!routeCache.classicLine) {
+          routeCache.classicLine = L.polyline(routeCache.latlngs, {
+            color: "#315bee",
+            weight: 4.8,
+            opacity: 0.95,
+            renderer: vectorRenderer,
+            ...LINE_CAPS,
+          });
+        }
+        routeCache.classicLine.addTo(routeLayer);
+      }
+      routeCache.showingSlope = wantSlope;
+      routeHitLine?.bringToFront();
+      selection?.group.bringToFront();
+      hoverMarker?.bringToFront();
     },
 
     setRouteSelection(start, end, reveal) {
-      if (!routeHitLine || !(start < end)) {
-        selection?.group.remove();
-        selection = null;
+      // Clear immediately or flush immediately when revealing (climb click / drag release).
+      if (!routeHitLine || !(start < end) || reveal) {
+        if (selRaf !== null) {
+          cancelAnimationFrame(selRaf);
+          selRaf = null;
+        }
+        pendingSelection = null;
+        applyRouteSelection(start, end, Boolean(reveal));
         return;
       }
-
-      // The hit line has one vertex per route point even in slope mode.
-      const points = routeHitLine.getLatLngs();
-      if (!points || points.length < 2) {
-        selection?.group.remove();
-        selection = null;
-        return;
-      }
-      const maxIdx = points.length - 1;
-      const clampedStart = Math.max(0, Math.min(maxIdx, Number(start)));
-      const clampedEnd = Math.max(0, Math.min(maxIdx, Number(end)));
-      if (!(clampedStart < clampedEnd)) {
-        selection?.group.remove();
-        selection = null;
-        return;
-      }
-      const at = (index) => {
-        const i = Math.floor(index);
-        if (i >= maxIdx) return points[maxIdx];
-        const t = index - i;
-        if (!t || i + 1 >= points.length) return points[i];
-        const a = points[i], b = points[i + 1];
-        return L.latLng(a.lat + t * (b.lat - a.lat), a.lng + t * (b.lng - a.lng));
-      };
-      const segment = points.slice(Math.floor(clampedStart) + 1, Math.ceil(clampedEnd));
-      segment.unshift(at(clampedStart));
-      segment.push(at(clampedEnd));
-      // Update the same paths while dragging, including both endpoint dots.
-      if (!selection) {
-        const group = L.featureGroup().addTo(map);
-        const casing = L.polyline([], { ...LINE_CAPS, weight: 11, color: "#1e293b" }).addTo(group);
-        const line = L.polyline([], {
-          ...LINE_CAPS, weight: 7, color: "#fbbf24", className: "route-selection",
-        }).addTo(group);
-        const dot = (pt) => L.circleMarker(pt, {
-          radius: 6, color: "#1e293b", weight: 3, fillColor: "#fbbf24",
-          fillOpacity: 1, interactive: false,
-        }).addTo(group);
-        selection = { group, casing, line, first: dot(segment[0]), last: dot(segment.at(-1)) };
-      }
-      selection.casing.setLatLngs(segment);
-      selection.line.setLatLngs(segment);
-      selection.first.setLatLng(segment[0]);
-      selection.last.setLatLng(segment.at(-1));
-
-      const bounds = selection.line.getBounds();
-      if (reveal && !map.getBounds().contains(bounds)) {
-        map.fitBounds(bounds, { padding: [36, 36], maxZoom: map.getZoom() });
-      }
+      pendingSelection = { start, end, reveal: false };
+      if (selRaf !== null) return;
+      selRaf = requestAnimationFrame(() => {
+        selRaf = null;
+        const next = pendingSelection;
+        pendingSelection = null;
+        if (next) applyRouteSelection(next.start, next.end, next.reveal);
+      });
     },
 
-    setParcoursSegments(jsonStr) {
+    setParcoursSegments(metaJson, coordsArrays) {
       if (!map || !parcoursLayer) return;
-      const segs = safeParseJson(jsonStr, "setParcoursSegments");
+      const segs = safeParseJson(metaJson, "setParcoursSegments");
       if (!Array.isArray(segs)) return;
       parcoursLayer.clearLayers();
       if (segs.length === 0) return;
 
-      for (const seg of segs) {
-        if (!seg.visible || !seg.coords || seg.coords.length < 2) continue;
-        const latlngs = toLatLngs(seg.coords);
+      for (let i = 0; i < segs.length; i++) {
+        const seg = segs[i];
+        const flat = coordsArrays?.[i];
+        if (!seg.visible || !flat || flat.length < 4) continue;
+        const latlngs = flatToLatLngs(flat, 0, flat.length >> 1);
         const col = safeColor(seg.color, "#9333ea");
         const num = seg.index + 1;
         const ascPart = seg.ascent_m > 0 ? ` · +${seg.ascent_m} m` : "";
@@ -974,6 +1331,7 @@
           opacity: 0.55,
           dashArray: "6 8",
           interactive: false,
+          renderer: vectorRenderer,
         }).addTo(parcoursLayer);
 
         // Start & End markers for each mandatory parcours segment
@@ -1004,15 +1362,17 @@
       }
     },
 
-    setSavedFreeLegs(jsonStr) {
+    setSavedFreeLegs(metaJson, coordsArrays) {
       if (!map || !savedLegsLayer) return;
       savedLegsLayer.clearLayers();
-      const legs = JSON.parse(jsonStr);
-      if (!legs || legs.length === 0) return;
+      const legs = safeParseJson(metaJson, "setSavedFreeLegs");
+      if (!Array.isArray(legs) || legs.length === 0) return;
 
-      for (const leg of legs) {
-        if (!leg.coords || leg.coords.length < 2) continue;
-        const latlngs = toLatLngs(leg.coords);
+      for (let i = 0; i < legs.length; i++) {
+        const leg = legs[i];
+        const flat = coordsArrays?.[i];
+        if (!flat || flat.length < 4) continue;
+        const latlngs = flatToLatLngs(flat, 0, flat.length >> 1);
         const legNum = leg.index + 1;
         const legTitle = `${escapeHtml(leg.from_name)} → ${escapeHtml(leg.to_name)}`;
 
@@ -1034,6 +1394,7 @@
             opacity: 0.65,
             dashArray: "5 8",
             interactive: false,
+            renderer: vectorRenderer,
           }).addTo(savedLegsLayer);
           tip = `<strong>Unplanned Leg ${legNum}: ${legTitle}</strong><br/>Click to plan this free leg`;
         }
@@ -1064,6 +1425,7 @@
             fillColor: "#10b981",
             fillOpacity: 0.05,
             interactive: false,
+            renderer: vectorRenderer,
           }
         ).addTo(segmentLayer);
       });
@@ -1079,23 +1441,20 @@
         return;
       }
       if (!hoverMarker) {
+        // Keep hoverMarker on SVG so it paints above SVG route-selection highlights.
         hoverMarker = L.circleMarker([lat, lon], {
           radius: 7,
           color: "#1e293b",
           fillColor: "#f59e0b",
           fillOpacity: 1.0,
           weight: 2.5,
+          interactive: false,
+          renderer: svgRenderer,
         }).addTo(map);
       } else {
         hoverMarker.setLatLng([lat, lon]);
       }
-    },
-
-    fitRoute(jsonStr) {
-      if (!map) return;
-      const coords = JSON.parse(jsonStr);
-      if (!coords || coords.length < 2) return;
-      map.fitBounds(L.latLngBounds(toLatLngs(coords)), { padding: [36, 36] });
+      hoverMarker.bringToFront();
     },
 
     panTo(lon, lat) {
@@ -1127,8 +1486,8 @@
     setPois(jsonStr) {
       if (!map || !poiLayer) return;
       poiLayer.clearLayers();
-      const pois = JSON.parse(jsonStr);
-      if (!pois || pois.length === 0) return;
+      const pois = safeParseJson(jsonStr, "setPois");
+      if (!Array.isArray(pois) || pois.length === 0) return;
 
       for (const poi of pois) {
         const bg = poi.color || "#2563eb";
@@ -1143,59 +1502,11 @@
           `${escapeHtml(poi.name)} · ${escapeHtml(poi.category_label)}`,
           { direction: "top", offset: [0, -14] }
         );
-
-        const linkEls = [
-          extLink(poi.website, "Website"),
-          extLink(poi.osm_url, "OSM"),
-        ].filter(Boolean);
-
-        const container = el(
-          "div",
-          { class: "poi-popup" },
-          el(
-            "div",
-            { class: "poi-popup-head" },
-            el("span", { class: "poi-popup-cat", style: { background: bg } }, poi.category_label || "POI"),
-            typeof poi.route_dist_m === "number" &&
-              el("span", { class: "poi-popup-km" }, `km ${(poi.route_dist_m / 1000).toFixed(1)}`)
-          ),
-          el("div", { class: "poi-popup-title" }, poi.name || "Point of interest"),
-          poi.detail && el("div", { class: "poi-popup-meta" }, poi.detail),
-          poi.opening_hours && el("div", { class: "poi-popup-meta" }, `Hours: ${poi.opening_hours}`),
-          poi.phone && el("div", { class: "poi-popup-meta" }, `Tel: ${poi.phone}`),
-          linkEls.length > 0 && el("div", { class: "poi-popup-links" }, linkEls),
-          el(
-            "div",
-            { class: "poi-popup-actions" },
-            el(
-              "button",
-              {
-                type: "button",
-                class: "poi-popup-btn poi-popup-btn-primary",
-                onClick: (ev) => {
-                  ev.stopPropagation();
-                  if (callbacks.onPoiAddVia) callbacks.onPoiAddVia(poi.lon, poi.lat);
-                  marker.closePopup();
-                },
-              },
-              "+ Via-point"
-            ),
-            el(
-              "button",
-              {
-                type: "button",
-                class: "poi-popup-btn",
-                onClick: (ev) => {
-                  ev.stopPropagation();
-                  if (callbacks.onPoiTogglePin) callbacks.onPoiTogglePin(poi.id);
-                  marker.closePopup();
-                },
-              },
-              poi.pinned ? "Unpin GPX" : "Pin to GPX"
-            )
-          )
-        );
-        marker.bindPopup(container, { maxWidth: 260, className: "brouter-rich-popup" });
+        // Lazy popup factory: build DOM subtree and listeners only when opened.
+        marker.bindPopup(() => buildPoiPopup(poi, marker), {
+          maxWidth: 260,
+          className: "brouter-rich-popup",
+        });
       }
     },
 

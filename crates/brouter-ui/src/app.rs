@@ -120,7 +120,7 @@ fn commit_roundtrip_result(state: UiState, res: Result<RoundtripResult, String>)
     state.loading.set(false);
     match res {
         Ok(rt) => {
-            let coords_fit = rt.route.coords_json.clone();
+            let bounds = rt.route.geo_bounds();
             state.error.set(None);
             state.local_exports.set(rt.exports);
             state.route.set(Some(rt.route));
@@ -131,7 +131,9 @@ fn commit_roundtrip_result(state: UiState, res: Result<RoundtripResult, String>)
                 state.skip_next_route_calc.set(true);
                 state.waypoints.set(wpts);
             }
-            map_bridge::fit_route(&coords_fit);
+            if let Some((w, s, e, n)) = bounds {
+                map_bridge::fit_geo_bounds(w, s, e, n);
+            }
             state.roundtrip_open.set(false);
         }
         Err(e) => state.error.set(Some(e)),
@@ -335,9 +337,12 @@ pub fn App() -> impl IntoView {
                 if let Some((start, end)) = state.select_free_leg((from_id, to_id)) {
                     state.sidebar_tab.set(SidebarTab::Parcours);
                     state.sidebar_open.set(true);
-                    let bounds_json = serde_json::to_string(&[[start.0, start.1], [end.0, end.1]])
-                        .unwrap_or_else(|_| "[]".to_owned());
-                    map_bridge::fit_route(&bounds_json);
+                    map_bridge::fit_geo_bounds(
+                        start.0.min(end.0),
+                        start.1.min(end.1),
+                        start.0.max(end.0),
+                        start.1.max(end.1),
+                    );
                 }
             },
             move |zoom, lat, lon, private| {
@@ -369,6 +374,9 @@ pub fn App() -> impl IntoView {
         if !saved_uid.is_empty() {
             sync_squadrats_uid(state, &saved_uid, false);
         }
+    });
+    on_cleanup(|| {
+        map_bridge::cleanup_map();
     });
 
     // Sync waypoints, nogos, polygons, active segments, parcours overlays, and saved free legs to Leaflet
@@ -486,18 +494,17 @@ pub fn App() -> impl IntoView {
         }
     });
 
-    // Re-style route polyline on map whenever route OR color mode changes
+    // Sync route geometry to Leaflet via Float64Array whenever the computed route changes
     Effect::new(move |_| {
-        let route = state.route.get();
+        state.route.with(|route| {
+            let use_slope = state.route_color_mode.get_untracked() == RouteColorMode::Slope;
+            map_bridge::sync_route(route.as_ref(), use_slope);
+        });
+    });
+    // Swap cached Classic/Slope layers in place without re-transferring coordinates
+    Effect::new(move |_| {
         let use_slope = state.route_color_mode.get() == RouteColorMode::Slope;
-        match route {
-            Some(r) => map_bridge::sync_route_styled(
-                Some(&r.coords_json),
-                Some(&r.slope_segments_json),
-                use_slope,
-            ),
-            None => map_bridge::sync_route_styled(None, None, use_slope),
-        }
+        map_bridge::set_route_color_mode(use_slope);
     });
 
     // Sync elevation hover marker to Leaflet map
@@ -716,8 +723,13 @@ pub fn App() -> impl IntoView {
     };
 
     let fit_route = move || {
-        if let Some(route) = state.route.read_untracked().as_ref() {
-            map_bridge::fit_route(&route.coords_json);
+        if let Some((w, s, e, n)) = state
+            .route
+            .read_untracked()
+            .as_ref()
+            .and_then(ComputedRoute::geo_bounds)
+        {
+            map_bridge::fit_geo_bounds(w, s, e, n);
         }
     };
     let map_search_input = NodeRef::<leptos::html::Input>::new();

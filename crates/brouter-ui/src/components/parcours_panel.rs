@@ -17,7 +17,7 @@ use crate::components::sidebar::{
 use crate::components::waypoint_list::WaypointList;
 use crate::map_bridge;
 use crate::parcours::{
-    FreeLegKey, SavedFreeLeg, collect_race_fit_coords_json, compute_race_totals,
+    FreeLegKey, SavedFreeLeg, collect_race_fit_bounds, compute_race_totals,
     export_free_leg_gpx, export_stitched_race_gpx, natural_filename_cmp, parse_gpx_track,
 };
 use crate::state::{EngineBackend, SidebarTab, UiState};
@@ -58,8 +58,8 @@ pub fn import_gpx_files(mut gpx_files: Vec<web_sys::File>, state: UiState, open_
         if added_count > 0 {
             let segs = state.parcours_segments.get_untracked();
             let legs = state.free_legs.get_untracked();
-            if let Some(fit_json) = collect_race_fit_coords_json(&segs, &legs) {
-                map_bridge::fit_route(&fit_json);
+            if let Some((w, s, e, n)) = collect_race_fit_bounds(&segs, &legs) {
+                map_bridge::fit_geo_bounds(w, s, e, n);
             }
             if open_tab_when_multi && (batch_len > 1 || segs.len() > 1) {
                 state.sidebar_tab.set(SidebarTab::Parcours);
@@ -221,8 +221,8 @@ pub fn ParcoursPanel(
 
             let segs_now = state.parcours_segments.get_untracked();
             let legs_now = state.free_legs.get_untracked();
-            if let Some(fit_json) = collect_race_fit_coords_json(&segs_now, &legs_now) {
-                map_bridge::fit_route(&fit_json);
+            if let Some((w, s, e, n)) = collect_race_fit_bounds(&segs_now, &legs_now) {
+                map_bridge::fit_geo_bounds(w, s, e, n);
             }
             if failed > 0 {
                 state.error.set(Some(format!(
@@ -371,9 +371,9 @@ pub fn ParcoursPanel(
                                     on:click=move |_| {
                                         let s = state.parcours_segments.get_untracked();
                                         let l = state.free_legs.get_untracked();
-                                        if let Some(json) = collect_race_fit_coords_json(&s, &l) {
+                                        if let Some((w, s, e, n)) = collect_race_fit_bounds(&s, &l) {
                                             state.reveal_map();
-                                            map_bridge::fit_route(&json);
+                                            map_bridge::fit_geo_bounds(w, s, e, n);
                                         }
                                     }
                                 >
@@ -429,8 +429,7 @@ pub fn ParcoursPanel(
                                 let seg_pts_len = seg.points.len();
                                 let seg_visible = seg.visible;
                                 let is_last_seg = idx + 1 >= seg_count;
-                                let seg_fit_coords: Vec<[f64; 2]> = seg.points.iter().map(|p| [p.lon, p.lat]).collect();
-                                let seg_fit_json = serde_json::to_string(&seg_fit_coords).unwrap_or_else(|_| "[]".to_owned());
+                                let seg_bounds = seg.geo_bounds();
 
                                 // Build optional Free Leg card immediately after this segment
                                 let next_leg_view = segs.get(idx + 1).map(|next_seg| {
@@ -468,9 +467,9 @@ pub fn ParcoursPanel(
                                     let route_for_dl = active_route_opt.clone();
                                     let from_for_dl = from_name.clone();
                                     let to_for_dl = to_name.clone();
-                                    let fit_leg_coords = active_route_opt
+                                    let fit_leg_bounds = active_route_opt
                                         .as_ref()
-                                        .map(|r| r.coords_json.clone());
+                                        .and_then(|r| r.geo_bounds());
 
                                     let status_text = if is_active && state.loading.get() {
                                         "Routing…"
@@ -525,9 +524,12 @@ pub fn ParcoursPanel(
                                                                 class:primary=active_route_opt.is_none()
                                                                 on:click=move |_| {
                                                                     if let Some((start, end)) = state.select_free_leg(key) {
-                                                                        let bounds_json = serde_json::to_string(&[[start.0, start.1], [end.0, end.1]])
-                                                                            .unwrap_or_else(|_| "[]".to_owned());
-                                                                        map_bridge::fit_route(&bounds_json);
+                                                                        map_bridge::fit_geo_bounds(
+                                                                            start.0.min(end.0),
+                                                                            start.1.min(end.1),
+                                                                            start.0.max(end.0),
+                                                                            start.1.max(end.1),
+                                                                        );
                                                                     }
                                                                 }
                                                             >{label}</button>
@@ -595,7 +597,6 @@ pub fn ParcoursPanel(
                                             })}
 
                                             {is_active.then(|| {
-                                                let fit_opt = fit_leg_coords.clone();
                                                 view! {
                                                     <div class="active-leg-editor">
                                                         <ProfilePicker state=state />
@@ -605,12 +606,12 @@ pub fn ParcoursPanel(
 
                                                         <div class="active-leg-foot">
                                                             <span class="hint-sub">"Click map or route line to add via-points."</span>
-                                                            {fit_opt.map(|cj| view! {
+                                                            {fit_leg_bounds.map(|(w, s, e, n)| view! {
                                                                 <button
                                                                     class="btn-compact"
                                                                     on:click=move |_| {
                                                                         state.reveal_map();
-                                                                        map_bridge::fit_route(&cj);
+                                                                        map_bridge::fit_geo_bounds(w, s, e, n);
                                                                     }
                                                                 >"Fit leg"</button>
                                                             })}
@@ -630,8 +631,10 @@ pub fn ParcoursPanel(
                                                     class="parcours-jump"
                                                     title="Zoom map to this mandatory parcours segment"
                                                     on:click=move |_| {
-                                                        state.reveal_map();
-                                                        map_bridge::fit_route(&seg_fit_json);
+                                                        if let Some((w, s, e, n)) = seg_bounds {
+                                                            state.reveal_map();
+                                                            map_bridge::fit_geo_bounds(w, s, e, n);
+                                                        }
                                                     }
                                                 >
                                                     <span class="parcours-badge" style=format!("background:{seg_color};")>
