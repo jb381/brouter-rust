@@ -2,11 +2,12 @@
 
 use std::collections::HashMap;
 
-use js_sys::{Array, Function, Reflect};
+use js_sys::{Array, Function, Promise, Reflect, Uint32Array};
 use serde::Serialize;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
 use wasm_bindgen::closure::Closure;
+use wasm_bindgen_futures::JsFuture;
 
 use crate::api::{NogoCircle, NogoPolygon, SegmentInfo, WaypointPt, downsample_lon_lat};
 use crate::enrichment::{
@@ -14,6 +15,10 @@ use crate::enrichment::{
     wmo_weather_label,
 };
 use crate::parcours::{FreeLegKey, ParcoursSegment, SavedFreeLeg};
+use crate::squadrats::{
+    SquadratsDataset, SquadratsPrefs, SquadratsRouteImpact, UberSquare, ZOOM_SQUADRAT,
+    ZOOM_SQUADRATINHO, pack_tile_pairs, unpack_tile_pairs,
+};
 
 fn bridge_obj() -> Option<JsValue> {
     let win = web_sys::window()?;
@@ -408,4 +413,216 @@ pub fn sync_weather(report: Option<&RouteWeatherReport>, tz_offset_east_min: i32
         None => Vec::new(),
     };
     send_json("setWeatherPoints", &payload);
+}
+
+/// Fits the map smoothly to a geographic bounding box `(west, south, east, north)`.
+pub fn fit_geo_bounds(west: f64, south: f64, east: f64, north: f64) {
+    let args = Array::new();
+    args.push(&JsValue::from_f64(west));
+    args.push(&JsValue::from_f64(south));
+    args.push(&JsValue::from_f64(east));
+    args.push(&JsValue::from_f64(north));
+    call_bridge("fitGeoBounds", &args);
+}
+
+/// Registers a callback invoked when the user toggles the "Squadrats" overlay in Leaflet's layer control.
+pub fn register_squadrats_callbacks<F>(on_visible_change: F)
+where
+    F: Fn(bool) + 'static,
+{
+    let args = Array::new();
+    push_cb!(args, dyn Fn(bool), on_visible_change);
+    call_bridge("setSquadratsCallbacks", &args);
+}
+
+#[derive(Serialize)]
+struct JsSquadratsMeta {
+    z14_uber: Option<UberSquare>,
+    z17_uber: Option<UberSquare>,
+    z17_locked: bool,
+}
+
+/// Transfers packed Squadrats visited, Yard, and 1-tile Yard target coordinate pairs to Leaflet
+/// via `Uint32Array` (zero JSON serialization overhead for 100k+ tiles).
+pub fn sync_squadrats_data(dataset: Option<&SquadratsDataset>) {
+    let Some(ds) = dataset else {
+        let empty = Uint32Array::new_with_length(0);
+        let meta = serde_json::to_string(&JsSquadratsMeta {
+            z14_uber: None,
+            z17_uber: None,
+            z17_locked: false,
+        })
+        .unwrap_or_else(|_| "{}".to_owned());
+        let args = Array::new();
+        for _ in 0..6 {
+            args.push(&empty);
+        }
+        args.push(&JsValue::from_str(&meta));
+        call_bridge("setSquadratsData", &args);
+        return;
+    };
+
+    let z14 = pack_tile_pairs(&ds.z14_tiles);
+    let z17 = pack_tile_pairs(&ds.z17_tiles);
+    let z14_yard = pack_tile_pairs(&ds.z14.yard_tiles);
+    let z17_yard = pack_tile_pairs(&ds.z17.yard_tiles);
+    let z14_targets = pack_tile_pairs(&ds.z14.yard_targets);
+    let z17_targets = pack_tile_pairs(&ds.z17.yard_targets);
+    let meta = serde_json::to_string(&JsSquadratsMeta {
+        z14_uber: ds.z14.uber,
+        z17_uber: ds.z17.uber,
+        z17_locked: ds.z17_locked,
+    })
+    .unwrap_or_else(|_| "{}".to_owned());
+
+    let args = Array::new();
+    args.push(&Uint32Array::from(z14.as_slice()));
+    args.push(&Uint32Array::from(z17.as_slice()));
+    args.push(&Uint32Array::from(z14_yard.as_slice()));
+    args.push(&Uint32Array::from(z17_yard.as_slice()));
+    args.push(&Uint32Array::from(z14_targets.as_slice()));
+    args.push(&Uint32Array::from(z17_targets.as_slice()));
+    args.push(&JsValue::from_str(&meta));
+    call_bridge("setSquadratsData", &args);
+}
+
+/// Transfers the active route's newly collected Squadrats & Squadratinhos to Leaflet for live highlighting.
+pub fn sync_squadrats_route_impact(impact: Option<&SquadratsRouteImpact>) {
+    let (n14, n17) = match impact {
+        Some(imp) => (pack_tile_pairs(&imp.new_z14), pack_tile_pairs(&imp.new_z17)),
+        None => (Vec::new(), Vec::new()),
+    };
+    let args = Array::of2(
+        &Uint32Array::from(n14.as_slice()),
+        &Uint32Array::from(n17.as_slice()),
+    );
+    call_bridge("setSquadratsRouteNew", &args);
+}
+
+#[derive(Serialize)]
+struct JsSquadratsOptions<'a> {
+    visible: bool,
+    grid_mode: &'a str,
+    opacity: f64,
+    show_grid: bool,
+    show_yard: bool,
+    show_uber: bool,
+    show_targets: bool,
+    show_route_new: bool,
+}
+
+/// Syncs Squadrats overlay display preferences (visibility, zoom mode, opacity, layer toggles) to Leaflet.
+pub fn sync_squadrats_options(prefs: &SquadratsPrefs) {
+    let opacity = if prefs.opacity.is_finite() {
+        prefs.opacity.clamp(0.05, 0.85)
+    } else {
+        0.26
+    };
+    let opts = JsSquadratsOptions {
+        visible: prefs.visible,
+        grid_mode: prefs.grid_mode.as_js_str(),
+        opacity,
+        show_grid: prefs.show_grid,
+        show_yard: prefs.show_yard,
+        show_uber: prefs.show_uber,
+        show_targets: prefs.show_targets,
+        show_route_new: prefs.show_route_new,
+    };
+    send_json("setSquadratsOptions", &opts);
+}
+
+/// Cached Squadrats snapshot loaded from IndexedDB via `map.js`.
+pub struct CachedSquadratsPayload {
+    pub timestamp_ms: Option<u64>,
+    pub z14_tiles: std::collections::HashSet<crate::squadrats::TileCoord>,
+    pub z17_tiles: std::collections::HashSet<crate::squadrats::TileCoord>,
+    pub z17_locked: bool,
+}
+
+/// Loads a cached Squadrats tile snapshot from IndexedDB for `uid`, if available.
+pub async fn load_squadrats_cache(uid: &str) -> Option<CachedSquadratsPayload> {
+    let obj = bridge_obj()?;
+    let func_val = Reflect::get(&obj, &JsValue::from_str("loadSquadratsCache")).ok()?;
+    let func = func_val.dyn_ref::<Function>()?;
+    let promise_val = func.call1(&obj, &JsValue::from_str(uid)).ok()?;
+    let promise = promise_val.dyn_into::<Promise>().ok()?;
+    let result = JsFuture::from(promise).await.ok()?;
+    if result.is_null() || result.is_undefined() {
+        return None;
+    }
+    let ts = Reflect::get(&result, &JsValue::from_str("timestamp"))
+        .ok()
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|v| v as u64);
+    let z17_locked = Reflect::get(&result, &JsValue::from_str("z17Locked"))
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let z14_arr = Reflect::get(&result, &JsValue::from_str("z14"))
+        .ok()
+        .and_then(|v| v.dyn_into::<Uint32Array>().ok())
+        .map(|a| a.to_vec())
+        .unwrap_or_default();
+    let z17_arr = Reflect::get(&result, &JsValue::from_str("z17"))
+        .ok()
+        .and_then(|v| v.dyn_into::<Uint32Array>().ok())
+        .map(|a| a.to_vec())
+        .unwrap_or_default();
+    if z14_arr.is_empty() && z17_arr.is_empty() {
+        return None;
+    }
+    Some(CachedSquadratsPayload {
+        timestamp_ms: ts,
+        z14_tiles: unpack_tile_pairs(&z14_arr, ZOOM_SQUADRAT),
+        z17_tiles: unpack_tile_pairs(&z17_arr, ZOOM_SQUADRATINHO),
+        z17_locked,
+    })
+}
+
+/// Persists a packed Squadrats tile snapshot into IndexedDB (best-effort, ignores private-mode blocks).
+pub async fn save_squadrats_cache(uid: &str, ds: &SquadratsDataset) {
+    let Some(obj) = bridge_obj() else {
+        return;
+    };
+    let Ok(func_val) = Reflect::get(&obj, &JsValue::from_str("saveSquadratsCache")) else {
+        return;
+    };
+    let Some(func) = func_val.dyn_ref::<Function>() else {
+        return;
+    };
+    let z14 = pack_tile_pairs(&ds.z14_tiles);
+    let z17 = pack_tile_pairs(&ds.z17_tiles);
+    let args = Array::new();
+    args.push(&JsValue::from_str(uid));
+    args.push(&match ds.timestamp_ms {
+        Some(ts) => JsValue::from_f64(ts as f64),
+        None => JsValue::NULL,
+    });
+    args.push(&Uint32Array::from(z14.as_slice()));
+    args.push(&Uint32Array::from(z17.as_slice()));
+    args.push(&JsValue::from_bool(ds.z17_locked));
+    if let Ok(promise_val) = func.apply(&obj, &args)
+        && let Ok(promise) = promise_val.dyn_into::<Promise>()
+    {
+        let _ = JsFuture::from(promise).await;
+    }
+}
+
+/// Removes a cached Squadrats snapshot from IndexedDB.
+pub async fn clear_squadrats_cache(uid: &str) {
+    let Some(obj) = bridge_obj() else {
+        return;
+    };
+    let Ok(func_val) = Reflect::get(&obj, &JsValue::from_str("clearSquadratsCache")) else {
+        return;
+    };
+    let Some(func) = func_val.dyn_ref::<Function>() else {
+        return;
+    };
+    if let Ok(promise_val) = func.call1(&obj, &JsValue::from_str(uid))
+        && let Ok(promise) = promise_val.dyn_into::<Promise>()
+    {
+        let _ = JsFuture::from(promise).await;
+    }
 }

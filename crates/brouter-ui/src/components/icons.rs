@@ -35,6 +35,13 @@ macro_rules! svg_icons {
 }
 
 svg_icons! {
+    IconGrid("ui-icon", "2") => {
+        <rect x="3" y="3" width="18" height="18" rx="2" />
+        <path d="M9 3v18m6-18v18M3 9h18M3 15h18" />
+    },
+    IconRefresh("ui-icon-sm", "2") => {
+        <path d="M21 4v6h-6M3 20v-6h6M4 9a8.5 8.5 0 0 1 14-3l3 4M3 14l3 4a8.5 8.5 0 0 0 14-3" />
+    },
     IconBike("ui-icon", "2") => {
         <circle cx="5.5" cy="17.5" r="3.5" />
         <circle cx="18.5" cy="17.5" r="3.5" />

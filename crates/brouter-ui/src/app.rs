@@ -15,15 +15,20 @@ use crate::api::{
 };
 use crate::components::elevation_chart::ElevationChart;
 use crate::components::icons::{
-    IconCheck, IconFit, IconLayers, IconLoop, IconMapPin, IconPolygon,
+    IconCheck, IconFit, IconGrid, IconLayers, IconLoop, IconMapPin, IconPolygon,
     IconRedo, IconSettings, IconShare, IconTrash, IconUndo, IconUpload,
 };
 use crate::components::parcours_panel::import_gpx_files;
 use crate::components::profile_editor::ProfileEditorModal;
 use crate::components::search_box::SearchBox;
 use crate::components::sidebar::{Sidebar, format_distance};
+use crate::components::squadrats_panel::SquadratsPopover;
 use crate::map_bridge;
 use crate::parcours::{FreeLegKey, SavedFreeLeg, compute_race_totals};
+use crate::squadrats::{
+    analyze_route_impact, import_squadrats_file, is_squadrats_filename, save_prefs as save_squadrats_prefs,
+    sync_squadrats_uid,
+};
 use crate::state::{DrawMode, EngineBackend, RouteColorMode, SidebarTab, UiState};
 use crate::wasm_engine::{
     EMBEDDED_PROFILES, LocalExports, WasmRouterStore, file_list_to_vec, load_rd5_files_into_wasm,
@@ -187,6 +192,8 @@ pub fn App() -> impl IntoView {
                 tools_open.set(false);
             } else if state.roundtrip_open.get_untracked() {
                 state.roundtrip_open.set(false);
+            } else if state.squadrats_popover_open.get_untracked() {
+                state.squadrats_popover_open.set(false);
             } else if state.draw_mode.get_untracked() == DrawMode::NogoPolygon
                 && state.ride_tab.get_untracked().is_none()
             {
@@ -349,6 +356,19 @@ pub fn App() -> impl IntoView {
                 state.toggle_pin_poi_by_id(&poi_id);
             },
         );
+        map_bridge::register_squadrats_callbacks(move |visible| {
+            if visible && state.squadrats_dataset.read_untracked().is_none() {
+                state.roundtrip_open.set(false);
+                state.squadrats_popover_open.set(true);
+            }
+            state.squadrats_prefs.update(|p| p.visible = visible);
+        });
+
+        // Auto-load saved Squadrats UID (instant IndexedDB cache + background freshness sync)
+        let saved_uid = state.squadrats_prefs.get_untracked().uid;
+        if !saved_uid.is_empty() {
+            sync_squadrats_uid(state, &saved_uid, false);
+        }
     });
 
     // Sync waypoints, nogos, polygons, active segments, parcours overlays, and saved free legs to Leaflet
@@ -369,8 +389,14 @@ pub fn App() -> impl IntoView {
         let draft = state.draft_polygon.get();
         map_bridge::sync_draft_polygon(&draft);
     });
+    Effect::new(move |_| {
+        if state.roundtrip_open.get() {
+            state.squadrats_popover_open.set(false);
+        }
+    });
     // Clear any in-progress polygon draft when leaving polygon draw mode
     Effect::new(move |_| {
+        state.squadrats_popover_open.set(false);
         if state.draw_mode.get() != DrawMode::NogoPolygon
             && !state.draft_polygon.get_untracked().is_empty()
         {
@@ -403,6 +429,35 @@ pub fn App() -> impl IntoView {
         let report = state.weather_report.get();
         let tz = state.tz_offset_east_min.get();
         map_bridge::sync_weather(report.as_ref(), tz);
+    });
+    // Persist Squadrats preferences in localStorage only when preferences themselves change
+    Effect::new(move |_| {
+        let prefs = state.squadrats_prefs.get();
+        save_squadrats_prefs(&prefs);
+    });
+    // Sync Squadrats visited/yard/target tile sets to Leaflet canvas overlay before visibility/options
+    Effect::new(move |_| {
+        state.squadrats_dataset.with(|ds| {
+            map_bridge::sync_squadrats_data(ds.as_ref());
+        });
+    });
+    // Live route-to-tile intersection & Yard/Übersquadrat diff whenever route or dataset changes
+    Effect::new(move |_| {
+        let impact = state.squadrats_dataset.with(|ds| {
+            let dataset = ds.as_ref()?;
+            state.route.with(|route| {
+                let r = route.as_ref()?;
+                Some(analyze_route_impact(dataset, &r.points))
+            })
+        });
+        map_bridge::sync_squadrats_route_impact(impact.as_ref());
+        state.squadrats_route_impact.set(impact);
+    });
+    // Sync Squadrats display options & effective visibility (masked off until a dataset is loaded)
+    Effect::new(move |_| {
+        let mut prefs = state.squadrats_prefs.get();
+        prefs.visible &= state.squadrats_dataset.read().as_ref().is_some_and(|ds| !ds.is_empty());
+        map_bridge::sync_squadrats_options(&prefs);
     });
     // A successful reroute replaces Some(route) directly. All projected
     // distances and wind bearings belong to the previous geometry.
@@ -550,10 +605,23 @@ pub fn App() -> impl IntoView {
     });
 
     let load_dropped_files = move |files: web_sys::FileList| {
-        let (rd5_files, gpx_files): (Vec<_>, Vec<_>) = file_list_to_vec(&files)
-            .into_iter()
-            .partition(|f| f.name().to_ascii_lowercase().ends_with(".rd5"));
+        let mut rd5_files = Vec::new();
+        let mut squadrats_files = Vec::new();
+        let mut gpx_files = Vec::new();
+        for f in file_list_to_vec(&files) {
+            let name = f.name();
+            if name.to_ascii_lowercase().ends_with(".rd5") {
+                rd5_files.push(f);
+            } else if is_squadrats_filename(&name) {
+                squadrats_files.push(f);
+            } else {
+                gpx_files.push(f);
+            }
+        }
         load_rd5_files_into_wasm(rd5_files, state, wasm_store, None);
+        if let Some(sq_file) = squadrats_files.into_iter().last() {
+            import_squadrats_file(state, sq_file, true);
+        }
         if !gpx_files.is_empty() {
             import_gpx_files(gpx_files, state, true);
         }
@@ -686,6 +754,21 @@ pub fn App() -> impl IntoView {
     let gpx_input_ref = NodeRef::<leptos::html::Input>::new();
     let planner_launch = NodeRef::<leptos::html::Button>::new();
     let planner_close = NodeRef::<leptos::html::Button>::new();
+    let tools_toggle_ref = NodeRef::<leptos::html::Button>::new();
+    // Restore focus to the Tools button when the Squadrats popover closes without opening the sidebar.
+    Effect::watch(
+        move || state.squadrats_popover_open.get(),
+        move |open, prev, _| {
+            if !*open
+                && prev == Some(&true)
+                && !state.sidebar_open.get_untracked()
+                && let Some(btn) = tools_toggle_ref.get_untracked()
+            {
+                let _ = btn.focus();
+            }
+        },
+        false,
+    );
     // The launcher disappears when the panel opens. Keep keyboard focus on its counterpart.
     Effect::watch(
         move || state.sidebar_open.get(),
@@ -706,7 +789,7 @@ pub fn App() -> impl IntoView {
             // Main workspace: full-bleed map + bottom elevation drawer + collapsible planner
             <div class="workspace" inert=move || state.editor_open.get()>
                 <Sidebar state=state wasm_store=wasm_store close_ref=planner_close>
-                    <button class="nav-import" aria-label="Import" title="Import one or more GPX parcours files or .rd5 routing tiles"
+                    <button class="nav-import" aria-label="Import" title="Import GPX parcours files, .rd5 routing tiles, or Squadrats .geojson / .kml"
                         on:click=move |_| {
                             if let Some(input) = gpx_input_ref.get() {
                                 input.click();
@@ -742,7 +825,7 @@ pub fn App() -> impl IntoView {
                         // Hidden multi-file input for GPX parcours & .rd5 import button
                         <input
                             type="file"
-                            accept=".gpx,.rd5,application/gpx+xml,text/xml"
+                            accept=".gpx,.rd5,.geojson,.kml,application/gpx+xml,application/geo+json,application/vnd.google-earth.kml+xml,text/xml"
                             multiple=true
                             style="display:none"
                             node_ref=gpx_input_ref
@@ -792,7 +875,7 @@ pub fn App() -> impl IntoView {
                         <div class="tools-backdrop" hidden=move || !tools_open.get()
                             on:click=move |_| tools_open.set(false)
                         ></div>
-                        <button class="tools-toggle" aria-controls="map-tools"
+                        <button class="tools-toggle" node_ref=tools_toggle_ref aria-controls="map-tools"
                             aria-expanded=move || tools_open.get().to_string()
                             on:click=move |_| tools_open.update(|open| *open = !*open)
                         ><IconSettings />"Tools"</button>
@@ -802,7 +885,7 @@ pub fn App() -> impl IntoView {
                         >
                             <button
                                 class="tool-btn"
-                                class:tool-active=move || state.draw_mode.get() == DrawMode::Waypoint && !state.roundtrip_open.get()
+                                class:tool-active=move || state.draw_mode.get() == DrawMode::Waypoint && !state.roundtrip_open.get() && !state.squadrats_popover_open.get()
                                 aria-label="Add waypoint"
                                 on:click=move |_| {
                                     state.roundtrip_open.set(false);
@@ -811,7 +894,7 @@ pub fn App() -> impl IntoView {
                             ><IconMapPin /></button>
                             <button
                                 class="tool-btn"
-                                class:tool-active=move || state.draw_mode.get() == DrawMode::NogoPolygon
+                                class:tool-active=move || state.draw_mode.get() == DrawMode::NogoPolygon && !state.squadrats_popover_open.get()
                                 aria-label="Avoid a polygon"
                                 on:click=move |_| {
                                     state.draft_polygon.set(Vec::new());
@@ -837,6 +920,16 @@ pub fn App() -> impl IntoView {
                                     state.roundtrip_open.update(|o| *o = !*o);
                                 }
                             ><IconLoop /></button>
+                            <button class="tool-btn sq-tool" title="Squadrats overlay" aria-label="Squadrats overlay"
+                                aria-controls=move || state.squadrats_popover_open.get().then_some("squadrats-popover")
+                                aria-expanded=move || state.squadrats_popover_open.get().to_string()
+                                class:tool-active=move || state.squadrats_popover_open.get()
+                                class:sq-on=move || state.squadrats_dataset.read().is_some() && state.squadrats_prefs.read().visible
+                                on:click=move |_| {
+                                    state.roundtrip_open.set(false);
+                                    state.squadrats_popover_open.update(|open| *open = !*open);
+                                }
+                            ><IconGrid /></button>
                             <div class="tool-divider"></div>
                             <button
                                 class="tool-btn"
@@ -867,7 +960,7 @@ pub fn App() -> impl IntoView {
                         </div>
 
                         // Floating polygon drawing pill when NogoPolygon tool is active
-                        {move || (state.draw_mode.get() == DrawMode::NogoPolygon).then(|| {
+                        {move || (state.draw_mode.get() == DrawMode::NogoPolygon && !state.squadrats_popover_open.get()).then(|| {
                             let count = state.draft_polygon.get().len();
                             view! {
                                 <div class="nogo-floating-pill">
@@ -890,6 +983,10 @@ pub fn App() -> impl IntoView {
                                     >"Cancel"</button>
                                 </div>
                             }
+                        })}
+
+                        {move || state.squadrats_popover_open.get().then(|| view! {
+                            <SquadratsPopover state=state />
                         })}
 
                         // Floating Round trip Generator popover
@@ -1035,7 +1132,7 @@ pub fn App() -> impl IntoView {
                             <div class="gpx-drop-overlay">
                                 <div class="gpx-drop-card">
                                     <IconUpload />
-                                    <span>"Drop GPX parcours files or .rd5 tiles here"</span>
+                                    <span>"Drop GPX, .rd5, or Squadrats .geojson/.kml files here"</span>
                                 </div>
                             </div>
                         })}

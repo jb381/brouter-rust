@@ -6,6 +6,7 @@ mod components;
 mod enrichment;
 mod map_bridge;
 mod parcours;
+mod squadrats;
 mod state;
 mod wasm_engine;
 
