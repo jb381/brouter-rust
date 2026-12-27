@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0] - Squadrats map overlay and live tile-hunting feedback
+
+### Added
+- Connect your Squadrats UID or map link (or import a `.geojson` / `.kml` export) in **Explore → Squadrats** or the new **Tools → Squadrats** popover to render visited Squadrats (z14) and Squadratinhos (z17) on a 60 fps high-DPI Leaflet canvas with unvisited grid lines, dissolved Yard boundaries, Übersquadrat/Übersquadratinho frames, 1-tile Yard targets, and emerald highlights on unvisited tiles crossed by your route (#38).
+- Live route tile-hunting stats (`+N · +M` plus Yard and Übersquadrat upgrade projections) update automatically in the bottom route bar and Explore panel as you edit waypoints, with IndexedDB caching for instant reloads and offline WASM routing (#38).
+- Added the builder credit to **More → About** (#36).
+
+### Changed
+- Optimized GitHub Actions CI and Docker deployments, fixed cache quota exhaustion, and expanded static checks (#35).
+- Removed dead code, unused fixtures, and superseded brand drafts (#34).
+
 ## [0.11.0] - Elevation zoom, keyboard shortcuts, resizable sidebar, and routing engine fixes
 
 ### Added
