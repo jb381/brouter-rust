@@ -13,6 +13,9 @@ use crate::enrichment::{OsmPoi, PinnedPoi, PoiCategory, RouteWeatherReport};
 use crate::parcours::{
     FreeLegKey, ParcoursSegment, ParsedGpxTrack, SavedFreeLeg, parcours_color_for_index,
 };
+use crate::squadrats::{
+    SquadratsDataset, SquadratsPrefs, SquadratsRouteImpact, load_prefs as load_squadrats_prefs,
+};
 use crate::wasm_engine::LocalExports;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +34,7 @@ pub enum EngineBackend {
 pub enum ExploreSection {
     Places,
     Weather,
+    Squadrats,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,6 +145,15 @@ pub struct UiState {
     pub weather_loading: RwSignal<bool>,
     pub weather_error: RwSignal<Option<String>>,
     pub weather_seq: RwSignal<u64>,
+    // Squadrats tile-hunting overlay & live route impact
+    pub squadrats_prefs: RwSignal<SquadratsPrefs>,
+    pub squadrats_popover_open: RwSignal<bool>,
+    pub squadrats_dataset: RwSignal<Option<SquadratsDataset>>,
+    pub squadrats_route_impact: RwSignal<Option<SquadratsRouteImpact>>,
+    pub squadrats_loading: RwSignal<bool>,
+    pub squadrats_error: RwSignal<Option<String>>,
+    pub squadrats_status: RwSignal<Option<String>>,
+    pub squadrats_seq: RwSignal<u64>,
 }
 
 fn default_clock_utc_and_tz() -> (i64, i32) {
@@ -232,6 +245,14 @@ impl UiState {
             weather_loading: RwSignal::new(false),
             weather_error: RwSignal::new(None),
             weather_seq: RwSignal::new(0),
+            squadrats_prefs: RwSignal::new(load_squadrats_prefs()),
+            squadrats_popover_open: RwSignal::new(false),
+            squadrats_dataset: RwSignal::new(None),
+            squadrats_route_impact: RwSignal::new(None),
+            squadrats_loading: RwSignal::new(false),
+            squadrats_error: RwSignal::new(None),
+            squadrats_status: RwSignal::new(None),
+            squadrats_seq: RwSignal::new(0),
         }
     }
 

@@ -409,4 +409,51 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather & Overlays)", () => {
     await expect(page.locator(".weather-report-wrap, .brouter-weather-icon")).toHaveCount(0);
     tracker.assertNoErrors();
   });
+
+  test("syncs Squadrats across the map, route bar, cache and Explore", async ({ page }) => {
+    const tracker = await setupPage(page);
+    const uid = "fixture-rider";
+    await page.route(`https://mainframe-api.squadrats.com/anonymous/squadrants/${uid}`, route =>
+      route.fulfill({
+        headers: { "access-control-allow-origin": "*" },
+        json: { timestamp: 1234, raw: { 14: ["8500-5500"], 17: ["68000-44000"] }, locked: [] },
+      })
+    );
+    await openApp(page, TEST_ROUTE.hash);
+    await waitForRouteSummary(page);
+    await page.getByRole("button", { name: "Tools", exact: true }).click();
+    await page.getByRole("button", { name: "Squadrats overlay" }).click();
+    const popover = page.locator(".squadrats-popover");
+    const field = popover.getByLabel("Squadrats UID or URL");
+    await field.fill(`https://squadrats.com/map/${uid}`);
+    await field.press("Enter");
+    const toggle = popover.getByRole("switch", { name: "Show on map" });
+    await expect(toggle).toBeChecked();
+    const canvas = page.locator(".leaflet-squadrats-pane canvas").first();
+    await expect(canvas).toBeVisible();
+    expect(await page.evaluate(async id => {
+      const entry = await window.__brouterMap.loadSquadratsCache(id);
+      return [entry.timestamp, ...entry.z14, ...entry.z17];
+    }, uid)).toEqual([1234, 8500, 5500, 68000, 44000]);
+
+    const layers = page.locator(".leaflet-control-layers");
+    await layers.hover();
+    await layers.getByRole("checkbox", { name: "Squadrats" }).uncheck();
+    await expect(toggle).not.toBeChecked();
+    await expect(canvas).toHaveCount(0);
+    await toggle.check();
+    await expect(canvas).toBeVisible();
+    await popover.getByRole("button", { name: "Both" }).click();
+    await page.keyboard.press("Escape");
+    await page.setViewportSize({ width: 360, height: 740 });
+    const badge = page.locator(".ele-squadrats-badge");
+    await expect(badge).toContainText(/\+\d+ · \+\d+/);
+    await badge.click();
+    await expect(page.locator(".sq-impact")).toContainText("Squadratinhos");
+    await expect(page.locator(".sq-modes [aria-pressed=true]")).toHaveText("Both");
+    await page.getByRole("button", { name: "Disconnect" }).click();
+    await expect(badge).toHaveCount(0);
+    await expect.poll(() => page.evaluate(id => window.__brouterMap.loadSquadratsCache(id), uid)).toBeNull();
+    tracker.assertNoErrors();
+  });
 });

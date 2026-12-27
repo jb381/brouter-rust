@@ -221,7 +221,282 @@
     return hit;
   }
 
+  // Each coordinate needs at most 17 bits. Arithmetic keeps the full 34-bit key.
+  const tileKey = (x, y) => x * 131072 + y;
+  function tileSet(pairs) {
+    const keys = new Set();
+    for (let i = 0; i < pairs.length; i += 2) keys.add(tileKey(pairs[i], pairs[i + 1]));
+    return keys;
+  }
+
+  // At z5 a canvas covers 262,144 Squadrats. Skip empty 32×32 blocks
+  // instead of probing every possible cell or walking the rider's history.
+  function indexedTiles(pairs) {
+    const keys = tileSet(pairs);
+    const blocks = new Map();
+    for (const key of keys) {
+      const block = tileKey(Math.floor(key / 131072 / 32), Math.floor(key % 131072 / 32));
+      if (!blocks.has(block)) blocks.set(block, []);
+      blocks.get(block).push(key);
+    }
+    return { keys, blocks };
+  }
+
+  function forEachCell(tiles, x0, y0, count, draw) {
+    if (count < 32) {
+      for (let x = x0; x < x0 + count; x++) {
+        for (let y = y0; y < y0 + count; y++) {
+          const key = tileKey(x, y);
+          if (tiles.keys.has(key)) draw(x, y, key);
+        }
+      }
+    } else {
+      // Powers of two ensure the canvas contains only complete blocks.
+      for (let x = x0; x < x0 + count; x += 32) {
+        for (let y = y0; y < y0 + count; y += 32) {
+          const block = tiles.blocks.get(tileKey(x / 32, y / 32));
+          if (block) for (const key of block) draw(Math.floor(key / 131072), key % 131072, key);
+        }
+      }
+    }
+  }
+
+  let squadratsLayer, onSquadratsVisible;
+  let settingVisibility = false;
+  let sqOptions = {};
+  let sq14, sq17, sq17Locked;
+  const sqCanvases = new Map();
+  const sqRouteCanvases = new Map();
+  const paintedRoutes = new WeakSet();
+  let sqFrame = null;
+  let redrawHistory = false;
+
+  function paintGrid(ctx, coords, data, zoom, routeOnly) {
+    const size = 256 * 2 ** (coords.z - zoom);
+    const count = Math.max(1, 256 / size);
+    const left = coords.x * 256, top = coords.y * 256;
+    const x0 = Math.floor(left / size), y0 = Math.floor(top / size);
+    const { visited, yard, targets, route, uber } = data;
+    const { opacity, show_grid, show_yard, show_targets, show_route_new, show_uber } = sqOptions;
+    if (routeOnly) {
+      if (!show_route_new || !route?.keys.size) return;
+      ctx.fillStyle = `rgba(5, 194, 131, ${Math.min(.85, opacity * 1.4)})`;
+      ctx.strokeStyle = "#00855e";
+      ctx.lineWidth = 2;
+      forEachCell(route, x0, y0, count, (x, y) => {
+        paintedRoutes.add(ctx.canvas);
+        const px = x * size - left, py = y * size - top;
+        ctx.fillRect(px, py, size, size);
+        if (size >= 4) ctx.strokeRect(px + 1, py + 1, size - 2, size - 2);
+      });
+      return;
+    }
+    ctx.save();
+    if (show_grid && size >= 8) {
+      ctx.fillStyle = "rgba(54, 60, 92, 0.19)";
+      // Above the native zoom a cell spans several Leaflet canvases.
+      if (left % size === 0) {
+        for (let x = 0; x < 256; x += size) ctx.fillRect(x, 0, 1, 256);
+      }
+      if (top % size === 0) {
+        for (let y = 0; y < 256; y += size) ctx.fillRect(0, y, 256, 1);
+      }
+    }
+    ctx.strokeStyle = "rgba(169, 45, 80, 0.26)";
+    ctx.lineWidth = 1;
+    const coral = `rgba(239, 89, 107, ${opacity})`;
+    const berry = `rgba(156, 74, 166, ${opacity * 1.12})`;
+    forEachCell(visited, x0, y0, count, (x, y, key) => {
+      const px = x * size - left, py = y * size - top;
+      const inYard = show_yard && yard.has(key);
+      ctx.fillStyle = inYard ? berry : coral;
+      ctx.fillRect(px, py, size, size);
+      if (size >= 6) ctx.strokeRect(px + .5, py + .5, size - 1, size - 1);
+      if (!inYard) return;
+      // Keep edges inside their cell so clipping at Leaflet tile seams
+      // never cuts the perimeter in half, even above the native zoom.
+      const w = Math.min(2, size / 3);
+      ctx.fillStyle = "#673993";
+      if (!yard.has(tileKey(x - 1, y))) ctx.fillRect(px, py, w, size);
+      if (!yard.has(tileKey(x + 1, y))) ctx.fillRect(px + size - w, py, w, size);
+      if (!y || !yard.has(key - 1)) ctx.fillRect(px, py, size, w);
+      if (y === 2 ** zoom - 1 || !yard.has(key + 1)) ctx.fillRect(px, py + size - w, size, w);
+    });
+
+    if (show_targets && size >= 8) {
+      ctx.strokeStyle = ctx.fillStyle = "#bb6505";
+      ctx.setLineDash([4, 3]);
+      ctx.lineWidth = 1.5;
+      forEachCell(targets, x0, y0, count, (x, y) => {
+        const px = x * size - left + 1, py = y * size - top + 1;
+        ctx.strokeRect(px, py, size - 2, size - 2);
+        const arm = Math.min(9, size / 3);
+        ctx.fillRect(px, py, arm, 3);
+        ctx.fillRect(px, py, 3, arm);
+      });
+      ctx.setLineDash([]);
+    }
+    if (show_uber && uber) {
+      const span = size * uber.size;
+      const w = Math.min(5, span / 2);
+      const px = uber.x * size - left + w / 2, py = uber.y * size - top + w / 2;
+      ctx.lineWidth = w;
+      ctx.strokeStyle = zoom === 14 ? "#714010" : "#ffffff";
+      ctx.strokeRect(px, py, span - w, span - w);
+      ctx.lineWidth = w * .6;
+      ctx.strokeStyle = zoom === 14 ? "#ffcc44" : "#2659e0";
+      ctx.strokeRect(px, py, span - w, span - w);
+    }
+    ctx.restore();
+  }
+
+  function paintSquadrats(canvas, coords, routeOnly) {
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    if (!routeOnly || paintedRoutes.delete(canvas)) ctx.clearRect(0, 0, 256, 256);
+    if (!sq14 || coords.z < 5) return;
+    const mode = sqOptions.grid_mode;
+    const autoFine = coords.z >= 14 && !sq17Locked && sq17.visited.keys.size > 0;
+    if (mode === "z14" || mode === "both" || (mode === "auto" && !autoFine)) {
+      paintGrid(ctx, coords, sq14, 14, routeOnly);
+    }
+    if ((mode === "z17" && coords.z >= 10) || (mode === "both" && coords.z >= 13)
+        || (mode === "auto" && autoFine)) {
+      paintGrid(ctx, coords, sq17, 17, routeOnly);
+    }
+  }
+
+  function repaintSquadrats(routeOnly = false) {
+    if (!sqCanvases.size) return;
+    if (!routeOnly) redrawHistory = true;
+    if (sqFrame !== null) return;
+    sqFrame = requestAnimationFrame(() => {
+      sqFrame = null;
+      if (redrawHistory) {
+        for (const [canvas, coords] of sqCanvases) paintSquadrats(canvas, coords, false);
+        redrawHistory = false;
+      }
+      for (const [canvas, coords] of sqRouteCanvases) paintSquadrats(canvas, coords, true);
+    });
+  }
+
+  function createSquadratsLayer() {
+    const pane = map.createPane("squadratsPane");
+    pane.style.zIndex = "350";
+    pane.style.pointerEvents = "none";
+    const Grid = L.GridLayer.extend({
+      createTile(coords) {
+        const tile = document.createElement("canvas");
+        tile.width = tile.height = Math.round(256 * (window.devicePixelRatio || 1));
+        tile.getContext("2d")?.scale(tile.width / 256, tile.height / 256);
+        this.options.canvases.set(tile, coords);
+        paintSquadrats(tile, coords, this.options.routeOnly);
+        return tile;
+      },
+    });
+    // Route edits only repaint the transparent upper grid. Dense visited
+    // tiles, Yard outlines and trophy frames stay in the lower grid.
+    function grid(canvases, routeOnly) {
+      canvases.clear();
+      const layer = new Grid({ pane: "squadratsPane", minZoom: 5, keepBuffer: 1, canvases, routeOnly });
+      layer.on("tileunload", ({ tile }) => canvases.delete(tile));
+      return layer;
+    }
+    return L.layerGroup([grid(sqCanvases, false), grid(sqRouteCanvases, true)]);
+  }
+
+  // Cache failures (including private browsing and quota limits) must never
+  // prevent an online sync. Close after the transaction, including on abort.
+  async function squadratsCache(mode, operation) {
+    try {
+      return await new Promise((resolve, reject) => {
+        const request = indexedDB.open("brouter-squadrats", 1);
+        request.onupgradeneeded = () => request.result.createObjectStore("tiles");
+        request.onerror = () => reject(request.error);
+        request.onblocked = () => {
+          // A blocked request can still succeed later. Discard stale writes.
+          request.onsuccess = () => request.result.close();
+          reject();
+        };
+        request.onsuccess = () => {
+          const db = request.result;
+          try {
+            const tx = db.transaction("tiles", mode);
+            const result = operation(tx.objectStore("tiles"));
+            tx.oncomplete = () => resolve(result.result ?? null);
+            tx.onabort = () => reject(tx.error);
+          } catch (error) {
+            reject(error);
+          } finally {
+            db.close();
+          }
+        };
+      });
+    } catch {
+      return null;
+    }
+  }
+
   window.__brouterMap = {
+    fitGeoBounds(west, south, east, north) {
+      map?.fitBounds([[south, west], [north, east]], { padding: [40, 40] });
+    },
+
+    setSquadratsCallbacks(onVisibleChange) {
+      onSquadratsVisible = onVisibleChange;
+    },
+
+    setSquadratsData(z14, z17, yard14, yard17, targets14, targets17, metaJson) {
+      const meta = safeParseJson(metaJson, "setSquadratsData") || {};
+      sq14 = {
+        visited: indexedTiles(z14), yard: tileSet(yard14), targets: indexedTiles(targets14),
+        uber: meta.z14_uber, route: sq14?.route,
+      };
+      sq17 = {
+        visited: indexedTiles(z17), yard: tileSet(yard17), targets: indexedTiles(targets17),
+        uber: meta.z17_uber, route: sq17?.route,
+      };
+      sq17Locked = meta.z17_locked;
+      repaintSquadrats();
+    },
+
+    setSquadratsRouteNew(newZ14, newZ17) {
+      if (!sq14) return;
+      sq14.route = indexedTiles(newZ14);
+      sq17.route = indexedTiles(newZ17);
+      repaintSquadrats(true);
+    },
+
+    setSquadratsOptions(jsonStr) {
+      const options = safeParseJson(jsonStr, "setSquadratsOptions");
+      if (!options) return;
+      sqOptions = options;
+      if (!map || !squadratsLayer) return;
+      if (map.hasLayer(squadratsLayer) !== options.visible) {
+        settingVisibility = true;
+        try {
+          if (options.visible) map.addLayer(squadratsLayer);
+          else map.removeLayer(squadratsLayer);
+        } finally {
+          settingVisibility = false;
+        }
+      } else {
+        repaintSquadrats();
+      }
+    },
+
+    loadSquadratsCache(uid) {
+      return squadratsCache("readonly", store => store.get(uid));
+    },
+
+    async saveSquadratsCache(uid, timestamp, z14, z17, z17Locked) {
+      await squadratsCache("readwrite", store => store.put({ timestamp, z14, z17, z17Locked }, uid));
+    },
+
+    async clearSquadratsCache(uid) {
+      await squadratsCache("readwrite", store => store.delete(uid));
+    },
+
     init(
       containerId,
       onMapClick,
@@ -323,6 +598,12 @@
       });
 
       // Segments overlay is optional via Layer Control so dashed boxes don't clutter the map
+      squadratsLayer = createSquadratsLayer();
+      map.on("overlayadd overlayremove", event => {
+        if (event.layer === squadratsLayer && !settingVisibility) {
+          onSquadratsVisible?.(event.type === "overlayadd");
+        }
+      });
       segmentLayer = L.layerGroup();
       savedLegsLayer = L.layerGroup().addTo(map);
       parcoursLayer = L.layerGroup().addTo(map);
@@ -350,6 +631,7 @@
             "Waymarked MTB": waymarkedLayer("mtb"),
             "OSM Points of Interest": poiLayer,
             "Weather & Wind": weatherLayer,
+            Squadrats: squadratsLayer,
             "Installed .rd5 Segments": segmentLayer,
             "Mandatory Parcours GPX": parcoursLayer,
             "Planned Free Legs": savedLegsLayer,

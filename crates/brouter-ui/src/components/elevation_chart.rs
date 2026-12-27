@@ -11,9 +11,10 @@ use web_sys::{Element, PointerEvent};
 
 use crate::api::{RoutePoint, slope_color};
 use crate::components::icons::{
-    IconChevronDown, IconChevronUp, IconElevation, IconMapPin, IconSun,
+    IconChevronDown, IconChevronUp, IconElevation, IconGrid, IconMapPin, IconSun,
 };
 use crate::components::sidebar::{format_distance, format_duration, format_thousands};
+use crate::components::squadrats_panel::upgrades;
 use crate::map_bridge;
 use crate::state::{ExploreSection, RouteColorMode, SidebarTab, UiState};
 
@@ -253,6 +254,7 @@ pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoVi
             && !state.editor_open.get_untracked()
             && !tools_open.get_untracked()
             && !state.roundtrip_open.get_untracked()
+            && !state.squadrats_popover_open.get_untracked()
         {
             clear_selection();
         }
@@ -261,6 +263,7 @@ pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoVi
 
     let open_explore = move |section| {
         tools_open.set(false);
+        state.squadrats_popover_open.set(false);
         state.explore_section.set(section);
         state.open_ride_panel(SidebarTab::Explore);
     };
@@ -288,6 +291,35 @@ pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoVi
                         <IconElevation />
                         "Elevation"
                     </button>
+                    {move || state.squadrats_route_impact.with(|impact| {
+                        state.squadrats_dataset.read().as_ref()?;
+                        let imp = impact.as_ref()?;
+                        let n = imp.new_z14.len();
+                        let m = imp.new_z17.len();
+                        let mut title = format!("Squadrats on this route · +{n} Squadrats");
+                        let mut label = format!("+{n}");
+                        if imp.crossed_z17 > 0 {
+                            title.push_str(&format!(" · +{m} Squadratinhos"));
+                            label.push_str(&format!(" · +{m}"));
+                        }
+                        if !imp.has_any_new() {
+                            label = "0 new".to_owned();
+                        }
+                        let chips = upgrades(imp);
+                        for (zoom, gain) in &chips {
+                            title.push_str(&format!(" · {zoom} {gain}"));
+                        }
+                        Some(view! {
+                            <button class="ele-squadrats-badge" class:sq-quiet=!imp.has_any_new()
+                                aria-controls="planner" aria-label=title.clone() title=title
+                                on:click=move |_| open_explore(ExploreSection::Squadrats)>
+                                <IconGrid /><span>{label}</span>
+                                {chips.into_iter().next().map(|(zoom, gain)| view! {
+                                    <b><small>{zoom}" "</small>{gain}</b>
+                                })}
+                            </button>
+                        })
+                    })}
                     {move || state.route.read().as_ref().and_then(|r| {
                         elevation_bounds(&r.points).map(|(min_e, max_e)| view! {
                             <span class="ele-range-badge">

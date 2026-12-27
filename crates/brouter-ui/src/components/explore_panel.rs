@@ -6,10 +6,11 @@ use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::components::icons::{
-    IconBasket, IconBike, IconChevronDown, IconCoffee, IconDroplet, IconMapPin,
+    IconBasket, IconBike, IconChevronDown, IconCoffee, IconDroplet, IconGrid, IconMapPin,
     IconPin, IconShelter, IconSun, IconTent, IconTrain, IconWind,
 };
 use crate::components::sidebar::format_distance;
+use crate::components::squadrats_panel::SquadratsPanel;
 use crate::enrichment::{
     PoiCategory, PoiSearchScope, count_pois_by_category, evaluate_daylight, fetch_osm_pois,
     fetch_route_weather, format_datetime_local_input, format_hhmm_local,
@@ -147,6 +148,7 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
                 {[
                     (ExploreSection::Places, "Places"),
                     (ExploreSection::Weather, "Weather"),
+                    (ExploreSection::Squadrats, "Squadrats"),
                 ].into_iter().map(|(section, label)| view! {
                     <button aria-pressed=move || (state.explore_section.get() == section).to_string()
                         on:click=move |_| {
@@ -157,12 +159,14 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
                         {match section {
                             ExploreSection::Places => IconMapPin().into_any(),
                             ExploreSection::Weather => IconSun().into_any(),
+                            ExploreSection::Squadrats => IconGrid().into_any(),
                         }}
                         {label}
                     </button>
                 }).collect_view()}
             </div>
-            // ----------------------------------------------------------------
+            {move || (state.explore_section.get() == ExploreSection::Squadrats)
+                .then(|| view! { <SquadratsPanel state=state /> })}
             // 1. OpenStreetMap POIs
             // ----------------------------------------------------------------
             <div class="subcard explore-card" hidden=move || state.explore_section.get() != ExploreSection::Places>
