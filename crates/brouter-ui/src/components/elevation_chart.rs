@@ -292,7 +292,6 @@ pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoVi
                         "Elevation"
                     </button>
                     {move || state.squadrats_route_impact.with(|impact| {
-                        state.squadrats_dataset.read().as_ref()?;
                         let imp = impact.as_ref()?;
                         let n = imp.new_z14.len();
                         let m = imp.new_z17.len();

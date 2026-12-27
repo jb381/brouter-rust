@@ -445,12 +445,28 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather & Overlays)", () => {
     await expect(canvas).toBeVisible();
     await popover.getByRole("button", { name: "Both" }).click();
     await page.keyboard.press("Escape");
+    await expect(popover).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Tools", exact: true })).toBeFocused();
     await page.setViewportSize({ width: 360, height: 740 });
     const badge = page.locator(".ele-squadrats-badge");
     await expect(badge).toContainText(/\+\d+ · \+\d+/);
     await badge.click();
     await expect(page.locator(".sq-impact")).toContainText("Squadratinhos");
     await expect(page.locator(".sq-modes [aria-pressed=true]")).toHaveText("Both");
+    await expect(page.locator(".sq-layers [role=switch]")).toHaveCount(5);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+
+    // Failed switch to an empty/invalid UID must not clobber the active account or saved UID
+    await page.route("https://mainframe-api.squadrats.com/anonymous/squadrants/missing-rider", route =>
+      route.fulfill({ headers: { "access-control-allow-origin": "*" }, json: { raw: {} } })
+    );
+    await page.locator(".sq-panel details summary").click();
+    const switchField = page.locator(".sq-panel details").getByLabel("Squadrats UID or URL");
+    await switchField.fill("missing-rider");
+    await switchField.press("Enter");
+    await expect(page.locator(".sq-panel .explore-notice-err")).toContainText("No visited tiles");
+    expect(await page.evaluate(() => JSON.parse(localStorage.getItem("brouter_squadrats_prefs_v1")).uid)).toBe(uid);
+
     await page.getByRole("button", { name: "Disconnect" }).click();
     await expect(badge).toHaveCount(0);
     await expect.poll(() => page.evaluate(id => window.__brouterMap.loadSquadratsCache(id), uid)).toBeNull();

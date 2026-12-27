@@ -513,10 +513,15 @@ struct JsSquadratsOptions<'a> {
 
 /// Syncs Squadrats overlay display preferences (visibility, zoom mode, opacity, layer toggles) to Leaflet.
 pub fn sync_squadrats_options(prefs: &SquadratsPrefs) {
+    let opacity = if prefs.opacity.is_finite() {
+        prefs.opacity.clamp(0.05, 0.85)
+    } else {
+        0.26
+    };
     let opts = JsSquadratsOptions {
         visible: prefs.visible,
         grid_mode: prefs.grid_mode.as_js_str(),
-        opacity: prefs.opacity.clamp(0.05, 0.85),
+        opacity,
         show_grid: prefs.show_grid,
         show_yard: prefs.show_yard,
         show_uber: prefs.show_uber,

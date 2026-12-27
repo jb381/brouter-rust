@@ -225,7 +225,7 @@
   const tileKey = (x, y) => x * 131072 + y;
   function tileSet(pairs) {
     const keys = new Set();
-    for (let i = 0; i < pairs.length; i += 2) keys.add(tileKey(pairs[i], pairs[i + 1]));
+    for (let i = 0; i + 1 < pairs.length; i += 2) keys.add(tileKey(pairs[i], pairs[i + 1]));
     return keys;
   }
 
@@ -263,8 +263,18 @@
 
   let squadratsLayer, onSquadratsVisible;
   let settingVisibility = false;
-  let sqOptions = {};
+  let sqOptions = {
+    visible: false,
+    grid_mode: "auto",
+    opacity: 0.26,
+    show_grid: true,
+    show_yard: true,
+    show_uber: true,
+    show_targets: false,
+    show_route_new: true,
+  };
   let sq14, sq17, sq17Locked;
+  let pendingRoute14 = null, pendingRoute17 = null;
   const sqCanvases = new Map();
   const sqRouteCanvases = new Map();
   const paintedRoutes = new WeakSet();
@@ -274,10 +284,13 @@
   function paintGrid(ctx, coords, data, zoom, routeOnly) {
     const size = 256 * 2 ** (coords.z - zoom);
     const count = Math.max(1, 256 / size);
-    const left = coords.x * 256, top = coords.y * 256;
+    const tilesAtZ = 2 ** coords.z;
+    const wrappedX = ((coords.x % tilesAtZ) + tilesAtZ) % tilesAtZ;
+    const left = wrappedX * 256, top = coords.y * 256;
     const x0 = Math.floor(left / size), y0 = Math.floor(top / size);
     const { visited, yard, targets, route, uber } = data;
     const { opacity, show_grid, show_yard, show_targets, show_route_new, show_uber } = sqOptions;
+    const maxTile = 2 ** zoom;
     if (routeOnly) {
       if (!show_route_new || !route?.keys.size) return;
       ctx.fillStyle = `rgba(5, 194, 131, ${Math.min(.85, opacity * 1.4)})`;
@@ -317,10 +330,12 @@
       // never cuts the perimeter in half, even above the native zoom.
       const w = Math.min(2, size / 3);
       ctx.fillStyle = "#673993";
-      if (!yard.has(tileKey(x - 1, y))) ctx.fillRect(px, py, w, size);
-      if (!yard.has(tileKey(x + 1, y))) ctx.fillRect(px + size - w, py, w, size);
+      const westX = (x + maxTile - 1) % maxTile;
+      const eastX = (x + 1) % maxTile;
+      if (!yard.has(tileKey(westX, y))) ctx.fillRect(px, py, w, size);
+      if (!yard.has(tileKey(eastX, y))) ctx.fillRect(px + size - w, py, w, size);
       if (!y || !yard.has(key - 1)) ctx.fillRect(px, py, size, w);
-      if (y === 2 ** zoom - 1 || !yard.has(key + 1)) ctx.fillRect(px, py + size - w, size, w);
+      if (y === maxTile - 1 || !yard.has(key + 1)) ctx.fillRect(px, py + size - w, size, w);
     });
 
     if (show_targets && size >= 8) {
@@ -336,16 +351,19 @@
       });
       ctx.setLineDash([]);
     }
-    if (show_uber && uber) {
+    if (show_uber && uber && uber.size > 0) {
       const span = size * uber.size;
       const w = Math.min(5, span / 2);
       const px = uber.x * size - left + w / 2, py = uber.y * size - top + w / 2;
-      ctx.lineWidth = w;
-      ctx.strokeStyle = zoom === 14 ? "#714010" : "#ffffff";
-      ctx.strokeRect(px, py, span - w, span - w);
-      ctx.lineWidth = w * .6;
-      ctx.strokeStyle = zoom === 14 ? "#ffcc44" : "#2659e0";
-      ctx.strokeRect(px, py, span - w, span - w);
+      const rw = span - w;
+      if (px + rw + w >= 0 && px - w <= 256 && py + rw + w >= 0 && py - w <= 256) {
+        ctx.lineWidth = w;
+        ctx.strokeStyle = zoom === 14 ? "#714010" : "#ffffff";
+        ctx.strokeRect(px, py, rw, rw);
+        ctx.lineWidth = w * .6;
+        ctx.strokeStyle = zoom === 14 ? "#ffcc44" : "#2659e0";
+        ctx.strokeRect(px, py, rw, rw);
+      }
     }
     ctx.restore();
   }
@@ -356,14 +374,15 @@
     if (!routeOnly || paintedRoutes.delete(canvas)) ctx.clearRect(0, 0, 256, 256);
     if (!sq14 || coords.z < 5) return;
     const mode = sqOptions.grid_mode;
-    const autoFine = coords.z >= 14 && !sq17Locked && sq17.visited.keys.size > 0;
-    if (mode === "z14" || mode === "both" || (mode === "auto" && !autoFine)) {
-      paintGrid(ctx, coords, sq14, 14, routeOnly);
-    }
-    if ((mode === "z17" && coords.z >= 10) || (mode === "both" && coords.z >= 13)
-        || (mode === "auto" && autoFine)) {
-      paintGrid(ctx, coords, sq17, 17, routeOnly);
-    }
+    const hasFine = !sq17Locked && sq17.visited.keys.size > 0;
+    const autoFine = coords.z >= 14 && hasFine;
+    const show14 = mode === "z14" || mode === "both" || (mode === "auto" && !autoFine)
+      || (mode === "z17" && (!hasFine || coords.z < 10));
+    const show17 = hasFine && ((mode === "z17" && coords.z >= 10)
+      || (mode === "both" && coords.z >= 13)
+      || (mode === "auto" && autoFine));
+    if (show14) paintGrid(ctx, coords, sq14, 14, routeOnly);
+    if (show17) paintGrid(ctx, coords, sq17, 17, routeOnly);
   }
 
   function repaintSquadrats(routeOnly = false) {
@@ -423,12 +442,17 @@
           try {
             const tx = db.transaction("tiles", mode);
             const result = operation(tx.objectStore("tiles"));
-            tx.oncomplete = () => resolve(result.result ?? null);
-            tx.onabort = () => reject(tx.error);
+            tx.oncomplete = () => {
+              db.close();
+              resolve(result?.result ?? null);
+            };
+            tx.onabort = () => {
+              db.close();
+              reject(tx.error);
+            };
           } catch (error) {
-            reject(error);
-          } finally {
             db.close();
+            reject(error);
           }
         };
       });
@@ -448,28 +472,46 @@
 
     setSquadratsData(z14, z17, yard14, yard17, targets14, targets17, metaJson) {
       const meta = safeParseJson(metaJson, "setSquadratsData") || {};
+      const empty = z14.length === 0 && z17.length === 0;
+      const route14 = empty ? null : (pendingRoute14 ?? sq14?.route);
+      const route17 = empty ? null : (pendingRoute17 ?? sq17?.route);
+      pendingRoute14 = pendingRoute17 = null;
       sq14 = {
         visited: indexedTiles(z14), yard: tileSet(yard14), targets: indexedTiles(targets14),
-        uber: meta.z14_uber, route: sq14?.route,
+        uber: meta.z14_uber, route: route14,
       };
       sq17 = {
         visited: indexedTiles(z17), yard: tileSet(yard17), targets: indexedTiles(targets17),
-        uber: meta.z17_uber, route: sq17?.route,
+        uber: meta.z17_uber, route: route17,
       };
-      sq17Locked = meta.z17_locked;
+      sq17Locked = Boolean(meta.z17_locked);
       repaintSquadrats();
     },
 
     setSquadratsRouteNew(newZ14, newZ17) {
-      if (!sq14) return;
-      sq14.route = indexedTiles(newZ14);
-      sq17.route = indexedTiles(newZ17);
+      const r14 = indexedTiles(newZ14);
+      const r17 = indexedTiles(newZ17);
+      if (!sq14) {
+        pendingRoute14 = r14;
+        pendingRoute17 = r17;
+        return;
+      }
+      sq14.route = r14;
+      sq17.route = r17;
       repaintSquadrats(true);
     },
 
     setSquadratsOptions(jsonStr) {
       const options = safeParseJson(jsonStr, "setSquadratsOptions");
       if (!options) return;
+      const prev = sqOptions;
+      const visualChanged = prev.grid_mode !== options.grid_mode
+        || prev.opacity !== options.opacity
+        || prev.show_grid !== options.show_grid
+        || prev.show_yard !== options.show_yard
+        || prev.show_uber !== options.show_uber
+        || prev.show_targets !== options.show_targets
+        || prev.show_route_new !== options.show_route_new;
       sqOptions = options;
       if (!map || !squadratsLayer) return;
       if (map.hasLayer(squadratsLayer) !== options.visible) {
@@ -480,7 +522,7 @@
         } finally {
           settingVisibility = false;
         }
-      } else {
+      } else if (visualChanged && options.visible) {
         repaintSquadrats();
       }
     },
@@ -599,6 +641,14 @@
 
       // Segments overlay is optional via Layer Control so dashed boxes don't clutter the map
       squadratsLayer = createSquadratsLayer();
+      if (sqOptions.visible && sq14 && (sq14.visited.keys.size || sq17?.visited.keys.size)) {
+        settingVisibility = true;
+        try {
+          map.addLayer(squadratsLayer);
+        } finally {
+          settingVisibility = false;
+        }
+      }
       map.on("overlayadd overlayremove", event => {
         if (event.layer === squadratsLayer && !settingVisibility) {
           onSquadratsVisible?.(event.type === "overlayadd");

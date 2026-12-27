@@ -43,10 +43,10 @@ fn SyncForm(state: UiState) -> impl IntoView {
 #[component]
 fn SourceButton(state: UiState, #[prop(optional)] refresh: bool) -> impl IntoView {
     let picker = NodeRef::<leptos::html::Input>::new();
-    let uid = move || {
+    let active_uid = move || {
         state
             .squadrats_dataset
-            .with_untracked(|ds| match &ds.as_ref()?.source {
+            .with(|ds| match &ds.as_ref()?.source {
                 SquadratsSource::AnonymousUid(id) => Some(id.clone()),
                 SquadratsSource::ImportedFile(_) => None,
             })
@@ -59,18 +59,28 @@ fn SourceButton(state: UiState, #[prop(optional)] refresh: bool) -> impl IntoVie
             }
         } />
         <button class:btn-compact=refresh disabled=move || state.squadrats_loading.get()
-            title=if refresh && uid().is_some() { "Sync latest tiles" } else { "Choose a Squadrats export" }
+            title=move || if refresh && active_uid().is_some() {
+                "Sync latest tiles"
+            } else {
+                "Choose a Squadrats export"
+            }
             on:click=move |_| {
-                if refresh && let Some(id) = uid() {
+                let uid = state.squadrats_dataset.with_untracked(|ds| match &ds.as_ref()?.source {
+                    SquadratsSource::AnonymousUid(id) => Some(id.clone()),
+                    SquadratsSource::ImportedFile(_) => None,
+                });
+                if refresh && let Some(id) = uid {
                     sync_squadrats_uid(state, &id, true);
                 } else if let Some(input) = picker.get() {
                     input.click();
                 }
             }>
-            {if refresh {
+            {move || if !refresh {
+                view! { <IconUpload />"Import .geojson / .kml" }.into_any()
+            } else if active_uid().is_some() {
                 view! { <IconRefresh />"Refresh" }.into_any()
             } else {
-                view! { <IconUpload />"Import .geojson / .kml" }.into_any()
+                view! { <IconUpload />"Replace file" }.into_any()
             }}
         </button>
     }
@@ -119,7 +129,7 @@ fn DisplayControls(state: UiState, #[prop(optional)] compact: bool) -> impl Into
         ($field:ident, $name:literal, $short:literal, $style:literal) => {
             view! {
                 <label class=$style title=$name>
-                    <input type="checkbox" class="sq-switch"
+                    <input type="checkbox" class="sq-switch" role="switch"
                         prop:checked=move || prefs.read().$field
                         on:change=move |ev| prefs.update(|p| p.$field = event_target_checked(&ev)) />
                     {if compact { $short } else { $name }}
@@ -307,6 +317,12 @@ pub fn SquadratsPanel(state: UiState) -> impl IntoView {
 #[component]
 pub fn SquadratsPopover(state: UiState) -> impl IntoView {
     let loaded = move || state.squadrats_dataset.read().is_some();
+    let close_ref = NodeRef::<leptos::html::Button>::new();
+    Effect::new(move |_| {
+        if let Some(btn) = close_ref.get() {
+            let _ = btn.focus();
+        }
+    });
     let explore = move |_| {
         state.squadrats_popover_open.set(false);
         state.explore_section.set(ExploreSection::Squadrats);
@@ -317,7 +333,7 @@ pub fn SquadratsPopover(state: UiState) -> impl IntoView {
         <section class="squadrats-popover" id="squadrats-popover" aria-label="Squadrats overlay">
             <div class="roundtrip-head">
                 <strong><IconGrid />"Squadrats"</strong>
-                <button class="gpx-ref-close" aria-label="Close Squadrats" on:click=move |_| state.squadrats_popover_open.set(false)>"×"</button>
+                <button class="gpx-ref-close" node_ref=close_ref aria-label="Close Squadrats" on:click=move |_| state.squadrats_popover_open.set(false)>"×"</button>
             </div>
             {move || if loaded() {
                 view! {

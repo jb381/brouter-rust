@@ -164,12 +164,17 @@ pub struct UberSquare {
 impl UberSquare {
     /// Geographic bounding box `(west, south, east, north)` for this square at `zoom`.
     pub fn geo_bounds(self, zoom: u8) -> (f64, f64, f64, f64) {
-        let (west, _, _, north) = tile_to_bounds(self.x, self.y, zoom);
-        let (_, south, east, _) = tile_to_bounds(
-            self.x.saturating_add(self.size.saturating_sub(1)),
-            self.y.saturating_add(self.size.saturating_sub(1)),
-            zoom,
-        );
+        let max_idx = (1u32 << zoom).saturating_sub(1);
+        let x0 = self.x.min(max_idx);
+        let y0 = self.y.min(max_idx);
+        let x1 = x0
+            .saturating_add(self.size.saturating_sub(1))
+            .min(max_idx);
+        let y1 = y0
+            .saturating_add(self.size.saturating_sub(1))
+            .min(max_idx);
+        let (west, _, _, north) = tile_to_bounds(x0, y0, zoom);
+        let (_, south, east, _) = tile_to_bounds(x1, y1, zoom);
         (west, south, east, north)
     }
 }
@@ -206,8 +211,8 @@ impl SquadratsDataset {
         z17_tiles: HashSet<TileCoord>,
         z17_locked: bool,
     ) -> Self {
-        let z14 = compute_layer_trophies(&z14_tiles);
-        let z17 = compute_layer_trophies(&z17_tiles);
+        let z14 = compute_layer_trophies(&z14_tiles, ZOOM_SQUADRAT);
+        let z17 = compute_layer_trophies(&z17_tiles, ZOOM_SQUADRATINHO);
         Self {
             source,
             timestamp_ms,
@@ -279,6 +284,9 @@ pub fn unpack_tile_pairs(flat: &[u32], zoom: u8) -> HashSet<TileCoord> {
 
 /// Converts `(lon, lat)` in degrees to continuous slippy-map tile coordinates `(x, y)` at `zoom`.
 pub fn lon_lat_to_tile_f64(lon: f64, lat: f64, zoom: u8) -> (f64, f64) {
+    if !lon.is_finite() || !lat.is_finite() {
+        return (0.0, 0.0);
+    }
     let n = f64::from(1u32 << zoom);
     let clamped_lon = lon.clamp(-180.0, 180.0);
     let clamped_lat = lat.clamp(-MAX_MERCATOR_LAT, MAX_MERCATOR_LAT);
@@ -370,7 +378,7 @@ fn traverse_segment_dda(
         f64::INFINITY
     };
 
-    let max_steps = ((tx - ix).abs() + (ty - iy).abs() + 2).min(10_000);
+    let max_steps = ((tx - ix).abs() + (ty - iy).abs() + 2).min(100_000);
     for _ in 0..max_steps {
         if ix == tx && iy == ty {
             break;
@@ -446,12 +454,13 @@ fn has_all_four_neighbors(tiles: &HashSet<TileCoord>, t: TileCoord) -> bool {
 }
 
 /// Computes Yard (largest 4-connected surrounded tile cluster), Backyards, Übersquadrat (max N×N square),
-/// and 1-tile Yard-expansion target candidates for a tile set.
-pub fn compute_layer_trophies(tiles: &HashSet<TileCoord>) -> LayerTrophies {
+/// and 1-tile Yard-expansion target candidates for a tile set at `zoom`.
+pub fn compute_layer_trophies(tiles: &HashSet<TileCoord>, zoom: u8) -> LayerTrophies {
     let total = tiles.len();
     if total == 0 {
         return LayerTrophies::default();
     }
+    let limit = 1u32 << zoom;
 
     // 1. Yard candidates: visited tiles whose 4 orthogonal neighbors are all visited
     let mut yard_candidates = HashSet::new();
@@ -461,9 +470,10 @@ pub fn compute_layer_trophies(tiles: &HashSet<TileCoord>) -> LayerTrophies {
         }
     }
 
-    // 2. 4-connected components of yard_candidates -> largest is Yard, others are Backyards
+    // 2. 4-connected components of yard_candidates -> largest is Yard (deterministic tie-break by min coord)
     let mut visited_bfs = HashSet::with_capacity(yard_candidates.len());
     let mut best_yard: HashSet<TileCoord> = HashSet::new();
+    let mut best_min: Option<TileCoord> = None;
     let mut comp_count = 0usize;
 
     for &start in &yard_candidates {
@@ -472,16 +482,20 @@ pub fn compute_layer_trophies(tiles: &HashSet<TileCoord>) -> LayerTrophies {
         }
         comp_count += 1;
         let mut comp = HashSet::new();
+        let mut comp_min = start;
         let mut queue = VecDeque::new();
         queue.push_back(start);
         comp.insert(start);
 
         while let Some(cur) = queue.pop_front() {
+            if cur < comp_min {
+                comp_min = cur;
+            }
             let neighbors = [
                 cur.x.checked_sub(1).map(|nx| TileCoord::new(nx, cur.y)),
-                Some(TileCoord::new(cur.x + 1, cur.y)),
+                (cur.x + 1 < limit).then(|| TileCoord::new(cur.x + 1, cur.y)),
                 cur.y.checked_sub(1).map(|ny| TileCoord::new(cur.x, ny)),
-                Some(TileCoord::new(cur.x, cur.y + 1)),
+                (cur.y + 1 < limit).then(|| TileCoord::new(cur.x, cur.y + 1)),
             ];
             for nb in neighbors.into_iter().flatten() {
                 if yard_candidates.contains(&nb) && visited_bfs.insert(nb) {
@@ -490,8 +504,11 @@ pub fn compute_layer_trophies(tiles: &HashSet<TileCoord>) -> LayerTrophies {
                 }
             }
         }
-        if comp.len() > best_yard.len() {
+        let better = comp.len() > best_yard.len()
+            || (comp.len() == best_yard.len() && best_min.is_none_or(|m| comp_min < m));
+        if better {
             best_yard = comp;
+            best_min = Some(comp_min);
         }
     }
 
@@ -501,28 +518,37 @@ pub fn compute_layer_trophies(tiles: &HashSet<TileCoord>) -> LayerTrophies {
     // 3. Übersquadrat: largest N x N filled square via O(K log K) 2D dynamic programming
     let uber = compute_uber_square(tiles);
 
-    // 4. 1-tile Yard targets: unvisited tiles whose collection immediately turns a Yard-adjacent
-    //    visited frontier tile into a new Yard tile (growing the Yard by >= +1).
+    // 4. 1-tile Yard targets: unvisited in-bounds tiles whose collection immediately grows the Yard
+    //    either by completing a Yard-adjacent frontier tile's 4th neighbor OR by filling a 1-tile
+    //    donut hole adjacent to the Yard (where all 4 orthogonal neighbors are already visited).
     let mut target_set = HashSet::new();
     for &yt in &best_yard {
         let frontier_neighbors = [
             yt.x.checked_sub(1).map(|nx| TileCoord::new(nx, yt.y)),
-            Some(TileCoord::new(yt.x + 1, yt.y)),
+            (yt.x + 1 < limit).then(|| TileCoord::new(yt.x + 1, yt.y)),
             yt.y.checked_sub(1).map(|ny| TileCoord::new(yt.x, ny)),
-            Some(TileCoord::new(yt.x, yt.y + 1)),
+            (yt.y + 1 < limit).then(|| TileCoord::new(yt.x, yt.y + 1)),
         ];
         for f in frontier_neighbors.into_iter().flatten() {
-            if !tiles.contains(&f) || best_yard.contains(&f) {
+            if best_yard.contains(&f) {
                 continue;
             }
-            // Count how many of `f`'s 4 neighbors are missing
+            if !tiles.contains(&f) {
+                // 1-tile donut hole directly adjacent to the Yard
+                if has_all_four_neighbors(tiles, f) {
+                    target_set.insert(f);
+                }
+                continue;
+            }
+            // Visited frontier tile: if exactly 1 of its 4 in-bounds neighbors is unvisited,
+            // collecting that tile immediately turns `f` into a Yard tile.
             let mut missing = None;
             let mut missing_count = 0u8;
             let f_nbs = [
                 f.x.checked_sub(1).map(|nx| TileCoord::new(nx, f.y)),
-                Some(TileCoord::new(f.x + 1, f.y)),
+                (f.x + 1 < limit).then(|| TileCoord::new(f.x + 1, f.y)),
                 f.y.checked_sub(1).map(|ny| TileCoord::new(f.x, ny)),
-                Some(TileCoord::new(f.x, f.y + 1)),
+                (f.y + 1 < limit).then(|| TileCoord::new(f.x, f.y + 1)),
             ];
             for nb in f_nbs {
                 match nb {
@@ -685,8 +711,9 @@ fn compute_projected_deltas(
     };
 
     // Bounded local DP for Übersquadrat: any new square larger than `base_uber` must contain
-    // at least one tile in `new_tiles`, so it lies completely inside the bbox of `new_tiles`
-    // expanded by `margin = base_uber + new_tiles_max_span + 1`.
+    // at least one tile in `new_tiles` and cannot extend more than `base_uber` tiles beyond
+    // `[min_x..=max_x] × [min_y..=max_y]` (otherwise the overhanging side would already contain
+    // a `(base_uber + 1)` square inside `base_tiles`).
     let (mut min_x, mut max_x, mut min_y, mut max_y) = (u32::MAX, 0u32, u32::MAX, 0u32);
     for &t in new_tiles {
         min_x = min_x.min(t.x);
@@ -694,8 +721,7 @@ fn compute_projected_deltas(
         min_y = min_y.min(t.y);
         max_y = max_y.max(t.y);
     }
-    let span = (max_x - min_x).max(max_y - min_y);
-    let margin = base_uber.saturating_add(span).saturating_add(2);
+    let margin = base_uber.saturating_add(2);
     let win_min_x = min_x.saturating_sub(margin);
     let win_max_x = max_x.saturating_add(margin);
     let win_min_y = min_y.saturating_sub(margin);
@@ -838,26 +864,28 @@ pub fn extract_squadrats_uid(input: &str) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-#[derive(Debug, Deserialize)]
-struct AnonymousSquadrantsResponse {
-    #[serde(default)]
-    raw: HashMap<String, Vec<String>>,
-    #[serde(default)]
-    timestamp: Option<u64>,
-    #[serde(default)]
-    locked: Vec<serde_json::Value>,
-}
-
-fn parse_raw_tile_list(items: &[String], zoom: u8) -> HashSet<TileCoord> {
+fn parse_raw_tile_value(val: &serde_json::Value, zoom: u8) -> HashSet<TileCoord> {
     let limit = 1u32 << zoom;
-    let mut out = HashSet::with_capacity(items.len());
-    for entry in items {
-        if let Some((xs, ys)) = entry.split_once('-')
-            && let (Ok(x), Ok(y)) = (xs.parse::<u32>(), ys.parse::<u32>())
-            && x < limit
-            && y < limit
-        {
-            out.insert(TileCoord::new(x, y));
+    let parse_entry = |entry: &str| {
+        let (xs, ys) = entry.split_once('-')?;
+        let x = xs.parse::<u32>().ok()?;
+        let y = ys.parse::<u32>().ok()?;
+        (x < limit && y < limit).then_some(TileCoord::new(x, y))
+    };
+    let mut out = HashSet::new();
+    if let Some(arr) = val.as_array() {
+        out.reserve(arr.len());
+        for item in arr {
+            if let Some(coord) = item.as_str().and_then(parse_entry) {
+                out.insert(coord);
+            }
+        }
+    } else if let Some(obj) = val.as_object() {
+        out.reserve(obj.len());
+        for k in obj.keys() {
+            if let Some(coord) = parse_entry(k) {
+                out.insert(coord);
+            }
         }
     }
     out
@@ -865,24 +893,33 @@ fn parse_raw_tile_list(items: &[String], zoom: u8) -> HashSet<TileCoord> {
 
 /// Parses the JSON payload from `GET /anonymous/squadrants/{uid}`.
 pub fn parse_anonymous_response(uid: &str, json_text: &str) -> Result<SquadratsDataset, String> {
-    let resp: AnonymousSquadrantsResponse = serde_json::from_str(json_text)
+    let root: serde_json::Value = serde_json::from_str(json_text)
         .map_err(|e| format!("Invalid Squadrats response: {e}"))?;
+    let Some(obj) = root.as_object() else {
+        return Err("Invalid Squadrats response: expected JSON object.".to_owned());
+    };
 
-    let z17_locked = resp.locked.iter().any(|v| {
-        v.as_str() == Some("17") || v.as_u64() == Some(17)
+    let timestamp = obj.get("timestamp").and_then(|v| {
+        v.as_u64()
+            .or_else(|| v.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f as u64))
     });
 
-    let z14_tiles = resp
-        .raw
-        .get("14")
-        .map(|v| parse_raw_tile_list(v, ZOOM_SQUADRAT))
+    let z17_locked = obj
+        .get("locked")
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("17") || v.as_u64() == Some(17)));
+
+    let raw_obj = obj.get("raw").and_then(|v| v.as_object());
+    let z14_tiles = raw_obj
+        .and_then(|raw| raw.get("14"))
+        .map(|v| parse_raw_tile_value(v, ZOOM_SQUADRAT))
         .unwrap_or_default();
     let z17_tiles = if z17_locked {
         HashSet::new()
     } else {
-        resp.raw
-            .get("17")
-            .map(|v| parse_raw_tile_list(v, ZOOM_SQUADRATINHO))
+        raw_obj
+            .and_then(|raw| raw.get("17"))
+            .map(|v| parse_raw_tile_value(v, ZOOM_SQUADRATINHO))
             .unwrap_or_default()
     };
 
@@ -892,7 +929,7 @@ pub fn parse_anonymous_response(uid: &str, json_text: &str) -> Result<SquadratsD
 
     Ok(SquadratsDataset::from_tile_sets(
         SquadratsSource::AnonymousUid(uid.to_owned()),
-        resp.timestamp,
+        timestamp,
         z14_tiles,
         z17_tiles,
         z17_locked,
@@ -971,24 +1008,37 @@ fn rasterize_rectilinear_polygon(
         return;
     }
 
+    // Active-edge sweep: sort vertical edges by `lo` once so each row touches only active edges
+    // instead of scanning all edges per row (prevents WASM UI freezes on large z17 exports).
+    vertical_edges.sort_unstable_by_key(|&(_, lo, _)| lo);
     let limit = (1u32 << zoom) - 1;
+    let start_y = min_y.max(0);
+    let end_y = max_y.min(i64::from(limit) + 1);
+    let mut active: Vec<(i64, i64)> = Vec::new(); // (x, y_hi)
+    let mut edge_idx = 0usize;
     let mut xs = Vec::new();
-    for y in min_y..max_y {
-        xs.clear();
-        for &(x, lo, hi) in &vertical_edges {
-            if lo <= y && y < hi {
-                xs.push(x);
+
+    for y in start_y..end_y {
+        while edge_idx < vertical_edges.len() && vertical_edges[edge_idx].1 <= y {
+            let (x, _, hi) = vertical_edges[edge_idx];
+            if hi > y {
+                active.push((x, hi));
             }
+            edge_idx += 1;
         }
+        active.retain(|&(_, hi)| hi > y);
+        if active.is_empty() {
+            continue;
+        }
+        xs.clear();
+        xs.extend(active.iter().map(|&(x, _)| x));
         xs.sort_unstable();
         for span in xs.as_chunks::<2>().0 {
             let x_start = span[0].max(0);
             let x_end = span[1].min(max_coord);
-            if y >= 0 && y <= i64::from(limit) {
-                for x in x_start..x_end {
-                    if x <= i64::from(limit) {
-                        out.insert(TileCoord::new(x as u32, y as u32));
-                    }
+            for x in x_start..x_end {
+                if x <= i64::from(limit) {
+                    out.insert(TileCoord::new(x as u32, y as u32));
                 }
             }
         }
@@ -1082,24 +1132,125 @@ pub fn parse_squadrats_geojson(filename: &str, text: &str) -> Result<SquadratsDa
     ))
 }
 
+/// Matches an XML tag name case-insensitively, ignoring any optional namespace prefix (e.g. `kml:Placemark`).
+fn xml_tag_name_matches(found: &str, wanted: &str) -> bool {
+    let local = found.rsplit_once(':').map_or(found, |(_, tail)| tail);
+    local.eq_ignore_ascii_case(wanted)
+}
+
+/// Extracts inner bodies of matching XML elements while skipping self-closing tags (`<tag/>`),
+/// preventing tag-prefix collisions (`<nameSpace>`), and handling namespaces/case/closing whitespace.
 fn extract_xml_tag_blocks<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
-    let open = format!("<{tag}");
-    let close = format!("</{tag}>");
+    let bytes = xml.as_bytes();
+    let len = bytes.len();
     let mut out = Vec::new();
-    let mut rest = xml;
-    while let Some(start) = rest.find(&open) {
-        let after_open = &rest[start + open.len()..];
-        let Some(gt) = after_open.find('>') else {
+    let mut i = 0usize;
+
+    while i < len {
+        let Some(rel_lt) = xml[i..].find('<') else {
             break;
         };
-        let body_start = &after_open[gt + 1..];
-        let Some(end) = body_start.find(&close) else {
+        let open_start = i + rel_lt;
+        if xml[open_start..].starts_with("<!--") {
+            if let Some(end_c) = xml[open_start + 4..].find("-->") {
+                i = open_start + 4 + end_c + 3;
+                continue;
+            }
+            break;
+        }
+        if xml[open_start..].starts_with("<![CDATA[") {
+            if let Some(end_c) = xml[open_start + 9..].find("]]>") {
+                i = open_start + 9 + end_c + 3;
+                continue;
+            }
+            break;
+        }
+        let Some(rel_gt) = xml[open_start + 1..].find('>') else {
             break;
         };
-        out.push(&body_start[..end]);
-        rest = &body_start[end + close.len()..];
+        let open_end = open_start + 1 + rel_gt;
+        let inner = xml[open_start + 1..open_end].trim();
+        i = open_end + 1;
+
+        if inner.is_empty() || inner.starts_with('/') || inner.starts_with('?') || inner.starts_with('!') {
+            continue;
+        }
+        let self_closing = inner.ends_with('/');
+        let tag_header = inner.trim_end_matches('/').trim_end();
+        let name_end = tag_header
+            .find(|c: char| c.is_ascii_whitespace())
+            .unwrap_or(tag_header.len());
+        let found_name = &tag_header[..name_end];
+        if !xml_tag_name_matches(found_name, tag) || self_closing {
+            continue;
+        }
+
+        // Scan forward for the matching closing tag at depth 0
+        let body_start = i;
+        let mut depth = 1usize;
+        let mut scan = i;
+        let mut body_end = None;
+        while scan < len {
+            let Some(r_lt) = xml[scan..].find('<') else {
+                break;
+            };
+            let pos = scan + r_lt;
+            if xml[pos..].starts_with("<!--") {
+                if let Some(end_c) = xml[pos + 4..].find("-->") {
+                    scan = pos + 4 + end_c + 3;
+                    continue;
+                }
+                break;
+            }
+            if xml[pos..].starts_with("<![CDATA[") {
+                if let Some(end_c) = xml[pos + 9..].find("]]>") {
+                    scan = pos + 9 + end_c + 3;
+                    continue;
+                }
+                break;
+            }
+            let Some(r_gt) = xml[pos + 1..].find('>') else {
+                break;
+            };
+            let end_gt = pos + 1 + r_gt;
+            let raw_tag = xml[pos + 1..end_gt].trim();
+            scan = end_gt + 1;
+
+            if let Some(closing) = raw_tag.strip_prefix('/') {
+                let cname = closing.trim();
+                if xml_tag_name_matches(cname, tag) {
+                    depth -= 1;
+                    if depth == 0 {
+                        body_end = Some(pos);
+                        i = scan;
+                        break;
+                    }
+                }
+            } else if !raw_tag.ends_with('/')
+                && !raw_tag.starts_with('?')
+                && !raw_tag.starts_with('!')
+            {
+                let ne = raw_tag
+                    .find(|c: char| c.is_ascii_whitespace())
+                    .unwrap_or(raw_tag.len());
+                if xml_tag_name_matches(&raw_tag[..ne], tag) {
+                    depth += 1;
+                }
+            }
+        }
+        if let Some(end_pos) = body_end {
+            out.push(&xml[body_start..end_pos]);
+        }
     }
     out
+}
+
+fn strip_cdata(text: &str) -> &str {
+    let trimmed = text.trim();
+    trimmed
+        .strip_prefix("<![CDATA[")
+        .and_then(|s| s.strip_suffix("]]>"))
+        .map_or(trimmed, str::trim)
 }
 
 fn parse_kml_coords(coord_text: &str) -> Vec<(f64, f64)> {
@@ -1122,7 +1273,7 @@ pub fn parse_squadrats_kml(filename: &str, text: &str) -> Result<SquadratsDatase
     for placemark in extract_xml_tag_blocks(text, "Placemark") {
         let name = extract_xml_tag_blocks(placemark, "name")
             .first()
-            .map(|s| s.trim().to_ascii_lowercase())
+            .map(|s| strip_cdata(s).to_ascii_lowercase())
             .unwrap_or_default();
         let (zoom, target) = match name.as_str() {
             "squadrats" => (ZOOM_SQUADRAT, &mut z14_tiles),
@@ -1166,16 +1317,17 @@ pub fn parse_squadrats_kml(filename: &str, text: &str) -> Result<SquadratsDatase
 
 /// Auto-detects and parses a Squadrats `.geojson`, `.json`, or `.kml` export file.
 pub fn parse_squadrats_file(filename: &str, text: &str) -> Result<SquadratsDataset, String> {
+    let clean = text.strip_prefix('\u{feff}').unwrap_or(text);
     let lower = filename.to_ascii_lowercase();
-    let trimmed = text.trim_start();
+    let trimmed = clean.trim_start();
     if lower.ends_with(".kml") || trimmed.starts_with('<') {
-        parse_squadrats_kml(filename, text)
+        parse_squadrats_kml(filename, clean)
     } else if trimmed.starts_with('{') {
         // Support both GeoJSON FeatureCollection and raw `/anonymous/squadrants/{uid}` JSON snapshots
-        if text.contains("\"FeatureCollection\"") {
-            parse_squadrats_geojson(filename, text)
+        if clean.contains("\"FeatureCollection\"") {
+            parse_squadrats_geojson(filename, clean)
         } else {
-            parse_anonymous_response(filename, text).map(|mut ds| {
+            parse_anonymous_response(filename, clean).map(|mut ds| {
                 ds.source = SquadratsSource::ImportedFile(filename.to_owned());
                 ds
             })
@@ -1192,7 +1344,7 @@ pub fn is_squadrats_filename(name: &str) -> bool {
 }
 
 /// Loads Squadrats data for `raw_input` (raw UID or Squadrats URL):
-/// 1. Validates & extracts the UID, saves it to `squadrats_prefs` and shows new accounts.
+/// 1. Validates & extracts the UID without clobbering a working saved UID until data loads.
 /// 2. Immediately hydrates from IndexedDB cache (if `!force_refresh`) for instant startup / offline mode.
 /// 3. Fetches fresh data from `GET /anonymous/squadrants/{uid}` and updates IndexedDB + UI if newer.
 pub fn sync_squadrats_uid(state: UiState, raw_input: &str, force_refresh: bool) {
@@ -1203,6 +1355,7 @@ pub fn sync_squadrats_uid(state: UiState, raw_input: &str, force_refresh: bool) 
         return;
     };
 
+    let prev_uid = state.squadrats_prefs.get_untracked().uid;
     let seq = state.squadrats_seq.get_untracked() + 1;
     state.squadrats_seq.set(seq);
     state.squadrats_error.set(None);
@@ -1213,16 +1366,28 @@ pub fn sync_squadrats_uid(state: UiState, raw_input: &str, force_refresh: bool) 
         "Loading Squadrats tiles…".to_owned()
     }));
 
-    state.squadrats_prefs.update(|p| {
-        // Startup sync and Refresh should respect an intentionally hidden layer.
-        if p.uid != uid {
-            p.uid = uid.clone();
-            p.visible = true;
-        }
-    });
-
     spawn_local(async move {
         let mut cached_ts: Option<u64> = None;
+        let mut loaded_for_uid = false;
+        let mut prev_cleared = false;
+
+        let commit_uid = |state: UiState, uid: &str, prev_uid: &str, prev_cleared: &mut bool| {
+            // Startup sync and Refresh respect an intentionally hidden layer; only reveal on a new UID.
+            if state.squadrats_prefs.get_untracked().uid != uid {
+                state.squadrats_prefs.update(|p| {
+                    p.uid = uid.to_owned();
+                    p.visible = true;
+                });
+            }
+            if !*prev_cleared && !prev_uid.is_empty() && prev_uid != uid {
+                *prev_cleared = true;
+                let stale = prev_uid.to_owned();
+                spawn_local(async move {
+                    map_bridge::clear_squadrats_cache(&stale).await;
+                });
+            }
+        };
+
         if !force_refresh
             && let Some(cached) = map_bridge::load_squadrats_cache(&uid).await
         {
@@ -1230,6 +1395,7 @@ pub fn sync_squadrats_uid(state: UiState, raw_input: &str, force_refresh: bool) 
                 return;
             }
             cached_ts = cached.timestamp_ms;
+            loaded_for_uid = true;
             let ds = SquadratsDataset::from_tile_sets(
                 SquadratsSource::AnonymousUid(uid.clone()),
                 cached.timestamp_ms,
@@ -1238,6 +1404,7 @@ pub fn sync_squadrats_uid(state: UiState, raw_input: &str, force_refresh: bool) 
                 cached.z17_locked,
             );
             state.squadrats_dataset.set(Some(ds));
+            commit_uid(state, &uid, &prev_uid, &mut prev_cleared);
             state
                 .squadrats_status
                 .set(Some("Loaded from cache · checking for updates…".to_owned()));
@@ -1248,7 +1415,7 @@ pub fn sync_squadrats_uid(state: UiState, raw_input: &str, force_refresh: bool) 
                 if state.squadrats_seq.get_untracked() != seq {
                     return;
                 }
-                let unchanged = cached_ts.is_some() && fresh.timestamp_ms == cached_ts;
+                let unchanged = loaded_for_uid && cached_ts.is_some() && fresh.timestamp_ms == cached_ts;
                 let z14_n = fresh.z14.total;
                 let z17_n = fresh.z17.total;
                 let locked_note = if fresh.z17_locked {
@@ -1263,6 +1430,7 @@ pub fn sync_squadrats_uid(state: UiState, raw_input: &str, force_refresh: bool) 
                     }
                     state.squadrats_dataset.set(Some(fresh));
                 }
+                commit_uid(state, &uid, &prev_uid, &mut prev_cleared);
                 state.squadrats_loading.set(false);
                 state.squadrats_error.set(None);
                 state.squadrats_status.set(Some(if z17_n > 0 {
@@ -1276,8 +1444,12 @@ pub fn sync_squadrats_uid(state: UiState, raw_input: &str, force_refresh: bool) 
                     return;
                 }
                 state.squadrats_loading.set(false);
-                if state.squadrats_dataset.read_untracked().is_some() {
-                    // Offline or transient failure while cache is already loaded
+                let still_same_account = loaded_for_uid
+                    || state.squadrats_dataset.with_untracked(|ds| {
+                        matches!(ds.as_ref().map(|d| &d.source), Some(SquadratsSource::AnonymousUid(cur)) if cur == &uid)
+                    });
+                if still_same_account {
+                    // Offline or transient failure while this UID's cache/data is already loaded
                     state
                         .squadrats_status
                         .set(Some("Offline cache active (sync failed)".to_owned()));
@@ -1303,21 +1475,25 @@ pub fn import_squadrats_file(state: UiState, file: web_sys::File, reveal_panel: 
         .set(Some(format!("Importing {filename}…")));
 
     spawn_local(async move {
+        let report_err = |msg: String| {
+            state.squadrats_status.set(None);
+            state.squadrats_error.set(Some(msg.clone()));
+            if reveal_panel {
+                state.error.set(Some(msg));
+            }
+        };
+
         let Ok(val) = JsFuture::from(file.text()).await else {
             if state.squadrats_seq.get_untracked() == seq {
                 state.squadrats_loading.set(false);
-                state
-                    .squadrats_error
-                    .set(Some(format!("Could not read {filename}.")));
+                report_err(format!("Could not read {filename}."));
             }
             return;
         };
         let Some(text) = val.as_string() else {
             if state.squadrats_seq.get_untracked() == seq {
                 state.squadrats_loading.set(false);
-                state
-                    .squadrats_error
-                    .set(Some(format!("File {filename} is not valid UTF-8 text.")));
+                report_err(format!("File {filename} is not valid UTF-8 text."));
             }
             return;
         };
@@ -1329,8 +1505,17 @@ pub fn import_squadrats_file(state: UiState, file: web_sys::File, reveal_panel: 
             Ok(ds) => {
                 let z14_n = ds.z14.total;
                 let z17_n = ds.z17.total;
+                let old_uid = state.squadrats_prefs.get_untracked().uid;
                 state.squadrats_dataset.set(Some(ds));
-                state.squadrats_prefs.update(|p| p.visible = true);
+                state.squadrats_prefs.update(|p| {
+                    p.uid.clear();
+                    p.visible = true;
+                });
+                if !old_uid.is_empty() {
+                    spawn_local(async move {
+                        map_bridge::clear_squadrats_cache(&old_uid).await;
+                    });
+                }
                 state.squadrats_error.set(None);
                 state.squadrats_status.set(Some(if z17_n > 0 {
                     format!("Imported {z14_n} Squadrats · {z17_n} Squadratinhos from {filename}")
@@ -1344,8 +1529,7 @@ pub fn import_squadrats_file(state: UiState, file: web_sys::File, reveal_panel: 
                 }
             }
             Err(err) => {
-                state.squadrats_status.set(None);
-                state.squadrats_error.set(Some(err));
+                report_err(err);
             }
         }
     });
@@ -1354,6 +1538,10 @@ pub fn import_squadrats_file(state: UiState, file: web_sys::File, reveal_panel: 
 /// Disconnects Squadrats, clears active overlay state, and removes cached tiles for the UID.
 pub fn disconnect_squadrats(state: UiState) {
     let old_uid = state.squadrats_prefs.get_untracked().uid;
+    let active_uid = state.squadrats_dataset.with_untracked(|ds| match &ds.as_ref()?.source {
+        SquadratsSource::AnonymousUid(id) => Some(id.clone()),
+        SquadratsSource::ImportedFile(_) => None,
+    });
     state.squadrats_seq.update(|s| *s += 1);
     state.squadrats_loading.set(false);
     state.squadrats_error.set(None);
@@ -1364,10 +1552,12 @@ pub fn disconnect_squadrats(state: UiState) {
         p.uid.clear();
         p.visible = false;
     });
-    if !old_uid.is_empty() {
-        spawn_local(async move {
-            map_bridge::clear_squadrats_cache(&old_uid).await;
-        });
+    for id in [Some(old_uid), active_uid].into_iter().flatten() {
+        if !id.is_empty() {
+            spawn_local(async move {
+                map_bridge::clear_squadrats_cache(&id).await;
+            });
+        }
     }
 }
 
@@ -1518,5 +1708,70 @@ mod tests {
         assert!(ds.z17_locked);
         assert!(ds.z17_tiles.is_empty());
         assert_eq!(ds.timestamp_ms, Some(1798307656074));
+
+        // Explicit JSON nulls and UTF-8 BOM must not break parsing
+        let null_payload = "\u{feff}{\"raw\":{\"14\":[\"10-20\"],\"17\":null},\"timestamp\":null,\"locked\":null}";
+        let ds2 = parse_squadrats_file("snapshot.json", null_payload).unwrap();
+        assert_eq!(ds2.z14.total, 1);
+        assert!(!ds2.z17_locked);
+        assert!(ds2.z17_tiles.is_empty());
+    }
+
+    #[test]
+    fn yard_targets_find_donut_holes_and_never_emit_out_of_bounds_border_tiles() {
+        // 5x5 block at (100..=104, 200..=204) with a 1-tile donut hole at (102, 202)
+        // Yard has the 8 tiles surrounding (102, 202) inside (101..=103, 201..=203) minus (102, 202)
+        let mut tiles = HashSet::new();
+        for x in 100..=104 {
+            for y in 200..=204 {
+                if (x, y) != (102, 202) {
+                    tiles.insert(TileCoord::new(x, y));
+                }
+            }
+        }
+        let trophies = compute_layer_trophies(&tiles, ZOOM_SQUADRAT);
+        assert!(trophies.yard_targets.contains(&TileCoord::new(102, 202)));
+
+        // East/south world-border 3x3 block at (max-2..=max, max-2..=max) must never emit x == limit or y == limit
+        let limit = 1u32 << ZOOM_SQUADRAT;
+        let max_idx = limit - 1;
+        let mut border = HashSet::new();
+        for x in (max_idx - 2)..=max_idx {
+            for y in (max_idx - 2)..=max_idx {
+                border.insert(TileCoord::new(x, y));
+            }
+        }
+        let border_trophies = compute_layer_trophies(&border, ZOOM_SQUADRAT);
+        assert_eq!(border_trophies.yard_size, 1);
+        assert!(
+            border_trophies
+                .yard_targets
+                .iter()
+                .all(|t| t.x < limit && t.y < limit)
+        );
+    }
+
+    #[test]
+    fn kml_parser_handles_self_closing_tags_prefixes_namespaces_and_cdata() {
+        let (w, s, e, n) = tile_to_bounds(50, 60, ZOOM_SQUADRAT);
+        let kml = format!(
+            r#"<kml:kml xmlns:kml="http://www.opengis.net/kml/2.2">
+            <kml:Document>
+              <kml:Placemark id="1">
+                <nameSpace>ignored</nameSpace>
+                <kml:description/>
+                <kml:name><![CDATA[Squadrats]]></kml:name>
+                <kml:Polygon>
+                  <kml:outerBoundaryIs><kml:LinearRing>
+                    <kml:coordinates>{w},{n},0 {e},{n},0 {e},{s},0 {w},{s},0 {w},{n},0</kml:coordinates>
+                  </kml:LinearRing></kml:outerBoundaryIs>
+                  <kml:innerBoundaryIs/>
+                </kml:Polygon>
+              </kml:Placemark>
+            </kml:Document></kml:kml>"#
+        );
+        let ds = parse_squadrats_file("export.kml", &kml).unwrap();
+        assert_eq!(ds.z14.total, 1);
+        assert!(ds.z14_tiles.contains(&TileCoord::new(50, 60)));
     }
 }

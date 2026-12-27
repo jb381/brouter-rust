@@ -430,15 +430,12 @@ pub fn App() -> impl IntoView {
         let tz = state.tz_offset_east_min.get();
         map_bridge::sync_weather(report.as_ref(), tz);
     });
-    // Persist Squadrats preferences in localStorage and sync visual options to Leaflet
+    // Persist Squadrats preferences in localStorage only when preferences themselves change
     Effect::new(move |_| {
-        let mut prefs = state.squadrats_prefs.get();
+        let prefs = state.squadrats_prefs.get();
         save_squadrats_prefs(&prefs);
-        // Keep the map clear until a dataset is available.
-        prefs.visible &= state.squadrats_dataset.read().as_ref().is_some_and(|ds| !ds.is_empty());
-        map_bridge::sync_squadrats_options(&prefs);
     });
-    // Sync Squadrats visited/yard/target tile sets to Leaflet canvas overlay
+    // Sync Squadrats visited/yard/target tile sets to Leaflet canvas overlay before visibility/options
     Effect::new(move |_| {
         state.squadrats_dataset.with(|ds| {
             map_bridge::sync_squadrats_data(ds.as_ref());
@@ -455,6 +452,12 @@ pub fn App() -> impl IntoView {
         });
         map_bridge::sync_squadrats_route_impact(impact.as_ref());
         state.squadrats_route_impact.set(impact);
+    });
+    // Sync Squadrats display options & effective visibility (masked off until a dataset is loaded)
+    Effect::new(move |_| {
+        let mut prefs = state.squadrats_prefs.get();
+        prefs.visible &= state.squadrats_dataset.read().as_ref().is_some_and(|ds| !ds.is_empty());
+        map_bridge::sync_squadrats_options(&prefs);
     });
     // A successful reroute replaces Some(route) directly. All projected
     // distances and wind bearings belong to the previous geometry.
@@ -751,6 +754,21 @@ pub fn App() -> impl IntoView {
     let gpx_input_ref = NodeRef::<leptos::html::Input>::new();
     let planner_launch = NodeRef::<leptos::html::Button>::new();
     let planner_close = NodeRef::<leptos::html::Button>::new();
+    let tools_toggle_ref = NodeRef::<leptos::html::Button>::new();
+    // Restore focus to the Tools button when the Squadrats popover closes without opening the sidebar.
+    Effect::watch(
+        move || state.squadrats_popover_open.get(),
+        move |open, prev, _| {
+            if !*open
+                && prev == Some(&true)
+                && !state.sidebar_open.get_untracked()
+                && let Some(btn) = tools_toggle_ref.get_untracked()
+            {
+                let _ = btn.focus();
+            }
+        },
+        false,
+    );
     // The launcher disappears when the panel opens. Keep keyboard focus on its counterpart.
     Effect::watch(
         move || state.sidebar_open.get(),
@@ -771,7 +789,7 @@ pub fn App() -> impl IntoView {
             // Main workspace: full-bleed map + bottom elevation drawer + collapsible planner
             <div class="workspace" inert=move || state.editor_open.get()>
                 <Sidebar state=state wasm_store=wasm_store close_ref=planner_close>
-                    <button class="nav-import" aria-label="Import" title="Import one or more GPX parcours files or .rd5 routing tiles"
+                    <button class="nav-import" aria-label="Import" title="Import GPX parcours files, .rd5 routing tiles, or Squadrats .geojson / .kml"
                         on:click=move |_| {
                             if let Some(input) = gpx_input_ref.get() {
                                 input.click();
@@ -857,7 +875,7 @@ pub fn App() -> impl IntoView {
                         <div class="tools-backdrop" hidden=move || !tools_open.get()
                             on:click=move |_| tools_open.set(false)
                         ></div>
-                        <button class="tools-toggle" aria-controls="map-tools"
+                        <button class="tools-toggle" node_ref=tools_toggle_ref aria-controls="map-tools"
                             aria-expanded=move || tools_open.get().to_string()
                             on:click=move |_| tools_open.update(|open| *open = !*open)
                         ><IconSettings />"Tools"</button>
@@ -903,7 +921,7 @@ pub fn App() -> impl IntoView {
                                 }
                             ><IconLoop /></button>
                             <button class="tool-btn sq-tool" title="Squadrats overlay" aria-label="Squadrats overlay"
-                                aria-controls="squadrats-popover"
+                                aria-controls=move || state.squadrats_popover_open.get().then_some("squadrats-popover")
                                 aria-expanded=move || state.squadrats_popover_open.get().to_string()
                                 class:tool-active=move || state.squadrats_popover_open.get()
                                 class:sq-on=move || state.squadrats_dataset.read().is_some() && state.squadrats_prefs.read().visible
