@@ -610,11 +610,11 @@ impl<'a> Iterator for LinkIter<'a> {
     }
 }
 
-const INLINE_REVERSE_MATCHES: usize = 4;
+const INLINE_REVERSE_MATCHES: usize = 8;
 type ReverseMatch<'a> = (Option<&'a [u8]>, i16);
 
 struct ReverseMatches<'a> {
-    inline: [Option<ReverseMatch<'a>>; INLINE_REVERSE_MATCHES],
+    inline: [ReverseMatch<'a>; INLINE_REVERSE_MATCHES],
     inline_len: usize,
     overflow: Vec<ReverseMatch<'a>>,
 }
@@ -623,7 +623,7 @@ impl<'a> ReverseMatches<'a> {
     #[inline]
     fn new() -> Self {
         Self {
-            inline: [None; INLINE_REVERSE_MATCHES],
+            inline: [(None, 0); INLINE_REVERSE_MATCHES],
             inline_len: 0,
             overflow: Vec::new(),
         }
@@ -631,8 +631,8 @@ impl<'a> ReverseMatches<'a> {
 
     #[inline]
     fn push(&mut self, item: ReverseMatch<'a>) {
-        if self.inline_len < INLINE_REVERSE_MATCHES && self.overflow.is_empty() {
-            self.inline[self.inline_len] = Some(item);
+        if self.inline_len < INLINE_REVERSE_MATCHES {
+            self.inline[self.inline_len] = item;
             self.inline_len += 1;
         } else {
             self.overflow.push(item);
@@ -641,13 +641,12 @@ impl<'a> ReverseMatches<'a> {
 
     #[inline]
     fn is_empty(&self) -> bool {
-        self.inline_len == 0 && self.overflow.is_empty()
+        self.inline_len == 0
     }
 
     fn iter(&self) -> impl Iterator<Item = ReverseMatch<'a>> + '_ {
         self.inline[..self.inline_len]
             .iter()
-            .flatten()
             .copied()
             .chain(self.overflow.iter().copied())
     }

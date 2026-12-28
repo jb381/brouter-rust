@@ -97,7 +97,10 @@ fn bench_tile_cache_contention(c: &mut Criterion) {
     let mut tiles: [Option<Vec<Option<Vec<u8>>>>; 25] = std::array::from_fn(|_| None);
     let mut subs = vec![None; 1024];
     for (i, slot) in subs.iter_mut().enumerate().take(POPULATED) {
-        *slot = Some(vec![(i as u8).wrapping_mul(31).wrapping_add(7); PAYLOAD_LEN]);
+        *slot = Some(vec![
+            (i as u8).wrapping_mul(31).wrapping_add(7);
+            PAYLOAD_LEN
+        ]);
     }
     tiles[0] = Some(subs);
     let rd5 = write_rd5_container_with_minor(11, 0, 1_700_000_000, 3, &tiles);
@@ -182,7 +185,8 @@ fn bench_tile_cache_contention(c: &mut Criterion) {
                                     go.wait();
                                     let mut count = 0usize;
                                     for i in 0..iters {
-                                        let sub = POPULATED + (((i as usize) + tid) % (1024 - POPULATED));
+                                        let sub =
+                                            POPULATED + (((i as usize) + tid) % (1024 - POPULATED));
                                         if src.read_verified_sub_tile(&osmf, sub).unwrap().is_none()
                                         {
                                             count += 1;
@@ -314,14 +318,15 @@ fn bench_rd5_diff(c: &mut Criterion) {
             let mut base_subs = vec![None; 1024];
             let mut upd_subs = vec![None; 1024];
             for k in 0..40i32 {
-                let lat_sub = (k * 7) % 32;
-                let lon_sub = (k * 13) % 32;
-                let sub_idx = (lat_sub * 32 + lon_sub) as usize;
+                let sub_idx = (k * 173) % 1024;
+                let lat_sub = sub_idx / 32;
+                let lon_sub = sub_idx % 32;
+                let sub_idx = sub_idx as usize;
                 let lon_i = lon_deg * 32 + lon_sub;
                 let lat_i = lat_deg * 32 + lat_sub;
                 let enc_base = build_micro_cache_bytes(lon_i, lat_i, 400, cell_num as u32);
                 if cell_num.is_multiple_of(20) {
-                    // modified (3.5%) / deleted (1%) / added (0.5%)
+                    // modified (3%) / deleted (1%) / added (1%)
                     if cell_num.is_multiple_of(100) {
                         // deleted in updated
                         base_subs[sub_idx] = Some(enc_base);

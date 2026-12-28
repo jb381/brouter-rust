@@ -44,13 +44,13 @@ pub fn write_rd5_container_with_minor(
     for tile_idx in 0..25 {
         if let Some(sub_tiles) = &tiles[tile_idx] {
             body_len += SUB_INDEX_BYTES;
-            for sub_idx in 0..NCACHES {
-                if let Some(Some(encoded)) = sub_tiles.get(sub_idx)
-                    && !encoded.is_empty()
-                {
-                    body_len += encoded.len() + 4;
-                }
-            }
+            body_len += sub_tiles
+                .iter()
+                .take(NCACHES)
+                .flatten()
+                .filter(|encoded| !encoded.is_empty())
+                .map(|encoded| encoded.len() + 4)
+                .sum::<usize>();
         }
         file_index[tile_idx] = (HEADER_BYTES + body_len) as u64;
     }
@@ -85,10 +85,8 @@ pub fn write_rd5_container_with_minor(
         header_crcs[tile_idx] =
             crc32(&out.as_slice()[sub_index_start..sub_index_start + SUB_INDEX_BYTES]);
 
-        for sub_idx in 0..NCACHES {
-            if let Some(Some(encoded)) = sub_tiles.get(sub_idx)
-                && !encoded.is_empty()
-            {
+        for encoded in sub_tiles.iter().take(NCACHES).flatten() {
+            if !encoded.is_empty() {
                 let c = crc32(encoded) ^ 2;
                 out.write_bytes(encoded);
                 out.write_i32(c);
@@ -160,98 +158,42 @@ fn transform_rd5_pair(
                         None => None,
                     };
 
-                    let encoded_out: Option<Vec<u8>> = match (op, raw1, raw2) {
-                        (_, None, None) => None,
-
-                        // Diff fast path: identical verified sub-tiles always yield an empty delta.
+                    let load = |file: &OsmFile, raw| -> Result<MicroCache> {
+                        match raw {
+                            Some(raw) => {
+                                let payload = file.verify_sub_tile_crc(raw)?;
+                                Ok(MicroCache::decode(
+                                    payload, lon_i, lat_i, divisor, None, None,
+                                )?)
+                            }
+                            None => Ok(MicroCache::empty(lon_i, lat_i, divisor)),
+                        }
+                    };
+                    let result = match (op, raw1, raw2) {
+                        (_, None, None) => continue,
                         (DiffOp::Diff, Some(r1), Some(r2)) if r1 == r2 => {
-                            let p1 = f1.verify_sub_tile_crc(r1)?;
-                            if p1.is_empty() {
-                                // Preserve CodecError on empty 4-byte payload.
-                                let _ = MicroCache::decode(p1, lon_i, lat_i, divisor, None, None)?;
-                            }
-                            None
+                            // Validate one copy. An identical verified payload needs no delta merge,
+                            // but a valid CRC alone does not establish that the payload decodes.
+                            let payload = f1.verify_sub_tile_crc(r1)?;
+                            MicroCache::validate_encoded(payload, lon_i, lat_i, divisor)?;
+                            continue;
                         }
-
-                        // Diff: brand-new sub-tile in updated -> decode once, skip no-op calc_delta.
-                        (DiffOp::Diff, None, Some(r2)) => {
-                            let p2 = f2.verify_sub_tile_crc(r2)?;
-                            let m2 = MicroCache::decode(p2, lon_i, lat_i, divisor, None, None)?;
-                            if m2.is_empty() {
-                                None
-                            } else {
-                                Some(m2.encode()?)
-                            }
-                        }
-
-                        // Diff: deleted sub-tile -> emit tombstones for every node in base.
-                        (DiffOp::Diff, Some(r1), None) => {
-                            let p1 = f1.verify_sub_tile_crc(r1)?;
-                            let m1 = MicroCache::decode(p1, lon_i, lat_i, divisor, None, None)?;
-                            let empty = MicroCache::empty(lon_i, lat_i, divisor);
-                            let res = MicroCache::calc_delta(&m1, &empty)?;
-                            if res.is_empty() {
-                                None
-                            } else {
-                                Some(res.encode()?)
-                            }
-                        }
-
-                        // Diff slow path: both present and bytes differ.
-                        (DiffOp::Diff, Some(r1), Some(r2)) => {
-                            let p1 = f1.verify_sub_tile_crc(r1)?;
-                            let m1 = MicroCache::decode(p1, lon_i, lat_i, divisor, None, None)?;
-                            let p2 = f2.verify_sub_tile_crc(r2)?;
-                            let m2 = MicroCache::decode(p2, lon_i, lat_i, divisor, None, None)?;
-                            let res = MicroCache::calc_delta(&m1, &m2)?;
-                            if res.is_empty() {
-                                None
-                            } else {
-                                Some(res.encode()?)
-                            }
-                        }
-
-                        // Apply fast path: empty delta preserves base sub-tile verbatim after CRC check.
+                        (DiffOp::Diff, None, Some(r2)) => load(&f2, Some(r2))?,
                         (DiffOp::Apply, Some(r1), None) => {
-                            let p1 = f1.verify_sub_tile_crc(r1)?;
-                            if p1.is_empty() {
-                                let _ = MicroCache::decode(p1, lon_i, lat_i, divisor, None, None)?;
-                                None
-                            } else {
-                                Some(p1.to_vec())
-                            }
+                            // One decode and encode preserves canonical output for legacy inputs
+                            // with alternate encodings and omits encoded zero-node caches.
+                            load(&f1, Some(r1))?
                         }
-
-                        // Apply: base empty, delta present -> must decode so tombstones are stripped.
-                        (DiffOp::Apply, None, Some(r2)) => {
-                            let p2 = f2.verify_sub_tile_crc(r2)?;
-                            let m2 = MicroCache::decode(p2, lon_i, lat_i, divisor, None, None)?;
-                            let empty = MicroCache::empty(lon_i, lat_i, divisor);
-                            let res = MicroCache::add_delta(&empty, &m2, false)?;
-                            if res.is_empty() {
-                                None
-                            } else {
-                                Some(res.encode()?)
-                            }
+                        (DiffOp::Diff, r1, r2) => {
+                            MicroCache::calc_delta(&load(&f1, r1)?, &load(&f2, r2)?)?
                         }
-
-                        // Apply slow path: both base and delta present.
-                        (DiffOp::Apply, Some(r1), Some(r2)) => {
-                            let p1 = f1.verify_sub_tile_crc(r1)?;
-                            let m1 = MicroCache::decode(p1, lon_i, lat_i, divisor, None, None)?;
-                            let p2 = f2.verify_sub_tile_crc(r2)?;
-                            let m2 = MicroCache::decode(p2, lon_i, lat_i, divisor, None, None)?;
-                            let res = MicroCache::add_delta(&m1, &m2, false)?;
-                            if res.is_empty() {
-                                None
-                            } else {
-                                Some(res.encode()?)
-                            }
+                        (DiffOp::Apply, r1, r2) => {
+                            MicroCache::add_delta(&load(&f1, r1)?, &load(&f2, r2)?, false)?
                         }
                     };
 
-                    if let Some(enc) = encoded_out {
-                        subs[sub_idx] = Some(enc);
+                    if !result.is_empty() {
+                        subs[sub_idx] = Some(result.encode()?);
                         any = true;
                     }
                 }
@@ -355,22 +297,21 @@ mod tests {
         let updated = build_single_tile_rd5_with_minor(440, 7);
 
         let r_base = Arc::new(MemorySegmentReader::new("base.rd5", base));
-        let pf = PhysicalFile::open(Arc::clone(&r_base) as Arc<dyn SegmentReader>, Some(11)).unwrap();
+        let pf =
+            PhysicalFile::open(Arc::clone(&r_base) as Arc<dyn SegmentReader>, Some(11)).unwrap();
         assert_eq!(pf.divisor, 32);
         assert_eq!(pf.lookup_minor_version, 0);
         assert_eq!(pf.check_integrity().unwrap(), 2);
 
-        let r_upd = Arc::new(MemorySegmentReader::new("upd.rd5", updated));
-        let delta = diff_rd5(
-            Arc::clone(&r_base) as Arc<dyn SegmentReader>,
-            r_upd,
-        )
-        .unwrap();
+        let r_upd = Arc::new(MemorySegmentReader::new("upd.rd5", updated.clone()));
+        let delta = diff_rd5(Arc::clone(&r_base) as Arc<dyn SegmentReader>, r_upd).unwrap();
 
         let r_delta = Arc::new(MemorySegmentReader::new("delta.df5", delta));
-        let pf_delta = PhysicalFile::open(Arc::clone(&r_delta) as Arc<dyn SegmentReader>, Some(11)).unwrap();
+        let pf_delta =
+            PhysicalFile::open(Arc::clone(&r_delta) as Arc<dyn SegmentReader>, Some(11)).unwrap();
         assert_eq!(pf_delta.lookup_minor_version, 7);
         let recovered = apply_rd5_diff(r_base, r_delta).unwrap();
+        assert_eq!(recovered, updated);
         let r_rec = Arc::new(MemorySegmentReader::new("rec.rd5", recovered));
         let pf_rec = PhysicalFile::open(r_rec, Some(11)).unwrap();
         assert_eq!(pf_rec.lookup_minor_version, 7);
@@ -385,12 +326,51 @@ mod tests {
         tiles[1] = Some(vec![None; 1024]);
         tiles[2] = Some(vec![Some(Vec::new()), Some(vec![1, 2, 3])]);
         let out = write_rd5_container_with_minor(11, 3, 1_700_000_000, 3, &tiles);
-        assert_eq!(out.capacity(), out.len(), "container must allocate exact size once");
+        assert_eq!(
+            out.capacity(),
+            out.len(),
+            "container must allocate exact size once"
+        );
         let expected_len = 200 + 3 * 4096 + (3 + 4) + 113;
         assert_eq!(out.len(), expected_len);
         let reader = Arc::new(MemorySegmentReader::new("edge.rd5", out));
         let pf = PhysicalFile::open(reader, Some(11)).unwrap();
         assert_eq!(pf.lookup_minor_version, 3);
+    }
+
+    #[test]
+    fn apply_empty_delta_canonicalizes_unchanged_payloads() {
+        let base = build_single_tile_rd5(400);
+        let pf = PhysicalFile::open(
+            Arc::new(MemorySegmentReader::new("base.rd5", base.clone())),
+            None,
+        )
+        .unwrap();
+        let f = OsmFile::open(&pf, 0, 0).unwrap();
+        let mut padded = f.read_verified_sub_tile_bytes(0).unwrap().unwrap().to_vec();
+        padded.push(0);
+
+        let mut tiles = std::array::from_fn(|_| None);
+        let empty_delta = write_rd5_container(11, 1_700_000_000, 3, &tiles);
+        let encoded_empty = MicroCache::empty(1, 0, 32).encode().unwrap();
+        tiles[0] = Some(vec![Some(padded), Some(encoded_empty)]);
+        let noncanonical = write_rd5_container(11, 1_700_000_000, 3, &tiles);
+        let reader =
+            |name, bytes| Arc::new(MemorySegmentReader::new(name, bytes)) as Arc<dyn SegmentReader>;
+        assert_eq!(
+            apply_rd5_diff(
+                reader("noncanonical.rd5", noncanonical),
+                reader("empty.df5", empty_delta.clone())
+            )
+            .unwrap(),
+            base,
+        );
+
+        tiles[0] = Some(vec![Some(vec![0])]); // Valid container CRC, malformed codec data.
+        let corrupt = write_rd5_container(11, 1_700_000_000, 3, &tiles);
+        let corrupt = reader("corrupt.rd5", corrupt);
+        assert!(diff_rd5(Arc::clone(&corrupt), Arc::clone(&corrupt)).is_err());
+        assert!(apply_rd5_diff(corrupt, reader("empty.df5", empty_delta)).is_err());
     }
 
     #[test]

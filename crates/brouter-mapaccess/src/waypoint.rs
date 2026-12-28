@@ -35,7 +35,13 @@ impl WpBox {
     };
 
     #[inline]
-    fn intersects_segment(&self, seg_min_lon: i32, seg_max_lon: i32, seg_min_lat: i32, seg_max_lat: i32) -> bool {
+    fn intersects_segment(
+        &self,
+        seg_min_lon: i32,
+        seg_max_lon: i32,
+        seg_min_lat: i32,
+        seg_max_lat: i32,
+    ) -> bool {
         seg_max_lon >= self.min_lon
             && seg_min_lon <= self.max_lon
             && seg_max_lat >= self.min_lat
@@ -70,7 +76,7 @@ fn margin_for(radius_m: f64, scale_m_per_udeg: f64) -> i64 {
 /// accounting for the fact that `check_segment` evaluates `lon_lat_to_meter_scales` at the
 /// segment midpoint `(lat1 + lat2) >> 1` (which may lie closer to a pole than `coord.ilat`).
 fn make_wp_box(coord: RawCoord, radius_m: f64) -> WpBox {
-    if !radius_m.is_finite() {
+    if !radius_m.is_finite() || !(0..=180_000_000).contains(&coord.ilat) {
         return WpBox::FULL;
     }
     if radius_m <= 0.0 {
@@ -83,7 +89,7 @@ fn make_wp_box(coord: RawCoord, radius_m: f64) -> WpBox {
     }
 
     let lat_margin = margin_for(radius_m, KY_MIN);
-    let w = i64::from(coord.ilat.clamp(0, 180_000_000));
+    let w = i64::from(coord.ilat);
     let d = lat_margin.min(180_000_000);
     // Any segment in [0, 180_000_000] intersecting [w - d, w + d] has midpoint in [m_lo, m_hi].
     let m_lo = ((w - d).max(0) / 2) as i32;
@@ -376,9 +382,14 @@ impl<'a> WaypointMatcherImpl<'a> {
         let seg_max_lon = lon1.max(lon2);
         let seg_min_lat = lat1.min(lat2);
         let seg_max_lat = lat1.max(lat2);
-        if !self
-            .union_box
-            .intersects_segment(seg_min_lon, seg_max_lon, seg_min_lat, seg_max_lat)
+        let use_boxes = seg_min_lat >= 0 && seg_max_lat <= 180_000_000;
+        if use_boxes
+            && !self.union_box.intersects_segment(
+                seg_min_lon,
+                seg_max_lon,
+                seg_min_lat,
+                seg_max_lat,
+            )
         {
             return;
         }
@@ -388,7 +399,13 @@ impl<'a> WaypointMatcherImpl<'a> {
             if !self.needs_snap[i] || (!self.use_as_start_way && i == 0) {
                 continue;
             }
-            if !self.boxes[i].intersects_segment(seg_min_lon, seg_max_lon, seg_min_lat, seg_max_lat)
+            if use_boxes
+                && !self.boxes[i].intersects_segment(
+                    seg_min_lon,
+                    seg_max_lon,
+                    seg_min_lat,
+                    seg_max_lat,
+                )
             {
                 continue;
             }
@@ -421,15 +438,21 @@ impl<'a> WaypointMatcherImpl<'a> {
 }
 
 #[inline]
+fn compare_candidates(a: &WaypointCandidate, b: &WaypointCandidate) -> std::cmp::Ordering {
+    a.radius
+        .total_cmp(&b.radius)
+        .then_with(|| a.direction_diff.total_cmp(&b.direction_diff))
+}
+
 fn can_skip_candidate(ways: &[WaypointCandidate], radius: f64, direction_diff: f64) -> bool {
-    if ways.len() < MAX_CANDIDATES {
+    if ways.len() != MAX_CANDIDATES {
         return false;
     }
     let worst = &ways[MAX_CANDIDATES - 1];
-    radius
-        .total_cmp(&worst.radius)
-        .then_with(|| direction_diff.total_cmp(&worst.direction_diff))
+    radius.total_cmp(&worst.radius).then_with(|| direction_diff.total_cmp(&worst.direction_diff))
         != std::cmp::Ordering::Less
+        // Callers can seed the public candidate list before matching.
+        && ways.is_sorted_by(|a, b| compare_candidates(a, b).is_le())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -447,9 +470,10 @@ fn push_candidate_lazy(
     if can_skip_candidate(ways, radius, direction_diff) {
         return;
     }
-    if let Some(existing) = ways.iter_mut().find(|w| {
-        w.node1 == node1 && w.node2 == node2 && w.crosspoint == crosspoint
-    }) {
+    if let Some(existing) = ways
+        .iter_mut()
+        .find(|w| w.node1 == node1 && w.node2 == node2 && w.crosspoint == crosspoint)
+    {
         if radius < existing.radius {
             *existing = WaypointCandidate {
                 waypoint,
@@ -461,8 +485,6 @@ fn push_candidate_lazy(
                 direction_diff,
                 direction_to_next,
             };
-        } else {
-            return;
         }
     } else {
         ways.push(WaypointCandidate {
@@ -476,11 +498,7 @@ fn push_candidate_lazy(
             direction_to_next,
         });
     }
-    ways.sort_by(|a, b| {
-        a.radius
-            .total_cmp(&b.radius)
-            .then_with(|| a.direction_diff.total_cmp(&b.direction_diff))
-    });
+    ways.sort_by(compare_candidates);
     if ways.len() > MAX_CANDIDATES {
         ways.truncate(MAX_CANDIDATES);
     }
@@ -520,7 +538,12 @@ impl WaypointMatcher for WaypointMatcherImpl<'_> {
     }
 
     fn end(&mut self) {
-        self.check_segment(self.lon_last, self.lat_last, self.lon_target, self.lat_target);
+        self.check_segment(
+            self.lon_last,
+            self.lat_last,
+            self.lon_target,
+            self.lat_target,
+        );
         if !self.any_update {
             return;
         }
@@ -576,7 +599,7 @@ impl WaypointMatcher for WaypointMatcherImpl<'_> {
                 mwp.node2 = Some(best.node2);
                 mwp.direction_diff = best.direction_diff;
                 mwp.radius = best.radius;
-                if best.radius < prev_radius {
+                if best.radius != prev_radius {
                     self.boxes[i] = make_wp_box(wp_coord, best.radius);
                     self.union_dirty = true;
                 }
@@ -643,7 +666,9 @@ mod tests {
         // Deterministic pseudo-random segments covering near, far, and long pole-spanning edges
         let mut state = 0x1234_5678_9abc_def0u64;
         let mut next_u32 = || -> u32 {
-            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
             (state >> 32) as u32
         };
 
@@ -705,8 +730,17 @@ mod tests {
         }
 
         for (opt, rf) in opt_wps.iter().zip(ref_wps.iter()) {
-            assert_eq!(opt.radius.to_bits(), rf.radius.to_bits(), "radius mismatch for {}", opt.name);
-            assert_eq!(opt.crosspoint, rf.crosspoint, "crosspoint mismatch for {}", opt.name);
+            assert_eq!(
+                opt.radius.to_bits(),
+                rf.radius.to_bits(),
+                "radius mismatch for {}",
+                opt.name
+            );
+            assert_eq!(
+                opt.crosspoint, rf.crosspoint,
+                "crosspoint mismatch for {}",
+                opt.name
+            );
         }
     }
 }

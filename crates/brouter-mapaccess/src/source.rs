@@ -208,10 +208,12 @@ impl SegmentReader for MemorySegmentReader {
             file: self.name.clone(),
             detail: format!("offset overflow: {offset}"),
         })?;
-        let end = start.checked_add(buf.len()).ok_or_else(|| MapAccessError::CorruptFile {
-            file: self.name.clone(),
-            detail: "read length overflow".into(),
-        })?;
+        let end = start
+            .checked_add(buf.len())
+            .ok_or_else(|| MapAccessError::CorruptFile {
+                file: self.name.clone(),
+                detail: "read length overflow".into(),
+            })?;
         if end > self.data.len() {
             return Err(MapAccessError::CorruptFile {
                 file: self.name.clone(),
@@ -284,6 +286,7 @@ mod native {
     use super::*;
     use std::fs::File;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::Ordering;
     use std::sync::{Mutex, RwLock};
     use std::time::SystemTime;
 
@@ -291,6 +294,8 @@ mod native {
     use std::os::unix::fs::{FileExt, MetadataExt};
 
     use brouter_util::FastBuildHasher;
+
+    use crate::osm_file::next_instance_id;
 
     /// Default bounded memory budget (64 MiB) for cross-request verified 1/32° micro-tile payloads.
     const DEFAULT_TILE_CACHE_BYTES: usize = 64 * 1024 * 1024;
@@ -341,7 +346,25 @@ mod native {
     #[derive(Debug, Default)]
     struct HeaderCache {
         physical: HashMap<String, (FileStamp, Arc<PhysicalFile>)>,
-        osm: HashMap<(i32, i32), (FileStamp, Arc<OsmFile>), FastBuildHasher>,
+        osm: HashMap<(i32, i32), CachedOsmHeader, FastBuildHasher>,
+    }
+
+    #[derive(Debug)]
+    struct CachedOsmHeader {
+        stamp: FileStamp,
+        file: Arc<OsmFile>,
+        lookup_version: i16,
+    }
+
+    impl CachedOsmHeader {
+        fn open(&self, expected: Option<i16>) -> Result<Arc<OsmFile>> {
+            FileSegmentSource::validate_lookup_version(
+                self.file.filename.as_deref().unwrap_or_default(),
+                self.lookup_version,
+                expected,
+            )?;
+            Ok(Arc::clone(&self.file))
+        }
     }
 
     #[derive(Debug)]
@@ -509,9 +532,19 @@ mod native {
         }
 
         #[inline]
-        fn insert(&self, key: PackedTileKey, owner_id: u64, payload: Arc<SubTileBytes>) {
-            if let Ok(mut shard) = self.shard_for(key).lock() {
-                shard.insert(key, owner_id, payload);
+        fn insert(
+            &self,
+            key: PackedTileKey,
+            file: &OsmFile,
+            cache_id: u64,
+            payload: Arc<SubTileBytes>,
+        ) {
+            // Check under the shard lock so a miss from a retired header cannot evict
+            // entries inserted by its replacement while that miss was reading from disk.
+            if let Ok(mut shard) = self.shard_for(key).lock()
+                && file.tile_cache_owner.load(Ordering::Acquire) == cache_id
+            {
+                shard.insert(key, file.instance_id(), payload);
             }
         }
 
@@ -583,6 +616,7 @@ mod native {
     #[derive(Debug, Clone)]
     pub struct FileSegmentSource {
         primary_dir: PathBuf,
+        cache_id: u64,
         cache: Arc<RwLock<HeaderCache>>,
         tile_cache: Option<Arc<ShardedTileClock>>,
     }
@@ -591,6 +625,7 @@ mod native {
         pub fn new(primary_dir: impl Into<PathBuf>) -> Self {
             Self {
                 primary_dir: primary_dir.into(),
+                cache_id: next_instance_id(),
                 cache: Arc::new(RwLock::new(HeaderCache::default())),
                 tile_cache: Some(Arc::new(ShardedTileClock::new(DEFAULT_TILE_CACHE_BYTES))),
             }
@@ -633,17 +668,18 @@ mod native {
         }
 
         fn validate_lookup_version(
-            pf: &PhysicalFile,
+            file: &str,
+            found: i16,
             expected_lookup_version: Option<i16>,
         ) -> Result<()> {
             if let Some(expected) = expected_lookup_version
                 && expected != -1
-                && pf.lookup_version != expected
+                && found != expected
             {
                 return Err(MapAccessError::LookupVersionMismatch {
-                    file: pf.reader.name().to_owned(),
+                    file: file.to_owned(),
                     expected,
-                    found: pf.lookup_version,
+                    found,
                 });
             }
             Ok(())
@@ -658,7 +694,11 @@ mod native {
             if let Some((cached_stamp, pf)) = guard.physical.get(base_name)
                 && cached_stamp == stamp
             {
-                Self::validate_lookup_version(pf, expected_lookup_version)?;
+                Self::validate_lookup_version(
+                    pf.reader.name(),
+                    pf.lookup_version,
+                    expected_lookup_version,
+                )?;
                 return Ok((cached_stamp.clone(), Arc::clone(pf)));
             }
             let file = File::open(&stamp.path)?;
@@ -676,9 +716,10 @@ mod native {
                 len: actual_meta.len(),
             });
             let pf = Arc::new(PhysicalFile::open(reader, expected_lookup_version)?);
-            guard
-                .physical
-                .insert(base_name.to_owned(), (actual_stamp.clone(), Arc::clone(&pf)));
+            guard.physical.insert(
+                base_name.to_owned(),
+                (actual_stamp.clone(), Arc::clone(&pf)),
+            );
             Ok((actual_stamp, pf))
         }
     }
@@ -703,7 +744,11 @@ mod native {
                 && let Some((cached_stamp, pf)) = guard.physical.get(base_name)
                 && cached_stamp == &stamp
             {
-                Self::validate_lookup_version(pf, expected_lookup_version)?;
+                Self::validate_lookup_version(
+                    pf.reader.name(),
+                    pf.lookup_version,
+                    expected_lookup_version,
+                )?;
                 return Ok(Some(Arc::clone(pf)));
             }
             let mut guard = self
@@ -730,13 +775,10 @@ mod native {
             };
             let key = (lon_degree, lat_degree);
             if let Ok(guard) = self.cache.read()
-                && let Some((cached_stamp, osmf)) = guard.osm.get(&key)
-                && cached_stamp == &stamp
+                && let Some(cached) = guard.osm.get(&key)
+                && cached.stamp == stamp
             {
-                if let Some((_, pf)) = guard.physical.get(&base) {
-                    Self::validate_lookup_version(pf, expected_lookup_version)?;
-                }
-                return Ok(Some(Arc::clone(osmf)));
+                return cached.open(expected_lookup_version).map(Some);
             }
             let mut guard = self
                 .cache
@@ -745,18 +787,26 @@ mod native {
             let Some(stamp) = self.resolve_stamp(&base) else {
                 return Ok(None);
             };
-            if let Some((cached_stamp, osmf)) = guard.osm.get(&key)
-                && cached_stamp == &stamp
+            if let Some(cached) = guard.osm.get(&key)
+                && cached.stamp == stamp
             {
-                if let Some((_, pf)) = guard.physical.get(&base) {
-                    Self::validate_lookup_version(pf, expected_lookup_version)?;
-                }
-                return Ok(Some(Arc::clone(osmf)));
+                return cached.open(expected_lookup_version).map(Some);
             }
             let (actual_stamp, pf) =
                 Self::load_physical_locked(&mut guard, &base, &stamp, expected_lookup_version)?;
             let osmf = Arc::new(OsmFile::open(&pf, lon_degree, lat_degree)?);
-            guard.osm.insert(key, (actual_stamp, Arc::clone(&osmf)));
+            osmf.tile_cache_owner
+                .store(self.cache_id, Ordering::Release);
+            if let Some(old) = guard.osm.insert(
+                key,
+                CachedOsmHeader {
+                    stamp: actual_stamp,
+                    file: Arc::clone(&osmf),
+                    lookup_version: pf.lookup_version,
+                },
+            ) {
+                old.file.tile_cache_owner.store(0, Ordering::Release);
+            }
             Ok(Some(osmf))
         }
 
@@ -783,7 +833,7 @@ mod native {
                 return Ok(None);
             };
             let payload = Arc::new(bytes);
-            tile_cache.insert(key, owner_id, Arc::clone(&payload));
+            tile_cache.insert(key, osmf, self.cache_id, Arc::clone(&payload));
             Ok(Some(payload))
         }
 
@@ -842,15 +892,27 @@ mod tests {
             return;
         }
         let src = FileSegmentSource::new(&seg_dir);
-        let a = src.open_osm_file(188, 140, None).unwrap().expect("E5_N50 present");
-        let b = src.open_osm_file(188, 140, None).unwrap().expect("E5_N50 cached");
-        assert!(Arc::ptr_eq(&a, &b), "second call should reuse cached Arc<OsmFile>");
+        let a = src
+            .open_osm_file(188, 140, None)
+            .unwrap()
+            .expect("E5_N50 present");
+        let b = src
+            .open_osm_file(188, 140, None)
+            .unwrap()
+            .expect("E5_N50 cached");
+        assert!(
+            Arc::ptr_eq(&a, &b),
+            "second call should reuse cached Arc<OsmFile>"
+        );
 
         // Verify verified micro-tile CLOCK cache reuses Arc<SubTileBytes> payload on repeat read
         let t1 = src.read_verified_sub_tile(&a, 0).unwrap();
         let t2 = src.read_verified_sub_tile(&a, 0).unwrap();
         if let (Some(p1), Some(p2)) = (t1, t2) {
-            assert!(Arc::ptr_eq(&p1, &p2), "second micro-tile read should hit CLOCK cache");
+            assert!(
+                Arc::ptr_eq(&p1, &p2),
+                "second micro-tile read should hit CLOCK cache"
+            );
         }
     }
 
@@ -867,25 +929,29 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("brouter_source_test_{nonce}"));
         std::fs::create_dir_all(&dir).unwrap();
 
-        let build_rd5 = |byte: u8, payload_len: usize| {
+        let build_rd5 = |version, byte: u8, payload_len: usize| {
             let mut tiles: [Option<Vec<Option<Vec<u8>>>>; 25] = std::array::from_fn(|_| None);
             let mut subs = vec![None; 1024];
             for (i, slot) in subs.iter_mut().enumerate().take(16) {
                 *slot = Some(vec![byte.wrapping_add(i as u8); payload_len]);
             }
             tiles[0] = Some(subs);
-            write_rd5_container_with_minor(11, 0, 1_700_000_000, 3, &tiles)
+            write_rd5_container_with_minor(version, 0, 1_700_000_000, 3, &tiles)
         };
 
         let seg_path = dir.join("E0_N0.rd5");
-        std::fs::write(&seg_path, build_rd5(0x10, 128)).unwrap();
+        std::fs::write(&seg_path, build_rd5(11, 0x10, 128)).unwrap();
 
         // Small budget forces CLOCK eviction without rejecting 128B payloads (+64B overhead = 192B)
         let src = FileSegmentSource::new(&dir).with_tile_cache_bytes(1024);
         let old_osmf = src.open_osm_file(180, 90, None).unwrap().unwrap();
 
         // Empty sub-tile must return None without inserting any cache entry
-        assert!(src.read_verified_sub_tile(&old_osmf, 1023).unwrap().is_none());
+        assert!(
+            src.read_verified_sub_tile(&old_osmf, 1023)
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(src.tile_cache_stats(), (0, 0));
 
         // Out-of-bounds sub-tile must still return CorruptFile error
@@ -897,27 +963,40 @@ mod tests {
         // Populate several tiles and verify budget enforcement (<= 1024 bytes)
         for sub in 0..16 {
             let p = src.read_verified_sub_tile(&old_osmf, sub).unwrap().unwrap();
-            assert_eq!(p.as_slice(), vec![0x10u8.wrapping_add(sub as u8); 128].as_slice());
+            assert_eq!(
+                p.as_slice(),
+                vec![0x10u8.wrapping_add(sub as u8); 128].as_slice()
+            );
         }
         let (entries, used) = src.tile_cache_stats();
         assert!(entries > 0 && used <= 1024, "entries={entries} used={used}");
 
         // Atomically replace segment file on disk with different length/content
         let tmp_path = dir.join("E0_N0.rd5.tmp");
-        std::fs::write(&tmp_path, build_rd5(0x80, 160)).unwrap();
+        std::fs::write(&tmp_path, build_rd5(12, 0x80, 160)).unwrap();
         std::fs::rename(&tmp_path, &seg_path).unwrap();
 
         let new_osmf = src.open_osm_file(180, 90, None).unwrap().unwrap();
         assert!(!Arc::ptr_eq(&old_osmf, &new_osmf));
         assert!(new_osmf.instance_id() > old_osmf.instance_id());
+        assert!(matches!(
+            src.open_osm_file(180, 90, Some(11)),
+            Err(MapAccessError::LookupVersionMismatch { found: 12, .. })
+        ));
 
         // New reader gets new payload and caches it under new owner_id
         let new_p1 = src.read_verified_sub_tile(&new_osmf, 0).unwrap().unwrap();
         assert_eq!(new_p1.as_slice(), vec![0x80u8; 160].as_slice());
 
         // Stale reader holding old_osmf still reads coherent old data, and MUST NOT overwrite new_osmf's entry
-        let old_p = src.read_verified_sub_tile(&old_osmf, 0).unwrap().unwrap();
-        assert_eq!(old_p.as_slice(), vec![0x10u8; 128].as_slice());
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for sub in 0..16 {
+                    let old_p = src.read_verified_sub_tile(&old_osmf, sub).unwrap().unwrap();
+                    assert_eq!(old_p.as_slice(), &[0x10u8 + sub as u8; 128]);
+                }
+            });
+        });
 
         let new_p2 = src.read_verified_sub_tile(&new_osmf, 0).unwrap().unwrap();
         assert!(

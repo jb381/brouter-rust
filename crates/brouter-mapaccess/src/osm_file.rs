@@ -13,7 +13,7 @@ use crate::source::{SegmentReader, SubTileBytes};
 static NEXT_OSMFILE_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 #[inline]
-fn next_instance_id() -> u64 {
+pub(crate) fn next_instance_id() -> u64 {
     NEXT_OSMFILE_INSTANCE_ID.fetch_add(1, Ordering::Relaxed)
 }
 
@@ -21,6 +21,8 @@ fn next_instance_id() -> u64 {
 #[derive(Debug)]
 pub struct OsmFile {
     instance_id: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) tile_cache_owner: AtomicU64,
     reader: Option<Arc<dyn SegmentReader>>,
     file_offset: u64,
     pos_idx: Vec<u32>,
@@ -48,6 +50,8 @@ impl OsmFile {
     pub fn empty(lon_degree: i32, lat_degree: i32) -> Self {
         Self {
             instance_id: next_instance_id(),
+            #[cfg(not(target_arch = "wasm32"))]
+            tile_cache_owner: AtomicU64::new(0),
             reader: None,
             file_offset: 0,
             pos_idx: Vec::new(),
@@ -80,6 +84,8 @@ impl OsmFile {
         if file_offset == tile_end {
             return Ok(Self {
                 instance_id: next_instance_id(),
+                #[cfg(not(target_arch = "wasm32"))]
+                tile_cache_owner: AtomicU64::new(0),
                 reader: None,
                 file_offset,
                 pos_idx: Vec::new(),
@@ -95,7 +101,9 @@ impl OsmFile {
         if tile_len < index_size as u64 {
             return Err(MapAccessError::CorruptFile {
                 file: pf.reader.name().to_owned(),
-                detail: format!("tile {tile_index} shorter than subindex ({tile_len} < {index_size})"),
+                detail: format!(
+                    "tile {tile_index} shorter than subindex ({tile_len} < {index_size})"
+                ),
             });
         }
 
@@ -120,7 +128,9 @@ impl OsmFile {
             if p < prev_pos || u64::from(p) > tile_len {
                 return Err(MapAccessError::CorruptFile {
                     file: pf.reader.name().to_owned(),
-                    detail: format!("invalid subtile offset at {i}: {p} (prev={prev_pos}, tile_len={tile_len})"),
+                    detail: format!(
+                        "invalid subtile offset at {i}: {p} (prev={prev_pos}, tile_len={tile_len})"
+                    ),
                 });
             }
             prev_pos = p;
@@ -129,6 +139,8 @@ impl OsmFile {
 
         Ok(Self {
             instance_id: next_instance_id(),
+            #[cfg(not(target_arch = "wasm32"))]
+            tile_cache_owner: AtomicU64::new(0),
             reader: Some(Arc::clone(&pf.reader)),
             file_offset,
             pos_idx,
@@ -267,12 +279,13 @@ impl OsmFile {
         if end_pos <= start_pos {
             return Ok(None);
         }
-        let start = start_pos
-            .checked_sub(index_size)
-            .ok_or_else(|| MapAccessError::CorruptFile {
-                file: self.filename.clone().unwrap_or_default(),
-                detail: format!("sub-tile start {start_pos} before sub-index end {index_size}"),
-            })? as usize;
+        let start =
+            start_pos
+                .checked_sub(index_size)
+                .ok_or_else(|| MapAccessError::CorruptFile {
+                    file: self.filename.clone().unwrap_or_default(),
+                    detail: format!("sub-tile start {start_pos} before sub-index end {index_size}"),
+                })? as usize;
         let end = (end_pos - index_size) as usize;
         if start > end || end > block.len() {
             return Err(MapAccessError::CorruptFile {
