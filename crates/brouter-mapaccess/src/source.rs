@@ -83,6 +83,19 @@ pub trait SegmentSource: Send + Sync + std::fmt::Debug {
     fn open_segment(&self, base_name: &str) -> Result<Option<Arc<dyn SegmentReader>>>;
     fn list_segments(&self) -> Vec<SegmentBounds>;
 
+    /// Returns segment bounds alongside an optional monotonic revision token that changes
+    /// whenever the segment listing changes (allowing HTTP/MCP layers to cache serialized
+    /// responses safely).
+    fn list_segments_cached(&self) -> (Arc<[SegmentBounds]>, Option<u64>) {
+        (Arc::from(self.list_segments()), None)
+    }
+
+    /// Fast cache-only lookup returning segment bounds and revision token if the cached
+    /// directory snapshot is already warm and still valid (never runs `read_dir`).
+    fn try_list_segments_cached(&self) -> Option<(Arc<[SegmentBounds]>, u64)> {
+        None
+    }
+
     /// Opens and parses a 5°×5° `PhysicalFile`. Implementations may cache parsed
     /// headers across routing requests.
     fn open_physical_file(
@@ -159,10 +172,12 @@ impl SegmentReader for MemorySegmentReader {
             file: self.name.clone(),
             detail: format!("offset overflow: {offset}"),
         })?;
-        let end = start.checked_add(buf.len()).ok_or_else(|| MapAccessError::CorruptFile {
-            file: self.name.clone(),
-            detail: "read length overflow".into(),
-        })?;
+        let end = start
+            .checked_add(buf.len())
+            .ok_or_else(|| MapAccessError::CorruptFile {
+                file: self.name.clone(),
+                detail: "read length overflow".into(),
+            })?;
         if end > self.data.len() {
             return Err(MapAccessError::CorruptFile {
                 file: self.name.clone(),
@@ -236,6 +251,7 @@ mod native {
     use std::collections::VecDeque;
     use std::fs::File;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Mutex, RwLock};
     use std::time::SystemTime;
 
@@ -244,6 +260,64 @@ mod native {
 
     /// Default bounded memory budget (64 MiB) for cross-request verified 1/32° micro-tile payloads.
     const DEFAULT_TILE_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct DirStamp {
+        modified: Option<SystemTime>,
+        #[cfg(unix)]
+        dev: u64,
+        #[cfg(unix)]
+        ino: u64,
+    }
+
+    impl DirStamp {
+        fn from_path(path: &Path) -> Option<Self> {
+            let meta = std::fs::metadata(path).ok()?;
+            Some(Self {
+                modified: meta.modified().ok(),
+                #[cfg(unix)]
+                dev: meta.dev(),
+                #[cfg(unix)]
+                ino: meta.ino(),
+            })
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct SegFileStamp {
+        len: u64,
+        modified: Option<SystemTime>,
+        #[cfg(unix)]
+        dev: u64,
+        #[cfg(unix)]
+        ino: u64,
+    }
+
+    impl SegFileStamp {
+        fn from_meta(meta: &std::fs::Metadata) -> Self {
+            Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+                #[cfg(unix)]
+                dev: meta.dev(),
+                #[cfg(unix)]
+                ino: meta.ino(),
+            }
+        }
+    }
+
+    type SegmentScan = (Vec<SegmentBounds>, Vec<(String, SegFileStamp)>);
+
+    #[derive(Debug, Clone)]
+    struct CachedSegmentsList {
+        dir_stamp: Option<DirStamp>,
+        epoch: u64,
+        revision: u64,
+        list: Arc<[SegmentBounds]>,
+        /// Per-file `(filename, stamp)` pairs so in-place overwrites/deletes invalidate
+        /// the cached listing even when the parent directory mtime does not change.
+        files: Arc<Vec<(String, SegFileStamp)>>,
+    }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct FileStamp {
@@ -410,6 +484,9 @@ mod native {
         primary_dir: PathBuf,
         cache: Arc<RwLock<HeaderCache>>,
         tile_cache: Option<Arc<Mutex<MicroTileLru>>>,
+        segments_list_cache: Arc<RwLock<Option<CachedSegmentsList>>>,
+        segments_list_epoch: Arc<AtomicU64>,
+        segments_list_revision: Arc<AtomicU64>,
     }
 
     impl FileSegmentSource {
@@ -420,13 +497,97 @@ mod native {
                 tile_cache: Some(Arc::new(Mutex::new(MicroTileLru::new(
                     DEFAULT_TILE_CACHE_BYTES,
                 )))),
+                segments_list_cache: Arc::new(RwLock::new(None)),
+                segments_list_epoch: Arc::new(AtomicU64::new(0)),
+                segments_list_revision: Arc::new(AtomicU64::new(1)),
             }
+        }
+
+        /// Explicitly invalidates the cached `list_segments()` directory snapshot (for example
+        /// immediately after an on-demand `.rd5` download installs a new tile).
+        pub fn invalidate_segments_list(&self) {
+            self.segments_list_epoch.fetch_add(1, Ordering::AcqRel);
+            if let Ok(mut guard) = self.segments_list_cache.write() {
+                *guard = None;
+            }
+        }
+
+        fn cached_entry_if_valid(&self, epoch: u64) -> Option<CachedSegmentsList> {
+            let entry = {
+                let guard = self.segments_list_cache.read().ok()?;
+                let entry = guard.as_ref()?;
+                if entry.epoch != epoch {
+                    return None;
+                }
+                entry.clone()
+            };
+            let current_dir_stamp = DirStamp::from_path(&self.primary_dir);
+            if entry.dir_stamp != current_dir_stamp {
+                return None;
+            }
+            for (name, expected) in entry.files.iter() {
+                let path = self.primary_dir.join(name);
+                let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                    return None;
+                };
+                if meta.file_type().is_symlink()
+                    || !meta.file_type().is_file()
+                    || SegFileStamp::from_meta(&meta) != *expected
+                {
+                    return None;
+                }
+            }
+            Some(entry)
+        }
+
+        /// Fast non-scanning check: returns the cached segment list and revision if the
+        /// directory/file metadata stamps and invalidation epoch still match.
+        pub fn try_cached_segments_list(&self) -> Option<(Arc<[SegmentBounds]>, u64)> {
+            let epoch = self.segments_list_epoch.load(Ordering::Acquire);
+            let entry = self.cached_entry_if_valid(epoch)?;
+            Some((entry.list, entry.revision))
+        }
+
+        fn scan_segments_dir(&self) -> Option<SegmentScan> {
+            let entries = std::fs::read_dir(&self.primary_dir).ok()?;
+            let mut out = Vec::new();
+            let mut files = Vec::new();
+            for entry in entries {
+                let entry = entry.ok()?;
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("rd5") {
+                    continue;
+                }
+                let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if let Some((lon_min, lat_min)) = parse_segment_name(name) {
+                    let meta = match std::fs::symlink_metadata(&path) {
+                        Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => meta,
+                        _ => continue,
+                    };
+                    let size_bytes = meta.len();
+                    files.push((name.to_owned(), SegFileStamp::from_meta(&meta)));
+                    out.push(SegmentBounds {
+                        name: name.to_owned(),
+                        lon_min,
+                        lat_min,
+                        lon_max: lon_min + 5,
+                        lat_max: lat_min + 5,
+                        size_bytes,
+                    });
+                }
+            }
+            out.sort_by(|a, b| a.name.cmp(&b.name));
+            files.sort_by(|a, b| a.0.cmp(&b.0));
+            Some((out, files))
         }
 
         /// Configures the maximum byte budget for the cross-request 1/32° micro-tile LRU cache.
         /// Passing `0` disables micro-tile caching with zero lock overhead.
         pub fn with_tile_cache_bytes(mut self, max_bytes: usize) -> Self {
-            self.tile_cache = (max_bytes > 0).then(|| Arc::new(Mutex::new(MicroTileLru::new(max_bytes))));
+            self.tile_cache =
+                (max_bytes > 0).then(|| Arc::new(Mutex::new(MicroTileLru::new(max_bytes))));
             self
         }
 
@@ -584,43 +745,70 @@ mod native {
                 .cache
                 .read()
                 .ok()
-                .and_then(|g| g.osm.get(&(osmf.lon_degree, osmf.lat_degree)).map(|(_, cur)| Arc::ptr_eq(cur, osmf)))
+                .and_then(|g| {
+                    g.osm
+                        .get(&(osmf.lon_degree, osmf.lat_degree))
+                        .map(|(_, cur)| Arc::ptr_eq(cur, osmf))
+                })
                 .unwrap_or(false);
-            if is_current
-                && let Ok(mut lru) = tile_cache.lock()
-            {
+            if is_current && let Ok(mut lru) = tile_cache.lock() {
                 lru.insert(key, Arc::clone(osmf), payload.clone());
             }
             Ok(payload)
         }
 
         fn list_segments(&self) -> Vec<SegmentBounds> {
-            let Ok(entries) = std::fs::read_dir(&self.primary_dir) else {
-                return Vec::new();
+            self.list_segments_cached().0.to_vec()
+        }
+
+        fn try_list_segments_cached(&self) -> Option<(Arc<[SegmentBounds]>, u64)> {
+            self.try_cached_segments_list()
+        }
+
+        fn list_segments_cached(&self) -> (Arc<[SegmentBounds]>, Option<u64>) {
+            let epoch = self.segments_list_epoch.load(Ordering::Acquire);
+            if let Some(entry) = self.cached_entry_if_valid(epoch) {
+                return (entry.list, Some(entry.revision));
+            }
+            let dir_stamp = DirStamp::from_path(&self.primary_dir);
+
+            let Some((scanned_vec, files_vec)) = self.scan_segments_dir() else {
+                // Never cache a transient read_dir/entry failure as an empty listing.
+                return (Arc::from([]), None);
             };
-            let mut out = Vec::new();
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) != Some("rd5") {
-                    continue;
-                }
-                let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                if let Some((lon_min, lat_min)) = parse_segment_name(name) {
-                    let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                    out.push(SegmentBounds {
-                        name: name.to_owned(),
-                        lon_min,
-                        lat_min,
-                        lon_max: lon_min + 5,
-                        lat_max: lat_min + 5,
-                        size_bytes,
+            let scanned: Arc<[SegmentBounds]> = Arc::from(scanned_vec);
+            let files = Arc::new(files_vec);
+            let post_epoch = self.segments_list_epoch.load(Ordering::Acquire);
+            let post_stamp = DirStamp::from_path(&self.primary_dir);
+            if post_epoch == epoch
+                && post_stamp == dir_stamp
+                && let Ok(mut guard) = self.segments_list_cache.write()
+            {
+                // Re-check the epoch under the write lock so a racing invalidation can
+                // never be overwritten by a stale scan, and allocate the revision while
+                // holding the lock so revisions are monotonic with cache install order.
+                if self.segments_list_epoch.load(Ordering::Acquire) == epoch {
+                    if let Some(existing) = guard.as_ref()
+                        && existing.epoch == epoch
+                        && existing.dir_stamp == dir_stamp
+                        && existing.files.as_slice() == files.as_slice()
+                    {
+                        // Another concurrent scan installed the same snapshot first;
+                        // reuse its revision instead of churning the revision counter.
+                        return (Arc::clone(&existing.list), Some(existing.revision));
+                    }
+                    let revision = self.segments_list_revision.fetch_add(1, Ordering::AcqRel) + 1;
+                    *guard = Some(CachedSegmentsList {
+                        dir_stamp,
+                        epoch,
+                        revision,
+                        list: Arc::clone(&scanned),
+                        files,
                     });
+                    return (scanned, Some(revision));
                 }
             }
-            out.sort_by(|a, b| a.name.cmp(&b.name));
-            out
+            (scanned, None)
         }
     }
 }
@@ -649,15 +837,27 @@ mod tests {
             return;
         }
         let src = FileSegmentSource::new(&seg_dir);
-        let a = src.open_osm_file(188, 140, None).unwrap().expect("E5_N50 present");
-        let b = src.open_osm_file(188, 140, None).unwrap().expect("E5_N50 cached");
-        assert!(Arc::ptr_eq(&a, &b), "second call should reuse cached Arc<OsmFile>");
+        let a = src
+            .open_osm_file(188, 140, None)
+            .unwrap()
+            .expect("E5_N50 present");
+        let b = src
+            .open_osm_file(188, 140, None)
+            .unwrap()
+            .expect("E5_N50 cached");
+        assert!(
+            Arc::ptr_eq(&a, &b),
+            "second call should reuse cached Arc<OsmFile>"
+        );
 
         // Verify verified micro-tile LRU reuses Arc<[u8]> payload on repeat read
         let t1 = src.read_verified_sub_tile(&a, 0).unwrap();
         let t2 = src.read_verified_sub_tile(&a, 0).unwrap();
         if let (Some(p1), Some(p2)) = (t1, t2) {
-            assert!(Arc::ptr_eq(&p1, &p2), "second micro-tile read should hit LRU cache");
+            assert!(
+                Arc::ptr_eq(&p1, &p2),
+                "second micro-tile read should hit LRU cache"
+            );
         }
     }
 }

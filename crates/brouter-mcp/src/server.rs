@@ -13,6 +13,7 @@ use brouter_core::{
     TurnInstructionMode, format_track,
 };
 use brouter_mapaccess::SegmentSource;
+use brouter_mapaccess::io_context::{BlockingWaitYielder, enter_request_io_context};
 use brouter_util::RawCoord;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::{Json, Parameters};
@@ -27,7 +28,7 @@ pub use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService,
 };
 use rmcp::{RoleServer, ServerHandler, ServiceExt, tool, tool_handler, tool_router};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
 use crate::geocode::{build_geocode_client, run_geocode};
@@ -106,6 +107,86 @@ impl CancelOnDrop {
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// [`BlockingWaitYielder`] backed by a Tokio [`Semaphore`] so blocking workers release
+/// their concurrency permit during idle on-demand `.rd5` downloads and re-acquire it
+/// before resuming CPU-bound routing.
+///
+/// Must only be used from `spawn_blocking` / dedicated blocking threads, never from a
+/// Tokio async worker thread (re-acquisition uses `Handle::block_on`).
+#[derive(Debug)]
+pub struct SemaphorePermitYielder {
+    semaphore: Arc<Semaphore>,
+    permit: Option<OwnedSemaphorePermit>,
+    runtime: tokio::runtime::Handle,
+}
+
+impl SemaphorePermitYielder {
+    pub fn new(
+        semaphore: Arc<Semaphore>,
+        permit: OwnedSemaphorePermit,
+        runtime: tokio::runtime::Handle,
+    ) -> Self {
+        Self {
+            semaphore,
+            permit: Some(permit),
+            runtime,
+        }
+    }
+}
+
+impl BlockingWaitYielder for SemaphorePermitYielder {
+    fn release(&mut self) {
+        self.permit = None;
+    }
+
+    fn reacquire(&mut self, cancel: &AtomicBool, deadline: Option<std::time::Instant>) -> bool {
+        if self.permit.is_some() {
+            return true;
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            return false;
+        }
+        if let Ok(permit) = self.semaphore.clone().try_acquire_owned() {
+            self.permit = Some(permit);
+            return true;
+        }
+        let sem = Arc::clone(&self.semaphore);
+        let acquired = self.runtime.block_on(async move {
+            let mut acq = std::pin::pin!(sem.acquire_owned());
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let slice = match deadline {
+                    Some(d) => {
+                        let rem = d.saturating_duration_since(std::time::Instant::now());
+                        if rem.is_zero() {
+                            return None;
+                        }
+                        rem.min(Duration::from_millis(25))
+                    }
+                    None => Duration::from_millis(25),
+                };
+                tokio::select! {
+                    biased;
+                    res = &mut acq => return res.ok(),
+                    () = tokio::time::sleep(slice) => {}
+                }
+            }
+        });
+        match acquired {
+            Some(permit) => {
+                self.permit = Some(permit);
+                true
+            }
+            None => false,
+        }
     }
 }
 
@@ -229,7 +310,11 @@ impl BrouterMcpServer {
     ) -> Result<T, String>
     where
         T: Send + 'static,
-        F: FnOnce(Arc<AtomicBool>, Duration, Arc<std::sync::Mutex<CommitPhase>>) -> Result<T, String>
+        F: FnOnce(
+                Arc<AtomicBool>,
+                Duration,
+                Arc<std::sync::Mutex<CommitPhase>>,
+            ) -> Result<T, String>
             + Send
             + 'static,
     {
@@ -263,8 +348,17 @@ impl BrouterMcpServer {
         let commit_phase = Arc::new(std::sync::Mutex::new(CommitPhase::Pending));
         let worker_commit = Arc::clone(&commit_phase);
 
+        let concurrency = Arc::clone(&self.concurrency);
+        let runtime = tokio::runtime::Handle::current();
+        let std_deadline = deadline.into_std();
+
         let mut handle = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
+            let yielder = SemaphorePermitYielder::new(concurrency, permit, runtime);
+            let _io_guard = enter_request_io_context(
+                Arc::clone(&worker_cancel),
+                Some(std_deadline),
+                Some(Box::new(yielder)),
+            );
             if worker_cancel.load(Ordering::Relaxed) {
                 return Err("operation cancelled".to_owned());
             }
@@ -493,7 +587,9 @@ impl BrouterMcpServer {
             let cur_meta = fs::symlink_metadata(canonical_dir)
                 .map_err(|e| format!("failed reading export directory metadata: {e}"))?;
             if !cur_meta.is_dir() || Self::dir_identity(&cur_meta) != expected_id {
-                return Err("export directory was replaced concurrently; aborting export".to_owned());
+                return Err(
+                    "export directory was replaced concurrently; aborting export".to_owned(),
+                );
             }
         }
         Ok(())
@@ -541,8 +637,11 @@ impl BrouterMcpServer {
         }
 
         let seq = EXPORT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_path =
-            canonical_dir.join(format!(".brouter_export.{}.{}.tmp", std::process::id(), seq));
+        let tmp_path = canonical_dir.join(format!(
+            ".brouter_export.{}.{}.tmp",
+            std::process::id(),
+            seq
+        ));
         Self::verify_pinned_dir(
             &canonical_dir,
             #[cfg(unix)]
@@ -1407,8 +1506,10 @@ mod tests {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        let export_dir =
-            std::env::temp_dir().join(format!("brouter_mcp_precheck_{}_{nanos}", std::process::id()));
+        let export_dir = std::env::temp_dir().join(format!(
+            "brouter_mcp_precheck_{}_{nanos}",
+            std::process::id()
+        ));
         fs::create_dir_all(&export_dir).unwrap();
         fs::write(export_dir.join("exists.gpx"), b"<gpx/>").unwrap();
 
@@ -1476,10 +1577,54 @@ mod tests {
             .read_resource(ReadResourceRequestParams::new("brouter://segments"))
             .await
             .unwrap();
-        assert!(matches!(segs.contents[0], ResourceContents::TextResourceContents { .. }));
+        assert!(matches!(
+            segs.contents[0],
+            ResourceContents::TextResourceContents { .. }
+        ));
 
         client.cancel().await.unwrap();
         let _ = server_task.await;
         let _ = fs::remove_dir_all(&export_dir);
+    }
+
+    async fn exercise_yielder_reacquire_after_contention() {
+        let sem = Arc::new(Semaphore::new(1));
+        let permit = sem.clone().acquire_owned().await.unwrap();
+        let runtime = tokio::runtime::Handle::current();
+        let join = tokio::task::spawn_blocking(move || {
+            let mut yielder = SemaphorePermitYielder::new(sem, permit, runtime);
+            yielder.release();
+            let holder_sem = yielder.semaphore.clone();
+            let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
+            yielder.runtime.spawn(async move {
+                let _permit = holder_sem.acquire_owned().await.unwrap();
+                let _ = acquired_tx.send(());
+                tokio::time::sleep(Duration::from_millis(60)).await;
+            });
+            // Ensure the spawned holder grabbed the released permit before re-acquiring,
+            // forcing the contended Handle::block_on path rather than try_acquire.
+            acquired_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("holder task must acquire released permit");
+            let cancel = AtomicBool::new(false);
+            let started = std::time::Instant::now();
+            let ok = yielder.reacquire(&cancel, None);
+            assert!(ok, "permit re-acquire must succeed after contention clears");
+            assert!(
+                started.elapsed() >= Duration::from_millis(20),
+                "expected re-acquire to wait for contended holder"
+            );
+        });
+        join.await.expect("blocking yielder task must not panic");
+    }
+
+    #[tokio::test]
+    async fn semaphore_permit_yielder_reacquires_on_current_thread_runtime() {
+        exercise_yielder_reacquire_after_contention().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn semaphore_permit_yielder_reacquires_on_multi_thread_runtime() {
+        exercise_yielder_reacquire_after_contention().await;
     }
 }

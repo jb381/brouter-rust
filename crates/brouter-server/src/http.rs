@@ -2,17 +2,18 @@
 //! plus `/api/profiles`, `/api/segments`, and optional static UI serving.
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::header::{
-    ACCEPT, AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE,
-    REFERRER_POLICY, WWW_AUTHENTICATE, X_CONTENT_TYPE_OPTIONS,
+    ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_ENCODING,
+    CONTENT_LENGTH, CONTENT_TYPE, REFERRER_POLICY, VARY, WWW_AUTHENTICATE, X_CONTENT_TYPE_OPTIONS,
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
@@ -20,20 +21,24 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use brouter_core::{RoutingEngine, RoutingError};
 use brouter_mapaccess::SegmentSource;
+use brouter_mapaccess::io_context::enter_request_io_context;
 use brouter_mcp::{
     BrouterMcpServer, CancelOnDrop, McpConfig, ProfileRepository, SegmentTileInfo,
-    StreamableHttpServerConfig, streamable_http_service,
+    SemaphorePermitYielder, StreamableHttpServerConfig, streamable_http_service,
 };
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use serde::Serialize;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
+use tower_http::CompressionLevel;
 use tower_http::compression::CompressionLayer;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::services::ServeDir;
 use tower_http::trace::TraceLayer;
 
 use crate::docs::API_DOCS_HTML;
-use crate::params::{parse_form_urlencoded, parse_route_params};
+use crate::params::{parse_form_urlencoded_into, parse_route_params};
 use crate::profiles::{ProfileStore, ProfileStoreError};
 
 /// Embedded OpenAPI 3.1 YAML specification served at `GET /api/openapi.yaml`.
@@ -94,7 +99,10 @@ fn origin_matches_allowlist(origin: &str, allowed: &[String]) -> bool {
             if origin == prefix {
                 return true;
             }
-            if let Some(port) = origin.strip_prefix(prefix).and_then(|r| r.strip_prefix(':')) {
+            if let Some(port) = origin
+                .strip_prefix(prefix)
+                .and_then(|r| r.strip_prefix(':'))
+            {
                 return !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
             }
             false
@@ -132,13 +140,105 @@ fn strip_bearer_prefix(header: &str) -> Option<&str> {
 async fn security_headers_middleware(req: Request, next: Next) -> Response {
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
-    headers.entry(X_CONTENT_TYPE_OPTIONS).or_insert_with(|| {
-        HeaderValue::from_static("nosniff")
-    });
-    headers.entry(REFERRER_POLICY).or_insert_with(|| {
-        HeaderValue::from_static("strict-origin-when-cross-origin")
-    });
+    headers
+        .entry(X_CONTENT_TYPE_OPTIONS)
+        .or_insert_with(|| HeaderValue::from_static("nosniff"));
+    headers
+        .entry(REFERRER_POLICY)
+        .or_insert_with(|| HeaderValue::from_static("strict-origin-when-cross-origin"));
     resp
+}
+
+fn static_asset_cache_control(path: &str) -> &'static str {
+    if path == "/" || path == "/index.html" || path == "/map.js" {
+        return "no-cache";
+    }
+    if (path.starts_with("/brouter-ui-") && (path.ends_with(".wasm") || path.ends_with(".js")))
+        || (path.starts_with("/style-") && path.ends_with(".css"))
+    {
+        return "public, max-age=31536000, immutable";
+    }
+    if path.starts_with("/vendor/") {
+        return "public, max-age=86400, stale-while-revalidate=604800";
+    }
+    if path.starts_with("/assets/") {
+        return "public, max-age=604800";
+    }
+    "public, max-age=3600"
+}
+
+async fn static_cache_control_middleware(req: Request, next: Next) -> Response {
+    let path = req.uri().path().to_owned();
+    let mut resp = next.run(req).await;
+    if resp.status().is_success() || resp.status() == StatusCode::NOT_MODIFIED {
+        let headers = resp.headers_mut();
+        headers
+            .entry(CACHE_CONTROL)
+            .or_insert_with(|| HeaderValue::from_static(static_asset_cache_control(&path)));
+        // `ServeDir::precompressed_gzip()` / `CompressionLayer` may serve a gzip-encoded
+        // representation; ensure shared caches never serve it to clients without gzip.
+        let has_vary_accept_encoding = headers.get_all(VARY).iter().any(|value| {
+            value.to_str().is_ok_and(|raw| {
+                raw.split(',')
+                    .any(|part| part.trim().eq_ignore_ascii_case("accept-encoding"))
+            })
+        });
+        if !has_vary_accept_encoding {
+            headers.append(VARY, HeaderValue::from_static("Accept-Encoding"));
+        }
+    }
+    resp
+}
+
+/// Checks whether the client's `Accept-Encoding` header permits `gzip` (respecting `q=0`).
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    let mut wildcard_allowed = false;
+    let mut explicit_gzip: Option<bool> = None;
+
+    for val in headers.get_all(ACCEPT_ENCODING) {
+        let Ok(raw) = val.to_str() else {
+            continue;
+        };
+        for item in raw.split(',') {
+            let mut parts = item.split(';').map(str::trim);
+            let Some(coding) = parts.next() else {
+                continue;
+            };
+            let mut q: f32 = 1.0;
+            for param in parts {
+                if let Some(q_val) = param
+                    .strip_prefix("q=")
+                    .or_else(|| param.strip_prefix("Q="))
+                    && let Ok(parsed) = q_val.trim().parse::<f32>()
+                {
+                    q = parsed;
+                }
+            }
+            if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
+                explicit_gzip = Some(q > 0.0);
+            } else if coding == "*" {
+                wildcard_allowed = q > 0.0;
+            }
+        }
+    }
+
+    explicit_gzip.unwrap_or(wildcard_allowed)
+}
+
+fn gzip_static_bytes(raw: &[u8]) -> Bytes {
+    let mut encoder = GzEncoder::new(Vec::with_capacity(raw.len() / 2), Compression::fast());
+    let _ = encoder.write_all(raw);
+    Bytes::from(encoder.finish().unwrap_or_default())
+}
+
+fn openapi_yaml_gzip() -> &'static Bytes {
+    static CACHE: OnceLock<Bytes> = OnceLock::new();
+    CACHE.get_or_init(|| gzip_static_bytes(OPENAPI_YAML.as_bytes()))
+}
+
+fn api_docs_html_gzip() -> &'static Bytes {
+    static CACHE: OnceLock<Bytes> = OnceLock::new();
+    CACHE.get_or_init(|| gzip_static_bytes(API_DOCS_HTML.as_bytes()))
 }
 
 #[derive(Clone)]
@@ -197,7 +297,11 @@ async fn mcp_guard_middleware(
         .and_then(|s| s.parse::<usize>().ok())
         && len > MAX_MCP_BODY_BYTES
     {
-        return (StatusCode::PAYLOAD_TOO_LARGE, "MCP request body too large\n").into_response();
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "MCP request body too large\n",
+        )
+            .into_response();
     }
     let req = if req.method() == Method::POST {
         let (parts, body) = req.into_parts();
@@ -244,6 +348,12 @@ pub struct AppState {
     pub mcp: Option<McpHttpConfig>,
 }
 
+#[derive(Debug, Clone)]
+struct RouterState {
+    app: AppState,
+    segments_json_cache: Arc<RwLock<Option<(u64, Bytes)>>>,
+}
+
 /// Build-time version metadata exposed by `GET /api/version`.
 pub const BUILD_VERSION: &str = env!("BROUTER_BUILD_VERSION");
 /// Short git commit SHA injected at build time (empty if unavailable).
@@ -279,6 +389,11 @@ pub fn build_router(state: AppState) -> Router {
     let shared_concurrency = Arc::clone(&state.concurrency);
     let max_running_time = state.max_running_time;
 
+    let router_state = RouterState {
+        app: state,
+        segments_json_cache: Arc::new(RwLock::new(None)),
+    };
+
     let mut api = Router::new()
         .route(
             "/brouter",
@@ -302,15 +417,22 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/openapi.yaml", get(handle_openapi_yaml))
         .route("/api/docs", get(handle_api_docs))
         .route("/robots.txt", get(handle_robots))
-        .with_state(state);
+        .with_state(router_state);
 
     if let Some(dir) = ui_dir {
-        api = api.fallback_service(ServeDir::new(dir).append_index_html_on_directories(true));
+        let static_ui = Router::new()
+            .fallback_service(
+                ServeDir::new(dir)
+                    .append_index_html_on_directories(true)
+                    .precompressed_gzip(),
+            )
+            .layer(middleware::from_fn(static_cache_control_middleware));
+        api = api.fallback_service(static_ui);
     }
 
-    // Apply gzip compression and permissive CORS ONLY to standard API/static routes
+    // Apply fast gzip compression and permissive CORS ONLY to standard API/static routes
     let mut app = Router::new().merge(
-        api.layer(CompressionLayer::new())
+        api.layer(CompressionLayer::new().quality(CompressionLevel::Fastest))
             .layer(CorsLayer::permissive()),
     );
 
@@ -394,19 +516,53 @@ async fn handle_version() -> Response {
         .into_response()
 }
 
-async fn handle_openapi_yaml() -> Response {
+async fn handle_openapi_yaml(headers: HeaderMap) -> Response {
+    if accepts_gzip(&headers) {
+        return (
+            StatusCode::OK,
+            [
+                (CONTENT_TYPE, "application/yaml; charset=utf-8"),
+                (CONTENT_ENCODING, "gzip"),
+                (CACHE_CONTROL, "public, max-age=300"),
+                (VARY, "Accept-Encoding"),
+            ],
+            openapi_yaml_gzip().clone(),
+        )
+            .into_response();
+    }
     (
         StatusCode::OK,
-        [(CONTENT_TYPE, "application/yaml; charset=utf-8")],
+        [
+            (CONTENT_TYPE, "application/yaml; charset=utf-8"),
+            (CACHE_CONTROL, "public, max-age=300"),
+            (VARY, "Accept-Encoding"),
+        ],
         OPENAPI_YAML,
     )
         .into_response()
 }
 
-async fn handle_api_docs() -> Response {
+async fn handle_api_docs(headers: HeaderMap) -> Response {
+    if accepts_gzip(&headers) {
+        return (
+            StatusCode::OK,
+            [
+                (CONTENT_TYPE, "text/html; charset=utf-8"),
+                (CONTENT_ENCODING, "gzip"),
+                (CACHE_CONTROL, "public, max-age=300"),
+                (VARY, "Accept-Encoding"),
+            ],
+            api_docs_html_gzip().clone(),
+        )
+            .into_response();
+    }
     (
         StatusCode::OK,
-        [(CONTENT_TYPE, "text/html; charset=utf-8")],
+        [
+            (CONTENT_TYPE, "text/html; charset=utf-8"),
+            (CACHE_CONTROL, "public, max-age=300"),
+            (VARY, "Accept-Encoding"),
+        ],
         API_DOCS_HTML,
     )
         .into_response()
@@ -417,23 +573,20 @@ async fn handle_robots() -> &'static str {
 }
 
 async fn handle_route_get(
-    State(state): State<AppState>,
+    State(state): State<RouterState>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    execute_route(state, query).await
+    execute_route(state.app, query).await
 }
 
 async fn handle_route_body(
-    State(state): State<AppState>,
+    State(state): State<RouterState>,
     Query(mut query): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> Response {
     let text = String::from_utf8_lossy(&body);
-    let body_params = parse_form_urlencoded(&text);
-    for (k, v) in body_params {
-        query.insert(k, v);
-    }
-    execute_route(state, query).await
+    parse_form_urlencoded_into(&text, &mut query);
+    execute_route(state.app, query).await
 }
 
 async fn execute_route(state: AppState, raw_params: HashMap<String, String>) -> Response {
@@ -458,11 +611,7 @@ async fn execute_route(state: AppState, raw_params: HashMap<String, String>) -> 
     {
         Ok(Ok(p)) => p,
         Ok(Err(_)) => {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "server shutting down\n",
-            )
-                .into_response();
+            return (StatusCode::SERVICE_UNAVAILABLE, "server shutting down\n").into_response();
         }
         Err(_) => {
             return (
@@ -479,6 +628,9 @@ async fn execute_route(state: AppState, raw_params: HashMap<String, String>) -> 
 
     let profiles = Arc::clone(&state.profiles);
     let segments = Arc::clone(&state.segments);
+    let concurrency = Arc::clone(&state.concurrency);
+    let runtime = tokio::runtime::Handle::current();
+    let deadline = Instant::now() + state.max_running_time;
     let mut req = parsed.request;
     req.timeout_ms = Some(state.max_running_time.as_millis().min(u64::MAX as u128) as u64);
     let profile_name = parsed.profile;
@@ -492,8 +644,14 @@ async fn execute_route(state: AppState, raw_params: HashMap<String, String>) -> 
     }
 
     let mut handle = tokio::task::spawn_blocking(move || {
-        // Hold permit until blocking work actually completes (even on timeout/disconnect)
-        let _permit = permit;
+        // Hold permit until blocking work completes (temporarily yielded only while parked
+        // on idle on-demand .rd5 download waits, honoring cancellation & deadline).
+        let yielder = SemaphorePermitYielder::new(concurrency, permit, runtime);
+        let _io_guard = enter_request_io_context(
+            Arc::clone(&worker_cancel),
+            Some(deadline),
+            Some(Box::new(yielder)),
+        );
         let profile = match profiles.get_compiled(&profile_name, &overrides) {
             Ok(p) => p,
             Err(ProfileStoreError::NotFound(name)) => {
@@ -557,14 +715,16 @@ async fn execute_route(state: AppState, raw_params: HashMap<String, String>) -> 
             if explicit_format.is_some()
                 && let Ok(val) =
                     HeaderValue::from_str(&format!("attachment; filename=\"{}\"", output.file_name))
-                {
-                    headers.insert(CONTENT_DISPOSITION, val);
-                }
+            {
+                headers.insert(CONTENT_DISPOSITION, val);
+            }
             (StatusCode::OK, headers, output.formatted).into_response()
         }
-        Ok(Err(ExecuteRouteError::ProfileIo)) => {
-            (StatusCode::INTERNAL_SERVER_ERROR, "internal storage error\n").into_response()
-        }
+        Ok(Err(ExecuteRouteError::ProfileIo)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal storage error\n",
+        )
+            .into_response(),
         Ok(Err(ExecuteRouteError::Route(RoutingError::Cancelled))) => {
             tracing::warn!(profile = %log_profile, elapsed_ms = started.elapsed().as_millis() as u64, "routing cancelled");
             (StatusCode::REQUEST_TIMEOUT, "routing cancelled\n").into_response()
@@ -586,7 +746,11 @@ async fn execute_route(state: AppState, raw_params: HashMap<String, String>) -> 
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 "internal map/storage error during routing"
             );
-            (StatusCode::INTERNAL_SERVER_ERROR, "internal map access error\n").into_response()
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal map access error\n",
+            )
+                .into_response()
         }
         Ok(Err(ExecuteRouteError::Route(e))) => {
             tracing::warn!(
@@ -610,23 +774,19 @@ async fn execute_route(state: AppState, raw_params: HashMap<String, String>) -> 
     }
 }
 
-async fn handle_profile_upload_new(State(state): State<AppState>, body: Bytes) -> Response {
-    upload_profile_inner(state, None, body).await
+async fn handle_profile_upload_new(State(state): State<RouterState>, body: Bytes) -> Response {
+    upload_profile_inner(state.app, None, body).await
 }
 
 async fn handle_profile_upload_id(
-    State(state): State<AppState>,
+    State(state): State<RouterState>,
     Path(id): Path<String>,
     body: Bytes,
 ) -> Response {
-    upload_profile_inner(state, Some(id), body).await
+    upload_profile_inner(state.app, Some(id), body).await
 }
 
-async fn upload_profile_inner(
-    state: AppState,
-    id: Option<String>,
-    body: Bytes,
-) -> Response {
+async fn upload_profile_inner(state: AppState, id: Option<String>, body: Bytes) -> Response {
     const JSON_CT: [(HeaderName, &str); 1] = [(CONTENT_TYPE, "application/json; charset=utf-8")];
     let text = match std::str::from_utf8(&body) {
         Ok(s) => s.to_owned(),
@@ -688,10 +848,19 @@ async fn upload_profile_inner(
     }
 }
 
-async fn handle_list_profiles(State(state): State<AppState>) -> Response {
-    let profiles = Arc::clone(&state.profiles);
-    match tokio::task::spawn_blocking(move || profiles.list_profiles()).await {
-        Ok(Ok(list)) => axum::Json(list).into_response(),
+async fn handle_list_profiles(State(state): State<RouterState>) -> Response {
+    const JSON_CT: [(HeaderName, &str); 1] = [(CONTENT_TYPE, "application/json")];
+    let profiles = Arc::clone(&state.app.profiles);
+    match tokio::task::spawn_blocking(move || {
+        // Metadata validation for the cached snapshot performs filesystem syscalls, so keep
+        // it on the blocking pool rather than a Tokio reactor worker thread.
+        profiles
+            .try_cached_profiles_json()
+            .map_or_else(|| profiles.list_profiles_json(), Ok)
+    })
+    .await
+    {
+        Ok(Ok(bytes)) => (StatusCode::OK, JSON_CT, bytes).into_response(),
         Ok(Err(ProfileStoreError::Io(e))) => {
             tracing::error!(error = %e, "I/O error listing profiles");
             (StatusCode::INTERNAL_SERVER_ERROR, "internal storage error").into_response()
@@ -708,10 +877,10 @@ async fn handle_list_profiles(State(state): State<AppState>) -> Response {
 }
 
 async fn handle_get_profile_source(
-    State(state): State<AppState>,
+    State(state): State<RouterState>,
     Path(name): Path<String>,
 ) -> Response {
-    let profiles = Arc::clone(&state.profiles);
+    let profiles = Arc::clone(&state.app.profiles);
     match tokio::task::spawn_blocking(move || profiles.read_source(&name)).await {
         Ok(Ok(src)) => (
             StatusCode::OK,
@@ -734,13 +903,36 @@ async fn handle_get_profile_source(
     }
 }
 
-async fn handle_list_segments(State(state): State<AppState>) -> Response {
-    let segments = Arc::clone(&state.segments);
-    match tokio::task::spawn_blocking(move || segments.list_segments()).await {
-        Ok(list) => {
-            let json_list: Vec<SegmentTileInfo> = list.into_iter().map(Into::into).collect();
-            axum::Json(json_list).into_response()
+async fn handle_list_segments(State(state): State<RouterState>) -> Response {
+    const JSON_CT: [(HeaderName, &str); 1] = [(CONTENT_TYPE, "application/json")];
+    let segments = Arc::clone(&state.app.segments);
+    let json_cache = Arc::clone(&state.segments_json_cache);
+    match tokio::task::spawn_blocking(move || {
+        // Fast-path directory/file stamp validation runs on the blocking pool so large
+        // segment directories never block a Tokio reactor thread.
+        if let Some((_, rev)) = segments.try_list_segments_cached()
+            && let Ok(guard) = json_cache.read()
+            && let Some((cached_rev, bytes)) = guard.as_ref()
+            && *cached_rev == rev
+        {
+            return bytes.clone();
         }
+        let (list, rev) = segments.list_segments_cached();
+        let json_list: Vec<SegmentTileInfo> = list.iter().cloned().map(Into::into).collect();
+        let bytes = Bytes::from(serde_json::to_vec(&json_list).unwrap_or_else(|_| b"[]".to_vec()));
+        if let Some(r) = rev
+            && let Ok(mut guard) = json_cache.write()
+            && guard
+                .as_ref()
+                .is_none_or(|(cached_rev, _)| r >= *cached_rev)
+        {
+            *guard = Some((r, bytes.clone()));
+        }
+        bytes
+    })
+    .await
+    {
+        Ok(bytes) => (StatusCode::OK, JSON_CT, bytes).into_response(),
         Err(e) => {
             tracing::error!(error = %e, "list_segments task join failure");
             (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
@@ -770,5 +962,308 @@ mod tests {
         assert_eq!(strip_bearer_prefix("BEARER secret"), Some("secret"));
         assert_eq!(strip_bearer_prefix("Basic secret"), None);
         assert_eq!(strip_bearer_prefix("Bearer"), None);
+    }
+
+    #[test]
+    fn accepts_gzip_respects_q_values_and_wildcards() {
+        let mut h = HeaderMap::new();
+        assert!(!accepts_gzip(&h));
+
+        h.insert(
+            ACCEPT_ENCODING,
+            HeaderValue::from_static("gzip, deflate, br"),
+        );
+        assert!(accepts_gzip(&h));
+
+        h.insert(
+            ACCEPT_ENCODING,
+            HeaderValue::from_static("gzip;q=0, br;q=1.0"),
+        );
+        assert!(!accepts_gzip(&h));
+
+        h.insert(ACCEPT_ENCODING, HeaderValue::from_static("*;q=0.5"));
+        assert!(accepts_gzip(&h));
+
+        h.insert(
+            ACCEPT_ENCODING,
+            HeaderValue::from_static("gzip;q=0, *;q=1.0"),
+        );
+        assert!(!accepts_gzip(&h));
+    }
+
+    #[test]
+    fn static_cache_control_matches_hashed_and_entrypoint_assets() {
+        assert_eq!(static_asset_cache_control("/"), "no-cache");
+        assert_eq!(static_asset_cache_control("/index.html"), "no-cache");
+        assert_eq!(static_asset_cache_control("/map.js"), "no-cache");
+        assert_eq!(
+            static_asset_cache_control("/brouter-ui-1234abcd.wasm"),
+            "public, max-age=31536000, immutable"
+        );
+        assert_eq!(
+            static_asset_cache_control("/style-9876fedc.css"),
+            "public, max-age=31536000, immutable"
+        );
+        assert_eq!(
+            static_asset_cache_control("/vendor/leaflet.js"),
+            "public, max-age=86400, stale-while-revalidate=604800"
+        );
+        assert_eq!(
+            static_asset_cache_control("/assets/logo.svg"),
+            "public, max-age=604800"
+        );
+    }
+
+    #[tokio::test]
+    async fn precompressed_docs_openapi_and_static_ui_headers() {
+        use flate2::read::GzDecoder;
+        use std::io::Read;
+        use std::time::{SystemTime, UNIX_EPOCH};
+        use tower::ServiceExt;
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("brouter_http_cache_test_{nonce}"));
+        let seg_dir = tmp.join("segments");
+        let ui_dir = tmp.join("ui");
+        std::fs::create_dir_all(&seg_dir).unwrap();
+        std::fs::create_dir_all(&ui_dir).unwrap();
+        std::fs::write(ui_dir.join("index.html"), "<html>hi</html>").unwrap();
+        let wasm_bytes = b"fake wasm payload for precompressed gzip test";
+        std::fs::write(ui_dir.join("brouter-ui-deadbeef.wasm"), wasm_bytes).unwrap();
+        std::fs::write(
+            ui_dir.join("brouter-ui-deadbeef.wasm.gz"),
+            gzip_static_bytes(wasm_bytes),
+        )
+        .unwrap();
+
+        let profiles_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/profiles2");
+        let app = build_router(AppState {
+            segments: Arc::new(brouter_mapaccess::FileSegmentSource::new(&seg_dir)),
+            profiles: Arc::new(
+                ProfileStore::new(&profiles_dir.join("lookups.dat"), &profiles_dir, None, None)
+                    .unwrap(),
+            ),
+            concurrency: Arc::new(Semaphore::new(2)),
+            max_running_time: Duration::from_secs(10),
+            use_rfc_mime_type: false,
+            ui_dist_dir: Some(ui_dir),
+            mcp: None,
+        });
+
+        // 1. Pre-compressed /api/openapi.yaml with Accept-Encoding: gzip (must NOT double-compress)
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::get("/api/openapi.yaml")
+                    .header(ACCEPT_ENCODING, "gzip")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("public, max-age=300")
+        );
+        let gz_bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let mut decoded = String::new();
+        GzDecoder::new(&gz_bytes[..])
+            .read_to_string(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, OPENAPI_YAML);
+
+        // 2. Pre-compressed /api/docs with Accept-Encoding: gzip
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::get("/api/docs")
+                    .header(ACCEPT_ENCODING, "gzip")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        let gz_bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let mut decoded = String::new();
+        GzDecoder::new(&gz_bytes[..])
+            .read_to_string(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, API_DOCS_HTML);
+
+        // 3. Static UI Cache-Control & precompressed_gzip()
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::get("/index.html")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-cache")
+        );
+
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::get("/brouter-ui-deadbeef.wasm")
+                    .header(ACCEPT_ENCODING, "gzip")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("public, max-age=31536000, immutable")
+        );
+        let vary = resp
+            .headers()
+            .get_all(VARY)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(
+            vary.to_ascii_lowercase().contains("accept-encoding"),
+            "precompressed static asset must include Vary: Accept-Encoding, got {vary:?}"
+        );
+        let gz_wasm = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let mut decoded_wasm = Vec::new();
+        GzDecoder::new(&gz_wasm[..])
+            .read_to_end(&mut decoded_wasm)
+            .unwrap();
+        assert_eq!(decoded_wasm, wasm_bytes);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::get("/brouter-ui-deadbeef.wasm")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers().get(CONTENT_ENCODING).is_none());
+        let vary = resp
+            .headers()
+            .get_all(VARY)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(
+            vary.to_ascii_lowercase().contains("accept-encoding"),
+            "uncompressed static asset must include Vary: Accept-Encoding, got {vary:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn profile_and_segment_list_caches_invalidate_on_in_place_edit() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        use tower::ServiceExt;
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("brouter_http_list_inval_{nonce}"));
+        let prof_dir = tmp.join("profiles");
+        let seg_dir = tmp.join("segments");
+        std::fs::create_dir_all(&prof_dir).unwrap();
+        std::fs::create_dir_all(&seg_dir).unwrap();
+
+        let profiles_fixture =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/profiles2");
+        let bikes_on = "---context:global\nassign validForBikes 1\n---context:way\nassign costfactor 1.0\n---context:node\nassign initialcost 0\n";
+        let bikes_off = "---context:global\nassign validForBikes 0\n---context:way\nassign costfactor 1.0\n---context:node\nassign initialcost 0\n# changed\n";
+        std::fs::write(prof_dir.join("alpha.brf"), bikes_on).unwrap();
+        std::fs::write(seg_dir.join("E5_N50.rd5"), vec![1u8; 10]).unwrap();
+
+        let store = ProfileStore::new(&profiles_fixture.join("lookups.dat"), &prof_dir, None, None)
+            .unwrap();
+        let app = build_router(AppState {
+            segments: Arc::new(brouter_mapaccess::FileSegmentSource::new(&seg_dir)),
+            profiles: Arc::new(store),
+            concurrency: Arc::new(Semaphore::new(2)),
+            max_running_time: Duration::from_secs(10),
+            use_rfc_mime_type: false,
+            ui_dist_dir: None,
+            mcp: None,
+        });
+
+        let get_json = |uri: &'static str| {
+            let app = app.clone();
+            async move {
+                let resp = app
+                    .oneshot(axum::http::Request::get(uri).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+            }
+        };
+
+        let p1 = get_json("/api/profiles").await;
+        assert_eq!(p1[0]["valid_for_bikes"], true);
+        let s1 = get_json("/api/segments").await;
+        assert_eq!(s1[0]["size_bytes"], 10);
+
+        // Overwrite both files in place (directory mtime unchanged).
+        std::fs::write(prof_dir.join("alpha.brf"), bikes_off).unwrap();
+        std::fs::write(seg_dir.join("E5_N50.rd5"), vec![1u8; 20]).unwrap();
+
+        let p2 = get_json("/api/profiles").await;
+        assert_eq!(p2[0]["valid_for_bikes"], false);
+        let s2 = get_json("/api/segments").await;
+        assert_eq!(s2[0]["size_bytes"], 20);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -1,16 +1,21 @@
 //! Profile registry, compilation cache, and custom `.brf` upload store
 //! matching `ProfileCache` and `ProfileUploadHandler`.
 
-use std::collections::{HashMap, VecDeque};
-use std::fs::{self, OpenOptions};
+use std::borrow::Borrow;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::{self, File, OpenOptions};
 use std::hash::Hash;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use brouter_expressions::{CompiledProfile, LookupMetadata, ProfileParamMeta};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+
+use axum::body::Bytes;
+use brouter_expressions::{CompiledProfile, ExprError, LookupMetadata, ProfileParamMeta};
 use brouter_mcp::TempFileGuard;
 use serde::Serialize;
 use thiserror::Error;
@@ -18,9 +23,65 @@ use thiserror::Error;
 pub const CUSTOM_PREFIX: &str = "custom_";
 pub const SHARED_PREFIX: &str = "shared_";
 const MAX_PROFILE_BYTES: usize = 512 * 1024;
-const MAX_CACHE_ENTRIES: usize = 128;
+const MAX_BASE_CACHE_ENTRIES: usize = 256;
+const MAX_OVERRIDE_CACHE_ENTRIES: usize = 128;
 const MAX_MEMORY_CUSTOM_PROFILES: usize = 256;
 const MAX_DISK_CUSTOM_PROFILES: usize = 1024;
+
+/// Built-in engine/parser global variables that routing or compilation may read even if a
+/// `.brf` file does not explicitly assign them in `---context:global`.
+const ENGINE_GLOBAL_VARS: &[&str] = &[
+    "validForCars",
+    "validForBikes",
+    "validForFoot",
+    "turnInstructionMode",
+    "maxSpeed",
+    "considerTurnRestrictions",
+    "pass1coefficient",
+    "pass2coefficient",
+    "elevationpenaltybuffer",
+    "elevationmaxbuffer",
+    "elevationbufferreduce",
+    "waypointCatchingRange",
+    "use_dynamic_range",
+    "showspeed",
+    "showSpeedProfile",
+    "inverseRouting",
+    "showtime",
+    "turnInstructionCatchingRange",
+    "turnInstructionRoundabouts",
+    "totalMass",
+    "S_C_x",
+    "C_r",
+    "bikerPower",
+    "consider_crossing",
+    "crossing_Prio_H",
+    "crossing_Prio_L",
+    "cost_ToLeft_from_H_class1",
+    "cost_ToLeft_from_H_class2",
+    "cost_ToLeft_from_H_class3",
+    "cost_ToLeft_from_H_class4",
+    "cost_ToLeft_from_H_class5",
+    "cost_ToLeft_from_H_class6",
+    "cost_ToRight_from_H_class1",
+    "cost_ToRight_from_H_class2",
+    "cost_ToRight_from_H_class3",
+    "cost_ToRight_from_H_class4",
+    "cost_ToRight_from_H_class5",
+    "cost_ToRight_from_H_class6",
+    "turnAngleDecayTime",
+    "f_roll",
+    "f_air",
+    "f_recup",
+    "p_standby",
+    "outside_temp",
+    "recup_efficiency",
+    "totalweight",
+    "vmax",
+    "leftWaySpeed",
+    "rightWaySpeed",
+    "check_start_way",
+];
 
 #[derive(Debug, Error)]
 pub enum ProfileStoreError {
@@ -60,9 +121,54 @@ struct CacheKey {
     overrides: Vec<(String, String)>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct DiskStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl DiskStamp {
+    fn from_meta(meta: &fs::Metadata) -> Self {
+        Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            dev: meta.dev(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct DirStamp {
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl DirStamp {
+    fn from_path(path: &Path) -> Option<Self> {
+        let meta = fs::metadata(path).ok()?;
+        Some(Self {
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            dev: meta.dev(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum SourceVersion {
-    Disk(Option<SystemTime>),
+    Disk(DiskStamp),
     Memory(u64),
 }
 
@@ -73,65 +179,217 @@ struct CacheEntry {
 }
 
 #[derive(Debug)]
-struct BoundedMap<K, V> {
-    map: HashMap<K, V>,
-    order: VecDeque<K>,
+struct BaseCacheEntry {
+    version: SourceVersion,
+    profile: Arc<CompiledProfile>,
+    known_override_keys: Arc<HashSet<String>>,
+    last_used: AtomicU64,
+}
+
+impl BaseCacheEntry {
+    fn new(version: SourceVersion, profile: Arc<CompiledProfile>, tick: u64) -> Self {
+        let known_override_keys = Arc::new(collect_known_override_keys(&profile));
+        Self {
+            version,
+            profile,
+            known_override_keys,
+            last_used: AtomicU64::new(tick),
+        }
+    }
+}
+
+fn collect_known_override_keys(profile: &CompiledProfile) -> HashSet<String> {
+    let mut keys = HashSet::with_capacity(
+        profile.way.var_names.len()
+            + profile.node.var_names.len()
+            + profile.declared_params.len()
+            + ENGINE_GLOBAL_VARS.len(),
+    );
+    for k in profile.way.var_names.keys() {
+        keys.insert(k.clone());
+    }
+    for k in profile.node.var_names.keys() {
+        keys.insert(k.clone());
+    }
+    for p in &profile.declared_params {
+        keys.insert(p.name.clone());
+    }
+    for &k in ENGINE_GLOBAL_VARS {
+        keys.insert(k.to_owned());
+    }
+    keys
+}
+
+#[derive(Debug, Clone)]
+enum FlightOutcome {
+    Ok(Arc<CompiledProfile>),
+    Failed,
+}
+
+#[derive(Debug)]
+struct CompileFlight {
+    state: Mutex<Option<FlightOutcome>>,
+    cvar: Condvar,
+}
+
+impl CompileFlight {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(None),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn wait(&self) -> FlightOutcome {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while guard.is_none() {
+            guard = self
+                .cvar
+                .wait(guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        guard.clone().unwrap_or(FlightOutcome::Failed)
+    }
+}
+
+type FlightKey = (CacheKey, SourceVersion);
+
+struct FlightGuard<'a> {
+    in_flight: &'a Mutex<HashMap<FlightKey, Arc<CompileFlight>>>,
+    key: FlightKey,
+    flight: Arc<CompileFlight>,
+    finished: bool,
+}
+
+impl<'a> FlightGuard<'a> {
+    fn finish(mut self, outcome: FlightOutcome) {
+        {
+            let mut guard = self
+                .flight
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = Some(outcome);
+            self.flight.cvar.notify_all();
+        }
+        let mut map = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.remove(&self.key);
+        self.finished = true;
+    }
+}
+
+impl Drop for FlightGuard<'_> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        {
+            let mut guard = self
+                .flight
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.is_none() {
+                *guard = Some(FlightOutcome::Failed);
+            }
+            self.flight.cvar.notify_all();
+        }
+        let mut map = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.remove(&self.key);
+    }
+}
+
+/// O(1) amortized LRU map using generation-tagged `VecDeque` lazy compaction.
+#[derive(Debug)]
+struct FastLru<K, V> {
+    map: HashMap<K, (V, u64)>,
+    order: VecDeque<(K, u64)>,
+    next_gen: u64,
     max_len: usize,
 }
 
-impl<K: Eq + Hash + Clone, V> BoundedMap<K, V> {
+impl<K: Eq + Hash + Clone, V> FastLru<K, V> {
     fn new(max_len: usize) -> Self {
         Self {
             map: HashMap::new(),
             order: VecDeque::new(),
+            next_gen: 1,
             max_len,
         }
     }
 
     fn get_lru<Q>(&mut self, key: &Q) -> Option<&V>
     where
-        K: std::borrow::Borrow<Q>,
+        K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        if !self.map.contains_key(key) {
-            return None;
+        let (owned_key, g) = {
+            let (k, (_, access_gen)) = self.map.get_key_value(key)?;
+            let _ = access_gen;
+            (k.clone(), self.next_gen)
+        };
+        self.next_gen = self.next_gen.wrapping_add(1);
+        if let Some((_, access_gen)) = self.map.get_mut(key) {
+            *access_gen = g;
         }
-        if let Some(pos) = self.order.iter().position(|k| k.borrow() == key)
-            && pos + 1 != self.order.len()
-            && let Some(k) = self.order.remove(pos)
-        {
-            self.order.push_back(k);
+        self.order.push_back((owned_key, g));
+        if self.order.len() > self.map.len().saturating_mul(4).max(256) {
+            self.compact_order();
         }
-        self.map.get(key)
+        self.map.get(key).map(|(v, _)| v)
     }
 
     fn retain(&mut self, mut f: impl FnMut(&K, &mut V) -> bool) {
-        self.map.retain(&mut f);
-        self.order.retain(|k| self.map.contains_key(k));
+        self.map.retain(|k, (v, _)| f(k, v));
+        self.compact_order();
     }
 
     fn insert(&mut self, key: K, value: V) {
         if self.max_len == 0 {
             return;
         }
-        if self.map.contains_key(&key) {
-            self.map.insert(key.clone(), value);
-            if let Some(pos) = self.order.iter().position(|k| k == &key)
-                && pos + 1 != self.order.len()
-                && let Some(k) = self.order.remove(pos)
-            {
-                self.order.push_back(k);
+        let g = self.next_gen;
+        self.next_gen = self.next_gen.wrapping_add(1);
+        if let Some(entry) = self.map.get_mut(&key) {
+            *entry = (value, g);
+            self.order.push_back((key, g));
+            if self.order.len() > self.map.len().saturating_mul(4).max(256) {
+                self.compact_order();
             }
             return;
         }
         while self.map.len() >= self.max_len {
-            let Some(oldest) = self.order.pop_front() else {
+            let Some((oldest_key, oldest_gen)) = self.order.pop_front() else {
                 break;
             };
-            self.map.remove(&oldest);
+            if self
+                .map
+                .get(&oldest_key)
+                .is_some_and(|(_, cur_gen)| *cur_gen == oldest_gen)
+            {
+                self.map.remove(&oldest_key);
+            }
         }
-        self.order.push_back(key.clone());
-        self.map.insert(key, value);
+        self.order.push_back((key.clone(), g));
+        self.map.insert(key, (value, g));
+        if self.order.len() > self.map.len().saturating_mul(4).max(256) {
+            self.compact_order();
+        }
+    }
+
+    fn compact_order(&mut self) {
+        let map = &self.map;
+        self.order
+            .retain(|(k, g)| map.get(k).is_some_and(|(_, cur_g)| *cur_g == *g));
     }
 
     #[cfg(test)]
@@ -140,7 +398,16 @@ impl<K: Eq + Hash + Clone, V> BoundedMap<K, V> {
     }
 }
 
-/// Thread-safe `.brf` profile loader, validator, upload store, and compiled-profile cache.
+#[derive(Debug, Clone)]
+struct CachedProfileList {
+    dir_stamp: Option<DirStamp>,
+    epoch: u64,
+    summaries: Arc<Vec<ProfileSummary>>,
+    files: Arc<Vec<(String, Option<DiskStamp>)>>,
+    json_bytes: Bytes,
+}
+
+/// Thread-safe `.brf` profile loader, validator, upload store, and partitioned compiled-profile cache.
 #[derive(Debug)]
 pub struct ProfileStore {
     lookups: Arc<LookupMetadata>,
@@ -148,8 +415,17 @@ pub struct ProfileStore {
     custom_dir: Option<PathBuf>,
     shared_dir: Option<PathBuf>,
     /// In-memory custom profiles fallback `(generation, source)` when no `custom_dir` is configured.
-    memory_custom: Mutex<BoundedMap<String, (u64, String)>>,
-    cache: Mutex<BoundedMap<CacheKey, CacheEntry>>,
+    memory_custom: Mutex<FastLru<String, (u64, String)>>,
+    /// Partitioned read-mostly cache for base profiles (zero overrides) and known-param metadata.
+    base_cache: RwLock<HashMap<String, BaseCacheEntry>>,
+    /// Bounded O(1) LRU cache strictly for parameterized `profile:*` override compilations.
+    override_cache: Mutex<FastLru<CacheKey, CacheEntry>>,
+    /// Per-(key, source_version) singleflight table deduplicating concurrent cold compilations.
+    in_flight: Mutex<HashMap<FlightKey, Arc<CompileFlight>>>,
+    /// Cached `/api/profiles` listing and pre-serialized JSON response.
+    list_cache: RwLock<Option<CachedProfileList>>,
+    list_epoch: AtomicU64,
+    access_tick: AtomicU64,
     disk_upload_lock: Mutex<()>,
     max_disk_custom_profiles: usize,
     upload_seq: AtomicU64,
@@ -171,12 +447,25 @@ impl ProfileStore {
             profiles_dir: profiles_dir.into(),
             custom_dir,
             shared_dir,
-            memory_custom: Mutex::new(BoundedMap::new(MAX_MEMORY_CUSTOM_PROFILES)),
-            cache: Mutex::new(BoundedMap::new(MAX_CACHE_ENTRIES)),
+            memory_custom: Mutex::new(FastLru::new(MAX_MEMORY_CUSTOM_PROFILES)),
+            base_cache: RwLock::new(HashMap::new()),
+            override_cache: Mutex::new(FastLru::new(MAX_OVERRIDE_CACHE_ENTRIES)),
+            in_flight: Mutex::new(HashMap::new()),
+            list_cache: RwLock::new(None),
+            list_epoch: AtomicU64::new(0),
+            access_tick: AtomicU64::new(1),
             disk_upload_lock: Mutex::new(()),
             max_disk_custom_profiles: MAX_DISK_CUSTOM_PROFILES,
             upload_seq: AtomicU64::new(1),
         })
+    }
+
+    /// Invalidates the cached `/api/profiles` directory listing.
+    pub fn invalidate_list_cache(&self) {
+        self.list_epoch.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut guard) = self.list_cache.write() {
+            *guard = None;
+        }
     }
 
     /// Validates that a profile identifier contains no path separators, traversal,
@@ -205,15 +494,7 @@ impl ProfileStore {
         Ok(trimmed)
     }
 
-    fn reject_symlink(path: &Path, label: &str) -> Result<Option<SystemTime>, ProfileStoreError> {
-        let meta = fs::symlink_metadata(path)?;
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-            return Err(ProfileStoreError::InvalidName(label.to_owned()));
-        }
-        Ok(meta.modified().ok())
-    }
-
-    fn resolve_path(&self, clean: &str) -> Option<PathBuf> {
+    fn candidate_disk_path(&self, clean: &str) -> Option<PathBuf> {
         let (dir, stem) = if let Some(id) = clean.strip_prefix(CUSTOM_PREFIX) {
             (self.custom_dir.as_deref()?, id)
         } else if let Some(id) = clean.strip_prefix(SHARED_PREFIX) {
@@ -221,8 +502,119 @@ impl ProfileStore {
         } else {
             (self.profiles_dir.as_path(), clean)
         };
-        let path = dir.join(format!("{stem}.brf"));
-        path.exists().then_some(path)
+        Some(dir.join(format!("{stem}.brf")))
+    }
+
+    /// Combines path existence check and symlink rejection into a single `fs::symlink_metadata`
+    /// (`lstat`) syscall. Rejects both live and dangling symlinks as well as non-regular files.
+    fn stat_disk_profile(
+        &self,
+        clean: &str,
+    ) -> Result<Option<(PathBuf, DiskStamp)>, ProfileStoreError> {
+        let Some(path) = self.candidate_disk_path(clean) else {
+            return Ok(None);
+        };
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(ProfileStoreError::InvalidName(clean.to_owned()));
+                }
+                Ok(Some((path, DiskStamp::from_meta(&meta))))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(ProfileStoreError::Io(e)),
+        }
+    }
+
+    /// Reads a disk profile from an already-`lstat`-verified path and verifies via `fstat`
+    /// that the opened descriptor matches the expected regular file (defending against
+    /// symlink TOCTOU swaps between `lstat` and `open`).
+    fn read_disk_profile_checked(
+        path: &Path,
+        clean: &str,
+        expected: &DiskStamp,
+    ) -> Result<(String, DiskStamp), ProfileStoreError> {
+        let mut expected_stamp = expected.clone();
+        for attempt in 0..2 {
+            let file = match File::open(path) {
+                Ok(file) => file,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(ProfileStoreError::NotFound(clean.to_owned()));
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let meta = file.metadata()?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(ProfileStoreError::InvalidName(clean.to_owned()));
+            }
+            if meta.len() > MAX_PROFILE_BYTES as u64 {
+                return Err(ProfileStoreError::TooLarge);
+            }
+            let actual_stamp = DiskStamp::from_meta(&meta);
+
+            #[cfg(unix)]
+            let identity_matches =
+                actual_stamp.dev == expected_stamp.dev && actual_stamp.ino == expected_stamp.ino;
+            #[cfg(not(unix))]
+            let identity_matches = actual_stamp == expected_stamp;
+
+            if !identity_matches {
+                // File was swapped between lstat and open: re-check lstat to reject symlinks.
+                let lmeta = fs::symlink_metadata(path)?;
+                if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
+                    return Err(ProfileStoreError::InvalidName(clean.to_owned()));
+                }
+                let fresh = DiskStamp::from_meta(&lmeta);
+                #[cfg(unix)]
+                let still_matches = actual_stamp.dev == fresh.dev && actual_stamp.ino == fresh.ino;
+                #[cfg(not(unix))]
+                let still_matches = actual_stamp == fresh;
+
+                if !still_matches {
+                    if attempt == 0 {
+                        expected_stamp = fresh;
+                        continue;
+                    }
+                    return Err(ProfileStoreError::InvalidName(clean.to_owned()));
+                }
+            }
+
+            let mut src =
+                String::with_capacity(actual_stamp.len.min(MAX_PROFILE_BYTES as u64) as usize);
+            let mut limited = (&file).take(MAX_PROFILE_BYTES as u64 + 1);
+            limited.read_to_string(&mut src)?;
+            if src.len() > MAX_PROFILE_BYTES {
+                return Err(ProfileStoreError::TooLarge);
+            }
+            return Ok((src, actual_stamp));
+        }
+        Err(ProfileStoreError::InvalidName(clean.to_owned()))
+    }
+
+    fn validate_override_values(
+        profile: &str,
+        overrides: &HashMap<String, String>,
+    ) -> Result<(), ProfileStoreError> {
+        for (k, v) in overrides {
+            if v == "true" || v == "false" {
+                continue;
+            }
+            let num: f32 = v.parse().map_err(|_| {
+                ProfileStoreError::Compile(ExprError::Parse {
+                    profile: profile.to_owned(),
+                    line: 0,
+                    message: format!("invalid override value '{v}' for '{k}'"),
+                })
+            })?;
+            if !num.is_finite() {
+                return Err(ProfileStoreError::Compile(ExprError::Parse {
+                    profile: profile.to_owned(),
+                    line: 0,
+                    message: format!("non-finite override value '{v}' for '{k}'"),
+                }));
+            }
+        }
+        Ok(())
     }
 
     fn lookup_memory_custom<T>(&self, clean: &str, f: impl FnOnce(u64, &str) -> T) -> Option<T> {
@@ -233,28 +625,241 @@ impl ProfileStore {
         guard.get_lru(clean).map(|(gen_id, src)| f(*gen_id, src))
     }
 
-    fn resolve_source(&self, name: &str) -> Result<(String, SourceVersion), ProfileStoreError> {
-        let clean = Self::validate_id(name)?;
-        if let Some(path) = self.resolve_path(clean) {
-            let mtime = Self::reject_symlink(&path, clean)?;
-            return Ok((fs::read_to_string(path)?, SourceVersion::Disk(mtime)));
+    fn current_source_info(
+        &self,
+        clean: &str,
+    ) -> Result<Option<(Option<PathBuf>, SourceVersion)>, ProfileStoreError> {
+        if let Some((path, stamp)) = self.stat_disk_profile(clean)? {
+            return Ok(Some((Some(path), SourceVersion::Disk(stamp))));
         }
-        self.lookup_memory_custom(clean, |gen_id, src| {
-            (src.to_owned(), SourceVersion::Memory(gen_id))
-        })
-        .ok_or_else(|| ProfileStoreError::NotFound(clean.to_owned()))
+        Ok(self.lookup_memory_custom(clean, |gen_id, _| (None, SourceVersion::Memory(gen_id))))
     }
 
-    fn current_source_version(&self, clean: &str) -> Result<Option<SourceVersion>, ProfileStoreError> {
-        if let Some(path) = self.resolve_path(clean) {
-            return Ok(Some(SourceVersion::Disk(Self::reject_symlink(&path, clean)?)));
+    fn current_source_version(
+        &self,
+        clean: &str,
+    ) -> Result<Option<SourceVersion>, ProfileStoreError> {
+        Ok(self.current_source_info(clean)?.map(|(_, ver)| ver))
+    }
+
+    fn read_source_for_info(
+        &self,
+        clean: &str,
+        disk_path: Option<&Path>,
+        expected_ver: &SourceVersion,
+    ) -> Result<(String, SourceVersion), ProfileStoreError> {
+        match (disk_path, expected_ver) {
+            (Some(path), SourceVersion::Disk(stamp)) => {
+                let (src, actual_stamp) = Self::read_disk_profile_checked(path, clean, stamp)?;
+                Ok((src, SourceVersion::Disk(actual_stamp)))
+            }
+            _ => self
+                .lookup_memory_custom(clean, |gen_id, src| {
+                    (src.to_owned(), SourceVersion::Memory(gen_id))
+                })
+                .ok_or_else(|| ProfileStoreError::NotFound(clean.to_owned())),
         }
-        Ok(self.lookup_memory_custom(clean, |gen_id, _| SourceVersion::Memory(gen_id)))
     }
 
     /// Reads the raw `.brf` source text for a profile (used by the Leptos profile editor).
     pub fn read_source(&self, name: &str) -> Result<String, ProfileStoreError> {
-        self.resolve_source(name).map(|(src, _)| src)
+        let clean = Self::validate_id(name)?;
+        let Some((disk_path, ver)) = self.current_source_info(clean)? else {
+            return Err(ProfileStoreError::NotFound(clean.to_owned()));
+        };
+        let (src, _) = self.read_source_for_info(clean, disk_path.as_deref(), &ver)?;
+        Ok(src)
+    }
+
+    fn insert_base_entry(
+        &self,
+        clean: &str,
+        version: SourceVersion,
+        profile: Arc<CompiledProfile>,
+    ) {
+        let tick = self.access_tick.fetch_add(1, Ordering::Relaxed);
+        let entry = BaseCacheEntry::new(version, profile, tick);
+        let Ok(mut guard) = self.base_cache.write() else {
+            return;
+        };
+        if !guard.contains_key(clean) && guard.len() >= MAX_BASE_CACHE_ENTRIES {
+            // Prefer evicting custom/shared profiles so built-in profiles stay hot.
+            let victim = guard
+                .iter()
+                .filter(|(k, _)| k.starts_with(CUSTOM_PREFIX) || k.starts_with(SHARED_PREFIX))
+                .min_by_key(|(_, v)| v.last_used.load(Ordering::Relaxed))
+                .or_else(|| {
+                    guard
+                        .iter()
+                        .min_by_key(|(_, v)| v.last_used.load(Ordering::Relaxed))
+                })
+                .map(|(k, _)| k.clone());
+            if let Some(k) = victim {
+                guard.remove(&k);
+            }
+        }
+        guard.insert(clean.to_owned(), entry);
+    }
+
+    /// Singleflight helper: either joins an in-flight compilation for `(key, version)` or
+    /// runs `compile_fn` once as leader and broadcasts the compiled `Arc<CompiledProfile>`.
+    fn singleflight_compile<F>(
+        &self,
+        key: CacheKey,
+        version: SourceVersion,
+        compile_fn: F,
+    ) -> Result<Arc<CompiledProfile>, ProfileStoreError>
+    where
+        F: FnOnce() -> Result<Arc<CompiledProfile>, ProfileStoreError>,
+    {
+        let flight_key = (key, version);
+        let (flight, is_leader) = {
+            let mut map = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(existing) = map.get(&flight_key) {
+                (Arc::clone(existing), false)
+            } else {
+                let f = Arc::new(CompileFlight::new());
+                map.insert(flight_key.clone(), Arc::clone(&f));
+                (f, true)
+            }
+        };
+
+        if !is_leader {
+            if let FlightOutcome::Ok(profile) = flight.wait() {
+                return Ok(profile);
+            }
+            // Leader errored or panicked; execute once directly to surface exact typed error.
+            return compile_fn();
+        }
+
+        let guard = FlightGuard {
+            in_flight: &self.in_flight,
+            key: flight_key,
+            flight,
+            finished: false,
+        };
+        match compile_fn() {
+            Ok(profile) => {
+                guard.finish(FlightOutcome::Ok(Arc::clone(&profile)));
+                Ok(profile)
+            }
+            Err(e) => {
+                guard.finish(FlightOutcome::Failed);
+                Err(e)
+            }
+        }
+    }
+
+    fn get_or_compile_base(
+        &self,
+        clean: &str,
+        disk_path: Option<&Path>,
+        current_ver: &SourceVersion,
+    ) -> Result<(Arc<CompiledProfile>, Arc<HashSet<String>>), ProfileStoreError> {
+        if let Ok(guard) = self.base_cache.read()
+            && let Some(entry) = guard.get(clean)
+            && &entry.version == current_ver
+        {
+            let tick = self.access_tick.fetch_add(1, Ordering::Relaxed);
+            entry.last_used.store(tick, Ordering::Relaxed);
+            return Ok((
+                Arc::clone(&entry.profile),
+                Arc::clone(&entry.known_override_keys),
+            ));
+        }
+
+        let base_key = CacheKey {
+            name: clean.to_owned(),
+            overrides: Vec::new(),
+        };
+        let compiled = self.singleflight_compile(base_key, current_ver.clone(), || {
+            // Re-check cache in case another thread finished just before we entered singleflight
+            if let Ok(guard) = self.base_cache.read()
+                && let Some(entry) = guard.get(clean)
+                && &entry.version == current_ver
+            {
+                return Ok(Arc::clone(&entry.profile));
+            }
+            let (src, version) = self.read_source_for_info(clean, disk_path, current_ver)?;
+            let empty = HashMap::new();
+            let compiled = Arc::new(CompiledProfile::compile(
+                clean,
+                &src,
+                Arc::clone(&self.lookups),
+                &empty,
+                false,
+            )?);
+            if let Ok(Some(latest_ver)) = self.current_source_version(clean)
+                && latest_ver == version
+            {
+                self.insert_base_entry(clean, version, Arc::clone(&compiled));
+            }
+            Ok(compiled)
+        })?;
+
+        if let Ok(guard) = self.base_cache.read()
+            && let Some(entry) = guard.get(clean)
+            && Arc::ptr_eq(&entry.profile, &compiled)
+        {
+            return Ok((
+                Arc::clone(&entry.profile),
+                Arc::clone(&entry.known_override_keys),
+            ));
+        }
+
+        let known = Arc::new(collect_known_override_keys(&compiled));
+        Ok((compiled, known))
+    }
+
+    fn get_or_compile_override(
+        &self,
+        clean: &str,
+        disk_path: Option<&Path>,
+        current_ver: &SourceVersion,
+        key: CacheKey,
+    ) -> Result<Arc<CompiledProfile>, ProfileStoreError> {
+        if let Ok(mut guard) = self.override_cache.lock()
+            && let Some(entry) = guard.get_lru(&key)
+            && &entry.version == current_ver
+        {
+            return Ok(Arc::clone(&entry.profile));
+        }
+
+        self.singleflight_compile(key.clone(), current_ver.clone(), || {
+            if let Ok(mut guard) = self.override_cache.lock()
+                && let Some(entry) = guard.get_lru(&key)
+                && &entry.version == current_ver
+            {
+                return Ok(Arc::clone(&entry.profile));
+            }
+            let (src, version) = self.read_source_for_info(clean, disk_path, current_ver)?;
+            let filtered_map: HashMap<String, String> = key.overrides.iter().cloned().collect();
+            let compiled = Arc::new(CompiledProfile::compile(
+                clean,
+                &src,
+                Arc::clone(&self.lookups),
+                &filtered_map,
+                false,
+            )?);
+
+            // Only populate cache if the source version has not advanced during compilation
+            if let Ok(Some(latest_ver)) = self.current_source_version(clean)
+                && latest_ver == version
+                && let Ok(mut guard) = self.override_cache.lock()
+            {
+                guard.insert(
+                    key.clone(),
+                    CacheEntry {
+                        version,
+                        profile: Arc::clone(&compiled),
+                    },
+                );
+            }
+            Ok(compiled)
+        })
     }
 
     /// Loads or retrieves a cached [`CompiledProfile`] for `name` and parameter overrides.
@@ -263,50 +868,60 @@ impl ProfileStore {
         name: &str,
         overrides: &HashMap<String, String>,
     ) -> Result<Arc<CompiledProfile>, ProfileStoreError> {
-        let clean = Self::validate_id(name)?.to_owned();
-        let mut sorted_ov: Vec<(String, String)> = overrides
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        sorted_ov.sort();
-        let key = CacheKey {
-            name: clean.clone(),
-            overrides: sorted_ov,
+        let clean = Self::validate_id(name)?;
+        let Some((disk_path, current_ver)) = self.current_source_info(clean)? else {
+            return Err(ProfileStoreError::NotFound(clean.to_owned()));
         };
 
-        // Fast stat/generation cache check before reading full source
-        if let Some(current_ver) = self.current_source_version(&clean)?
-            && let Ok(mut guard) = self.cache.lock()
-            && let Some(entry) = guard.get_lru(&key)
-            && entry.version == current_ver
-        {
-            return Ok(Arc::clone(&entry.profile));
+        if overrides.is_empty() {
+            return self
+                .get_or_compile_base(clean, disk_path.as_deref(), &current_ver)
+                .map(|(profile, _)| profile);
         }
 
-        let (src, version) = self.resolve_source(&clean)?;
-        let compiled = Arc::new(CompiledProfile::compile(
-            &clean,
-            &src,
-            Arc::clone(&self.lookups),
-            overrides,
-            false,
-        )?);
-
-        // Only populate cache if the source version has not advanced during compilation
-        if let Ok(Some(latest_ver)) = self.current_source_version(&clean)
-            && latest_ver == version
-            && let Ok(mut guard) = self.cache.lock()
-        {
-            guard.insert(
-                key,
-                CacheEntry {
-                    version,
-                    profile: Arc::clone(&compiled),
-                },
-            );
+        // Always resolve/cache the base profile first (shared RwLock read on hit, singleflight on miss).
+        match self.get_or_compile_base(clean, disk_path.as_deref(), &current_ver) {
+            Ok((base_profile, known_keys)) => {
+                Self::validate_override_values(clean, overrides)?;
+                // Filter out unknown `profile:*` keys using cached base profile metadata so
+                // arbitrary query params cannot thrash the override LRU or trigger compiles.
+                let mut filtered_sorted: Vec<(String, String)> = overrides
+                    .iter()
+                    .filter(|(k, _)| known_keys.contains(k.as_str()))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                if filtered_sorted.is_empty() {
+                    return Ok(base_profile);
+                }
+                filtered_sorted.sort();
+                let key = CacheKey {
+                    name: clean.to_owned(),
+                    overrides: filtered_sorted,
+                };
+                self.get_or_compile_override(clean, disk_path.as_deref(), &current_ver, key)
+            }
+            Err(base_err) => {
+                // Legacy compatibility: a profile may reference a variable supplied only by
+                // an override (and therefore not compile standalone with empty overrides).
+                // Fall back to compiling directly with all supplied overrides.
+                let mut sorted_all: Vec<(String, String)> = overrides
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                sorted_all.sort();
+                let key = CacheKey {
+                    name: clean.to_owned(),
+                    overrides: sorted_all,
+                };
+                match self.get_or_compile_override(clean, disk_path.as_deref(), &current_ver, key) {
+                    Ok(profile) => Ok(profile),
+                    Err(e) => Err(match e {
+                        ProfileStoreError::Compile(_) => e,
+                        _ => base_err,
+                    }),
+                }
+            }
         }
-
-        Ok(compiled)
     }
 
     /// Validates and stores an uploaded custom `.brf` profile (matching `ProfileUploadHandler`).
@@ -377,7 +992,7 @@ impl ProfileStore {
         before_commit()?;
 
         let raw_id = full_id.strip_prefix(CUSTOM_PREFIX).unwrap_or(&full_id);
-        let version = if let Some(dir) = &self.custom_dir {
+        if let Some(dir) = &self.custom_dir {
             let _disk_guard = self
                 .disk_upload_lock
                 .lock()
@@ -423,61 +1038,142 @@ impl ProfileStore {
                 .write_all(body.as_bytes())
                 .and_then(|()| tmp_file.sync_all())
                 .map_err(|e| map_err(ProfileStoreError::Io(e)))?;
+            let tmp_meta = tmp_file
+                .metadata()
+                .map_err(|e| map_err(ProfileStoreError::Io(e)))?;
+            let tmp_stamp = DiskStamp::from_meta(&tmp_meta);
             drop(tmp_file);
-            let tmp_mtime = fs::metadata(&tmp_path).and_then(|m| m.modified()).ok();
             fs::rename(&tmp_path, &final_path).map_err(|e| map_err(ProfileStoreError::Io(e)))?;
             guard.disarm();
-            SourceVersion::Disk(tmp_mtime)
+
+            // Update caches while still holding `disk_upload_lock` so concurrent overwrites
+            // to the same custom ID always commit disk and cache in identical order.
+            if let Ok(mut ov_guard) = self.override_cache.lock() {
+                ov_guard.retain(|k, _| k.name != full_id);
+            }
+            self.insert_base_entry(&full_id, SourceVersion::Disk(tmp_stamp), compiled);
+            self.invalidate_list_cache();
         } else {
             let gen_id = seq;
             if let Ok(mut guard) = self.memory_custom.lock() {
                 guard.insert(full_id.clone(), (gen_id, body.to_owned()));
             }
-            SourceVersion::Memory(gen_id)
-        };
-
-        // Invalidate stale cached variants of this custom profile and seed default
-        if let Ok(mut guard) = self.cache.lock() {
-            guard.retain(|k, _| k.name != full_id);
-            guard.insert(
-                CacheKey {
-                    name: full_id.clone(),
-                    overrides: Vec::new(),
-                },
-                CacheEntry {
-                    version,
-                    profile: compiled,
-                },
-            );
+            if let Ok(mut ov_guard) = self.override_cache.lock() {
+                ov_guard.retain(|k, _| k.name != full_id);
+            }
+            self.insert_base_entry(&full_id, SourceVersion::Memory(gen_id), compiled);
+            self.invalidate_list_cache();
         }
 
         Ok((full_id, summary))
     }
 
-    /// Lists all built-in `.brf` profiles in `profiles_dir` with parsed UI metadata.
-    pub fn list_profiles(&self) -> Result<Vec<ProfileSummary>, ProfileStoreError> {
-        let mut names = Vec::new();
+    fn cached_profile_files_match(&self, files: &[(String, Option<DiskStamp>)]) -> bool {
+        for (stem, expected) in files {
+            let Some(expected) = expected else {
+                return false;
+            };
+            let path = self.profiles_dir.join(format!("{stem}.brf"));
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                return false;
+            };
+            if meta.file_type().is_symlink()
+                || !meta.file_type().is_file()
+                || DiskStamp::from_meta(&meta) != *expected
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn get_or_refresh_profile_list(&self) -> Result<CachedProfileList, ProfileStoreError> {
+        let epoch = self.list_epoch.load(Ordering::Acquire);
+        let dir_stamp = DirStamp::from_path(&self.profiles_dir);
+        let cached_hit = self.list_cache.read().ok().and_then(|guard| {
+            guard
+                .as_ref()
+                .filter(|cached| cached.epoch == epoch && cached.dir_stamp == dir_stamp)
+                .cloned()
+        });
+        if let Some(cached) = cached_hit
+            && self.cached_profile_files_match(&cached.files)
+        {
+            return Ok(cached);
+        }
+
+        let mut entries: Vec<(String, Option<DiskStamp>)> = Vec::new();
         for entry in fs::read_dir(&self.profiles_dir)? {
             let entry = entry?;
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) == Some("brf")
-                && let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                    // Exclude internal map-creator helper profiles from UI default list
-                    if !matches!(stem, "all" | "dummy" | "softaccess") {
-                        names.push(stem.to_owned());
-                    }
-                }
+                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                && !matches!(stem, "all" | "dummy" | "softaccess")
+            {
+                let stamp = fs::symlink_metadata(&path)
+                    .ok()
+                    .map(|meta| DiskStamp::from_meta(&meta));
+                entries.push((stem.to_owned(), stamp));
+            }
         }
-        names.sort();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let files = Arc::new(entries);
+        let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
 
         let empty = HashMap::new();
         let mut summaries = Vec::with_capacity(names.len());
         for name in names {
-            if let Ok(profile) = self.get_compiled(&name, &empty) {
-                summaries.push(Self::summary_from_compiled(&name, &profile));
+            if let Ok(profile) = self.get_compiled(name, &empty) {
+                summaries.push(Self::summary_from_compiled(name, &profile));
             }
         }
-        Ok(summaries)
+        let json_vec = serde_json::to_vec(&summaries).map_err(std::io::Error::other)?;
+        let snapshot = CachedProfileList {
+            dir_stamp: dir_stamp.clone(),
+            epoch,
+            summaries: Arc::new(summaries),
+            files,
+            json_bytes: Bytes::from(json_vec),
+        };
+
+        let post_epoch = self.list_epoch.load(Ordering::Acquire);
+        let post_stamp = DirStamp::from_path(&self.profiles_dir);
+        if post_epoch == epoch
+            && post_stamp == dir_stamp
+            && let Ok(mut guard) = self.list_cache.write()
+        {
+            *guard = Some(snapshot.clone());
+        }
+        Ok(snapshot)
+    }
+
+    /// Fast cache-only lookup returning pre-serialized JSON for `GET /api/profiles` if the
+    /// directory/file metadata stamps and invalidation epoch still match (never runs
+    /// `read_dir`, but validates each `.brf` file stamp so in-place edits invalidate).
+    pub fn try_cached_profiles_json(&self) -> Option<Bytes> {
+        let epoch = self.list_epoch.load(Ordering::Acquire);
+        let dir_stamp = DirStamp::from_path(&self.profiles_dir);
+        let cached = {
+            let guard = self.list_cache.read().ok()?;
+            guard.as_ref()?.clone()
+        };
+        if cached.epoch == epoch
+            && cached.dir_stamp == dir_stamp
+            && self.cached_profile_files_match(&cached.files)
+        {
+            return Some(cached.json_bytes);
+        }
+        None
+    }
+
+    /// Returns cached or freshly compiled & serialized JSON bytes for `GET /api/profiles`.
+    pub fn list_profiles_json(&self) -> Result<Bytes, ProfileStoreError> {
+        Ok(self.get_or_refresh_profile_list()?.json_bytes)
+    }
+
+    /// Lists all built-in `.brf` profiles in `profiles_dir` with parsed UI metadata (cached).
+    pub fn list_profiles(&self) -> Result<Vec<ProfileSummary>, ProfileStoreError> {
+        Ok((*self.get_or_refresh_profile_list()?.summaries).clone())
     }
 
     /// Validates a `.brf` profile source without saving it to disk or memory.
@@ -486,13 +1182,8 @@ impl ProfileStore {
             return Err(ProfileStoreError::TooLarge);
         }
         let empty = HashMap::new();
-        let compiled = CompiledProfile::compile(
-            "validation",
-            body,
-            Arc::clone(&self.lookups),
-            &empty,
-            false,
-        )?;
+        let compiled =
+            CompiledProfile::compile("validation", body, Arc::clone(&self.lookups), &empty, false)?;
         Ok(Self::summary_from_compiled("validation", &compiled))
     }
 
@@ -518,11 +1209,9 @@ fn map_repo_err(e: ProfileStoreError) -> brouter_mcp::ProfileRepoError {
         ProfileStoreError::TooLarge => {
             brouter_mcp::ProfileRepoError::TooLarge(format!("max {MAX_PROFILE_BYTES} bytes"))
         }
-        ProfileStoreError::LimitReached => {
-            brouter_mcp::ProfileRepoError::TooLarge(format!(
-                "custom profile limit reached (max {MAX_DISK_CUSTOM_PROFILES})"
-            ))
-        }
+        ProfileStoreError::LimitReached => brouter_mcp::ProfileRepoError::TooLarge(format!(
+            "custom profile limit reached (max {MAX_DISK_CUSTOM_PROFILES})"
+        )),
         ProfileStoreError::Compile(e) => brouter_mcp::ProfileRepoError::Compile(e.to_string()),
         ProfileStoreError::Io(e) => brouter_mcp::ProfileRepoError::Io(e.to_string()),
     }
@@ -540,7 +1229,9 @@ fn to_mcp_info(summary: ProfileSummary) -> brouter_mcp::ProfileInfo {
 }
 
 impl brouter_mcp::ProfileRepository for ProfileStore {
-    fn list_profiles(&self) -> Result<Vec<brouter_mcp::ProfileInfo>, brouter_mcp::ProfileRepoError> {
+    fn list_profiles(
+        &self,
+    ) -> Result<Vec<brouter_mcp::ProfileInfo>, brouter_mcp::ProfileRepoError> {
         let list = ProfileStore::list_profiles(self).map_err(map_repo_err)?;
         Ok(list.into_iter().map(to_mcp_info).collect())
     }
@@ -570,9 +1261,8 @@ impl brouter_mcp::ProfileRepository for ProfileStore {
         existing_id: Option<&str>,
         source: &str,
     ) -> Result<(String, brouter_mcp::ProfileInfo), brouter_mcp::ProfileRepoError> {
-        let (id, summary) =
-            ProfileStore::upload_custom_with_summary(self, existing_id, source)
-                .map_err(map_repo_err)?;
+        let (id, summary) = ProfileStore::upload_custom_with_summary(self, existing_id, source)
+            .map_err(map_repo_err)?;
         Ok((id, to_mcp_info(summary)))
     }
 
@@ -592,8 +1282,7 @@ impl brouter_mcp::ProfileRepository for ProfileStore {
 mod tests {
     use super::*;
 
-    const MINIMAL_BRF: &str =
-        "---context:global\nassign validForBikes 1\n---context:way\nassign costfactor 1.0\n---context:node\nassign initialcost 0\n";
+    const MINIMAL_BRF: &str = "---context:global\nassign validForBikes 1\n---context:way\nassign costfactor 1.0\n---context:node\nassign initialcost 0\n";
 
     fn fixtures_profiles_dir() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/profiles2")
@@ -638,7 +1327,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn upload_rejects_dangling_symlink_without_leaking_path() {
+    fn upload_and_read_reject_symlinks_without_leaking_path() {
         let custom_dir = temp_test_dir("brouter_profile_symlink");
         let profiles_dir = fixtures_profiles_dir();
         let store = ProfileStore::new(
@@ -656,12 +1345,24 @@ mod tests {
 
         let err = store
             .upload_custom(Some("custom_dangling"), MINIMAL_BRF)
-            .expect_err("dangling symlink must be rejected");
+            .expect_err("dangling symlink must be rejected on upload");
         let msg = err.to_string();
         assert!(
             !msg.contains(&custom_dir.display().to_string()),
             "error leaked filesystem path: {msg}"
         );
+
+        let read_err = store
+            .read_source("custom_dangling")
+            .expect_err("dangling symlink must be rejected on read");
+        assert!(matches!(read_err, ProfileStoreError::InvalidName(_)));
+
+        let live_link = custom_dir.join("live_link.brf");
+        std::os::unix::fs::symlink(profiles_dir.join("trekking.brf"), &live_link).unwrap();
+        let live_err = store
+            .get_compiled("custom_live_link", &HashMap::new())
+            .expect_err("live symlink must be rejected on compile");
+        assert!(matches!(live_err, ProfileStoreError::InvalidName(_)));
 
         let _ = fs::remove_dir_all(&custom_dir);
     }
@@ -669,13 +1370,8 @@ mod tests {
     #[test]
     fn memory_custom_evicts_oldest_instead_of_clearing_all() {
         let profiles_dir = fixtures_profiles_dir();
-        let store = ProfileStore::new(
-            &profiles_dir.join("lookups.dat"),
-            &profiles_dir,
-            None,
-            None,
-        )
-        .unwrap();
+        let store = ProfileStore::new(&profiles_dir.join("lookups.dat"), &profiles_dir, None, None)
+            .unwrap();
 
         for i in 0..=MAX_MEMORY_CUSTOM_PROFILES {
             store
@@ -691,7 +1387,10 @@ mod tests {
                 .read_source(&format!("custom_u{MAX_MEMORY_CUSTOM_PROFILES}"))
                 .is_ok()
         );
-        assert_eq!(store.memory_custom.lock().unwrap().len(), MAX_MEMORY_CUSTOM_PROFILES);
+        assert_eq!(
+            store.memory_custom.lock().unwrap().len(),
+            MAX_MEMORY_CUSTOM_PROFILES
+        );
     }
 
     #[test]
@@ -707,17 +1406,209 @@ mod tests {
         .unwrap();
         store.max_disk_custom_profiles = 2;
 
-        store.upload_custom(Some("custom_one"), MINIMAL_BRF).unwrap();
-        store.upload_custom(Some("custom_two"), MINIMAL_BRF).unwrap();
+        store
+            .upload_custom(Some("custom_one"), MINIMAL_BRF)
+            .unwrap();
+        store
+            .upload_custom(Some("custom_two"), MINIMAL_BRF)
+            .unwrap();
 
         // Overwrite existing id still succeeds
-        store.upload_custom(Some("custom_one"), MINIMAL_BRF).unwrap();
+        store
+            .upload_custom(Some("custom_one"), MINIMAL_BRF)
+            .unwrap();
 
         // Creating a third new file is rejected
         let err = store
             .upload_custom(Some("custom_three"), MINIMAL_BRF)
             .expect_err("cap should reject new profile");
         assert!(matches!(err, ProfileStoreError::LimitReached));
+
+        let _ = fs::remove_dir_all(&custom_dir);
+    }
+
+    #[test]
+    fn override_thrashing_never_evicts_base_cache_and_filters_unknown_keys() {
+        let profiles_dir = fixtures_profiles_dir();
+        let store = ProfileStore::new(&profiles_dir.join("lookups.dat"), &profiles_dir, None, None)
+            .unwrap();
+
+        let empty = HashMap::new();
+        let base_trekking = store.get_compiled("trekking", &empty).unwrap();
+
+        // Unknown profile:* keys return the exact cached base Arc with zero override cache entries
+        for i in 0..200 {
+            let mut ov = HashMap::new();
+            ov.insert(format!("unknown_param_{i}"), "1".to_owned());
+            let got = store.get_compiled("trekking", &ov).unwrap();
+            assert!(
+                Arc::ptr_eq(&base_trekking, &got),
+                "unknown override key must reuse cached base profile Arc"
+            );
+        }
+        assert_eq!(store.override_cache.lock().unwrap().len(), 0);
+
+        // Known override thrashing beyond MAX_OVERRIDE_CACHE_ENTRIES never evicts base profiles
+        for i in 0..(MAX_OVERRIDE_CACHE_ENTRIES + 32) {
+            let mut ov = HashMap::new();
+            ov.insert("avoid_unsafe".to_owned(), format!("{:.3}", i as f32 * 0.01));
+            let _ = store.get_compiled("trekking", &ov).unwrap();
+        }
+        assert_eq!(
+            store.override_cache.lock().unwrap().len(),
+            MAX_OVERRIDE_CACHE_ENTRIES
+        );
+        let base_after = store.get_compiled("trekking", &empty).unwrap();
+        assert!(
+            Arc::ptr_eq(&base_trekking, &base_after),
+            "override cache thrashing must never evict base profile cache"
+        );
+    }
+
+    #[test]
+    fn profile_list_cache_invalidates_on_in_place_edit_and_add() {
+        let profiles_dir = temp_test_dir("brouter_profile_list_cache");
+        let lookups = fixtures_profiles_dir().join("lookups.dat");
+        let store = ProfileStore::new(&lookups, &profiles_dir, None, None).unwrap();
+
+        let bikes_on = "---context:global\nassign validForBikes 1\n---context:way\nassign costfactor 1.0\n---context:node\nassign initialcost 0\n";
+        let bikes_off = "---context:global\nassign validForBikes 0\n---context:way\nassign costfactor 1.0\n---context:node\nassign initialcost 0\n# changed\n";
+        fs::write(profiles_dir.join("alpha.brf"), bikes_on).unwrap();
+        let first = store.list_profiles().unwrap();
+        assert_eq!(first.len(), 1);
+        assert!(first[0].valid_for_bikes);
+
+        // In-place overwrite changes the file stamp even when the directory mtime does not.
+        fs::write(profiles_dir.join("alpha.brf"), bikes_off).unwrap();
+        let second = store.list_profiles().unwrap();
+        assert_eq!(second.len(), 1);
+        assert!(
+            !second[0].valid_for_bikes,
+            "cached /api/profiles listing must refresh after an in-place .brf edit"
+        );
+        let json: serde_json::Value =
+            serde_json::from_slice(&store.list_profiles_json().unwrap()).unwrap();
+        assert_eq!(json[0]["valid_for_bikes"], false);
+
+        // Adding a new profile entry invalidates via directory stamp.
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        fs::write(profiles_dir.join("beta.brf"), bikes_on).unwrap();
+        let third = store.list_profiles().unwrap();
+        assert_eq!(third.len(), 2);
+        assert!(third.iter().any(|p| p.name == "beta"));
+
+        let _ = fs::remove_dir_all(&profiles_dir);
+    }
+
+    #[test]
+    fn disk_profile_read_enforces_size_cap_and_rejects_invalid_overrides() {
+        let custom_dir = temp_test_dir("brouter_profile_cap_read");
+        let profiles_dir = fixtures_profiles_dir();
+        let store = ProfileStore::new(
+            &profiles_dir.join("lookups.dat"),
+            &profiles_dir,
+            Some(custom_dir.clone()),
+            None,
+        )
+        .unwrap();
+
+        let oversized = vec![b' '; MAX_PROFILE_BYTES + 1];
+        fs::write(custom_dir.join("big.brf"), oversized).unwrap();
+        let err = store
+            .get_compiled("custom_big", &HashMap::new())
+            .expect_err("oversized disk profile must be rejected");
+        assert!(matches!(err, ProfileStoreError::TooLarge));
+
+        let mut bad_ov = HashMap::new();
+        bad_ov.insert("unknown_param".to_owned(), "NaN".to_owned());
+        let err = store
+            .get_compiled("trekking", &bad_ov)
+            .expect_err("non-finite override must be rejected even when key is unknown");
+        assert!(matches!(err, ProfileStoreError::Compile(_)));
+
+        let mut good_ov = HashMap::new();
+        good_ov.insert("maxSpeed".to_owned(), "37".to_owned());
+        let p = store
+            .get_compiled("fastbike", &good_ov)
+            .expect("engine global override must apply");
+        assert!((p.global_var("maxSpeed", 0.0) - 37.0).abs() < 1e-6);
+
+        let _ = fs::remove_dir_all(&custom_dir);
+    }
+
+    #[test]
+    fn override_supplied_variable_profile_compiles_via_fallback() {
+        let profiles_dir = temp_test_dir("brouter_profile_override_var");
+        let lookups = fixtures_profiles_dir().join("lookups.dat");
+        let store = ProfileStore::new(&lookups, &profiles_dir, None, None).unwrap();
+        let src = "---context:global\n---context:way\nassign costfactor = custom_speed\n---context:node\nassign initialcost 0\n";
+        fs::write(profiles_dir.join("gamma.brf"), src).unwrap();
+
+        let mut ov = HashMap::new();
+        ov.insert("custom_speed".to_owned(), "2.5".to_owned());
+        let p = store
+            .get_compiled("gamma", &ov)
+            .expect("profile referencing override-supplied var must compile");
+        assert!((p.global_var("custom_speed", 0.0) - 2.5).abs() < 1e-6);
+
+        let _ = fs::remove_dir_all(&profiles_dir);
+    }
+
+    #[test]
+    fn cold_concurrent_compiles_share_singleflight_profile() {
+        let profiles_dir = fixtures_profiles_dir();
+        let store = Arc::new(
+            ProfileStore::new(&profiles_dir.join("lookups.dat"), &profiles_dir, None, None)
+                .unwrap(),
+        );
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let store = Arc::clone(&store);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let empty = HashMap::new();
+                barrier.wait();
+                store.get_compiled("trekking", &empty).unwrap()
+            }));
+        }
+        let profiles: Vec<Arc<CompiledProfile>> =
+            handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for p in &profiles[1..] {
+            assert!(
+                Arc::ptr_eq(&profiles[0], p),
+                "concurrent cold compiles must share one singleflight Arc"
+            );
+        }
+    }
+
+    #[test]
+    fn custom_upload_invalidates_stale_override_and_updates_base() {
+        let custom_dir = temp_test_dir("brouter_profile_inval");
+        let profiles_dir = fixtures_profiles_dir();
+        let store = ProfileStore::new(
+            &profiles_dir.join("lookups.dat"),
+            &profiles_dir,
+            Some(custom_dir.clone()),
+            None,
+        )
+        .unwrap();
+
+        let v1 = "---context:global\nassign validForBikes 1\nassign speed_bias 1.0\n---context:way\nassign costfactor multiply 1.0 speed_bias\n---context:node\nassign initialcost 0\n";
+        let v2 = "---context:global\nassign validForBikes 1\nassign speed_bias 5.0\n---context:way\nassign costfactor multiply 2.0 speed_bias\n---context:node\nassign initialcost 0\n";
+
+        store.upload_custom(Some("custom_dyn"), v1).unwrap();
+        let mut ov = HashMap::new();
+        ov.insert("speed_bias".to_owned(), "3.0".to_owned());
+        let p1 = store.get_compiled("custom_dyn", &ov).unwrap();
+        assert!((p1.global_var("speed_bias", 0.0) - 3.0).abs() < 1e-6);
+
+        // Overwrite with v2: stale override variant must be invalidated and base updated
+        store.upload_custom(Some("custom_dyn"), v2).unwrap();
+        let base_v2 = store.get_compiled("custom_dyn", &HashMap::new()).unwrap();
+        assert!((base_v2.global_var("speed_bias", 0.0) - 5.0).abs() < 1e-6);
+        let p2 = store.get_compiled("custom_dyn", &ov).unwrap();
+        assert!(!Arc::ptr_eq(&p1, &p2));
 
         let _ = fs::remove_dir_all(&custom_dir);
     }

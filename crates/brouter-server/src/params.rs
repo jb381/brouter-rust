@@ -26,9 +26,8 @@ pub struct ParsedRouteParams {
     pub explicit_format: Option<OutputFormat>,
 }
 
-/// Parses URL query or `application/x-www-form-urlencoded` body into a `HashMap<String, String>`.
-pub fn parse_form_urlencoded(input: &str) -> HashMap<String, String> {
-    let mut map = HashMap::new();
+/// Parses URL query or `application/x-www-form-urlencoded` body into an existing map.
+pub fn parse_form_urlencoded_into(input: &str, map: &mut HashMap<String, String>) {
     for pair in input.split('&') {
         if pair.is_empty() {
             continue;
@@ -41,11 +40,20 @@ pub fn parse_form_urlencoded(input: &str) -> HashMap<String, String> {
         let val = percent_decode(v);
         map.insert(key, val);
     }
+}
+
+/// Parses URL query or `application/x-www-form-urlencoded` body into a `HashMap<String, String>`.
+pub fn parse_form_urlencoded(input: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    parse_form_urlencoded_into(input, &mut map);
     map
 }
 
 fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
+    if !bytes.iter().any(|&b| b == b'%' || b == b'+') {
+        return s.to_owned();
+    }
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
@@ -69,7 +77,7 @@ fn percent_decode(s: &str) -> String {
             }
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -162,7 +170,11 @@ fn parse_coord_pair(
 /// Parses `lonlats` string (`lon,lat[,d|m]|lon,lat|...` or `;`-separated, allowing mixed separators).
 pub fn parse_lonlats(raw: &str) -> Result<Vec<WaypointInput>, ParamError> {
     let mut waypoints = Vec::new();
-    for (idx, part) in raw.split(['|', ';']).filter(|s| !s.trim().is_empty()).enumerate() {
+    for (idx, part) in raw
+        .split(['|', ';'])
+        .filter(|s| !s.trim().is_empty())
+        .enumerate()
+    {
         if waypoints.len() >= MAX_WAYPOINTS {
             return Err(ParamError::Invalid {
                 name: "lonlats",
@@ -214,26 +226,30 @@ pub fn parse_nogos(raw: &str) -> Result<Vec<NogoArea>, ParamError> {
                 message: format!("too many nogo circles (max {MAX_NOGOS})"),
             });
         }
-        let fields: Vec<&str> = part.split(',').map(str::trim).collect();
-        if fields.len() < 3 {
+        let mut fields = part.split(',').map(str::trim);
+        let (Some(lon_s), Some(lat_s), Some(radius_s)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
             return Err(ParamError::Invalid {
                 name: "nogos",
                 message: format!("expected lon,lat,radius[,weight], got `{part}`"),
             });
-        }
-        let (lon, lat) = parse_coord_pair("nogos", fields[0], fields[1], part)?;
-        let radius: f64 = fields[2].parse().map_err(|_| ParamError::Invalid {
+        };
+        let (lon, lat) = parse_coord_pair("nogos", lon_s, lat_s, part)?;
+        let radius: f64 = radius_s.parse().map_err(|_| ParamError::Invalid {
             name: "nogos",
             message: format!("invalid radius in `{part}`"),
         })?;
         if !radius.is_finite() || !(0.0..=MAX_NOGO_RADIUS_M).contains(&radius) {
             return Err(ParamError::Invalid {
                 name: "nogos",
-                message: format!("invalid radius in `{part}` (must be in [0, {MAX_NOGO_RADIUS_M}])"),
+                message: format!(
+                    "invalid radius in `{part}` (must be in [0, {MAX_NOGO_RADIUS_M}])"
+                ),
             });
         }
-        let weight = if fields.len() >= 4 && !fields[3].is_empty() {
-            let w: f64 = fields[3].parse().map_err(|_| ParamError::Invalid {
+        let weight = if let Some(weight_s) = fields.next().filter(|s| !s.is_empty()) {
+            let w: f64 = weight_s.parse().map_err(|_| ParamError::Invalid {
                 name: "nogos",
                 message: format!("invalid weight in `{part}`"),
             })?;
@@ -243,11 +259,7 @@ pub fn parse_nogos(raw: &str) -> Result<Vec<NogoArea>, ParamError> {
                     message: format!("non-finite weight in `{part}`"),
                 });
             }
-            if w < 0.0 {
-                None
-            } else {
-                Some(w)
-            }
+            if w < 0.0 { None } else { Some(w) }
         } else {
             None
         };
@@ -273,26 +285,32 @@ pub fn parse_nogo_shapes(raw: &str, closed: bool) -> Result<Vec<NogoArea>, Param
                 message: format!("too many {name_key} (max {MAX_NOGO_SHAPES})"),
             });
         }
-        let nums: Vec<f64> = part
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| {
-                s.parse::<f64>().map_err(|_| ParamError::Invalid {
-                    name: name_key,
-                    message: format!("invalid number `{s}`"),
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let min_points = if closed { 3 } else { 2 };
+        let mut points = Vec::new();
+        let mut pending_lon: Option<f64> = None;
+        for tok in part.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let val: f64 = tok.parse().map_err(|_| ParamError::Invalid {
+                name: name_key,
+                message: format!("invalid number `{tok}`"),
+            })?;
+            if let Some(lon) = pending_lon.take() {
+                total_vertices = total_vertices.saturating_add(1);
+                if total_vertices > MAX_TOTAL_SHAPE_VERTICES {
+                    return Err(ParamError::Invalid {
+                        name: name_key,
+                        message: format!(
+                            "too many total {name_key} vertices (max {MAX_TOTAL_SHAPE_VERTICES})"
+                        ),
+                    });
+                }
+                check_lon_lat(name_key, lon, val)?;
+                points.push(RawCoord::from_lon_lat(lon, val));
+            } else {
+                pending_lon = Some(val);
+            }
+        }
 
-        let has_weight = nums.len() % 2 == 1;
-        let coord_nums = if has_weight {
-            &nums[..nums.len() - 1]
-        } else {
-            &nums[..]
-        };
-        let weight = if has_weight {
-            let w = *nums.last().unwrap();
+        let weight = if let Some(w) = pending_lon {
             if !w.is_finite() {
                 return Err(ParamError::Invalid {
                     name: name_key,
@@ -304,25 +322,11 @@ pub fn parse_nogo_shapes(raw: &str, closed: bool) -> Result<Vec<NogoArea>, Param
             None
         };
 
-        let min_points = if closed { 3 } else { 2 };
-        let vertex_count = coord_nums.len() / 2;
-        if vertex_count < min_points {
+        if points.len() < min_points {
             return Err(ParamError::Invalid {
                 name: name_key,
                 message: format!("need at least {min_points} coordinate pairs"),
             });
-        }
-        total_vertices = total_vertices.saturating_add(vertex_count);
-        if total_vertices > MAX_TOTAL_SHAPE_VERTICES {
-            return Err(ParamError::Invalid {
-                name: name_key,
-                message: format!("too many total {name_key} vertices (max {MAX_TOTAL_SHAPE_VERTICES})"),
-            });
-        }
-        let mut points = Vec::with_capacity(vertex_count);
-        for pair in coord_nums.as_chunks::<2>().0 {
-            check_lon_lat(name_key, pair[0], pair[1])?;
-            points.push(RawCoord::from_lon_lat(pair[0], pair[1]));
         }
         nogos.push(NogoArea::polygon(
             format!("{name_key}{idx}"),
@@ -362,7 +366,9 @@ pub fn parse_pois(raw: &str) -> Result<Vec<Poi>, ParamError> {
 }
 
 /// Converts a raw `/brouter` parameter map into a validated [`ParsedRouteParams`].
-pub fn parse_route_params(params: &HashMap<String, String>) -> Result<ParsedRouteParams, ParamError> {
+pub fn parse_route_params(
+    params: &HashMap<String, String>,
+) -> Result<ParsedRouteParams, ParamError> {
     let lonlats = get_nonempty(params, "lonlats").ok_or(ParamError::Missing("lonlats"))?;
     let profile = get_nonempty(params, "profile")
         .ok_or(ParamError::Missing("profile"))?
@@ -530,10 +536,16 @@ mod tests {
         assert_eq!(parsed.explicit_format, Some(OutputFormat::GeoJson));
         assert_eq!(parsed.request.nogos.len(), 1);
         assert_eq!(
-            parsed.profile_overrides.get("avoid_unsafe").map(String::as_str),
+            parsed
+                .profile_overrides
+                .get("avoid_unsafe")
+                .map(String::as_str),
             Some("1")
         );
-        assert_eq!(parsed.request.track_name.as_deref(), Some("My Route ..2026"));
+        assert_eq!(
+            parsed.request.track_name.as_deref(),
+            Some("My Route ..2026")
+        );
     }
 
     #[test]
@@ -559,10 +571,7 @@ mod tests {
         let missing = params_from(&[("profile", "trekking")]);
         assert!(parse_route_params(&missing).is_err());
 
-        let oob = params_from(&[
-            ("lonlats", "250.0,50.0|8.2,50.0"),
-            ("profile", "trekking"),
-        ]);
+        let oob = params_from(&[("lonlats", "250.0,50.0|8.2,50.0"), ("profile", "trekking")]);
         assert!(parse_route_params(&oob).is_err());
 
         let bad_heading = params_from(&[
@@ -576,8 +585,14 @@ mod tests {
     #[test]
     fn form_urlencoded_decodes_percent_and_plus() {
         let parsed = parse_form_urlencoded("lonlats=8.6%2C50.1%7C8.2%2C50.0&trackname=My+Track");
-        assert_eq!(parsed.get("lonlats").map(String::as_str), Some("8.6,50.1|8.2,50.0"));
-        assert_eq!(parsed.get("trackname").map(String::as_str), Some("My Track"));
+        assert_eq!(
+            parsed.get("lonlats").map(String::as_str),
+            Some("8.6,50.1|8.2,50.0")
+        );
+        assert_eq!(
+            parsed.get("trackname").map(String::as_str),
+            Some("My Track")
+        );
     }
 
     #[test]
@@ -625,7 +640,8 @@ mod tests {
             );
         }
 
-        let hard_circle = parse_nogos("8.5,50.1,100,-1").expect("negative finite weight is hard nogo");
+        let hard_circle =
+            parse_nogos("8.5,50.1,100,-1").expect("negative finite weight is hard nogo");
         assert_eq!(hard_circle[0].weight, None);
 
         let hard_poly =
@@ -674,10 +690,8 @@ mod tests {
         assert!(parse_pois(&many_pois).is_err());
 
         // Override count & length caps
-        let mut too_many_ov = params_from(&[
-            ("lonlats", "8.6,50.1|8.7,50.1"),
-            ("profile", "trekking"),
-        ]);
+        let mut too_many_ov =
+            params_from(&[("lonlats", "8.6,50.1|8.7,50.1"), ("profile", "trekking")]);
         for i in 0..=MAX_PROFILE_OVERRIDES {
             too_many_ov.insert(format!("profile:k{i}"), "1".to_owned());
         }
@@ -718,6 +732,9 @@ mod tests {
             ("profile", "trekking"),
             ("heading", "-360"),
         ]);
-        assert_eq!(parse_route_params(&ok_h).unwrap().request.heading, Some(-360));
+        assert_eq!(
+            parse_route_params(&ok_h).unwrap().request.heading,
+            Some(-360)
+        );
     }
 }

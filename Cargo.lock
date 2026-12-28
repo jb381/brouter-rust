@@ -282,6 +282,7 @@ dependencies = [
  "brouter-util",
  "clap",
  "criterion",
+ "flate2",
  "reqwest",
  "rmcp",
  "serde",

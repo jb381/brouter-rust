@@ -4,21 +4,25 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use brouter_mapaccess::io_context::{
+    current_request_aborted, current_request_cancelled, current_request_deadline,
+    current_request_expired, signal_request_cancelled, with_yielded_permit,
+};
 use brouter_mapaccess::{
-    FileSegmentReader, FileSegmentSource, OsmFile, PhysicalFile, SegmentBounds, SegmentReader,
-    SegmentSource, parse_segment_name, segment_base_name,
+    FileSegmentSource, OsmFile, PhysicalFile, SegmentBounds, SegmentReader, SegmentSource,
+    parse_segment_name, segment_base_name,
 };
 use brouter_mcp::TempFileGuard;
-use brouter_util::crc32_update;
+use brouter_util::{crc32, crc32_update};
 use reqwest::Client;
 use thiserror::Error;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio::sync::{Semaphore, oneshot};
 use tracing::{info, warn};
 
@@ -32,9 +36,10 @@ const NEGATIVE_CACHE_TRANSIENT_TTL: Duration = Duration::from_secs(15);
 const NEGATIVE_CACHE_MAX_ENTRIES: usize = 512;
 const MAX_CONCURRENT_AUTO_DOWNLOADS: usize = 2;
 const MAX_IN_FLIGHT_AUTO_DOWNLOADS: usize = 32;
+const MAX_AUTO_DOWNLOAD_WAITERS: usize = 32;
 const AUTO_DOWNLOAD_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
-const AUTO_DOWNLOAD_POLL_SLICE: Duration = Duration::from_millis(250);
-const VERIFY_BUF_SIZE: usize = 64 * 1024;
+const AUTO_DOWNLOAD_POLL_SLICE: Duration = Duration::from_millis(25);
+const IO_BUF_SIZE: usize = 256 * 1024;
 const MAX_REDIRECT_HOPS: usize = 5;
 
 static DOWNLOAD_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -244,13 +249,14 @@ pub async fn download_tile(
 
     let seq = DOWNLOAD_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = output_dir.join(format!(".{tile}.rd5.{}.{}.tmp", std::process::id(), seq));
-    let mut file = tokio::fs::OpenOptions::new()
+    let file = tokio::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&tmp_path)
         .await?;
     // Arm temp cleanup only after exclusive creation succeeds
     let mut guard = TempFileGuard::new(tmp_path.clone());
+    let mut writer = BufWriter::with_capacity(IO_BUF_SIZE, file);
 
     let mut total_bytes: u64 = 0;
     while let Some(chunk) = resp.chunk().await.map_err(|e| DownloadError::Http {
@@ -261,8 +267,10 @@ pub async fn download_tile(
         if total_bytes > MAX_RD5_BYTES {
             return Err(DownloadError::TooLarge { tile });
         }
-        file.write_all(&chunk).await?;
+        writer.write_all(&chunk).await?;
     }
+    writer.flush().await?;
+    let file = writer.into_inner();
     file.sync_data().await?;
     drop(file);
 
@@ -308,129 +316,192 @@ pub async fn download_tile(
     })
 }
 
-/// Strictly validates a downloaded `.rd5` container:
+/// Strictly validates a downloaded `.rd5` container in a single buffered sequential pass:
+/// - Opens the file once with a 256 KiB `BufReader` (zero per-block `seek` syscalls).
 /// - Requires top-level CRC32 trailer metadata (rejects trailerless legacy containers).
 /// - Requires exact file boundary with zero unchecked trailing bytes.
 /// - Verifies every 1°×1° sub-file index header CRC and exact sub-file boundaries.
-/// - Streams every micro-tile block CRC through a fixed 64 KiB buffer (no giant allocations).
-fn verify_rd5_file_strict(path: &Path, tile: &str) -> Result<(), DownloadError> {
-    let reader = Arc::new(FileSegmentReader::open(path).map_err(|e| DownloadError::Corrupt {
+/// - Streams every micro-tile block CRC directly from the `BufReader` internal buffer.
+pub fn verify_rd5_file_strict(path: &Path, tile: &str) -> Result<(), DownloadError> {
+    let corrupt = |detail: String| DownloadError::Corrupt {
         tile: tile.to_owned(),
-        detail: e.to_string(),
-    })?);
-    let file_len = reader.len();
-    let pf = PhysicalFile::open(Arc::clone(&reader) as Arc<dyn SegmentReader>, None).map_err(
-        |e| DownloadError::Corrupt {
-            tile: tile.to_owned(),
-            detail: e.to_string(),
-        },
-    )?;
+        detail,
+    };
 
-    // Require CRC trailer metadata on downloaded files
-    if pf.file_header_crcs.is_none() {
-        return Err(DownloadError::Corrupt {
-            tile: tile.to_owned(),
-            detail: "missing required CRC32 trailer metadata".to_owned(),
-        });
+    let mut file = File::open(path)?;
+    let file_len = file.metadata()?.len();
+    if file_len < 200 {
+        return Err(corrupt(format!(
+            "file too short for top index header ({file_len} < 200 bytes)"
+        )));
     }
 
-    // Verify exact trailer length (112 bytes base or 113 bytes with elevation_type byte)
-    let pos = pf.file_index[24];
+    // 1. Read & validate 200-byte top-level index header directly from the raw file
+    // before wrapping the body in a 256 KiB `BufReader` (avoids reading and discarding
+    // a full buffer just to seek back to offset 200).
+    let mut header = [0u8; 200];
+    file.read_exact(&mut header)
+        .map_err(|e| corrupt(e.to_string()))?;
+    let file_index_crc = crc32(&header);
+
+    let mut file_index = [0u64; 25];
+    let mut prev_offset = 200u64;
+    for (i, (slot, chunk)) in file_index
+        .iter_mut()
+        .zip(header.as_chunks::<8>().0)
+        .enumerate()
+    {
+        let lv = u64::from_be_bytes(*chunk);
+        let offset = lv & 0x0000_ffff_ffff_ffff;
+        if offset < prev_offset || offset > file_len {
+            return Err(corrupt(format!(
+                "non-monotonic or out-of-bounds top index at {i}: {offset} (prev={prev_offset}, len={file_len})"
+            )));
+        }
+        prev_offset = offset;
+        *slot = offset;
+    }
+
+    // 2. Require and validate exact CRC32 trailer metadata (112 bytes base or 113 bytes with elevation_type)
+    let pos = file_index[24];
     let trailer_bytes = file_len.saturating_sub(pos);
+    if trailer_bytes == 0 {
+        return Err(corrupt(
+            "missing required CRC32 trailer metadata".to_owned(),
+        ));
+    }
     if trailer_bytes != 112 && trailer_bytes != 113 {
-        return Err(DownloadError::Corrupt {
-            tile: tile.to_owned(),
-            detail: format!("unexpected trailing bytes: got {trailer_bytes}, expected 112 or 113"),
-        });
+        return Err(corrupt(format!(
+            "unexpected trailing bytes: got {trailer_bytes}, expected 112 or 113"
+        )));
     }
 
-    let mut stream_file = File::open(path)?;
-    let mut buf = vec![0u8; VERIFY_BUF_SIZE];
+    file.seek(SeekFrom::Start(pos))?;
+    let mut trailer = [0u8; 113];
+    let trailer_slice = &mut trailer[..trailer_bytes as usize];
+    file.read_exact(trailer_slice)
+        .map_err(|e| corrupt(e.to_string()))?;
+
+    let crc_data = i32::from_be_bytes([
+        trailer_slice[8],
+        trailer_slice[9],
+        trailer_slice[10],
+        trailer_slice[11],
+    ]);
+    let divisor: usize = if crc_data == file_index_crc {
+        80
+    } else if (crc_data ^ 2) == file_index_crc {
+        32
+    } else {
+        return Err(corrupt("top index checksum error".to_owned()));
+    };
+
+    let mut header_crcs = [0i32; 25];
+    for (slot, chunk) in header_crcs
+        .iter_mut()
+        .zip(trailer_slice[12..112].as_chunks::<4>().0)
+    {
+        *slot = i32::from_be_bytes(*chunk);
+    }
+
+    // 3. Single sequential buffered pass over all 25 sub-files starting at offset 200
+    file.seek(SeekFrom::Start(200))?;
+    let mut reader = BufReader::with_capacity(IO_BUF_SIZE, file);
+    let ncaches = divisor * divisor;
+    let index_size = ncaches * 4;
+    let mut sub_index_buf = vec![0u8; index_size];
+    let mut pos_idx = vec![0u32; ncaches];
     let mut crc_tail = [0u8; 4];
 
-    for lon_idx in 0..5i32 {
-        for lat_idx in 0..5i32 {
-            let sub_idx = (lon_idx * 5 + lat_idx) as usize;
-            let sub_start = if sub_idx == 0 {
-                200
-            } else {
-                pf.file_index[sub_idx - 1]
-            };
-            let sub_end = pf.file_index[sub_idx];
-            if sub_end == sub_start {
+    for sub_idx in 0..25usize {
+        let sub_start = if sub_idx == 0 {
+            200
+        } else {
+            file_index[sub_idx - 1]
+        };
+        let sub_end = file_index[sub_idx];
+        if sub_end == sub_start {
+            continue;
+        }
+        let sub_len = sub_end
+            .checked_sub(sub_start)
+            .ok_or_else(|| corrupt(format!("sub-file {sub_idx} start_pos past end")))?;
+        if sub_len < index_size as u64 {
+            return Err(corrupt(format!(
+                "tile {sub_idx} shorter than subindex ({sub_len} < {index_size})"
+            )));
+        }
+
+        reader
+            .read_exact(&mut sub_index_buf)
+            .map_err(|e| corrupt(e.to_string()))?;
+        if crc32(&sub_index_buf) != header_crcs[sub_idx] {
+            return Err(corrupt(format!(
+                "sub index checksum error at tile {sub_idx}"
+            )));
+        }
+
+        let mut prev_pos = index_size as u32;
+        for (i, (slot, chunk)) in pos_idx
+            .iter_mut()
+            .zip(sub_index_buf.as_chunks::<4>().0)
+            .enumerate()
+        {
+            let p = u32::from_be_bytes(*chunk);
+            if p < prev_pos || u64::from(p) > sub_len {
+                return Err(corrupt(format!(
+                    "non-monotonic or out-of-bounds tile offset in sub-file {sub_idx}:{i}"
+                )));
+            }
+            prev_pos = p;
+            *slot = p;
+        }
+
+        let last_rel = u64::from(*pos_idx.last().unwrap_or(&0));
+        if last_rel != sub_len {
+            return Err(corrupt(format!(
+                "sub-file {sub_idx} has unchecked trailing bytes ({last_rel} != {sub_len})"
+            )));
+        }
+
+        let mut prev_rel = index_size as u64;
+        for (tile_i, &rel_end_u32) in pos_idx.iter().enumerate() {
+            let rel_end = u64::from(rel_end_u32);
+            let block_len = rel_end - prev_rel;
+            prev_rel = rel_end;
+
+            if block_len == 0 {
                 continue;
             }
-
-            let osmf = OsmFile::open(&pf, lon_idx, lat_idx).map_err(|e| DownloadError::Corrupt {
-                tile: tile.to_owned(),
-                detail: e.to_string(),
-            })?;
-            let (start_pos, pos_idx) = osmf.sub_tile_layout();
-            if pos_idx.is_empty() {
-                return Err(DownloadError::Corrupt {
-                    tile: tile.to_owned(),
-                    detail: format!("sub-file {sub_idx} has empty position index"),
-                });
-            }
-            let expected_sub_len = sub_end
-                .checked_sub(start_pos)
-                .ok_or_else(|| DownloadError::Corrupt {
-                    tile: tile.to_owned(),
-                    detail: format!("sub-file {sub_idx} start_pos past end"),
-                })?;
-            let last_rel = u64::from(*pos_idx.last().unwrap_or(&0));
-            if last_rel != expected_sub_len {
-                return Err(DownloadError::Corrupt {
-                    tile: tile.to_owned(),
-                    detail: format!(
-                        "sub-file {sub_idx} has unchecked trailing bytes ({last_rel} != {expected_sub_len})"
-                    ),
-                });
+            if block_len < 4 {
+                return Err(corrupt(format!(
+                    "sub-tile {sub_idx}:{tile_i} too short ({block_len} bytes)"
+                )));
             }
 
-            let mut prev_rel = (pos_idx.len() * 4) as u64;
-            for (tile_i, &rel_end_u32) in pos_idx.iter().enumerate() {
-                let rel_end = u64::from(rel_end_u32);
-                if rel_end < prev_rel {
-                    return Err(DownloadError::Corrupt {
-                        tile: tile.to_owned(),
-                        detail: format!("non-monotonic tile offset in sub-file {sub_idx}:{tile_i}"),
-                    });
+            // Stream CRC32 directly over BufReader's internal 256 KiB buffer (zero extra copy)
+            let mut remaining = block_len - 4;
+            let mut crc = 0xffff_ffffu32;
+            while remaining > 0 {
+                let avail = reader.fill_buf()?;
+                if avail.is_empty() {
+                    return Err(corrupt(format!(
+                        "unexpected EOF in sub-file {sub_idx} tile {tile_i}"
+                    )));
                 }
-                let block_len = rel_end - prev_rel;
-                let block_offset = start_pos + prev_rel;
-                prev_rel = rel_end;
-
-                if block_len == 0 {
-                    continue;
-                }
-                if block_len < 4 {
-                    return Err(DownloadError::Corrupt {
-                        tile: tile.to_owned(),
-                        detail: format!(
-                            "sub-tile {sub_idx}:{tile_i} too short ({block_len} bytes)"
-                        ),
-                    });
-                }
-
-                // Stream CRC32 over payload (`block_len - 4` bytes) in 64 KiB chunks
-                stream_file.seek(SeekFrom::Start(block_offset))?;
-                let mut remaining = block_len - 4;
-                let mut crc = 0xffff_ffffu32;
-                while remaining > 0 {
-                    let to_read = (remaining as usize).min(buf.len());
-                    stream_file.read_exact(&mut buf[..to_read])?;
-                    crc = crc32_update(crc, &buf[..to_read]);
-                    remaining -= to_read as u64;
-                }
-                stream_file.read_exact(&mut crc_tail)?;
-                let stored_crc = i32::from_be_bytes(crc_tail);
-                if ((crc as i32) ^ 2) != stored_crc {
-                    return Err(DownloadError::Corrupt {
-                        tile: tile.to_owned(),
-                        detail: format!("CRC mismatch in sub-file {sub_idx} tile {tile_i}"),
-                    });
-                }
+                let take = (remaining as usize).min(avail.len());
+                crc = crc32_update(crc, &avail[..take]);
+                reader.consume(take);
+                remaining -= take as u64;
+            }
+            reader
+                .read_exact(&mut crc_tail)
+                .map_err(|e| corrupt(e.to_string()))?;
+            let stored_crc = i32::from_be_bytes(crc_tail);
+            if ((crc as i32) ^ 2) != stored_crc {
+                return Err(corrupt(format!(
+                    "CRC mismatch in sub-file {sub_idx} tile {tile_i}"
+                )));
             }
         }
     }
@@ -454,6 +525,7 @@ pub struct DownloadOnDemandSegmentSource {
     client: Client,
     runtime: tokio::runtime::Handle,
     download_slots: Arc<Semaphore>,
+    waiter_slots: Arc<Semaphore>,
     in_flight: Arc<Mutex<InFlightMap>>,
     negative_cache: Arc<Mutex<HashMap<String, Instant>>>,
 }
@@ -479,6 +551,7 @@ impl DownloadOnDemandSegmentSource {
             client: build_download_client()?,
             runtime,
             download_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_AUTO_DOWNLOADS)),
+            waiter_slots: Arc::new(Semaphore::new(MAX_AUTO_DOWNLOAD_WAITERS)),
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             negative_cache: Arc::new(Mutex::new(HashMap::new())),
         })
@@ -535,6 +608,7 @@ impl DownloadOnDemandSegmentSource {
         let client = self.client.clone();
         let base_url = self.base_url.clone();
         let dir = self.inner.primary_dir().to_path_buf();
+        let inner_for_invalidate = Arc::clone(&self.inner);
         let slots = Arc::clone(&self.download_slots);
         let in_flight = Arc::clone(&self.in_flight);
         let negative_cache = Arc::clone(&self.negative_cache);
@@ -600,7 +674,14 @@ impl DownloadOnDemandSegmentSource {
             let inflight_guard = inflight_guard;
             let outcome = match slots.acquire_owned().await {
                 Ok(_permit) => match download_tile(&client, &base_url, &dir, &tile_owned, false).await {
-                    Ok(_) => Ok(()),
+                    Ok(DownloadOutcome::Downloaded { .. }) => {
+                        inner_for_invalidate.invalidate_segments_list();
+                        Ok(())
+                    }
+                    Ok(DownloadOutcome::AlreadyExists(_)) => {
+                        inner_for_invalidate.invalidate_segments_list();
+                        Ok(())
+                    }
                     Err(e) => {
                         let ttl = match e {
                             DownloadError::NotFound { .. } => NEGATIVE_CACHE_NOT_FOUND_TTL,
@@ -626,30 +707,64 @@ impl DownloadOnDemandSegmentSource {
     }
 
     fn ensure_tile(&self, base_name: &str) {
+        if current_request_aborted() {
+            signal_request_cancelled();
+            return;
+        }
         let Ok(tile) = validate_tile_name(base_name) else {
             return;
         };
         if self.is_negatively_cached(&tile) {
             return;
         }
+        let Ok(_waiter_slot) = self.waiter_slots.try_acquire() else {
+            warn!(tile = %tile, limit = MAX_AUTO_DOWNLOAD_WAITERS, "on-demand .rd5 waiter limit reached");
+            return;
+        };
+        let now = Instant::now();
+        let max_wait = now + AUTO_DOWNLOAD_WAIT_TIMEOUT;
+        let deadline = match current_request_deadline() {
+            Some(req_deadline) => max_wait.min(req_deadline),
+            None => max_wait,
+        };
+        if deadline <= now {
+            if current_request_expired() {
+                signal_request_cancelled();
+            }
+            return;
+        }
         let Some(comp) = self.get_or_spawn_download(&tile) else {
             return;
         };
-        let (mtx, cvar) = &*comp;
-        let deadline = Instant::now() + AUTO_DOWNLOAD_WAIT_TIMEOUT;
-        let mut guard = mtx
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while guard.is_none() {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            let slice = remaining.min(AUTO_DOWNLOAD_POLL_SLICE);
-            let (next_guard, _) = cvar
-                .wait_timeout(guard, slice)
+
+        // Release any routing concurrency permit while parked on network I/O wait, then
+        // re-acquire it before resuming CPU-bound routing.
+        let _ = with_yielded_permit(|| {
+            let (mtx, cvar) = &*comp;
+            let mut guard = mtx
+                .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard = next_guard;
+            while guard.is_none() {
+                if current_request_cancelled() {
+                    break;
+                }
+                if current_request_expired() {
+                    signal_request_cancelled();
+                    break;
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let slice = remaining.min(AUTO_DOWNLOAD_POLL_SLICE);
+                let (next_guard, _) = cvar
+                    .wait_timeout(guard, slice)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard = next_guard;
+            }
+        });
+        if current_request_expired() {
+            signal_request_cancelled();
         }
     }
 }
@@ -663,11 +778,23 @@ impl SegmentSource for DownloadOnDemandSegmentSource {
             return Ok(Some(reader));
         }
         self.ensure_tile(base_name);
+        if current_request_aborted() {
+            signal_request_cancelled();
+            return Ok(None);
+        }
         self.inner.open_segment(base_name)
     }
 
     fn list_segments(&self) -> Vec<SegmentBounds> {
         self.inner.list_segments()
+    }
+
+    fn list_segments_cached(&self) -> (Arc<[SegmentBounds]>, Option<u64>) {
+        self.inner.list_segments_cached()
+    }
+
+    fn try_list_segments_cached(&self) -> Option<(Arc<[SegmentBounds]>, u64)> {
+        self.inner.try_list_segments_cached()
     }
 
     fn open_physical_file(
@@ -682,6 +809,10 @@ impl SegmentSource for DownloadOnDemandSegmentSource {
             return Ok(Some(pf));
         }
         self.ensure_tile(base_name);
+        if current_request_aborted() {
+            signal_request_cancelled();
+            return Ok(None);
+        }
         self.inner
             .open_physical_file(base_name, expected_lookup_version)
     }
@@ -700,6 +831,10 @@ impl SegmentSource for DownloadOnDemandSegmentSource {
         }
         let base = segment_base_name(lon_degree, lat_degree);
         self.ensure_tile(&base);
+        if current_request_aborted() {
+            signal_request_cancelled();
+            return Ok(None);
+        }
         self.inner
             .open_osm_file(lon_degree, lat_degree, expected_lookup_version)
     }
@@ -730,7 +865,10 @@ mod tests {
         assert!(validate_tile_name("W+5_N50").is_err());
 
         // Exact 5x5 boundary yields a single tile
-        assert_eq!(tiles_for_bbox(5.0, 50.0, 10.0, 55.0).unwrap(), vec!["E5_N50"]);
+        assert_eq!(
+            tiles_for_bbox(5.0, 50.0, 10.0, 55.0).unwrap(),
+            vec!["E5_N50"]
+        );
         // Dreieich spans N45 and N50 at E5
         assert_eq!(
             tiles_for_bbox(8.5, 49.9, 8.8, 50.1).unwrap(),
@@ -744,5 +882,194 @@ mod tests {
         // Rejects inverted or oversized bbox
         assert!(tiles_for_bbox(10.0, 50.0, 5.0, 55.0).is_err());
         assert!(tiles_for_bbox(-180.0, -90.0, 180.0, 90.0).is_err());
+    }
+
+    #[test]
+    fn verify_rd5_file_strict_validates_and_rejects_corruption() {
+        use brouter_mapaccess::rd5_diff::write_rd5_container;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("brouter_verify_strict_{nonce}"));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let tiles: [Option<Vec<Option<Vec<u8>>>>; 25] = std::array::from_fn(|t| {
+            if t % 5 == 0 {
+                let mut sub = vec![None; 1024];
+                sub[0] = Some(vec![0x11, 0x22, 0x33, 0x44, t as u8]);
+                sub[512] = Some(vec![0xAB; 4096]);
+                Some(sub)
+            } else {
+                None
+            }
+        });
+        let valid = write_rd5_container(10, 1_700_000_000, 3, &tiles);
+        let path = tmp.join("E5_N50.rd5");
+        std::fs::write(&path, &valid).unwrap();
+        verify_rd5_file_strict(&path, "E5_N50").expect("valid container must pass");
+
+        // 1. Corrupt top index header
+        let mut bad_top = valid.clone();
+        bad_top[0] ^= 0x01;
+        std::fs::write(&path, &bad_top).unwrap();
+        assert!(verify_rd5_file_strict(&path, "E5_N50").is_err());
+
+        // 2. Corrupt sub-index byte
+        let mut bad_sub = valid.clone();
+        bad_sub[204] ^= 0xFF;
+        std::fs::write(&path, &bad_sub).unwrap();
+        assert!(verify_rd5_file_strict(&path, "E5_N50").is_err());
+
+        // 3. Corrupt micro-tile payload byte
+        let mut bad_payload = valid.clone();
+        bad_payload[200 + 4096 + 1] ^= 0xFF;
+        std::fs::write(&path, &bad_payload).unwrap();
+        assert!(verify_rd5_file_strict(&path, "E5_N50").is_err());
+
+        // 4. Reject unchecked trailing garbage byte
+        let mut trailing = valid.clone();
+        trailing.push(0x00);
+        std::fs::write(&path, &trailing).unwrap();
+        assert!(verify_rd5_file_strict(&path, "E5_N50").is_err());
+
+        // 5. Reject trailerless legacy container
+        let trailerless = &valid[..valid.len() - 113];
+        std::fs::write(&path, trailerless).unwrap();
+        assert!(verify_rd5_file_strict(&path, "E5_N50").is_err());
+
+        // 6. Accept legacy divisor=80 container with 112-byte trailer (no elevation byte)
+        let mut header = [0u8; 200];
+        for chunk in header.as_chunks_mut::<8>().0 {
+            *chunk = 200u64.to_be_bytes();
+        }
+        let top_crc = brouter_util::crc32(&header);
+        let mut div80 = Vec::with_capacity(200 + 112);
+        div80.extend_from_slice(&header);
+        div80.extend_from_slice(&1_700_000_000i64.to_be_bytes());
+        div80.extend_from_slice(&top_crc.to_be_bytes());
+        div80.extend_from_slice(&[0u8; 100]);
+        assert_eq!(div80.len(), 312);
+        std::fs::write(&path, &div80).unwrap();
+        verify_rd5_file_strict(&path, "E5_N50").expect("divisor=80 112-byte trailer must pass");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn ensure_tile_cancellation_unblocks_waiter_promptly() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+        use axum::Router;
+        use axum::routing::get;
+        use brouter_mapaccess::FileSegmentSource;
+        use brouter_mapaccess::io_context::{BlockingWaitYielder, enter_request_io_context};
+
+        struct CountingYielder {
+            released: Arc<AtomicUsize>,
+            reacquired: Arc<AtomicUsize>,
+        }
+        impl BlockingWaitYielder for CountingYielder {
+            fn release(&mut self) {
+                self.released.fetch_add(1, Ordering::SeqCst);
+            }
+            fn reacquire(&mut self, _cancel: &AtomicBool, _deadline: Option<Instant>) -> bool {
+                self.reacquired.fetch_add(1, Ordering::SeqCst);
+                false
+            }
+        }
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("brouter_cancel_wait_{nonce}"));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let mirror_hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&mirror_hits);
+        let mirror = Router::new().route(
+            "/{tile}",
+            get(move || {
+                let hits = Arc::clone(&hits_srv);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    axum::http::StatusCode::NOT_FOUND
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mirror_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, mirror).await;
+        });
+
+        let source = Arc::new(
+            DownloadOnDemandSegmentSource::new(
+                Arc::new(FileSegmentSource::new(&tmp)),
+                format!("http://{addr}"),
+                tokio::runtime::Handle::current(),
+            )
+            .unwrap(),
+        );
+        let cancel = Arc::new(AtomicBool::new(false));
+        let released = Arc::new(AtomicUsize::new(0));
+        let reacquired = Arc::new(AtomicUsize::new(0));
+        let worker_cancel = Arc::clone(&cancel);
+        let worker_source = Arc::clone(&source);
+        let worker_released = Arc::clone(&released);
+        let worker_reacquired = Arc::clone(&reacquired);
+        let handle = tokio::task::spawn_blocking(move || {
+            let yielder = CountingYielder {
+                released: worker_released,
+                reacquired: worker_reacquired,
+            };
+            let _guard = enter_request_io_context(
+                worker_cancel,
+                Some(Instant::now() + Duration::from_secs(10)),
+                Some(Box::new(yielder)),
+            );
+            worker_source.ensure_tile("E10_N50");
+        });
+
+        let wait_start = Instant::now();
+        while mirror_hits.load(Ordering::SeqCst) == 0
+            && wait_start.elapsed() < Duration::from_secs(3)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            mirror_hits.load(Ordering::SeqCst) >= 1,
+            "mirror must be hit"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(
+            released.load(Ordering::SeqCst),
+            1,
+            "waiting worker must yield its permit"
+        );
+
+        cancel.store(true, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_millis(750), handle)
+            .await
+            .expect("cancelled ensure_tile must return promptly")
+            .expect("blocking worker must not panic");
+        assert_eq!(
+            reacquired.load(Ordering::SeqCst),
+            0,
+            "cancelled waiter must not reacquire a permit"
+        );
+        assert_eq!(
+            source.waiter_slots.available_permits(),
+            MAX_AUTO_DOWNLOAD_WAITERS,
+            "waiter slot must be released when cancellation breaks the wait"
+        );
+
+        mirror_handle.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
