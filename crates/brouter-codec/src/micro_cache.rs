@@ -316,6 +316,11 @@ fn decode_micro_cache_inner<V: MicroCacheVisitor>(
                     dlat_rem = dlat_rem.wrapping_sub(dlat);
                     count -= 1;
                     let ele_diff = trans_ele_diff.decode_signed(&mut bc);
+                    if bc.bit_position() > max_bits {
+                        return Err(CodecError::CorruptData(
+                            "truncated micro-cache bit stream".into(),
+                        ));
+                    }
                     visitor.on_transfer_node(dlon, dlat, ele_diff, way_tags);
                     if active_matcher
                         && let Some(m) = waypoint_matcher.as_deref_mut()
@@ -374,6 +379,7 @@ pub struct MicroCache {
 
 const REV_NONE: u32 = u32::MAX;
 
+#[derive(Default)]
 struct CacheDecodeVisitor {
     has_validator: bool,
     fapos: Vec<u32>,
@@ -588,14 +594,7 @@ impl MicroCache {
         let lat_base = lat_idx.wrapping_mul(cell_size);
         let mut visitor = CacheDecodeVisitor {
             has_validator: way_validator.is_some(),
-            fapos: Vec::new(),
-            writer: ByteWriter::new(),
-            valid_bits: Vec::new(),
-            rev_head: Vec::new(),
-            rev_edges: Vec::new(),
-            rev_overflow: false,
-            size_offset: 0,
-            link_valid: false,
+            ..Default::default()
         };
         let (size, mut faid, coords) = decode_micro_cache_inner(
             encoded,
@@ -1128,6 +1127,7 @@ mod tests {
         let n0 = RawCoord::new(base_lon + 100, base_lat + 100);
         let ext = RawCoord::new(base_lon + 40_000, base_lat + 100);
 
+        let before_transfer;
         let mut builder = MicroCacheBuilder::new(lon_idx, lat_idx, divisor);
         {
             let w = builder.writer_mut();
@@ -1138,6 +1138,7 @@ mod tests {
             w.write_var_i32(ext.ilon - n0.ilon);
             w.write_var_i32(ext.ilat - n0.ilat);
             w.write_mode_and_desc(false, None); // untagged forward link!
+            before_transfer = w.len();
             w.write_var_i32(1000); // transfer node dlon
             w.write_var_i32(500); // transfer node dlat
             w.write_var_i32(4); // transfer node ele_diff
@@ -1147,6 +1148,15 @@ mod tests {
 
         let mc = builder.finish();
         let encoded = mc.encode().unwrap();
+        // A transfer node that reads past EOF must never reach the visitor.
+        let mut visitor = CacheDecodeVisitor::default();
+        let truncated = &encoded[..encoded.len() - 1];
+        assert!(
+            decode_micro_cache(truncated, lon_idx, lat_idx, divisor, None, None, &mut visitor)
+                .is_err()
+        );
+        assert_eq!(visitor.writer.len(), before_transfer);
+
         let decoded = MicroCache::decode(&encoded, lon_idx, lat_idx, divisor, None, None).unwrap();
         assert_eq!(decoded.node_slice(0), mc.node_slice(0));
     }
