@@ -13,17 +13,21 @@ use crate::wasm_engine::{MAX_WASM_TILES_BYTES, WARN_WASM_TILES_BYTES};
 const PAGE_SIZE: usize = 150;
 
 #[component]
-fn LoadMoreBar(visible_count: RwSignal<usize>, limit: usize, total: usize) -> impl IntoView {
-    (limit < total).then(|| view! {
-        <div class="btn-row" style="margin-top:8px;">
-            <button on:click=move |_| visible_count.update(|n| *n += PAGE_SIZE)>
-                {format!("Show more (+{})", (total - limit).min(PAGE_SIZE))}
-            </button>
-            <button on:click=move |_| visible_count.set(total)>
-                {format!("Show all ({total})")}
-            </button>
-        </div>
-    })
+fn LoadMoreBar(visible_count: RwSignal<usize>, total: Signal<usize>) -> impl IntoView {
+    move || {
+        let total = total.get();
+        let limit = visible_count.get().min(total);
+        (limit < total).then(|| view! {
+            <div class="btn-row" style="margin-top:8px;">
+                <button on:click=move |_| visible_count.update(|n| *n += PAGE_SIZE)>
+                    {format!("Show more (+{})", (total - limit).min(PAGE_SIZE))}
+                </button>
+                <button on:click=move |_| visible_count.set(total)>
+                    {format!("Show all ({total})")}
+                </button>
+            </div>
+        })
+    }
 }
 
 #[component]
@@ -34,11 +38,17 @@ fn SegmentTable(
     #[prop(optional)] on_remove: Option<Callback<String>>,
 ) -> impl IntoView {
     let removable = on_remove.is_some();
+    let visible_segments = RwSignal::new(PAGE_SIZE);
+    Effect::new(move |_| {
+        segments.track();
+        visible_segments.set(PAGE_SIZE);
+    });
+    let total = Memo::new(move |_| segments.read().len());
     view! {
         <table
             class="data-table"
             style=if margin_top { "margin-top:8px;" } else { "" }
-            hidden=move || segments.read().is_empty()
+            hidden=move || total.get() == 0
         >
             <thead>
                 <tr>
@@ -49,37 +59,47 @@ fn SegmentTable(
                 </tr>
             </thead>
             <tbody>
-                {move || segments.get().into_iter().map(|s| {
-                    let size_str = if s.size_bytes >= 1_048_576 {
-                        format!("{:.1} MB", s.size_bytes as f64 / 1_048_576.0)
-                    } else {
-                        format!("{:.1} KB", s.size_bytes as f64 / 1024.0)
-                    };
-                    let tile_name = s.name.clone();
-                    view! {
-                        <tr>
-                            <td class="mono">{s.name}</td>
-                            <td style="font-size:11px;">{format!("{}..{}°E, {}..{}°N", s.min_lon, s.max_lon, s.min_lat, s.max_lat)}</td>
-                            <td style="text-align:right; white-space:nowrap;">{size_str}</td>
-                            {on_remove.map(|cb| {
-                                let name_for_btn = tile_name.clone();
-                                let aria = format!("Remove {tile_name}");
-                                view! {
-                                    <td style="text-align:right; width:24px;">
-                                        <button
-                                            class="icon-btn"
-                                            title="Remove tile"
-                                            aria-label=aria
-                                            on:click=move |_| cb.run(name_for_btn.clone())
-                                        >"×"</button>
-                                    </td>
-                                }
-                            })}
-                        </tr>
-                    }
-                }).collect_view()}
+                {move || {
+                    let limit = visible_segments.get().min(total.get());
+                    segments.with(|segs| {
+                        segs.iter().take(limit).map(|s| {
+                            let size_str = if s.size_bytes >= 1_048_576 {
+                                format!("{:.1} MB", s.size_bytes as f64 / 1_048_576.0)
+                            } else {
+                                format!("{:.1} KB", s.size_bytes as f64 / 1024.0)
+                            };
+                            let name = s.name.clone();
+                            let bounds = format!(
+                                "{}..{}°E, {}..{}°N",
+                                s.min_lon, s.max_lon, s.min_lat, s.max_lat
+                            );
+                            view! {
+                                <tr>
+                                    <td class="mono">{name.clone()}</td>
+                                    <td style="font-size:11px;">{bounds}</td>
+                                    <td style="text-align:right; white-space:nowrap;">{size_str}</td>
+                                    {on_remove.map(|cb| {
+                                        let name_for_btn = name.clone();
+                                        let aria = format!("Remove {name_for_btn}");
+                                        view! {
+                                            <td style="text-align:right; width:24px;">
+                                                <button
+                                                    class="icon-btn"
+                                                    title="Remove tile"
+                                                    aria-label=aria
+                                                    on:click=move |_| cb.run(name_for_btn.clone())
+                                                >"×"</button>
+                                            </td>
+                                        }
+                                    })}
+                                </tr>
+                            }
+                        }).collect_view()
+                    })
+                }}
             </tbody>
         </table>
+        <LoadMoreBar visible_count=visible_segments total=total.into() />
     }
 }
 
@@ -93,8 +113,13 @@ pub fn DataTab(
     let rd5_input_ref = NodeRef::<leptos::html::Input>::new();
 
     Effect::new(move |_| {
-        let _ = state.route.get();
+        state.route.track();
         visible_rows.set(PAGE_SIZE);
+    });
+    let road_row_total = Memo::new(move |_| {
+        state
+            .route
+            .with(|r| r.as_ref().map_or(0, |route| route.message_rows.len()))
     });
 
     let load_rd5_files = move |files: web_sys::FileList| {
@@ -177,7 +202,7 @@ pub fn DataTab(
                             }
                         }
                     >"Load .rd5 tiles"</button>
-                    {move || (!state.local_segments.get().is_empty()).then(|| view! {
+                    {move || (!state.local_segments.read().is_empty()).then(|| view! {
                         <button
                             class="danger"
                             on:click=move |_| {
@@ -219,7 +244,7 @@ pub fn DataTab(
 
             <div class="subcard" style="margin-top:10px;">
                 <div class="subcard-title">
-                    {move || format!("Server tiles ({})", state.segments.get().len())}
+                    {move || format!("Server tiles ({})", state.segments.read().len())}
                 </div>
                 <p class="hint-sub" style="margin-bottom:6px;">
                     "Choose “Installed .rd5 Segments” in map layers to see tile boundaries."
@@ -228,7 +253,28 @@ pub fn DataTab(
             </div>
 
             {move || {
-                let Some(route) = state.route.get() else {
+                let limit_req = visible_rows.get();
+                let rendered = state.route.with(|route_opt| {
+                    let route = route_opt.as_ref()?;
+                    let total = route.message_rows.len();
+                    let limit = limit_req.min(total);
+                    let rows = route
+                        .message_rows
+                        .iter()
+                        .take(limit)
+                        .map(|cols| {
+                            let dist = cols
+                                .get(3)
+                                .map(|s| s.trim())
+                                .filter(|s| !s.is_empty())
+                                .map_or_else(String::new, |s| format!("{s} m"));
+                            let tags = cols.get(9).cloned().unwrap_or_default();
+                            (dist, tags)
+                        })
+                        .collect::<Vec<_>>();
+                    Some((limit, total, rows))
+                });
+                let Some((limit, total, rows)) = rendered else {
                     return view! {
                         <div class="empty-hint" style="margin-top:10px;">
                             "Plan a route to see road segments and tags."
@@ -236,9 +282,6 @@ pub fn DataTab(
                     }.into_any();
                 };
 
-                let total = route.message_rows.len();
-                let limit = visible_rows.get().min(total);
-                let rows = route.message_rows.into_iter().take(limit).collect::<Vec<_>>();
                 view! {
                     <div class="subcard" style="margin-top:10px;">
                         <div class="subcard-title">
@@ -252,23 +295,15 @@ pub fn DataTab(
                                 </tr>
                             </thead>
                             <tbody>
-                                {rows.into_iter().map(|cols| {
-                                    let dist = cols
-                                        .get(3)
-                                        .map(|s| s.trim())
-                                        .filter(|s| !s.is_empty())
-                                        .map_or_else(String::new, |s| format!("{s} m"));
-                                    let tags = cols.get(9).cloned().unwrap_or_default();
-                                    view! {
-                                        <tr>
-                                            <td style="text-align:right; white-space:nowrap;">{dist}</td>
-                                            <td class="mono way-tags-cell">{tags}</td>
-                                        </tr>
-                                    }
+                                {rows.into_iter().map(|(dist, tags)| view! {
+                                    <tr>
+                                        <td style="text-align:right; white-space:nowrap;">{dist}</td>
+                                        <td class="mono way-tags-cell">{tags}</td>
+                                    </tr>
                                 }).collect_view()}
                             </tbody>
                         </table>
-                        <LoadMoreBar visible_count=visible_rows limit=limit total=total />
+                        <LoadMoreBar visible_count=visible_rows total=road_row_total.into() />
                     </div>
                 }.into_any()
             }}

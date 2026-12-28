@@ -879,8 +879,10 @@ mod tests {
         assert_eq!(bundle.route.distance_m, parsed.distance_m);
         assert_eq!(bundle.route.filtered_ascend_m, parsed.filtered_ascend_m);
         assert_eq!(bundle.route.total_time_s, parsed.total_time_s);
-        assert_eq!(bundle.route.coords_json, parsed.coords_json);
-        assert_eq!(bundle.route.slope_segments_json, parsed.slope_segments_json);
+        assert_eq!(bundle.route.bounds, parsed.bounds);
+        assert_eq!(bundle.route.slope_lat_lon, parsed.slope_lat_lon);
+        assert_eq!(bundle.route.slope_run_colors, parsed.slope_run_colors);
+        assert_eq!(bundle.route.slope_run_counts, parsed.slope_run_counts);
         assert_eq!(bundle.route.points, parsed.points);
         assert_eq!(bundle.route.climbs, parsed.climbs);
         assert_eq!(bundle.route.message_rows, parsed.message_rows);

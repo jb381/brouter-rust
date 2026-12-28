@@ -126,12 +126,17 @@ pub fn ProfilePicker(state: UiState) -> impl IntoView {
         <div class="nav-profile-wrap">
             <span class="nav-profile-icon">
                 {move || {
-                    let sel = state.selected_profile.get();
-                    let meta = state.profiles.get().into_iter().find(|p| p.name == sel);
-                    match meta {
-                        Some(p) if p.valid_for_bikes => view! { <IconBike /> }.into_any(),
-                        Some(p) if p.valid_for_cars => view! { <IconCar /> }.into_any(),
-                        Some(p) if p.valid_for_foot => view! { <IconFoot /> }.into_any(),
+                    let mode = state.selected_profile.with(|sel| {
+                        state.profiles.with(|profiles| {
+                            profiles.iter().find(|p| p.name == *sel).map(|p| {
+                                (p.valid_for_bikes, p.valid_for_cars, p.valid_for_foot)
+                            })
+                        })
+                    });
+                    match mode {
+                        Some((true, _, _)) => view! { <IconBike /> }.into_any(),
+                        Some((_, true, _)) => view! { <IconCar /> }.into_any(),
+                        Some((_, _, true)) => view! { <IconFoot /> }.into_any(),
                         _ => view! { <IconCompass /> }.into_any(),
                     }
                 }}
@@ -229,7 +234,34 @@ fn SidebarResizeHandle(
 
     let handle = NodeRef::<leptos::html::Div>::new();
     let drag = RwSignal::new(None::<(i32, i32, i32)>);
-    let set_width = move |px: i32| width.set(Some(px.clamp(MIN, MAX)));
+    let pending_width = StoredValue::new_local(None::<i32>);
+    let raf_handle = StoredValue::new_local(None::<leptos::leptos_dom::helpers::AnimationFrameRequestHandle>);
+    let set_width = move |px: i32| {
+        let clamped = px.clamp(MIN, MAX);
+        if width.try_get_untracked() != Some(Some(clamped)) {
+            let _ = width.try_set(Some(clamped));
+        }
+    };
+    let cancel_raf = move || {
+        let _ = raf_handle.try_update_value(|h| {
+            if let Some(handle) = h.take() {
+                handle.cancel();
+            }
+        });
+    };
+    let finish_drag = move |ev: PointerEvent| {
+        if drag.get_untracked().is_some_and(|(id, _, _)| id == ev.pointer_id()) {
+            cancel_raf();
+            if let Some(px) = pending_width.try_update_value(Option::take).flatten() {
+                set_width(px);
+            }
+            drag.set(None);
+        }
+    };
+    on_cleanup(move || {
+        cancel_raf();
+        let _ = pending_width.try_set_value(None);
+    });
 
     view! {
         <div class="sidebar-resize" node_ref=handle role="separator" tabindex="0"
@@ -249,14 +281,27 @@ fn SidebarResizeHandle(
                 if let Some((id, start_x, start_width)) = drag.get_untracked()
                     && ev.pointer_id() == id
                 {
-                    set_width(start_width + ev.client_x() - start_x);
+                    let next = (start_width + ev.client_x() - start_x).clamp(MIN, MAX);
+                    let _ = pending_width.try_set_value(Some(next));
+                    let has_raf = raf_handle.try_with_value(Option::is_some).unwrap_or(false);
+                    if !has_raf {
+                        if let Ok(handle) = request_animation_frame_with_handle(move || {
+                            let _ = raf_handle.try_set_value(None);
+                            if let Some(px) = pending_width.try_update_value(Option::take).flatten() {
+                                set_width(px);
+                            }
+                        }) {
+                            let _ = raf_handle.try_set_value(Some(handle));
+                        } else {
+                            let _ = pending_width.try_set_value(None);
+                            set_width(next);
+                        }
+                    }
                 }
             }
-            on:lostpointercapture=move |ev: PointerEvent| {
-                if drag.get_untracked().is_some_and(|(id, _, _)| id == ev.pointer_id()) {
-                    drag.set(None);
-                }
-            }
+            on:pointerup=finish_drag
+            on:pointercancel=finish_drag
+            on:lostpointercapture=finish_drag
             on:keydown=move |ev| {
                 let current = width.get_untracked().unwrap_or_else(|| default_width.get_untracked());
                 let next = match ev.key().as_str() {
@@ -267,6 +312,8 @@ fn SidebarResizeHandle(
                     _ => return,
                 };
                 ev.prevent_default();
+                cancel_raf();
+                let _ = pending_width.try_set_value(None);
                 set_width(next);
             }
         ></div>
@@ -315,8 +362,11 @@ pub fn Sidebar(
     };
 
     let active_meta = move || {
-        let sel = state.selected_profile.get();
-        state.profiles.get().into_iter().find(|p| p.name == sel)
+        state.selected_profile.with(|sel| {
+            state
+                .profiles
+                .with(|profiles| profiles.iter().find(|p| p.name == *sel).cloned())
+        })
     };
 
     // A ride shortcut temporarily replaces the panel without changing the planner tab.
@@ -447,7 +497,7 @@ pub fn Sidebar(
                                     <div class="subcard">
                                         <div class="subcard-header">
                                             <span class="subcard-title">"Parameters"</span>
-                                            {move || (!state.param_overrides.get().is_empty()).then(|| view! {
+                                            {move || (!state.param_overrides.read().is_empty()).then(|| view! {
                                                 <button on:click=move |_| state.param_overrides.update(|m| m.clear())>"Reset"</button>
                                             })}
                                         </div>
@@ -468,10 +518,12 @@ pub fn Sidebar(
                                                         <input
                                                             type="checkbox"
                                                             prop:checked=move || {
-                                                                state.param_overrides.get()
-                                                                    .get(&p_read)
-                                                                    .and_then(|s| s.parse::<f32>().ok())
-                                                                    .unwrap_or(default_val) != 0.0
+                                                                state.param_overrides.with(|m| {
+                                                                    m.get(&p_read)
+                                                                        .and_then(|s| s.parse::<f32>().ok())
+                                                                        .unwrap_or(default_val)
+                                                                        != 0.0
+                                                                })
                                                             }
                                                             on:change=move |ev| {
                                                                 set_val(if event_target_checked(&ev) { "1" } else { "0" }.to_owned());
@@ -485,10 +537,11 @@ pub fn Sidebar(
                                                                 type="number"
                                                                 step="any"
                                                                 prop:value=move || {
-                                                                    state.param_overrides.get()
-                                                                        .get(&p_read)
-                                                                        .cloned()
-                                                                        .unwrap_or_else(|| format!("{default_val}"))
+                                                                    state.param_overrides.with(|m| {
+                                                                        m.get(&p_read)
+                                                                            .cloned()
+                                                                            .unwrap_or_else(|| format!("{default_val}"))
+                                                                    })
                                                                 }
                                                                 on:change=move |ev| {
                                                                     let raw = event_target_value(&ev);
@@ -517,10 +570,11 @@ pub fn Sidebar(
                                                         view! {
                                                             <select
                                                                 prop:value=move || {
-                                                                    state.param_overrides.get()
-                                                                        .get(&p_read)
-                                                                        .cloned()
-                                                                        .unwrap_or_else(|| ui_def_sel.clone())
+                                                                    state.param_overrides.with(|m| {
+                                                                        m.get(&p_read)
+                                                                            .cloned()
+                                                                            .unwrap_or_else(|| ui_def_sel.clone())
+                                                                    })
                                                                 }
                                                                 on:change=move |ev| set_val(event_target_value(&ev))
                                                             >
@@ -532,11 +586,12 @@ pub fn Sidebar(
                                                                         <option
                                                                             value=val
                                                                             selected=move || {
-                                                                                state.param_overrides.get()
-                                                                                    .get(&p_opt)
-                                                                                    .cloned()
-                                                                                    .unwrap_or_else(|| opt_default.clone())
-                                                                                    == val_sel
+                                                                                state.param_overrides.with(|m| {
+                                                                                    m.get(&p_opt)
+                                                                                        .map(String::as_str)
+                                                                                        .unwrap_or(opt_default.as_str())
+                                                                                        == val_sel.as_str()
+                                                                                })
                                                                             }
                                                                         >{desc}</option>
                                                                     }
@@ -562,10 +617,10 @@ pub fn Sidebar(
                     SidebarTab::Waypoints => view! {
                         <div class="tab-section route-tab">
                             {move || state.active_leg.get().and_then(|(from_id, to_id)| {
-                                let segs = state.parcours_segments.get();
-                                let leg_idx = segs.windows(2).position(|w| w[0].id == from_id && w[1].id == to_id)?;
-                                let from_name = segs[leg_idx].name.clone();
-                                let to_name = segs[leg_idx + 1].name.clone();
+                                let (leg_idx, from_name, to_name) = state.parcours_segments.with(|segs| {
+                                    let leg_idx = segs.windows(2).position(|w| w[0].id == from_id && w[1].id == to_id)?;
+                                    Some((leg_idx, segs[leg_idx].name.clone(), segs[leg_idx + 1].name.clone()))
+                                })?;
                                 Some(view! {
                                     <div class="active-leg-banner">
                                         <div class="active-leg-banner-text">
@@ -629,39 +684,42 @@ pub fn Sidebar(
                                         >"Clear"</button>
                                     </div>
                                     <div class="wpt-list">
-                                        {move || state.nogos.get().into_iter().enumerate().map(|(i, n)| view! {
-                                            <div class="wpt-row nogo-row">
-                                                <button
-                                                    class="wpt-jump"
-                                                    on:click=move |_| {
-                                                        state.reveal_map();
-                                                        map_bridge::pan_to(n.lon, n.lat);
-                                                    }
-                                                >
-                                                    <span class="nogo-row-icon"><IconBan /></span>
-                                                    <span class="mono">{format!("{:.4}, {:.4} ({:.0} m)", n.lat, n.lon, n.radius)}</span>
-                                                </button>
-                                                <button
-                                                    class="icon-del"
-                                                    title="Remove nogo"
-                                                    on:click=move |_| {
-                                                        state.push_history();
-                                                        state.nogos.update(|list| {
-                                                            if i < list.len() {
-                                                                list.remove(i);
-                                                            }
-                                                        });
-                                                    }
-                                                >"×"</button>
-                                            </div>
-                                        }).collect_view()}
+                                        {move || state.nogos.with(|nogos| nogos.iter().enumerate().map(|(i, n)| {
+                                            let (lon, lat, radius) = (n.lon, n.lat, n.radius);
+                                            view! {
+                                                <div class="wpt-row nogo-row">
+                                                    <button
+                                                        class="wpt-jump"
+                                                        on:click=move |_| {
+                                                            state.reveal_map();
+                                                            map_bridge::pan_to(lon, lat);
+                                                        }
+                                                    >
+                                                        <span class="nogo-row-icon"><IconBan /></span>
+                                                        <span class="mono">{format!("{lat:.4}, {lon:.4} ({radius:.0} m)")}</span>
+                                                    </button>
+                                                    <button
+                                                        class="icon-del"
+                                                        title="Remove nogo"
+                                                        on:click=move |_| {
+                                                            state.push_history();
+                                                            state.nogos.update(|list| {
+                                                                if i < list.len() {
+                                                                    list.remove(i);
+                                                                }
+                                                            });
+                                                        }
+                                                    >"×"</button>
+                                                </div>
+                                            }
+                                        }).collect_view())}
                                     </div>
                                 </div>
 
                                 <div class="subcard">
                                     <div class="subcard-header">
                                         <span class="subcard-title">
-                                            {move || format!("Polygons ({})", state.nogo_polygons.get().len())}
+                                            {move || format!("Polygons ({})", state.nogo_polygons.read().len())}
                                         </span>
                                         <button
                                             class="danger"
@@ -673,8 +731,7 @@ pub fn Sidebar(
                                             }
                                         >"Clear"</button>
                                     </div>
-                                    {move || {
-                                        let polys = state.nogo_polygons.get();
+                                    {move || state.nogo_polygons.with(|polys| {
                                         if polys.is_empty() {
                                             return view! {
                                                 <p class="hint-sub">"Use the polygon tool to draw a custom boundary."</p>
@@ -682,7 +739,7 @@ pub fn Sidebar(
                                         }
                                         view! {
                                             <div class="wpt-list">
-                                                {polys.into_iter().enumerate().map(|(i, p)| {
+                                                {polys.iter().enumerate().map(|(i, p)| {
                                                     let count = p.points.len();
                                                     let centroid = if count > 0 {
                                                         let (sx, sy) = p.points.iter().fold((0.0, 0.0), |(ax, ay), &(x, y)| (ax + x, ay + y));
@@ -721,7 +778,7 @@ pub fn Sidebar(
                                                 }).collect_view()}
                                             </div>
                                         }.into_any()
-                                    }}
+                                    })}
                                 </div>
                             </details>
                             {move || state.route.read().as_ref().map(|r| view! {
