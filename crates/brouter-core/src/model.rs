@@ -671,7 +671,11 @@ pub fn advance_link(
             ) => process_std_section(
                 &ctx.config,
                 &ctx.profile,
-                arena.node_description(source_node),
+                if nsection == 0 && ctx.config.bike_mode && ctx.config.consider_crossing {
+                    arena.node_description(source_node)
+                } else {
+                    None
+                },
                 wb,
                 dist,
                 delta_h,
@@ -816,7 +820,13 @@ pub fn advance_link(
     // Target node cost evaluation
     if let Some(node_desc) = arena.node_description(target_node) {
         let node_access_granted = !model.is_kinematic() && wb.node_access_granted != 0.0;
-        let nb = node_eval.evaluate(node_access_granted, node_desc, Some(way_eval.current_outputs()));
+        let nb = node_eval.evaluate_by_id(
+            node_access_granted,
+            arena.generation(),
+            target_node.desc_id(),
+            node_desc,
+            Some(way_eval.current_outputs()),
+        );
         if nb.initial_cost >= 1_000_000.0 {
             return None;
         }
@@ -932,22 +942,16 @@ fn process_std_section(
         && nsection == 0
         && old_prio >= cfg.crossing_prio_h
         && new_prio <= cfg.crossing_prio_l
-        && let Some(ndesc) = source_node_desc {
-            let nag = wb.node_access_granted != 0.0;
-            let node_tags = profile.lookups.node.key_value_description(nag, ndesc);
-            if let Some(pos) = node_tags.find("estimated_crossing_class=")
-                && let Some(ch) = node_tags[pos + 25..].chars().next()
-                    && let Some(class_idx) = ch.to_digit(10).and_then(|d| d.checked_sub(1)) {
-                        let ci = class_idx as usize;
-                        if ci < 6 {
-                            if angle < 0.0 {
-                                turncost += cfg.cost_to_left_from_h[ci];
-                            } else if angle > 0.0 {
-                                turncost += cfg.cost_to_right_from_h[ci];
-                            }
-                        }
-                    }
+        && let Some(ndesc) = source_node_desc
+        && let Some(crossing_lookup) = profile.crossing_class_lookup.as_ref()
+        && let Some(ci) = crossing_lookup.class_index(&profile.lookups.node, ndesc)
+    {
+        if angle < 0.0 {
+            turncost += cfg.cost_to_left_from_h[ci];
+        } else if angle > 0.0 {
+            turncost += cfg.cost_to_right_from_h[ci];
         }
+    }
 
     if let Some(m) = message.as_deref_mut() {
         m.linkturncost += turncost;

@@ -467,7 +467,27 @@ impl TagValueValidator for WayEvaluator {
     }
 }
 
-/// Per-query mutable scratch for `---context:node`.
+const NODE_CACHE_MAX_ENTRIES: usize = 16_384;
+const NODE_ID_CACHE_MAX_SLOTS: usize = 131_072;
+const NODE_CACHE_MAX_DESCRIPTION_BYTES: usize = 256;
+const MAX_CACHED_FOREIGN_VARS: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ForeignNodeKey {
+    /// `(u64::from(content_id) << 1) | u64::from(effective_node_access_granted)`
+    content_and_nag: u64,
+    /// Packed `f32::to_bits()` for foreign vars `[0, 1]` (`b0 | (b1 << 32)`).
+    foreign_lo: u64,
+    /// Packed `f32::to_bits()` for foreign vars `[2, 3]` (`b2 | (b3 << 32)`).
+    foreign_hi: u64,
+}
+
+/// Per-query mutable scratch & bounded cache for `---context:node`.
+///
+/// Supports O(1) arena-generation-scoped ID lookup via [`Self::evaluate_by_id`] and
+/// content-addressed lookup via [`Self::evaluate`], covering both pure node contexts
+/// (18 of 20 standard profiles) and node contexts reading up to 4 foreign `way:*`
+/// variables (such as `car-vario` reading `way:priorityclassifier`).
 #[derive(Debug)]
 pub struct NodeEvaluator {
     profile: Arc<CompiledProfile>,
@@ -475,6 +495,25 @@ pub struct NodeEvaluator {
     lookup_data: Vec<i32>,
     vm_stack: Vec<f32>,
     n_outputs: usize,
+    uses_node_access_granted: bool,
+    cacheable_context: bool,
+    /// Number of foreign `way:*` variables referenced by `---context:node` (clamped at `u8::MAX`).
+    /// `0` enables the pure `[nag=false, nag=true]` direct-entry cache; `1..=MAX_CACHED_FOREIGN_VARS`
+    /// uses `foreign_cache`; `> MAX_CACHED_FOREIGN_VARS` bypasses caching.
+    foreign_var_count: u8,
+    /// Inline copy of up to `MAX_CACHED_FOREIGN_VARS` foreign output indices (avoids `Arc` chase on hits).
+    foreign_var_indices: [usize; MAX_CACHED_FOREIGN_VARS],
+    /// Content-addressed map from node tag bytes -> dense local `content_id`.
+    /// Never keyed on unowned raw pointers, avoiding ABA hazards across arena reallocs/resets.
+    bytes_cache: HashMap<Box<[u8]>, u32, FastBuildHasher>,
+    /// Cached `[nag=false, nag=true]` outputs indexed by `content_id` when `foreign_var_count == 0`.
+    entries: Vec<[NodeBuiltins; 2]>,
+    /// Active `GraphArena` generation for `id_cache`.
+    id_cache_gen: usize,
+    /// O(1) direct array mapping `GraphArena` dense `desc_id` -> local `content_id` (or `UNSET_ENTRY`).
+    id_cache: Vec<u32>,
+    /// Bounded cache for profiles referencing 1..=`MAX_CACHED_FOREIGN_VARS` `way:*` variables.
+    foreign_cache: HashMap<ForeignNodeKey, NodeBuiltins, FastBuildHasher>,
 }
 
 impl NodeEvaluator {
@@ -484,6 +523,17 @@ impl NodeEvaluator {
             .copy_from_slice(&profile.node.initial_global_vars);
         let lookup_data = profile.lookups.node.new_lookup_data();
         let n_outputs = profile.node.output_var_indices.len();
+        let uses_node_access_granted = profile.node.is_lookup_idx_used(0);
+        let foreign_var_count = profile.node.foreign_var_indices.len().min(u8::MAX as usize) as u8;
+        let cacheable_context = !profile.node.reads_previous_vars
+            && usize::from(foreign_var_count) <= MAX_CACHED_FOREIGN_VARS;
+        let mut foreign_var_indices = [0usize; MAX_CACHED_FOREIGN_VARS];
+        for (dst, &src) in foreign_var_indices
+            .iter_mut()
+            .zip(&profile.node.foreign_var_indices)
+        {
+            *dst = src;
+        }
         let vm_stack = vec![0.0f32; profile.node.program.max_stack];
         Self {
             profile,
@@ -491,10 +541,70 @@ impl NodeEvaluator {
             lookup_data,
             vm_stack,
             n_outputs,
+            uses_node_access_granted,
+            cacheable_context,
+            foreign_var_count,
+            foreign_var_indices,
+            bytes_cache: HashMap::with_hasher(FastBuildHasher),
+            entries: Vec::new(),
+            id_cache_gen: 0,
+            id_cache: Vec::new(),
+            foreign_cache: HashMap::with_hasher(FastBuildHasher),
         }
     }
 
-    /// Evaluates node tags (`ab`) with `node_access_granted` (slot 0) and foreign `way` outputs.
+    /// Evaluates node tags using an O(1) direct array lookup keyed by `GraphArena`'s dense
+    /// interned `desc_id` for the active `arena_gen`, falling back to [`Self::evaluate`] when
+    /// `desc_id` is `None`.
+    ///
+    /// # Precondition
+    /// Within a fixed `arena_gen`, each `Some(desc_id)` must map to the exact same immutable byte
+    /// slice `ab` (guaranteed by `GraphArena`'s append-only interning table, which increments
+    /// `generation()` on every `new()` / `clear()`).
+    #[inline]
+    pub fn evaluate_by_id(
+        &mut self,
+        node_access_granted: bool,
+        arena_gen: usize,
+        desc_id: Option<u32>,
+        ab: &[u8],
+        way_outputs: Option<&[f32]>,
+    ) -> NodeBuiltins {
+        let Some(id) = desc_id else {
+            return self.evaluate(node_access_granted, ab, way_outputs);
+        };
+        if !self.cacheable_context || ab.len() > NODE_CACHE_MAX_DESCRIPTION_BYTES {
+            return self.evaluate_uncached(node_access_granted, ab, way_outputs);
+        }
+        if self.id_cache_gen != arena_gen {
+            self.id_cache.clear();
+            self.id_cache_gen = arena_gen;
+        }
+        let slot = id as usize;
+        if self.foreign_var_count == 0 {
+            if let Some(&cid) = self.id_cache.get(slot)
+                && cid != UNSET_ENTRY
+            {
+                return self.entries[cid as usize][usize::from(node_access_granted)];
+            }
+            let cid = self.get_or_eval_pure(ab);
+            self.record_id_slot(slot, cid);
+            return self.entries[cid as usize][usize::from(node_access_granted)];
+        }
+        let cid = if let Some(&cached) = self.id_cache.get(slot)
+            && cached != UNSET_ENTRY
+        {
+            cached
+        } else {
+            let cid = self.intern_content_id(ab);
+            self.record_id_slot(slot, cid);
+            cid
+        };
+        self.get_or_eval_foreign(cid, node_access_granted, ab, way_outputs)
+    }
+
+    /// Evaluates node tags (`ab`) with `node_access_granted` (slot 0) and foreign `way` outputs,
+    /// using bounded content-addressed caching.
     #[inline]
     pub fn evaluate(
         &mut self,
@@ -502,9 +612,175 @@ impl NodeEvaluator {
         ab: &[u8],
         way_outputs: Option<&[f32]>,
     ) -> NodeBuiltins {
+        if !self.cacheable_context || ab.len() > NODE_CACHE_MAX_DESCRIPTION_BYTES {
+            return self.evaluate_uncached(node_access_granted, ab, way_outputs);
+        }
+        if self.foreign_var_count == 0 {
+            let cid = self.get_or_eval_pure(ab);
+            return self.entries[cid as usize][usize::from(node_access_granted)];
+        }
+        let cid = self.intern_content_id(ab);
+        self.get_or_eval_foreign(cid, node_access_granted, ab, way_outputs)
+    }
+
+    #[inline]
+    fn record_id_slot(&mut self, slot: usize, cid: u32) {
+        if slot < NODE_ID_CACHE_MAX_SLOTS {
+            if slot >= self.id_cache.len() {
+                self.id_cache.resize(slot + 1, UNSET_ENTRY);
+            }
+            self.id_cache[slot] = cid;
+        }
+    }
+
+    #[inline]
+    fn get_or_eval_pure(&mut self, ab: &[u8]) -> u32 {
+        if let Some(&cid) = self.bytes_cache.get(ab) {
+            return cid;
+        }
+        self.eval_and_cache_pure(ab)
+    }
+
+    #[cold]
+    fn eval_and_cache_pure(&mut self, ab: &[u8]) -> u32 {
+        self.profile
+            .lookups
+            .node
+            .decode(&mut self.lookup_data, false, ab);
+        let nag_false = self.eval_current(None);
+        let nag_true = if self.uses_node_access_granted {
+            if !self.lookup_data.is_empty() {
+                self.lookup_data[0] = 2;
+            }
+            self.eval_current(None)
+        } else {
+            nag_false
+        };
+
+        if self.entries.len() >= NODE_CACHE_MAX_ENTRIES {
+            self.entries.clear();
+            self.bytes_cache.clear();
+            self.id_cache.clear();
+        }
+        let cid = self.entries.len() as u32;
+        self.bytes_cache.insert(Box::from(ab), cid);
+        self.entries.push([nag_false, nag_true]);
+        cid
+    }
+
+    #[inline]
+    fn intern_content_id(&mut self, ab: &[u8]) -> u32 {
+        if let Some(&cid) = self.bytes_cache.get(ab) {
+            return cid;
+        }
+        self.intern_content_id_slow(ab)
+    }
+
+    #[cold]
+    fn intern_content_id_slow(&mut self, ab: &[u8]) -> u32 {
+        if self.bytes_cache.len() >= NODE_CACHE_MAX_ENTRIES {
+            self.bytes_cache.clear();
+            self.id_cache.clear();
+            self.foreign_cache.clear();
+        }
+        let cid = self.bytes_cache.len() as u32;
+        self.bytes_cache.insert(Box::from(ab), cid);
+        cid
+    }
+
+    #[inline]
+    fn extract_foreign_key(
+        &self,
+        cid: u32,
+        node_access_granted: bool,
+        way_outputs: Option<&[f32]>,
+    ) -> ForeignNodeKey {
+        let nag_bit = u64::from(self.uses_node_access_granted && node_access_granted);
+        let content_and_nag = (u64::from(cid) << 1) | nag_bit;
+        let Some(outputs) = way_outputs else {
+            return ForeignNodeKey {
+                content_and_nag,
+                foreign_lo: 0,
+                foreign_hi: 0,
+            };
+        };
+        let get_bits =
+            |idx: usize| -> u64 { u64::from(outputs.get(idx).copied().unwrap_or(0.0).to_bits()) };
+        let (foreign_lo, foreign_hi) = match self.foreign_var_count {
+            1 => (get_bits(self.foreign_var_indices[0]), 0),
+            2 => (
+                get_bits(self.foreign_var_indices[0])
+                    | (get_bits(self.foreign_var_indices[1]) << 32),
+                0,
+            ),
+            3 => (
+                get_bits(self.foreign_var_indices[0])
+                    | (get_bits(self.foreign_var_indices[1]) << 32),
+                get_bits(self.foreign_var_indices[2]),
+            ),
+            _ => (
+                get_bits(self.foreign_var_indices[0])
+                    | (get_bits(self.foreign_var_indices[1]) << 32),
+                get_bits(self.foreign_var_indices[2])
+                    | (get_bits(self.foreign_var_indices[3]) << 32),
+            ),
+        };
+        ForeignNodeKey {
+            content_and_nag,
+            foreign_lo,
+            foreign_hi,
+        }
+    }
+
+    #[inline]
+    fn get_or_eval_foreign(
+        &mut self,
+        cid: u32,
+        node_access_granted: bool,
+        ab: &[u8],
+        way_outputs: Option<&[f32]>,
+    ) -> NodeBuiltins {
+        let key = self.extract_foreign_key(cid, node_access_granted, way_outputs);
+        if let Some(&cached) = self.foreign_cache.get(&key) {
+            return cached;
+        }
+        self.eval_and_cache_foreign(key, node_access_granted, ab, way_outputs)
+    }
+
+    #[cold]
+    fn eval_and_cache_foreign(
+        &mut self,
+        key: ForeignNodeKey,
+        node_access_granted: bool,
+        ab: &[u8],
+        way_outputs: Option<&[f32]>,
+    ) -> NodeBuiltins {
+        let res = self.evaluate_uncached(node_access_granted, ab, way_outputs);
+        if self.foreign_cache.len() >= NODE_CACHE_MAX_ENTRIES {
+            self.foreign_cache.clear();
+        }
+        self.foreign_cache.insert(key, res);
+        res
+    }
+
+    /// Evaluates node tags directly without consulting or updating the cache.
+    pub fn evaluate_uncached(
+        &mut self,
+        node_access_granted: bool,
+        ab: &[u8],
+        way_outputs: Option<&[f32]>,
+    ) -> NodeBuiltins {
+        self.profile
+            .lookups
+            .node
+            .decode(&mut self.lookup_data, node_access_granted, ab);
+        self.eval_current(way_outputs)
+    }
+
+    #[inline]
+    fn eval_current(&mut self, way_outputs: Option<&[f32]>) -> NodeBuiltins {
         let ctx = &self.profile.node;
         let lookups = &self.profile.lookups.node;
-        lookups.decode(&mut self.lookup_data, node_access_granted, ab);
         ctx.program.execute(
             &mut self.vars,
             &self.lookup_data,
@@ -779,5 +1055,376 @@ mod tests {
         assert!((g_tertiary.uphill_max_slope - 0.0).abs() < 1e-4);
         assert!(g_compacted.cost_factor < 1.20);
         assert!(g_dirt.cost_factor > 1.25 && g_dirt.cost_factor < 1.50);
+    }
+
+    fn encode_node_tags(lookups: &LookupMetadata, tags: &[(&str, &str)]) -> Vec<u8> {
+        let mut ld = lookups.node.new_lookup_data();
+        for &(k, v) in tags {
+            lookups.node.add_tag_to_data(k, v, &mut ld);
+        }
+        lookups.node.encode(&ld).unwrap_or_default()
+    }
+
+    fn assert_node_builtins_exact(actual: NodeBuiltins, expected: NodeBuiltins, label: &str) {
+        assert_eq!(
+            actual.initial_cost.to_bits(),
+            expected.initial_cost.to_bits(),
+            "initial_cost mismatch for {label}: actual={} expected={}",
+            actual.initial_cost,
+            expected.initial_cost
+        );
+        assert_eq!(
+            actual.max_speed.to_bits(),
+            expected.max_speed.to_bits(),
+            "max_speed mismatch for {label}: actual={} expected={}",
+            actual.max_speed,
+            expected.max_speed
+        );
+    }
+
+    #[test]
+    fn foreign_var_tracking_across_all_upstream_profiles() {
+        let lookups =
+            Arc::new(LookupMetadata::from_file("../../fixtures/profiles2/lookups.dat").unwrap());
+        let dir = fs::read_dir("../../fixtures/profiles2").unwrap();
+        let mut foreign_profiles = Vec::new();
+        let mut pure_count = 0usize;
+
+        for entry in dir {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) != Some("brf") {
+                continue;
+            }
+            let profile =
+                CompiledProfile::from_file(&path, Arc::clone(&lookups), &HashMap::new()).unwrap();
+            assert!(!profile.way.uses_foreign_vars);
+            assert!(profile.way.foreign_var_indices.is_empty());
+            if profile.node.uses_foreign_vars {
+                assert_eq!(
+                    profile.node.foreign_var_indices,
+                    vec![9],
+                    "expected only priorityclassifier (idx 9) for {}",
+                    profile.name
+                );
+                foreign_profiles.push(profile.name);
+            } else {
+                assert!(profile.node.foreign_var_indices.is_empty());
+                pure_count += 1;
+            }
+        }
+        foreign_profiles.sort();
+        assert_eq!(foreign_profiles, vec!["car-vario", "car-vario-nocost"]);
+        assert!(
+            pure_count >= 18,
+            "expected >=18 pure node profiles, got {pure_count}"
+        );
+
+        // Constant-folded dead branch referencing way:priorityclassifier must not mark uses_foreign_vars
+        let dead_src = "\
+---context:global
+assign use_foreign = 0
+---context:way
+assign costfactor = 1
+assign priorityclassifier = 25
+---context:node
+assign initialcost = if use_foreign then way:priorityclassifier else 42
+";
+        let dead_prof =
+            CompiledProfile::compile("dead_foreign", dead_src, lookups, &HashMap::new(), false)
+                .unwrap();
+        assert!(!dead_prof.node.uses_foreign_vars);
+        assert!(dead_prof.node.foreign_var_indices.is_empty());
+    }
+
+    #[test]
+    fn node_evaluator_cache_parity_all_upstream_profiles() {
+        let lookups =
+            Arc::new(LookupMetadata::from_file("../../fixtures/profiles2/lookups.dat").unwrap());
+        let tag_samples: Vec<Vec<u8>> = vec![
+            Vec::new(),
+            encode_node_tags(&lookups, &[("highway", "traffic_signals")]),
+            encode_node_tags(&lookups, &[("highway", "crossing")]),
+            encode_node_tags(&lookups, &[("highway", "stop")]),
+            encode_node_tags(&lookups, &[("highway", "bus_stop")]),
+            encode_node_tags(&lookups, &[("barrier", "gate")]),
+            encode_node_tags(&lookups, &[("barrier", "bollard")]),
+            encode_node_tags(&lookups, &[("barrier", "cycle_barrier")]),
+            encode_node_tags(&lookups, &[("barrier", "toll_booth")]),
+            encode_node_tags(&lookups, &[("barrier", "gate"), ("bicycle", "yes")]),
+            encode_node_tags(&lookups, &[("barrier", "gate"), ("access", "no")]),
+            encode_node_tags(&lookups, &[("railway", "level_crossing")]),
+            encode_node_tags(
+                &lookups,
+                &[("highway", "crossing"), ("estimated_crossing_class", "4")],
+            ),
+        ];
+
+        // Realistic way output vectors varying priorityclassifier (slot 9) across car-vario thresholds
+        let prio_values = [0.0f32, 15.0, 20.0, 21.0, 22.0, 23.0, 24.0, 25.0, 28.0, 30.0];
+        let mut way_vecs: Vec<Option<Vec<f32>>> = vec![None, Some(Vec::new())];
+        for p in prio_values {
+            let mut v = vec![0.0f32; 22];
+            v[9] = p;
+            way_vecs.push(Some(v));
+        }
+
+        let dir = fs::read_dir("../../fixtures/profiles2").unwrap();
+        for entry in dir {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) != Some("brf") {
+                continue;
+            }
+            let profile = Arc::new(
+                CompiledProfile::from_file(&path, Arc::clone(&lookups), &HashMap::new()).unwrap(),
+            );
+            let mut cached = NodeEvaluator::new(Arc::clone(&profile));
+            let mut ref_eval = NodeEvaluator::new(Arc::clone(&profile));
+
+            // Two passes: cold misses then warm cache hits via both evaluate() and evaluate_by_id()
+            for pass in 0..2 {
+                for (id, ab) in tag_samples.iter().enumerate() {
+                    for nag in [false, true] {
+                        for wv in &way_vecs {
+                            let wo = wv.as_deref();
+                            let expected = ref_eval.evaluate_uncached(nag, ab, wo);
+                            let got_bytes = cached.evaluate(nag, ab, wo);
+                            let got_id = cached.evaluate_by_id(nag, 1, Some(id as u32), ab, wo);
+                            let label = format!("{} pass={pass} id={id} nag={nag}", profile.name);
+                            assert_node_builtins_exact(got_bytes, expected, &label);
+                            assert_node_builtins_exact(got_id, expected, &label);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn node_evaluator_keeps_state_for_a_self_referencing_profile() {
+        let lookups =
+            Arc::new(LookupMetadata::from_file("../../fixtures/profiles2/lookups.dat").unwrap());
+        let source = "\
+---context:way
+assign costfactor = 1
+---context:node
+assign counter = add counter 1
+assign initialcost = counter
+";
+        let profile =
+            CompiledProfile::compile("stateful", source, lookups, &HashMap::new(), false).unwrap();
+        let mut evaluator = NodeEvaluator::new(Arc::new(profile));
+        assert_eq!(evaluator.evaluate(false, &[], None).initial_cost, 1.0);
+        assert_eq!(
+            evaluator
+                .evaluate_by_id(true, 1, Some(0), &[], None)
+                .initial_cost,
+            2.0
+        );
+        assert_eq!(
+            evaluator
+                .evaluate_by_id(true, 1, Some(0), &[], None)
+                .initial_cost,
+            3.0
+        );
+    }
+
+    #[test]
+    fn node_evaluator_multi_foreign_vars_and_overflow_fallback() {
+        let lookups =
+            Arc::new(LookupMetadata::from_file("../../fixtures/profiles2/lookups.dat").unwrap());
+        let ab = encode_node_tags(&lookups, &[("highway", "traffic_signals")]);
+
+        // 2 foreign vars (cached)
+        let src_2 = "\
+---context:way
+assign costfactor = 1
+assign priorityclassifier = 20
+assign turncost = 10
+---context:node
+assign initialcost = if highway=traffic_signals then add way:priorityclassifier way:turncost else 0
+assign maxspeed = way:turncost
+";
+        let prof_2 = Arc::new(
+            CompiledProfile::compile("f2", src_2, Arc::clone(&lookups), &HashMap::new(), false)
+                .unwrap(),
+        );
+        assert!(prof_2.node.uses_foreign_vars);
+        assert_eq!(prof_2.node.foreign_var_indices.len(), 2);
+
+        let mut eval_2 = NodeEvaluator::new(Arc::clone(&prof_2));
+        let mut ref_2 = NodeEvaluator::new(Arc::clone(&prof_2));
+        for tc in [0.0f32, -0.0, 5.0, 25.0] {
+            for prio in [10.0f32, 24.0, 30.0] {
+                let mut w = vec![0.0f32; 22];
+                w[1] = tc;
+                w[9] = prio;
+                for pass in 0..2 {
+                    let expected = ref_2.evaluate_uncached(false, &ab, Some(&w));
+                    let got = eval_2.evaluate_by_id(false, 1, Some(0), &ab, Some(&w));
+                    assert_node_builtins_exact(
+                        got,
+                        expected,
+                        &format!("f2 pass={pass} tc={tc} prio={prio}"),
+                    );
+                }
+            }
+        }
+        assert!(!eval_2.foreign_cache.is_empty());
+
+        // 3 and 4 foreign vars (cached across foreign_lo and foreign_hi lanes)
+        let src_4 = "\
+---context:way
+assign costfactor = 1
+assign turncost = 2
+assign initialcost = 3
+assign priorityclassifier = 4
+---context:node
+assign initialcost = add add add way:costfactor way:turncost way:initialcost way:priorityclassifier
+";
+        let prof_4 = Arc::new(
+            CompiledProfile::compile("f4", src_4, Arc::clone(&lookups), &HashMap::new(), false)
+                .unwrap(),
+        );
+        assert_eq!(prof_4.node.foreign_var_indices.len(), 4);
+        let mut eval_4 = NodeEvaluator::new(Arc::clone(&prof_4));
+        let mut ref_4 = NodeEvaluator::new(Arc::clone(&prof_4));
+        for &(a, b, c, d) in &[
+            (1.0, 2.0, 3.0, 4.0),
+            (1.0, 2.0, 3.0, 9.0),
+            (1.0, 2.0, 7.0, 4.0),
+        ] {
+            let mut w = vec![0.0f32; 22];
+            w[0] = a;
+            w[1] = b;
+            w[4] = c;
+            w[9] = d;
+            for pass in 0..2 {
+                let expected = ref_4.evaluate_uncached(false, &ab, Some(&w));
+                let got = eval_4.evaluate_by_id(false, 1, Some(0), &ab, Some(&w));
+                assert_node_builtins_exact(got, expected, &format!("f4 pass={pass}"));
+            }
+        }
+        assert_eq!(eval_4.foreign_cache.len(), 3);
+
+        // 5 foreign vars (> MAX_CACHED_FOREIGN_VARS -> uncached fallback)
+        let src_5 = "\
+---context:way
+assign costfactor = 1
+assign turncost = 2
+assign initialcost = 3
+assign priorityclassifier = 4
+assign maxspeed = 5
+---context:node
+assign initialcost = add add add add way:costfactor way:turncost way:initialcost way:priorityclassifier way:maxspeed
+";
+        let prof_5 = Arc::new(
+            CompiledProfile::compile("f5", src_5, Arc::clone(&lookups), &HashMap::new(), false)
+                .unwrap(),
+        );
+        assert!(prof_5.node.uses_foreign_vars);
+        assert_eq!(prof_5.node.foreign_var_indices.len(), 5);
+
+        let mut eval_5 = NodeEvaluator::new(Arc::clone(&prof_5));
+        let mut w = vec![0.0f32; 22];
+        w[0] = 1.0;
+        w[1] = 2.0;
+        w[4] = 3.0;
+        w[9] = 4.0;
+        w[11] = 5.0;
+        let res = eval_5.evaluate_by_id(false, 1, Some(0), &ab, Some(&w));
+        assert_eq!(res.initial_cost, 15.0);
+        assert!(eval_5.foreign_cache.is_empty());
+        assert!(eval_5.bytes_cache.is_empty());
+    }
+
+    #[test]
+    fn node_evaluator_aba_and_arena_generation_invalidation() {
+        let lookups =
+            Arc::new(LookupMetadata::from_file("../../fixtures/profiles2/lookups.dat").unwrap());
+        let profile = Arc::new(
+            CompiledProfile::from_file(
+                "../../fixtures/profiles2/trekking.brf",
+                Arc::clone(&lookups),
+                &HashMap::new(),
+            )
+            .unwrap(),
+        );
+        let gate = encode_node_tags(&lookups, &[("barrier", "gate"), ("access", "no")]);
+        let signal = encode_node_tags(&lookups, &[("highway", "traffic_signals")]);
+        let mut eval = NodeEvaluator::new(Arc::clone(&profile));
+        let mut ref_eval = NodeEvaluator::new(Arc::clone(&profile));
+
+        // 1. ABA buffer-reuse check: mutate the exact same heap allocation in place.
+        let mut reusable = Vec::with_capacity(64);
+        let base_ptr = reusable.as_ptr();
+        reusable.extend_from_slice(&gate);
+        assert_eq!(reusable.as_ptr(), base_ptr);
+        let r_gate = eval.evaluate(false, &reusable, None);
+        assert_node_builtins_exact(
+            r_gate,
+            ref_eval.evaluate_uncached(false, &gate, None),
+            "gate",
+        );
+
+        reusable.clear();
+        reusable.extend_from_slice(&signal);
+        assert_eq!(reusable.as_ptr(), base_ptr, "must reuse identical pointer");
+        let r_sig = eval.evaluate(false, &reusable, None);
+        assert_node_builtins_exact(
+            r_sig,
+            ref_eval.evaluate_uncached(false, &signal, None),
+            "signal at same ptr",
+        );
+        assert_ne!(r_gate.initial_cost, r_sig.initial_cost);
+
+        // 2. Arena generation invalidation: same desc_id=0 with different bytes under new arena_gen.
+        let g1 = eval.evaluate_by_id(false, 10, Some(0), &gate, None);
+        assert_node_builtins_exact(g1, r_gate, "gen 10 id 0");
+        let g2 = eval.evaluate_by_id(false, 11, Some(0), &signal, None);
+        assert_node_builtins_exact(g2, r_sig, "gen 11 id 0");
+
+        // 3. Adversarial huge desc_id must not over-allocate id_cache.
+        let huge = eval.evaluate_by_id(false, 11, Some(u32::MAX - 1), &gate, None);
+        assert_node_builtins_exact(huge, r_gate, "huge desc_id");
+        assert!(eval.id_cache.len() <= NODE_ID_CACHE_MAX_SLOTS);
+    }
+
+    #[test]
+    fn node_evaluator_cache_bounds_eviction() {
+        let lookups =
+            Arc::new(LookupMetadata::from_file("../../fixtures/profiles2/lookups.dat").unwrap());
+        let pure_prof = Arc::new(
+            CompiledProfile::from_file(
+                "../../fixtures/profiles2/trekking.brf",
+                Arc::clone(&lookups),
+                &HashMap::new(),
+            )
+            .unwrap(),
+        );
+        let mut pure_eval = NodeEvaluator::new(pure_prof);
+        for i in 0..(NODE_CACHE_MAX_ENTRIES + 32) {
+            let synthetic = (i as u32).to_le_bytes();
+            let _ = pure_eval.evaluate_by_id(false, 1, Some(i as u32), &synthetic, None);
+        }
+        assert!(pure_eval.entries.len() <= NODE_CACHE_MAX_ENTRIES);
+        assert!(pure_eval.bytes_cache.len() <= NODE_CACHE_MAX_ENTRIES);
+
+        let car_prof = Arc::new(
+            CompiledProfile::from_file(
+                "../../fixtures/profiles2/car-vario.brf",
+                Arc::clone(&lookups),
+                &HashMap::new(),
+            )
+            .unwrap(),
+        );
+        let mut car_eval = NodeEvaluator::new(car_prof);
+        let ab = encode_node_tags(&lookups, &[("highway", "traffic_signals")]);
+        let mut w = vec![0.0f32; 22];
+        for i in 0..(NODE_CACHE_MAX_ENTRIES + 32) {
+            w[9] = i as f32;
+            let _ = car_eval.evaluate_by_id(false, 1, Some(0), &ab, Some(&w));
+        }
+        assert!(car_eval.foreign_cache.len() <= NODE_CACHE_MAX_ENTRIES);
+        assert!(car_eval.bytes_cache.len() <= NODE_CACHE_MAX_ENTRIES);
     }
 }

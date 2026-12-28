@@ -277,4 +277,47 @@ impl Expr {
             Expr::Number(_) | Expr::Variable(_) | Expr::ForeignVariable(_) => 1,
         }
     }
+
+    /// Collects all `Expr::ForeignVariable(idx)` indices still referenced in this (post-optimization) AST.
+    pub(crate) fn collect_foreign_vars(&self, out: &mut Vec<usize>) {
+        match self {
+            Expr::ForeignVariable(idx) => out.push(*idx),
+            Expr::Not(a) | Expr::Assign { value: a, .. } => a.collect_foreign_vars(out),
+            Expr::Binary(_, a, b) => {
+                a.collect_foreign_vars(out);
+                b.collect_foreign_vars(out);
+            }
+            Expr::Switch {
+                cond,
+                then_br,
+                else_br,
+            } => {
+                cond.collect_foreign_vars(out);
+                then_br.collect_foreign_vars(out);
+                else_br.collect_foreign_vars(out);
+            }
+            Expr::Lookup { .. } | Expr::Number(_) | Expr::Variable(_) | Expr::VariableGet(_) => {}
+        }
+    }
+
+    pub(crate) fn reads_variable(&self, index: usize) -> bool {
+        match self {
+            Expr::Variable(i) => *i == index,
+            Expr::Not(a) | Expr::Assign { value: a, .. } => a.reads_variable(index),
+            Expr::Binary(_, a, b) => a.reads_variable(index) || b.reads_variable(index),
+            Expr::Switch {
+                cond,
+                then_br,
+                else_br,
+            } => {
+                cond.reads_variable(index)
+                    || then_br.reads_variable(index)
+                    || else_br.reads_variable(index)
+            }
+            Expr::Lookup { .. }
+            | Expr::Number(_)
+            | Expr::ForeignVariable(_)
+            | Expr::VariableGet(_) => false,
+        }
+    }
 }

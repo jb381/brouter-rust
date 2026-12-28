@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ast::{BinOp, Expr};
 use crate::error::{ExprError, Result};
-use crate::lookup::{LookupMetadata, LookupTable};
+use crate::lookup::{CrossingClassLookup, LookupMetadata, LookupTable};
 use crate::vm::BytecodeProgram;
 
 const CONTEXT_TAG: &str = "---context:";
@@ -86,6 +86,12 @@ pub struct CompiledContext {
     /// Maximum lookup key index present in `no_start_ways` (for early-stop decoding in `check_start_way`).
     pub max_no_start_key: usize,
     pub expression_node_count: usize,
+    /// Sorted, deduplicated indices into foreign context outputs (`way:*`) referenced after constant folding.
+    pub foreign_var_indices: Vec<usize>,
+    /// True if this context references at least one foreign variable after constant folding.
+    pub uses_foreign_vars: bool,
+    /// True if a variable reads its previous evaluation's value before its first assignment.
+    pub(crate) reads_previous_vars: bool,
 }
 
 impl CompiledContext {
@@ -136,6 +142,8 @@ pub struct CompiledProfile {
     /// True iff the compiled `node` program references at least one `way:<var>` foreign variable.
     pub node_uses_way_outputs: bool,
     pub declared_params: Vec<ProfileParamMeta>,
+    /// Pre-resolved `estimated_crossing_class` lookup table for zero-alloc A* crossing checks.
+    pub crossing_class_lookup: Option<CrossingClassLookup>,
 }
 
 impl CompiledProfile {
@@ -205,6 +213,7 @@ impl CompiledProfile {
 
         let node_uses_way_outputs = node_ctx.program.uses_foreign_vars;
         let declared_params = extract_profile_params(source, &way_ctx);
+        let crossing_class_lookup = lookups.node.resolve_crossing_class_lookup();
 
         Ok(Self {
             name: name.to_owned(),
@@ -214,6 +223,7 @@ impl CompiledProfile {
             node: node_ctx,
             node_uses_way_outputs,
             declared_params,
+            crossing_class_lookup,
         })
     }
 
@@ -786,6 +796,25 @@ fn parse_context_from_global(
         .map(|&name| ctx_state.var_names.get(name).copied())
         .collect();
 
+    let mut foreign_var_indices = Vec::new();
+    for expr in &expressions {
+        expr.collect_foreign_vars(&mut foreign_var_indices);
+    }
+    foreign_var_indices.sort_unstable();
+    foreign_var_indices.dedup();
+    let uses_foreign_vars = !foreign_var_indices.is_empty();
+
+    // The parser introduces a local variable at its first assignment. Only that
+    // assignment can read a value left behind by a previous evaluation.
+    let mut assigned = vec![false; ctx_state.var_names.len()];
+    let reads_previous_vars = expressions.iter().any(|expr| {
+        let Expr::Assign { var_idx, value } = expr else {
+            return false;
+        };
+        let is_first_assignment = !std::mem::replace(&mut assigned[*var_idx], true);
+        is_first_assignment && value.reads_variable(*var_idx)
+    });
+
     let program = BytecodeProgram::compile(profile_name, &expressions)?;
     let model_class = ctx_state.tokenizer.model_class.map(str::to_owned);
     let total_vars = ctx_state.var_names.len();
@@ -805,6 +834,9 @@ fn parse_context_from_global(
             no_start_ways,
             max_no_start_key,
             expression_node_count: ctx_state.expression_node_count,
+            foreign_var_indices,
+            uses_foreign_vars,
+            reads_previous_vars,
         },
         model_class,
     ))
