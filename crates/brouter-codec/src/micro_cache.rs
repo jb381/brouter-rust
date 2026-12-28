@@ -13,18 +13,27 @@ use crate::tag_value::{
 };
 use crate::WaypointMatcher;
 
+/// Compacts 15 bits from even bit positions `0, 2, ..., 28` into bits `0..=14`.
 #[inline]
-fn compact_15(mut x: u32) -> i32 {
-    x &= 0x5555_5555;
+fn compact_even_15(mut x: u32) -> u32 {
     x = (x | (x >> 1)) & 0x3333_3333;
     x = (x | (x >> 2)) & 0x0f0f_0f0f;
     x = (x | (x >> 4)) & 0x00ff_00ff;
-    x = (x | (x >> 8)) & 0x0000_7fff;
-    x as i32
+    x = (x | (x >> 8)) & 0x0000_ffff;
+    x
 }
 
+/// Expands a 30-bit Morton-interleaved micro-cache ID into a `RawCoord`.
 #[inline]
-fn spread_15(mut x: u32) -> u32 {
+pub fn expand_morton(lon_base: i32, lat_base: i32, id32: u32) -> RawCoord {
+    let dlon = compact_even_15(id32 & 0x1555_5555);
+    let dlat = compact_even_15((id32 >> 1) & 0x1555_5555);
+    RawCoord::new(lon_base + dlon as i32, lat_base + dlat as i32)
+}
+
+/// Spreads the low 15 bits across even bit positions `0, 2, ..., 28`.
+#[inline]
+fn part1by1_15(mut x: u32) -> u32 {
     x &= 0x0000_7fff;
     x = (x | (x << 8)) & 0x00ff_00ff;
     x = (x | (x << 4)) & 0x0f0f_0f0f;
@@ -35,15 +44,7 @@ fn spread_15(mut x: u32) -> u32 {
 
 #[inline]
 fn shrink_morton_delta(dlon: u32, dlat: u32) -> u32 {
-    spread_15(dlon) | (spread_15(dlat) << 1)
-}
-
-/// Expands a 30-bit Morton-interleaved micro-cache ID into a `RawCoord`.
-#[inline]
-pub fn expand_morton(lon_base: i32, lat_base: i32, id32: u32) -> RawCoord {
-    let dlon = compact_15(id32);
-    let dlat = compact_15(id32 >> 1);
-    RawCoord::new(lon_base + dlon, lat_base + dlat)
+    part1by1_15(dlon) | (part1by1_15(dlat) << 1)
 }
 
 /// Shrinks a 64-bit packed `RawCoord` ID into a 30-bit Morton-interleaved ID.
@@ -1265,8 +1266,8 @@ mod tests {
     }
 
     #[test]
-    fn swar_morton_matches_bit_loop_reference() {
-        let ref_expand = |lon_base: i32, lat_base: i32, mut id32: u32| -> RawCoord {
+    fn swar_morton_matches_bit_loop_including_upper_bits() {
+        let expand_ref = |lon_base: i32, lat_base: i32, mut id32: u32| -> RawCoord {
             let (mut dlon, mut dlat, mut bm) = (0i32, 0i32, 1i32);
             while bm < 0x8000 {
                 if (id32 & 1) != 0 {
@@ -1280,25 +1281,53 @@ mod tests {
             }
             RawCoord::new(lon_base + dlon, lat_base + dlat)
         };
-        let samples = [
-            0u32,
-            1,
-            2,
-            3,
-            0x1555_5555,
-            0x2aaa_aaaa,
-            0x3fff_ffff,
-            0x1234_5678,
-            0xdead_beef,
-            u32::MAX,
-        ];
-        for &id32 in &samples {
-            let got = expand_morton(100_000, 200_000, id32);
-            let exp = ref_expand(100_000, 200_000, id32);
-            assert_eq!(got, exp, "id32=0x{id32:08x}");
+        let shrink_ref = |lon_base: i32, lat_base: i32, id64: u64| -> u32 {
+            let c = RawCoord::from_packed_id(id64);
+            let dlon = (c.ilon - lon_base) as u32;
+            let dlat = (c.ilat - lat_base) as u32;
+            let (mut id32, mut bm) = (0u32, 0x4000u32);
+            while bm > 0 {
+                id32 <<= 2;
+                if (dlon & bm) != 0 {
+                    id32 |= 1;
+                }
+                if (dlat & bm) != 0 {
+                    id32 |= 2;
+                }
+                bm >>= 1;
+            }
+            id32
+        };
+
+        let (lon_base, lat_base) = (188_000_000, 140_000_000);
+        // Test all single-bit patterns (including ignored bits 30..31) + dense patterns
+        for bit in 0..32u32 {
+            let id = 1u32 << bit;
             assert_eq!(
-                shrink_morton(100_000, 200_000, got.pack_id()),
-                id32 & 0x3fff_ffff
+                expand_morton(lon_base, lat_base, id),
+                expand_ref(lon_base, lat_base, id),
+                "bit={bit}"
+            );
+        }
+        for &id in &[0u32, 0x1555_5555, 0x2aaa_aaaa, 0x3fff_ffff, 0x5555_5555, 0xaaaa_aaaa, u32::MAX]
+        {
+            let c = expand_morton(lon_base, lat_base, id);
+            assert_eq!(c, expand_ref(lon_base, lat_base, id), "id={id:#x}");
+            let packed = c.pack_id();
+            assert_eq!(
+                shrink_morton(lon_base, lat_base, packed),
+                shrink_ref(lon_base, lat_base, packed),
+                "roundtrip id={id:#x}"
+            );
+            assert_eq!(shrink_morton(lon_base, lat_base, packed), id & 0x3fff_ffff);
+        }
+        // Negative / out-of-range deltas where upper bits are set
+        for &(dlon, dlat) in &[(-1, 0), (0, -1), (0x8000, 0x12345), (-32768, 32768)] {
+            let packed = RawCoord::new(lon_base + dlon, lat_base + dlat).pack_id();
+            assert_eq!(
+                shrink_morton(lon_base, lat_base, packed),
+                shrink_ref(lon_base, lat_base, packed),
+                "dlon={dlon} dlat={dlat}"
             );
         }
     }
