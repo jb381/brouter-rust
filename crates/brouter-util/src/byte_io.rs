@@ -1,5 +1,6 @@
 //! Zero-copy `ByteReader<'a>`, owning `ByteWriter`, and `MixReader` matching `btools.util.*`.
 
+use std::fmt;
 use std::io::Read;
 
 use crate::error::{Result, UtilError};
@@ -94,8 +95,18 @@ impl<'a> ByteReader<'a> {
 
     #[inline]
     pub fn read_var_u32(&mut self) -> Result<u32> {
-        let mut v = 0u32;
-        for shift in [0u32, 7, 14, 21] {
+        let b0 = self.read_u8()?;
+        if b0 < 0x80 {
+            return Ok(u32::from(b0));
+        }
+        self.read_var_u32_slow(b0)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_var_u32_slow(&mut self, b0: u8) -> Result<u32> {
+        let mut v = u32::from(b0 & 0x7f);
+        for shift in [7u32, 14, 21] {
             let b = self.read_u8()?;
             v |= u32::from(b & 0x7f) << shift;
             if (b & 0x80) == 0 {
@@ -242,9 +253,21 @@ impl ByteWriter {
 
     #[inline]
     pub fn write_var_u32(&mut self, v: u32) {
-        let mut tmp = [0u8; 5];
-        let n = encode_var_u32(v, &mut tmp);
-        self.buf.extend_from_slice(&tmp[..n]);
+        if v < 0x80 {
+            self.buf.push(v as u8);
+            return;
+        }
+        self.write_var_u32_slow(v);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_var_u32_slow(&mut self, mut v: u32) {
+        while v >= 0x80 {
+            self.buf.push((v as u8) | 0x80);
+            v >>= 7;
+        }
+        self.buf.push(v as u8);
     }
 
     #[inline]
@@ -306,21 +329,42 @@ impl ByteWriter {
     }
 }
 
+const MIX_READ_BUF_SIZE: usize = 4096;
+
 /// Streaming run-length + diff bit-coded integer decoder matching `MixCoderDataInputStream`.
-#[derive(Debug)]
 pub struct MixReader<R> {
     inner: R,
+    buf: [u8; MIX_READ_BUF_SIZE],
+    pos: usize,
+    len: usize,
     last_value: i32,
     rep_count: u32,
     diff_shift: i32,
     bits: u32,
-    b: u32,
+    b: u64,
+}
+
+impl<R> fmt::Debug for MixReader<R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MixReader")
+            .field("last_value", &self.last_value)
+            .field("rep_count", &self.rep_count)
+            .field("diff_shift", &self.diff_shift)
+            .field("bits", &self.bits)
+            .field("b", &self.b)
+            .field("pos", &self.pos)
+            .field("len", &self.len)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<R: Read> MixReader<R> {
     pub fn new(inner: R) -> Self {
         Self {
             inner,
+            buf: [0u8; MIX_READ_BUF_SIZE],
+            pos: 0,
+            len: 0,
             last_value: 0,
             rep_count: 0,
             diff_shift: 0,
@@ -329,49 +373,91 @@ impl<R: Read> MixReader<R> {
         }
     }
 
-    fn fill_buffer(&mut self) -> Result<()> {
-        let mut buf = [0u8; 1];
-        while self.bits < 24 {
-            if self.inner.read(&mut buf)? != 0 {
-                self.b |= u32::from(buf[0]) << self.bits;
+    #[inline]
+    fn next_byte(&mut self) -> Result<u8> {
+        if self.pos == self.len {
+            self.pos = 0;
+            self.len = 0;
+            loop {
+                match self.inner.read(&mut self.buf) {
+                    Ok(0) => return Ok(0),
+                    Ok(n) => {
+                        self.len = n;
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e.into()),
+                }
             }
+        }
+        let byte = self.buf[self.pos];
+        self.pos += 1;
+        Ok(byte)
+    }
+
+    #[inline]
+    fn fill_bits(&mut self, n: u32) -> Result<()> {
+        if self.bits < n {
+            if self.bits <= 32
+                && let Some(chunk) = self.buf[self.pos..self.len].first_chunk::<4>()
+            {
+                let word = u32::from_le_bytes(*chunk);
+                self.b |= u64::from(word) << self.bits;
+                self.pos += 4;
+                self.bits += 32;
+                if self.bits >= n {
+                    return Ok(());
+                }
+            }
+            self.fill_bits_slow(n)?;
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fill_bits_slow(&mut self, n: u32) -> Result<()> {
+        while self.bits < n {
+            let byte = self.next_byte()?;
+            self.b |= u64::from(byte) << self.bits;
             self.bits += 8;
         }
         Ok(())
     }
 
+    #[inline]
     fn decode_bit(&mut self) -> Result<bool> {
-        self.fill_buffer()?;
+        self.fill_bits(1)?;
         let v = (self.b & 1) != 0;
         self.b >>= 1;
         self.bits -= 1;
         Ok(v)
     }
 
-    fn decode_bounded(&mut self, max: u32) -> Result<u32> {
-        let mut value = 0u32;
-        let mut im = 1u32;
-        while (value | im) <= max {
-            if self.decode_bit()? {
-                value |= im;
-            }
-            match im.checked_shl(1) {
-                Some(next) if next != 0 => im = next,
-                _ => break,
-            }
-        }
-        Ok(value)
-    }
-
+    #[inline]
     fn decode_var_bits(&mut self) -> Result<u32> {
-        let mut range = 0u32;
-        for _ in 0..31 {
-            if self.decode_bit()? {
-                return Ok(range.wrapping_add(self.decode_bounded(range)?));
-            }
-            range = range.wrapping_mul(2).wrapping_add(1);
+        self.fill_bits(31)?;
+        let k = self.b.trailing_zeros();
+        if k >= 31 {
+            self.b >>= 31;
+            self.bits -= 31;
+            return Err(UtilError::VarintOverflow);
         }
-        Err(UtilError::VarintOverflow)
+        let range = (1u32 << k) - 1;
+        let consumed = 2 * k + 1;
+        if consumed <= self.bits {
+            let payload = ((self.b >> (k + 1)) as u32) & range;
+            self.b >>= consumed;
+            self.bits -= consumed;
+            return Ok(range + payload);
+        }
+        self.b >>= k + 1;
+        self.bits -= k + 1;
+        self.fill_bits(k)?;
+        let payload = (self.b as u32) & range;
+        self.b >>= k;
+        self.bits -= k;
+        Ok(range + payload)
     }
 
     pub fn read_mixed(&mut self) -> Result<i32> {
@@ -446,6 +532,50 @@ mod tests {
         for &expected in &seq {
             assert_eq!(r.read_mixed().unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn mix_coder_handles_chunked_interrupted_and_overflow() {
+        struct TrickleReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+            interrupt_next: bool,
+        }
+        impl Read for TrickleReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.interrupt_next = !self.interrupt_next;
+                if self.interrupt_next {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "retry",
+                    ));
+                }
+                if self.pos >= self.data.len() || buf.is_empty() {
+                    return Ok(0);
+                }
+                buf[0] = self.data[self.pos];
+                self.pos += 1;
+                Ok(1)
+            }
+        }
+
+        let encoded = [0x70, 0x26, 0xe5, 0x23, 0x08, 0xe0, 0xd9];
+        let seq = [10, 10, 10, 12, 12, 5, -3, -3, -3, -3, 100, 101];
+        let mut r = MixReader::new(TrickleReader {
+            data: &encoded,
+            pos: 0,
+            interrupt_next: false,
+        });
+        for &expected in &seq {
+            assert_eq!(r.read_mixed().unwrap(), expected);
+        }
+
+        // All-zero input triggers VarintOverflow on 31 leading zeros
+        let mut zero_reader = MixReader::new(Cursor::new(&[0u8; 8]));
+        assert!(matches!(
+            zero_reader.read_mixed(),
+            Err(UtilError::VarintOverflow)
+        ));
     }
 
     #[test]

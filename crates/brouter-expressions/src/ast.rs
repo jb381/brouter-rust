@@ -72,7 +72,8 @@ pub enum Expr {
     },
     Lookup {
         name_idx: usize,
-        value_indices: Vec<i32>,
+        mask: u64,
+        overflow: Option<Box<[i32]>>,
     },
     Number(f32),
     Variable(usize),
@@ -147,13 +148,19 @@ impl Expr {
             }
             Expr::Lookup {
                 name_idx,
-                value_indices,
+                mask,
+                overflow,
             } => {
-                if value_indices.contains(&lookup_data[*name_idx]) {
-                    1.0
+                let v = lookup_data[*name_idx];
+                let u = v as u32;
+                let hit = if u < 64 {
+                    ((mask >> u) & 1) != 0
+                } else if let Some(extra) = overflow {
+                    extra.contains(&v)
                 } else {
-                    0.0
-                }
+                    false
+                };
+                if hit { 1.0 } else { 0.0 }
             }
             Expr::Number(n) => *n,
             Expr::Variable(idx) => vars[*idx],

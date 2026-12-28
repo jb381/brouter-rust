@@ -779,12 +779,10 @@ pub fn parse_open_meteo_response(
     })
 }
 
-/// Fetches a batched route weather & wind report from Open-Meteo.
+/// Fetches a batched route weather & wind report from Open-Meteo for precomputed route samples.
 pub async fn fetch_route_weather(
-    route: &ComputedRoute,
-    departure_utc_secs: i64,
+    samples: &[WeatherSampleSpec],
 ) -> Result<RouteWeatherReport, String> {
-    let samples = build_weather_samples(route, departure_utc_secs, 6);
     // The request specifies UTC and forecast_days=7. Avoid sending coordinates
     // for a ride we already know is outside that window.
     let now = (js_sys::Date::now() / 1000.0) as i64;
@@ -793,7 +791,7 @@ pub async fn fetch_route_weather(
     if samples.iter().any(|s| !window.contains(&s.eta_utc_secs)) {
         return Err(FORECAST_RANGE_ERROR.to_owned());
     }
-    let Some(url) = build_open_meteo_url(&samples) else {
+    let Some(url) = build_open_meteo_url(samples) else {
         return Err("Plan a route with at least two waypoints first.".to_owned());
     };
     let resp = Request::get(&url)
@@ -807,7 +805,7 @@ pub async fn fetch_route_weather(
         .text()
         .await
         .map_err(|e| format!("Open-Meteo read error: {e}"))?;
-    parse_open_meteo_response(&text, &samples)
+    parse_open_meteo_response(&text, samples)
 }
 
 /// Counts POIs per category for UI chips.

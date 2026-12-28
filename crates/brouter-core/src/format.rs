@@ -3,10 +3,13 @@
 use std::fmt::Write;
 
 use brouter_mapaccess::WaypointType;
-use brouter_util::{RawCoord, escape_json, escape_xml10};
+use brouter_util::{RawCoord, write_escape_json, write_escape_xml10};
 
 use crate::config::{OutputFormat, Poi, TurnInstructionMode};
-use crate::track::{BROUTER_VERSION, MESSAGES_HEADER, OsmTrack};
+use crate::track::{BROUTER_VERSION, MESSAGES_HEADER, OsmTrack, push_i32, push_i64, push_u32};
+
+const MESSAGES_HEADER_JSON: &str = "          [\"Longitude\", \"Latitude\", \"Elevation\", \"Distance\", \"CostPerKm\", \"ElevCost\", \"TurnCost\", \"NodeCost\", \"InitialCost\", \"WayTags\", \"NodeTags\", \"Time\", \"Energy\"]";
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 
 /// Keep generated download names portable even for user-supplied profile and GPX names.
 fn filename_component(name: &str) -> String {
@@ -58,38 +61,128 @@ pub fn format_track(track: &OsmTrack, format: OutputFormat) -> String {
     }
 }
 
-fn format_time_hms(total_secs: i32) -> String {
+/// Formats `f32` to 3 decimal places matching `{:.3}` without invoking `core::fmt::float` on the hot path.
+///
+/// Exactness: every `f32` has a 24-bit significand and `1000 = 125 * 2^3` uses 7 bits, so
+/// `f64::from(val) * 1000.0` (24 + 7 = 31 <= 53 significand bits) is exact with zero rounding
+/// error for all finite `f32`, and `round_ties_even` matches Rust's `{:.3}` rounding rule.
+#[inline]
+fn write_f32_3dp(out: &mut String, val: f32) {
+    if val.is_finite() && val.is_sign_positive() && val < 2_000_000.0 {
+        let ms = (f64::from(val) * 1000.0).round_ties_even() as u32;
+        let mut whole = ms / 1000;
+        let mut frac = ms % 1000;
+        let mut buf = [0u8; 16];
+        let mut pos = buf.len();
+        for _ in 0..3 {
+            pos -= 1;
+            buf[pos] = b'0' + (frac % 10) as u8;
+            frac /= 10;
+        }
+        pos -= 1;
+        buf[pos] = b'.';
+        loop {
+            pos -= 1;
+            buf[pos] = b'0' + (whole % 10) as u8;
+            whole /= 10;
+            if whole == 0 {
+                break;
+            }
+        }
+        out.push_str(std::str::from_utf8(&buf[pos..]).unwrap_or(""));
+    } else {
+        let _ = write!(out, "{val:.3}");
+    }
+}
+
+/// Formats quarter-meter `selev` as exact meters with 2 decimal places (`{:.2}`), without float formatting or allocation.
+#[inline]
+fn write_elev_meters(out: &mut String, selev: i16) {
+    let abs = selev.unsigned_abs();
+    let whole = abs >> 2;
+    let frac = match abs & 3 {
+        0 => ".00",
+        1 => ".25",
+        2 => ".50",
+        _ => ".75",
+    };
+    if selev < 0 {
+        out.push('-');
+    }
+    push_u32(out, u32::from(whole));
+    out.push_str(frac);
+}
+
+/// Writes `s` into `out`, replacing TSV control chars (`\t`, `\n`, `\r`) with spaces and JSON-escaping
+/// quotes, backslashes, and remaining control characters in a single chunked pass.
+fn write_sanitized_json(out: &mut String, s: &str) {
+    let bytes = s.as_bytes();
+    let mut last = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b < 0x20 || b == b'"' || b == b'\\' {
+            if last < i {
+                out.push_str(&s[last..i]);
+            }
+            match b {
+                b'\t' | b'\n' | b'\r' => out.push(' '),
+                b'"' => out.push_str("\\\""),
+                b'\\' => out.push_str("\\\\"),
+                0x08 => out.push_str("\\b"),
+                0x0C => out.push_str("\\f"),
+                _ => {
+                    let esc = [
+                        b'\\',
+                        b'u',
+                        b'0',
+                        b'0',
+                        HEX_LOWER[(b >> 4) as usize],
+                        HEX_LOWER[(b & 0x0F) as usize],
+                    ];
+                    out.push_str(std::str::from_utf8(&esc).unwrap_or(""));
+                }
+            }
+            last = i + 1;
+        }
+    }
+    if last < bytes.len() {
+        out.push_str(&s[last..]);
+    }
+}
+
+fn write_time_hms(out: &mut String, total_secs: i32) {
     let secs = total_secs.max(0);
     let h = secs / 3600;
     let m = (secs % 3600) / 60;
     let s = secs % 60;
     if h > 0 {
-        format!("{h}h {m}m {s}s")
+        let _ = write!(out, "{h}h {m}m {s}s");
     } else if m > 0 {
-        format!("{m}m {s}s")
+        let _ = write!(out, "{m}m {s}s");
     } else {
-        format!("{s}s")
+        let _ = write!(out, "{s}s");
     }
 }
 
-fn format_energy_kwh(joules: i32) -> String {
+fn write_energy_kwh(out: &mut String, joules: i32) {
     let kwh = f64::from(joules) / 3_600_000.0;
     let rounded = (kwh * 100.0).round() / 100.0;
     if rounded == 0.0 {
-        ".0kwh".into()
+        out.push_str(".0kwh");
     } else {
-        format!("{rounded:.2}kwh")
+        let _ = write!(out, "{rounded:.2}kwh");
     }
 }
 
 fn write_gpx_wpt(s: &mut String, coord: RawCoord, name: &str, wtype: &str) {
-    let _ = writeln!(
-        s,
-        " <wpt lon=\"{}\" lat=\"{}\">\n  <name>{}</name>\n  <type>{wtype}</type>\n </wpt>",
-        coord.format_lon(),
-        coord.format_lat(),
-        escape_xml10(name)
-    );
+    s.push_str(" <wpt lon=\"");
+    let _ = coord.write_lon(s);
+    s.push_str("\" lat=\"");
+    let _ = coord.write_lat(s);
+    s.push_str("\">\n  <name>");
+    let _ = write_escape_xml10(s, name);
+    s.push_str("</name>\n  <type>");
+    s.push_str(wtype);
+    s.push_str("</type>\n </wpt>\n");
 }
 
 fn wp_type_label(wpt_type: WaypointType) -> &'static str {
@@ -100,6 +193,93 @@ fn wp_type_label(wpt_type: WaypointType) -> &'static str {
     }
 }
 
+/// Caches the `YYYY-MM-DDT` date prefix across consecutive trackpoints falling on the same UTC day.
+struct IsoTimeCache {
+    last_day: i64,
+    date_prefix: [u8; 24],
+    date_len: usize,
+}
+
+impl IsoTimeCache {
+    fn new() -> Self {
+        Self {
+            last_day: -1,
+            date_prefix: [0u8; 24],
+            date_len: 0,
+        }
+    }
+
+    fn write_iso_time(&mut self, out: &mut String, offset_secs: i64) {
+        let secs = offset_secs.max(0);
+        let days = secs / 86_400;
+        let tod = (secs % 86_400) as u32;
+        let h = tod / 3_600;
+        let m = (tod % 3_600) / 60;
+        let sec = tod % 60;
+
+        if days != self.last_day {
+            // Howard Hinnant's civil_from_days algorithm (days since 1970-01-01)
+            let z = days + 719_468;
+            let era = z.div_euclid(146_097);
+            let doe = z.rem_euclid(146_097) as u64;
+            let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+            let y = yoe as i64 + era * 400;
+            let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+            let mp = (5 * doy + 2) / 153;
+            let d = (doy - (153 * mp + 2) / 5 + 1) as u8;
+            let month = (if mp < 10 { mp + 3 } else { mp - 9 }) as u8;
+            let year = y + i64::from(month <= 2);
+
+            let mut year_digits = [0u8; 20];
+            let mut ylen = 0usize;
+            let mut yval = year.unsigned_abs();
+            loop {
+                year_digits[ylen] = b'0' + (yval % 10) as u8;
+                ylen += 1;
+                yval /= 10;
+                if yval == 0 && ylen >= 4 {
+                    break;
+                }
+            }
+            let mut pos = 0usize;
+            for k in (0..ylen).rev() {
+                self.date_prefix[pos] = year_digits[k];
+                pos += 1;
+            }
+            self.date_prefix[pos] = b'-';
+            self.date_prefix[pos + 1] = b'0' + month / 10;
+            self.date_prefix[pos + 2] = b'0' + month % 10;
+            self.date_prefix[pos + 3] = b'-';
+            self.date_prefix[pos + 4] = b'0' + d / 10;
+            self.date_prefix[pos + 5] = b'0' + d % 10;
+            self.date_prefix[pos + 6] = b'T';
+            self.date_len = pos + 7;
+            self.last_day = days;
+        }
+
+        out.push_str(std::str::from_utf8(&self.date_prefix[..self.date_len]).unwrap_or(""));
+        let tod_buf = [
+            b'0' + (h / 10) as u8,
+            b'0' + (h % 10) as u8,
+            b':',
+            b'0' + (m / 10) as u8,
+            b'0' + (m % 10) as u8,
+            b':',
+            b'0' + (sec / 10) as u8,
+            b'0' + (sec % 10) as u8,
+            b'Z',
+        ];
+        out.push_str(std::str::from_utf8(&tod_buf).unwrap_or(""));
+    }
+}
+
+#[cfg(test)]
+fn format_iso_time(offset_secs: i64) -> String {
+    let mut s = String::with_capacity(20);
+    IsoTimeCache::new().write_iso_time(&mut s, offset_secs);
+    s
+}
+
 /// Formats an `OsmTrack` as GPX 1.1 matching `btools.router.FormatGpx`.
 pub fn format_gpx(track: &OsmTrack) -> String {
     format_gpx_with_waypoints(track, &track.pois, true)
@@ -107,26 +287,38 @@ pub fn format_gpx(track: &OsmTrack) -> String {
 
 /// Select POIs and turn cues at download time without cloning the track or changing its directions.
 pub fn format_gpx_with_waypoints(track: &OsmTrack, pois: &[Poi], include_turns: bool) -> String {
-    let mut s = String::with_capacity(track.nodes.len() * 64 + 1024);
-    let _ = writeln!(s, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
-    let _ = writeln!(
-        s,
-        "<!-- track-length = {} filtered ascend = {} plain-ascend = {} cost={} energy={} time={} -->",
-        track.distance,
-        track.ascend,
-        track.plain_ascend,
-        track.cost,
-        format_energy_kwh(track.energy),
-        format_time_hms(track.total_seconds())
-    );
-    let _ = writeln!(s, "<gpx ");
-    let _ = writeln!(s, " xmlns=\"http://www.topografix.com/GPX/1/1\" ");
-    let _ = writeln!(s, " xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" ");
-    let _ = writeln!(
-        s,
-        " xsi:schemaLocation=\"http://www.topografix.com/GPX/1/1 http://www.topografix.com/GPX/1/1/gpx.xsd\" "
-    );
-    let _ = writeln!(s, " creator=\"BRouter-{BROUTER_VERSION}\" version=\"1.1\">");
+    let per_node = if track.show_time { 120 } else { 84 };
+    let extra_wpts = pois.len()
+        + usize::from(track.export_waypoints) * track.matched_waypoints.len()
+        + usize::from(track.export_corrected_waypoints) * track.matched_waypoints.len()
+        + if include_turns {
+            track.voice_hints.as_ref().map_or(0, |v| {
+                if v.turn_instruction_mode.writes_gpx_waypoints() {
+                    v.list.len()
+                } else {
+                    0
+                }
+            })
+        } else {
+            0
+        };
+    let mut s = String::with_capacity(track.nodes.len() * per_node + extra_wpts * 144 + 1024);
+
+    s.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- track-length = ");
+    push_i32(&mut s, track.distance);
+    s.push_str(" filtered ascend = ");
+    push_i32(&mut s, track.ascend);
+    s.push_str(" plain-ascend = ");
+    push_i32(&mut s, track.plain_ascend);
+    s.push_str(" cost=");
+    push_i32(&mut s, track.cost);
+    s.push_str(" energy=");
+    write_energy_kwh(&mut s, track.energy);
+    s.push_str(" time=");
+    write_time_hms(&mut s, track.total_seconds());
+    s.push_str(" -->\n<gpx \n xmlns=\"http://www.topografix.com/GPX/1/1\" \n xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" \n xsi:schemaLocation=\"http://www.topografix.com/GPX/1/1 http://www.topografix.com/GPX/1/1/gpx.xsd\" \n creator=\"BRouter-");
+    s.push_str(BROUTER_VERSION);
+    s.push_str("\" version=\"1.1\">\n");
 
     for poi in pois {
         write_gpx_wpt(&mut s, poi.coord, &poi.name, "poi");
@@ -150,81 +342,66 @@ pub fn format_gpx_with_waypoints(track: &OsmTrack, pois: &[Poi], include_turns: 
         && vhl.turn_instruction_mode.writes_gpx_waypoints()
     {
         for hint in &vhl.list {
-            let _ = writeln!(
-                s,
-                " <wpt lon=\"{}\" lat=\"{}\">",
-                hint.coord.format_lon(),
-                hint.coord.format_lat()
-            );
-            let name = hint.cmd.human_label(hint.roundabout_exit);
-            let _ = writeln!(s, "  <name>{}</name>", escape_xml10(&name));
+            s.push_str(" <wpt lon=\"");
+            let _ = hint.coord.write_lon(&mut s);
+            s.push_str("\" lat=\"");
+            let _ = hint.coord.write_lat(&mut s);
+            s.push_str("\">\n  <name>");
+            let _ = hint.cmd.write_human_label(hint.roundabout_exit, &mut s);
+            s.push_str("</name>\n");
             match vhl.turn_instruction_mode {
                 TurnInstructionMode::OsmAndStyle => {
-                    let _ = writeln!(s, "  <desc>{}</desc>", hint.cmd.osmand_command());
-                    let _ = writeln!(s, "  <type>{}</type>", hint.cmd.osmand_command());
+                    let cmd = hint.cmd.osmand_command();
+                    s.push_str("  <desc>");
+                    s.push_str(cmd);
+                    s.push_str("</desc>\n  <type>");
+                    s.push_str(cmd);
+                    s.push_str("</type>\n");
                 }
                 TurnInstructionMode::LocusStyle => {
-                    let _ = writeln!(s, "  <sym>{}</sym>", hint.cmd.locus_action(hint.roundabout_exit));
+                    s.push_str("  <sym>");
+                    push_i32(&mut s, hint.cmd.locus_action(hint.roundabout_exit));
+                    s.push_str("</sym>\n");
                 }
                 TurnInstructionMode::OruxStyle => {
-                    let _ = writeln!(s, "  <sym>{}</sym>", hint.cmd.orux_action(hint.roundabout_exit));
+                    s.push_str("  <sym>");
+                    push_i32(&mut s, hint.cmd.orux_action(hint.roundabout_exit));
+                    s.push_str("</sym>\n");
                 }
                 _ => {
-                    let _ = writeln!(s, "  <sym>{}</sym>", hint.cmd.symbol());
+                    s.push_str("  <sym>");
+                    s.push_str(hint.cmd.symbol());
+                    s.push_str("</sym>\n");
                 }
             }
-            let _ = writeln!(s, " </wpt>");
+            s.push_str(" </wpt>\n");
         }
     }
 
-    let _ = writeln!(s, " <trk>");
-    let _ = writeln!(s, "  <name>{}</name>", escape_xml10(&track.name));
-    let _ = writeln!(s, "  <trkseg>");
+    s.push_str(" <trk>\n  <name>");
+    let _ = write_escape_xml10(&mut s, &track.name);
+    s.push_str("</name>\n  <trkseg>\n");
+    let mut iso_cache = IsoTimeCache::new();
     for node in &track.nodes {
-        let ele_tag = if node.selev == i16::MIN {
-            String::new()
-        } else {
-            format!("<ele>{:.2}</ele>", node.elev_meters())
-        };
-        let time_tag = if track.show_time {
-            format!("<time>{}</time>", format_iso_time(node.time() as i64))
-        } else {
-            String::new()
-        };
-        let _ = writeln!(
-            s,
-            "   <trkpt lon=\"{}\" lat=\"{}\">{ele_tag}{time_tag}</trkpt>",
-            node.coord.format_lon(),
-            node.coord.format_lat(),
-        );
+        s.push_str("   <trkpt lon=\"");
+        let _ = node.coord.write_lon(&mut s);
+        s.push_str("\" lat=\"");
+        let _ = node.coord.write_lat(&mut s);
+        s.push_str("\">");
+        if node.selev != i16::MIN {
+            s.push_str("<ele>");
+            write_elev_meters(&mut s, node.selev);
+            s.push_str("</ele>");
+        }
+        if track.show_time {
+            s.push_str("<time>");
+            iso_cache.write_iso_time(&mut s, node.time() as i64);
+            s.push_str("</time>");
+        }
+        s.push_str("</trkpt>\n");
     }
-    let _ = writeln!(s, "  </trkseg>");
-    let _ = writeln!(s, " </trk>");
-    let _ = writeln!(s, "</gpx>");
+    s.push_str("  </trkseg>\n </trk>\n</gpx>\n");
     s
-}
-
-fn format_iso_time(offset_secs: i64) -> String {
-    let secs = offset_secs.max(0);
-    let days = secs / 86_400;
-    let tod = secs % 86_400;
-    let h = tod / 3_600;
-    let m = (tod % 3_600) / 60;
-    let s = tod % 60;
-
-    // Howard Hinnant's civil_from_days algorithm (days since 1970-01-01)
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097) as u64;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + i64::from(month <= 2);
-
-    format!("{year:04}-{month:02}-{d:02}T{h:02}:{m:02}:{s:02}Z")
 }
 
 /// Formats an `OsmTrack` as GeoJSON matching `btools.router.FormatJson` (compatible with brouter-web & bikerouter).
@@ -233,79 +410,110 @@ pub fn format_geojson(track: &OsmTrack) -> String {
         .voice_hints
         .as_ref()
         .map_or(TurnInstructionMode::None, |v| v.turn_instruction_mode);
+    let total_secs = track.total_seconds();
+    let has_times = total_secs > 0;
+    let voice_hint_count = track.voice_hints.as_ref().map_or(0, |v| v.list.len());
+    let extra_feature_count = track.pois.len()
+        + usize::from(track.export_waypoints) * track.matched_waypoints.len()
+        + usize::from(track.export_corrected_waypoints) * track.matched_waypoints.len();
+    let per_node = if has_times { 104 } else { 88 };
 
-    let mut s = String::with_capacity(track.nodes.len() * 48 + 2048);
+    let mut s = String::with_capacity(
+        track.nodes.len() * per_node + voice_hint_count * 48 + extra_feature_count * 224 + 2048,
+    );
     s.push_str("{\n");
     s.push_str("  \"type\": \"FeatureCollection\",\n");
     s.push_str("  \"features\": [\n");
     s.push_str("    {\n");
     s.push_str("      \"type\": \"Feature\",\n");
     s.push_str("      \"properties\": {\n");
-    let _ = writeln!(s, "        \"creator\": \"BRouter-{BROUTER_VERSION}\",");
-    let _ = writeln!(s, "        \"name\": \"{}\",", escape_json(&track.name));
-    let _ = writeln!(s, "        \"track-length\": \"{}\",", track.distance);
-    let _ = writeln!(s, "        \"filtered ascend\": \"{}\",", track.ascend);
-    let _ = writeln!(s, "        \"plain-ascend\": \"{}\",", track.plain_ascend);
-    let _ = writeln!(s, "        \"total-time\": \"{}\",", track.total_seconds());
-    let _ = writeln!(s, "        \"total-energy\": \"{}\",", track.energy);
-    let _ = writeln!(s, "        \"cost\": \"{}\",", track.cost);
+    s.push_str("        \"creator\": \"BRouter-");
+    s.push_str(BROUTER_VERSION);
+    s.push_str("\",\n        \"name\": \"");
+    let _ = write_escape_json(&mut s, &track.name);
+    s.push_str("\",\n        \"track-length\": \"");
+    push_i32(&mut s, track.distance);
+    s.push_str("\",\n        \"filtered ascend\": \"");
+    push_i32(&mut s, track.ascend);
+    s.push_str("\",\n        \"plain-ascend\": \"");
+    push_i32(&mut s, track.plain_ascend);
+    s.push_str("\",\n        \"total-time\": \"");
+    push_i32(&mut s, total_secs);
+    s.push_str("\",\n        \"total-energy\": \"");
+    push_i32(&mut s, track.energy);
+    s.push_str("\",\n        \"cost\": \"");
+    push_i32(&mut s, track.cost);
+    s.push_str("\",\n");
 
     if let Some(vhl) = &track.voice_hints
-        && !vhl.list.is_empty() {
-            s.push_str("        \"voicehints\": [\n");
-            for (i, hint) in vhl.list.iter().enumerate() {
-                let _ = write!(
-                    s,
-                    "          [{},{},{},{:.1},{}",
-                    hint.index_in_track,
-                    hint.cmd.json_index(),
-                    hint.roundabout_exit,
-                    hint.distance_to_next,
-                    hint.angle as i32
-                );
-                if matches!(
-                    ti_mode,
-                    TurnInstructionMode::CommentStyle | TurnInstructionMode::CommentStyle2
-                ) {
-                    let _ = write!(s, ",\"{}\"", escape_json(&hint.format_geometry()));
-                }
-                if i + 1 < vhl.list.len() {
-                    s.push_str("],\n");
-                } else {
-                    s.push_str("]\n");
-                }
+        && !vhl.list.is_empty()
+    {
+        let include_geom = matches!(
+            ti_mode,
+            TurnInstructionMode::CommentStyle | TurnInstructionMode::CommentStyle2
+        );
+        s.push_str("        \"voicehints\": [\n");
+        for (i, hint) in vhl.list.iter().enumerate() {
+            let _ = write!(
+                s,
+                "          [{},{},{},{:.1},{}",
+                hint.index_in_track,
+                hint.cmd.json_index(),
+                hint.roundabout_exit,
+                hint.distance_to_next,
+                hint.angle as i32
+            );
+            if include_geom {
+                s.push_str(",\"");
+                let _ = hint.write_geometry(&mut s);
+                s.push('"');
             }
-            s.push_str("        ],\n");
+            if i + 1 < vhl.list.len() {
+                s.push_str("],\n");
+            } else {
+                s.push_str("]\n");
+            }
         }
-
-    // Aggregated messages table
-    let msgs = track.aggregate_messages();
-    s.push_str("        \"messages\": [\n");
-    let header_cols: Vec<String> = MESSAGES_HEADER
-        .split('\t')
-        .map(|c| format!("\"{c}\""))
-        .collect();
-    if msgs.is_empty() {
-        let _ = writeln!(s, "          [{}]", header_cols.join(", "));
-    } else {
-        let _ = writeln!(s, "          [{}],", header_cols.join(", "));
-        for (i, row) in msgs.iter().enumerate() {
-            let cols: Vec<String> = row
-                .split('\t')
-                .map(|c| format!("\"{}\"", escape_json(c)))
-                .collect();
-            let comma = if i + 1 < msgs.len() { "," } else { "" };
-            let _ = writeln!(s, "          [{}]{comma}", cols.join(", "));
-        }
+        s.push_str("        ],\n");
     }
 
-    let has_times = track.total_seconds() > 0;
-    let speed_profile = if track.show_speed_profile {
-        track.aggregate_speed_profile()
-    } else {
-        Vec::new()
-    };
-    let has_speed_profile = !speed_profile.is_empty();
+    // Aggregated messages table streamed directly without TSV round-trip or per-row allocations
+    s.push_str("        \"messages\": [\n");
+    s.push_str(MESSAGES_HEADER_JSON);
+    track.for_each_aggregated_message(|row| {
+        s.push_str(",\n          [\"");
+        push_i64(&mut s, i64::from(row.lon) - i64::from(RawCoord::LON_OFFSET));
+        s.push_str("\", \"");
+        push_i64(&mut s, i64::from(row.lat) - i64::from(RawCoord::LAT_OFFSET));
+        s.push_str("\", \"");
+        push_i32(&mut s, row.elevation_meters_int());
+        s.push_str("\", \"");
+        push_i32(&mut s, row.linkdist);
+        s.push_str("\", \"");
+        push_i32(&mut s, row.cost_per_km());
+        s.push_str("\", \"");
+        push_i32(&mut s, row.linkelevationcost);
+        s.push_str("\", \"");
+        push_i32(&mut s, row.linkturncost);
+        s.push_str("\", \"");
+        push_i32(&mut s, row.linknodecost);
+        s.push_str("\", \"");
+        push_i32(&mut s, row.linkinitcost);
+        s.push_str("\", \"");
+        write_sanitized_json(&mut s, row.way_key_values);
+        s.push_str("\", \"");
+        if let Some(node_kv) = row.node_key_values {
+            write_sanitized_json(&mut s, node_kv);
+        }
+        s.push_str("\", \"");
+        push_i32(&mut s, row.time as i32);
+        s.push_str("\", \"");
+        push_i32(&mut s, row.energy as i32);
+        s.push_str("\"]");
+    });
+    s.push('\n');
+
+    let has_speed_profile = track.show_speed_profile && track.has_speed_profile();
 
     if has_times || has_speed_profile {
         s.push_str("        ],\n");
@@ -315,7 +523,7 @@ pub fn format_geojson(track: &OsmTrack) -> String {
                 if i > 0 {
                     s.push(',');
                 }
-                let _ = write!(s, "{:.3}", n.time());
+                write_f32_3dp(&mut s, n.time());
             }
             if has_speed_profile {
                 s.push_str("],\n");
@@ -325,15 +533,27 @@ pub fn format_geojson(track: &OsmTrack) -> String {
         }
         if has_speed_profile {
             s.push_str("        \"speedprofile\": [\n");
-            for (i, row) in speed_profile.iter().enumerate() {
-                let comma = if i + 1 < speed_profile.len() { "," } else { "" };
-                let _ = writeln!(
-                    s,
-                    "          [{}, {}, {}, {}, {}, {}]{comma}",
-                    row[0], row[1], row[2], row[3], row[4], row[5]
-                );
-            }
-            s.push_str("        ]\n");
+            let mut first = true;
+            track.for_each_speed_profile(|row| {
+                if !first {
+                    s.push_str(",\n");
+                }
+                first = false;
+                s.push_str("          [");
+                push_i32(&mut s, row[0]);
+                s.push_str(", ");
+                push_i32(&mut s, row[1]);
+                s.push_str(", ");
+                push_i32(&mut s, row[2]);
+                s.push_str(", ");
+                push_i32(&mut s, row[3]);
+                s.push_str(", ");
+                push_i32(&mut s, row[4]);
+                s.push_str(", ");
+                push_i32(&mut s, row[5]);
+                s.push(']');
+            });
+            s.push_str("\n        ]\n");
         }
     } else {
         s.push_str("        ]\n");
@@ -343,62 +563,56 @@ pub fn format_geojson(track: &OsmTrack) -> String {
     s.push_str("      \"geometry\": {\n");
     s.push_str("        \"type\": \"LineString\",\n");
     s.push_str("        \"coordinates\": [\n");
+    let last_idx = track.nodes.len().saturating_sub(1);
     for (i, n) in track.nodes.iter().enumerate() {
-        let comma = if i + 1 < track.nodes.len() { "," } else { "" };
-        if n.selev == i16::MIN {
-            let _ = writeln!(
-                s,
-                "          [{}, {}]{comma}",
-                n.coord.format_lon(),
-                n.coord.format_lat()
-            );
+        s.push_str("          [");
+        let _ = n.coord.write_lon(&mut s);
+        s.push_str(", ");
+        let _ = n.coord.write_lat(&mut s);
+        if n.selev != i16::MIN {
+            s.push_str(", ");
+            write_elev_meters(&mut s, n.selev);
+        }
+        if i < last_idx {
+            s.push_str("],\n");
         } else {
-            let _ = writeln!(
-                s,
-                "          [{}, {}, {:.2}]{comma}",
-                n.coord.format_lon(),
-                n.coord.format_lat(),
-                n.elev_meters()
-            );
+            s.push_str("]\n");
         }
     }
     s.push_str("        ]\n");
     s.push_str("      }\n");
 
-    let mut extra_features: Vec<String> = Vec::new();
+    let mut wrote_extra = false;
+    let mut emit_point = |s: &mut String, kind: &str, name: &str, coord: RawCoord, selev: i16| {
+        if !wrote_extra {
+            s.push_str("    },\n");
+            wrote_extra = true;
+        } else {
+            s.push_str(",\n");
+        }
+        write_point_feature(s, kind, name, coord, selev);
+    };
+
     for poi in &track.pois {
-        extra_features.push(point_feature("poi", &poi.name, poi.coord, poi.selev));
+        emit_point(&mut s, "poi", &poi.name, poi.coord, poi.selev);
     }
     if track.export_waypoints {
         for wp in &track.matched_waypoints {
-            extra_features.push(point_feature(
-                wp_type_label(wp.wpt_type),
-                &wp.name,
-                wp.waypoint,
-                i16::MIN,
-            ));
+            emit_point(&mut s, wp_type_label(wp.wpt_type), &wp.name, wp.waypoint, i16::MIN);
         }
     }
     if track.export_corrected_waypoints {
         for wp in &track.matched_waypoints {
             if let Some(cp) = wp.corrected_point.or(wp.crosspoint) {
-                extra_features.push(point_feature("corrected", &wp.name, cp, i16::MIN));
+                emit_point(&mut s, "corrected", &wp.name, cp, i16::MIN);
             }
         }
     }
 
-    if extra_features.is_empty() {
-        s.push_str("    }\n");
+    if wrote_extra {
+        s.push('\n');
     } else {
-        s.push_str("    },\n");
-        for (i, f) in extra_features.iter().enumerate() {
-            s.push_str(f);
-            if i + 1 < extra_features.len() {
-                s.push_str(",\n");
-            } else {
-                s.push('\n');
-            }
-        }
+        s.push_str("    }\n");
     }
 
     s.push_str("  ]\n");
@@ -406,95 +620,101 @@ pub fn format_geojson(track: &OsmTrack) -> String {
     s
 }
 
-fn point_feature(kind: &str, name: &str, coord: RawCoord, selev: i16) -> String {
-    let ele_part = if selev == i16::MIN {
-        String::new()
-    } else {
-        format!(", {:.2}", f64::from(selev) / 4.0)
-    };
-    format!(
-        "    {{\n      \"type\": \"Feature\",\n      \"properties\": {{\n        \"name\": \"{}\",\n        \"type\": \"{kind}\"\n      }},\n      \"geometry\": {{\n        \"type\": \"Point\",\n        \"coordinates\": [{}, {}{ele_part}]\n      }}\n    }}",
-        escape_json(name),
-        coord.format_lon(),
-        coord.format_lat()
-    )
+fn write_point_feature(s: &mut String, kind: &str, name: &str, coord: RawCoord, selev: i16) {
+    s.push_str("    {\n      \"type\": \"Feature\",\n      \"properties\": {\n        \"name\": \"");
+    let _ = write_escape_json(s, name);
+    s.push_str("\",\n        \"type\": \"");
+    s.push_str(kind);
+    s.push_str("\"\n      },\n      \"geometry\": {\n        \"type\": \"Point\",\n        \"coordinates\": [");
+    let _ = coord.write_lon(s);
+    s.push_str(", ");
+    let _ = coord.write_lat(s);
+    if selev != i16::MIN {
+        s.push_str(", ");
+        write_elev_meters(s, selev);
+    }
+    s.push_str("]\n      }\n    }");
+}
+
+fn write_kml_folder<'a>(
+    s: &mut String,
+    title: &str,
+    items: impl Iterator<Item = (&'a str, RawCoord, i16)>,
+) {
+    let mut iter = items.peekable();
+    if iter.peek().is_none() {
+        return;
+    }
+    s.push_str("    <Folder>\n      <name>");
+    s.push_str(title);
+    s.push_str("</name>\n");
+    for (name, coord, selev) in iter {
+        s.push_str("      <Placemark>\n        <name>");
+        let _ = write_escape_xml10(s, name);
+        s.push_str("</name>\n        <Point><coordinates>");
+        let _ = coord.write_lon(s);
+        s.push(',');
+        let _ = coord.write_lat(s);
+        if selev != i16::MIN {
+            s.push(',');
+            write_elev_meters(s, selev);
+        }
+        s.push_str("</coordinates></Point>\n      </Placemark>\n");
+    }
+    s.push_str("    </Folder>\n");
 }
 
 /// Formats an `OsmTrack` as KML 2.2 matching `btools.router.FormatKml`.
 pub fn format_kml(track: &OsmTrack) -> String {
-    let mut s = String::with_capacity(track.nodes.len() * 32 + 512);
+    let extra_pts = track.pois.len()
+        + usize::from(track.export_waypoints) * track.matched_waypoints.len()
+        + usize::from(track.export_corrected_waypoints) * track.matched_waypoints.len();
+    let mut s = String::with_capacity(track.nodes.len() * 44 + extra_pts * 144 + 512);
     s.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     s.push_str("<kml xmlns=\"http://www.opengis.net/kml/2.2\">\n");
-    s.push_str("  <Document>\n");
-    let _ = writeln!(s, "    <name>{}</name>", escape_xml10(&track.name));
-    s.push_str("    <Placemark>\n");
-    let _ = writeln!(s, "      <name>{}</name>", escape_xml10(&track.name));
-    s.push_str("      <LineString>\n");
-    s.push_str("        <tessellate>1</tessellate>\n");
-    s.push_str("        <coordinates>\n");
+    s.push_str("  <Document>\n    <name>");
+    let _ = write_escape_xml10(&mut s, &track.name);
+    s.push_str("</name>\n    <Placemark>\n      <name>");
+    let _ = write_escape_xml10(&mut s, &track.name);
+    s.push_str("</name>\n      <LineString>\n        <tessellate>1</tessellate>\n        <coordinates>\n");
     for n in &track.nodes {
-        if n.selev == i16::MIN {
-            let _ = writeln!(s, "          {},{}", n.coord.format_lon(), n.coord.format_lat());
-        } else {
-            let _ = writeln!(
-                s,
-                "          {},{},{:.2}",
-                n.coord.format_lon(),
-                n.coord.format_lat(),
-                n.elev_meters()
-            );
+        s.push_str("          ");
+        let _ = n.coord.write_lon(&mut s);
+        s.push(',');
+        let _ = n.coord.write_lat(&mut s);
+        if n.selev != i16::MIN {
+            s.push(',');
+            write_elev_meters(&mut s, n.selev);
         }
+        s.push('\n');
     }
-        s.push_str("        </coordinates>\n");
-    s.push_str("      </LineString>\n");
-    s.push_str("    </Placemark>\n");
+    s.push_str("        </coordinates>\n      </LineString>\n    </Placemark>\n");
 
-    let write_kml_folder = |s: &mut String, title: &str, items: &[(String, RawCoord, i16)]| {
-        if items.is_empty() {
-            return;
-        }
-        let _ = writeln!(s, "    <Folder>\n      <name>{title}</name>");
-        for (name, coord, selev) in items {
-            let _ = write!(
-                s,
-                "      <Placemark>\n        <name>{}</name>\n        <Point><coordinates>{},{}",
-                escape_xml10(name),
-                coord.format_lon(),
-                coord.format_lat()
-            );
-            if *selev != i16::MIN {
-                let _ = write!(s, ",{:.2}", f64::from(*selev) / 4.0);
-            }
-            s.push_str("</coordinates></Point>\n      </Placemark>\n");
-        }
-        s.push_str("    </Folder>\n");
-    };
-
-    let poi_items: Vec<_> = track
-        .pois
-        .iter()
-        .map(|p| (p.name.clone(), p.coord, p.selev))
-        .collect();
-    write_kml_folder(&mut s, "POIs", &poi_items);
+    write_kml_folder(
+        &mut s,
+        "POIs",
+        track.pois.iter().map(|p| (p.name.as_str(), p.coord, p.selev)),
+    );
     if track.export_waypoints {
-        let wp_items: Vec<_> = track
-            .matched_waypoints
-            .iter()
-            .map(|w| (w.name.clone(), w.waypoint, i16::MIN))
-            .collect();
-        write_kml_folder(&mut s, "Waypoints", &wp_items);
+        write_kml_folder(
+            &mut s,
+            "Waypoints",
+            track
+                .matched_waypoints
+                .iter()
+                .map(|w| (w.name.as_str(), w.waypoint, i16::MIN)),
+        );
     }
     if track.export_corrected_waypoints {
-        let corr_items: Vec<_> = track
-            .matched_waypoints
-            .iter()
-            .filter_map(|w| {
+        write_kml_folder(
+            &mut s,
+            "CorrectedWaypoints",
+            track.matched_waypoints.iter().filter_map(|w| {
                 w.corrected_point
                     .or(w.crosspoint)
-                    .map(|cp| (w.name.clone(), cp, i16::MIN))
-            })
-            .collect();
-        write_kml_folder(&mut s, "CorrectedWaypoints", &corr_items);
+                    .map(|cp| (w.name.as_str(), cp, i16::MIN))
+            }),
+        );
     }
 
     s.push_str("  </Document>\n");
@@ -504,36 +724,40 @@ pub fn format_kml(track: &OsmTrack) -> String {
 
 /// Formats an `OsmTrack` as TSV/CSV message table matching `btools.router.FormatCsv`.
 pub fn format_csv(track: &OsmTrack) -> String {
-    let mut s = String::with_capacity(1024);
+    let mut s = String::with_capacity((track.nodes.len() * 28).max(1024));
     s.push_str(MESSAGES_HEADER);
     s.push('\n');
-    for row in track.aggregate_messages() {
-        s.push_str(&row);
+    track.for_each_aggregated_message(|row| {
+        row.write_tsv_row(&mut s);
         s.push('\n');
-    }
+    });
     s
 }
 
 /// Formats one or more snapped info/elevation waypoints as GPX 1.1 `<wpt>` elements.
 pub fn format_waypoints_gpx(items: &[(&str, RawCoord, i16, Option<&str>)]) -> String {
-    let mut s = String::new();
-    s.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-    s.push_str(&format!(
-        "<gpx xmlns=\"http://www.topografix.com/GPX/1/1\" creator=\"BRouter-{BROUTER_VERSION}\" version=\"1.1\">\n"
-    ));
+    let mut s = String::with_capacity(items.len() * 144 + 160);
+    s.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<gpx xmlns=\"http://www.topografix.com/GPX/1/1\" creator=\"BRouter-");
+    s.push_str(BROUTER_VERSION);
+    s.push_str("\" version=\"1.1\">\n");
     for &(name, coord, selev, desc) in items {
-        let _ = writeln!(
-            s,
-            " <wpt lon=\"{}\" lat=\"{}\">",
-            coord.format_lon(),
-            coord.format_lat()
-        );
+        s.push_str(" <wpt lon=\"");
+        let _ = coord.write_lon(&mut s);
+        s.push_str("\" lat=\"");
+        let _ = coord.write_lat(&mut s);
+        s.push_str("\">\n");
         if selev != i16::MIN {
-            let _ = writeln!(s, "  <ele>{:.2}</ele>", f64::from(selev) / 4.0);
+            s.push_str("  <ele>");
+            write_elev_meters(&mut s, selev);
+            s.push_str("</ele>\n");
         }
-        let _ = writeln!(s, "  <name>{}</name>", escape_xml10(name));
+        s.push_str("  <name>");
+        let _ = write_escape_xml10(&mut s, name);
+        s.push_str("</name>\n");
         if let Some(d) = desc {
-            let _ = writeln!(s, "  <desc>{}</desc>", escape_xml10(d));
+            s.push_str("  <desc>");
+            let _ = write_escape_xml10(&mut s, d);
+            s.push_str("</desc>\n");
         }
         s.push_str(" </wpt>\n");
     }
@@ -543,24 +767,32 @@ pub fn format_waypoints_gpx(items: &[(&str, RawCoord, i16, Option<&str>)]) -> St
 
 /// Formats one or more snapped info/elevation waypoints as a GeoJSON `FeatureCollection`.
 pub fn format_waypoints_geojson(items: &[(&str, RawCoord, i16, Option<&str>)]) -> String {
-    let mut s = String::from("{\n  \"type\": \"FeatureCollection\",\n  \"features\": [\n");
+    let mut s = String::with_capacity(items.len() * 224 + 64);
+    s.push_str("{\n  \"type\": \"FeatureCollection\",\n  \"features\": [\n");
     for (idx, &(name, coord, selev, desc)) in items.iter().enumerate() {
-        let coords = if selev == i16::MIN {
-            format!("[{}, {}]", coord.format_lon(), coord.format_lat())
-        } else {
-            let elev = f64::from(selev) / 4.0;
-            format!("[{}, {}, {elev:.2}]", coord.format_lon(), coord.format_lat())
-        };
-        let msg_line = match desc {
-            Some(d) => format!(",\n        \"message\": \"{}\"", escape_json(d)),
-            None => String::new(),
-        };
-        let comma = if idx + 1 < items.len() { "," } else { "" };
-        let _ = write!(
-            s,
-            "    {{\n      \"type\": \"Feature\",\n      \"properties\": {{\n        \"creator\": \"BRouter-{BROUTER_VERSION}\",\n        \"name\": \"{}\",\n        \"type\": \"info\"{msg_line}\n      }},\n      \"geometry\": {{\n        \"type\": \"Point\",\n        \"coordinates\": {coords}\n      }}\n    }}{comma}\n",
-            escape_json(name),
-        );
+        s.push_str("    {\n      \"type\": \"Feature\",\n      \"properties\": {\n        \"creator\": \"BRouter-");
+        s.push_str(BROUTER_VERSION);
+        s.push_str("\",\n        \"name\": \"");
+        let _ = write_escape_json(&mut s, name);
+        s.push_str("\",\n        \"type\": \"info\"");
+        if let Some(d) = desc {
+            s.push_str(",\n        \"message\": \"");
+            let _ = write_escape_json(&mut s, d);
+            s.push('"');
+        }
+        s.push_str("\n      },\n      \"geometry\": {\n        \"type\": \"Point\",\n        \"coordinates\": [");
+        let _ = coord.write_lon(&mut s);
+        s.push_str(", ");
+        let _ = coord.write_lat(&mut s);
+        if selev != i16::MIN {
+            s.push_str(", ");
+            write_elev_meters(&mut s, selev);
+        }
+        s.push_str("]\n      }\n    }");
+        if idx + 1 < items.len() {
+            s.push(',');
+        }
+        s.push('\n');
     }
     s.push_str("  ]\n}\n");
     s
@@ -592,11 +824,77 @@ mod tests {
 
     #[test]
     fn format_iso_time_handles_multi_month_and_leap_years() {
+        assert_eq!(format_iso_time(-5), "1970-01-01T00:00:00Z");
         assert_eq!(format_iso_time(0), "1970-01-01T00:00:00Z");
         assert_eq!(format_iso_time(31 * 86_400 + 3_661), "1970-02-01T01:01:01Z");
         assert_eq!(format_iso_time(59 * 86_400), "1970-03-01T00:00:00Z");
         assert_eq!(format_iso_time(789 * 86_400), "1972-02-29T00:00:00Z");
         assert_eq!(format_iso_time(11_016 * 86_400), "2000-02-29T00:00:00Z");
+
+        // Verify cache transitions across same-day and multi-day boundaries
+        let mut cache = IsoTimeCache::new();
+        let mut out = String::new();
+        for secs in [0i64, 1, 86_399, 86_400, 86_401, 11_016 * 86_400 + 42] {
+            out.clear();
+            cache.write_iso_time(&mut out, secs);
+            assert_eq!(out, format_iso_time(secs));
+        }
+    }
+
+    #[test]
+    fn write_elev_meters_matches_float_formatting_for_all_i16() {
+        let mut buf = String::with_capacity(12);
+        for selev in i16::MIN..=i16::MAX {
+            buf.clear();
+            write_elev_meters(&mut buf, selev);
+            assert_eq!(buf, format!("{:.2}", f64::from(selev) / 4.0), "selev={selev}");
+        }
+    }
+
+    #[test]
+    fn write_f32_3dp_matches_std_formatting() {
+        let mut buf = String::with_capacity(16);
+        let special = [
+            0.0f32,
+            -0.0,
+            -1.2345,
+            f32::MIN_POSITIVE,
+            0.0004999,
+            0.0005,
+            0.0015,
+            0.0625,
+            0.1875,
+            0.3125,
+            1.0005,
+            1_999_999.9,
+            2_000_000.0,
+            1e9,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ];
+        for v in special {
+            buf.clear();
+            write_f32_3dp(&mut buf, v);
+            assert_eq!(buf, format!("{v:.3}"), "val={v:?}");
+        }
+        // Check all exact 1/16ths (the exact half-millisecond ties) from 0 to 10_000
+        for k in 0..=160_000u32 {
+            let v = (k as f32) / 16.0;
+            buf.clear();
+            write_f32_3dp(&mut buf, v);
+            assert_eq!(buf, format!("{v:.3}"), "k={k} v={v:?}");
+        }
+        // Check dense ULP neighborhoods around tricky decimal boundaries
+        for base in [0.0005f32, 0.0625, 1.0005, 99.9995, 12345.678] {
+            let bits = base.to_bits();
+            for delta in -64i32..=64 {
+                let v = f32::from_bits(bits.wrapping_add_signed(delta));
+                buf.clear();
+                write_f32_3dp(&mut buf, v);
+                assert_eq!(buf, format!("{v:.3}"), "base={base} delta={delta} v={v:?}");
+            }
+        }
     }
 
     #[test]

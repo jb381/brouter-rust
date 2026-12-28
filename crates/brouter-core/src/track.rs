@@ -2,6 +2,7 @@
 //! matching `MessageData`, `OsmPathElement`, and `OsmTrack`.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use brouter_mapaccess::MatchedWaypoint;
 use brouter_util::{RawCoord, distance};
@@ -13,12 +14,59 @@ pub const BROUTER_VERSION: &str = "1.7.7-rs";
 pub const MESSAGES_HEADER: &str =
     "Longitude\tLatitude\tElevation\tDistance\tCostPerKm\tElevCost\tTurnCost\tNodeCost\tInitialCost\tWayTags\tNodeTags\tTime\tEnergy";
 
-fn sanitize_tsv_field(s: &str) -> std::borrow::Cow<'_, str> {
-    if s.contains(['\t', '\n', '\r']) {
-        std::borrow::Cow::Owned(s.replace(['\t', '\n', '\r'], " "))
-    } else {
-        std::borrow::Cow::Borrowed(s)
+/// Writes `s` into `out`, replacing TSV-breaking control chars (`\t`, `\n`, `\r`) with spaces
+/// using chunked slice copies without allocation.
+pub(crate) fn write_sanitized_tsv(out: &mut String, s: &str) {
+    let bytes = s.as_bytes();
+    let mut last = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        if matches!(b, b'\t' | b'\n' | b'\r') {
+            if last < i {
+                out.push_str(&s[last..i]);
+            }
+            out.push(' ');
+            last = i + 1;
+        }
     }
+    if last < bytes.len() {
+        out.push_str(&s[last..]);
+    }
+}
+
+#[inline]
+pub(crate) fn push_u64(out: &mut String, mut n: u64) {
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.push_str(std::str::from_utf8(&buf[pos..]).unwrap_or(""));
+}
+
+#[inline]
+pub(crate) fn push_i64(out: &mut String, n: i64) {
+    if n < 0 {
+        out.push('-');
+    }
+    push_u64(out, n.unsigned_abs());
+}
+
+#[inline]
+pub(crate) fn push_u32(out: &mut String, n: u32) {
+    push_u64(out, u64::from(n));
+}
+
+#[inline]
+pub(crate) fn push_i32(out: &mut String, n: i32) {
+    if n < 0 {
+        out.push('-');
+    }
+    push_u64(out, u64::from(n.unsigned_abs()));
 }
 
 fn find_incline_token(msg: &str) -> Option<&str> {
@@ -68,8 +116,8 @@ pub struct MessageData {
     pub priorityclassifier: i32,
     pub classifiermask: i32,
     pub turnangle: f32,
-    pub way_key_values: Option<String>,
-    pub node_key_values: Option<String>,
+    pub way_key_values: Option<Arc<str>>,
+    pub node_key_values: Option<Arc<str>>,
     pub lon: i32,
     pub lat: i32,
     pub ele: i16,
@@ -117,28 +165,96 @@ impl MessageData {
         self.linkinitcost += other.linkinitcost;
     }
 
+    pub fn write_tsv_row(&self, out: &mut String) {
+        let row = AggregatedMessage {
+            lon: self.lon,
+            lat: self.lat,
+            ele: self.ele,
+            linkdist: self.linkdist,
+            costfactor: self.costfactor,
+            linkelevationcost: self.linkelevationcost,
+            linkturncost: self.linkturncost,
+            linknodecost: self.linknodecost,
+            linkinitcost: self.linkinitcost,
+            way_key_values: self.way_key_values.as_deref().unwrap_or(""),
+            node_key_values: self.node_key_values.as_deref(),
+            time: self.time,
+            energy: self.energy,
+        };
+        row.write_tsv_row(out);
+    }
+
     pub fn to_tsv_row(&self) -> String {
-        let cost_per_km = ((self.costfactor * 1000.0) + 0.5) as i32;
-        format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-            self.lon - RawCoord::LON_OFFSET,
-            self.lat - RawCoord::LAT_OFFSET,
-            if self.ele == i16::MIN {
-                0
-            } else {
-                i32::from(self.ele) / 4
-            },
-            self.linkdist,
-            cost_per_km,
-            self.linkelevationcost,
-            self.linkturncost,
-            self.linknodecost,
-            self.linkinitcost,
-            sanitize_tsv_field(self.way_key_values.as_deref().unwrap_or("")),
-            sanitize_tsv_field(self.node_key_values.as_deref().unwrap_or("")),
-            self.time as i32,
-            self.energy as i32,
-        )
+        let mut out = String::with_capacity(
+            64 + self.way_key_values.as_deref().map_or(0, str::len)
+                + self.node_key_values.as_deref().map_or(0, str::len),
+        );
+        self.write_tsv_row(&mut out);
+        out
+    }
+}
+
+/// Borrowed view of an aggregated message row emitted by [`OsmTrack::for_each_aggregated_message`].
+#[derive(Debug, Clone, Copy)]
+pub struct AggregatedMessage<'a> {
+    pub lon: i32,
+    pub lat: i32,
+    pub ele: i16,
+    pub linkdist: i32,
+    pub costfactor: f32,
+    pub linkelevationcost: i32,
+    pub linkturncost: i32,
+    pub linknodecost: i32,
+    pub linkinitcost: i32,
+    pub way_key_values: &'a str,
+    pub node_key_values: Option<&'a str>,
+    pub time: f32,
+    pub energy: f32,
+}
+
+impl AggregatedMessage<'_> {
+    #[inline]
+    pub fn cost_per_km(&self) -> i32 {
+        ((self.costfactor * 1000.0) + 0.5) as i32
+    }
+
+    #[inline]
+    pub fn elevation_meters_int(&self) -> i32 {
+        if self.ele == i16::MIN {
+            0
+        } else {
+            i32::from(self.ele) / 4
+        }
+    }
+
+    pub fn write_tsv_row(&self, out: &mut String) {
+        push_i64(out, i64::from(self.lon) - i64::from(RawCoord::LON_OFFSET));
+        out.push('\t');
+        push_i64(out, i64::from(self.lat) - i64::from(RawCoord::LAT_OFFSET));
+        out.push('\t');
+        push_i32(out, self.elevation_meters_int());
+        out.push('\t');
+        push_i32(out, self.linkdist);
+        out.push('\t');
+        push_i32(out, self.cost_per_km());
+        out.push('\t');
+        push_i32(out, self.linkelevationcost);
+        out.push('\t');
+        push_i32(out, self.linkturncost);
+        out.push('\t');
+        push_i32(out, self.linknodecost);
+        out.push('\t');
+        push_i32(out, self.linkinitcost);
+        out.push('\t');
+        write_sanitized_tsv(out, self.way_key_values);
+        out.push('\t');
+        if let Some(node_kv) = self.node_key_values {
+            write_sanitized_tsv(out, node_kv);
+        }
+        out.push('\t');
+        push_i32(out, self.time as i32);
+        out.push('\t');
+        push_i32(out, self.energy as i32);
     }
 }
 
@@ -210,8 +326,6 @@ pub struct OsmTrack {
     pub detour_map: HashMap<u64, Vec<MessageData>>,
     /// Fast lookup of node IDs present in this track (for alternative-route penalization).
     pub node_set: HashSet<u64>,
-    /// Directed link cost table `(from_id, to_id) -> cost` (for pass-2 cost-cutting).
-    pub link_costs: HashMap<(u64, u64), i32>,
 }
 
 impl OsmTrack {
@@ -224,14 +338,9 @@ impl OsmTrack {
 
     pub fn build_indices(&mut self) {
         self.node_set.clear();
-        self.link_costs.clear();
-        for (i, n) in self.nodes.iter().enumerate() {
-            let id = n.coord.pack_id();
-            self.node_set.insert(id);
-            if i > 0 {
-                let prev_id = self.nodes[i - 1].coord.pack_id();
-                self.link_costs.entry((prev_id, id)).or_insert(n.cost);
-            }
+        self.node_set.reserve(self.nodes.len());
+        for n in &self.nodes {
+            self.node_set.insert(n.coord.pack_id());
         }
     }
 
@@ -239,11 +348,8 @@ impl OsmTrack {
         self.node_set.contains(&id64)
     }
 
-    pub fn link_cost(&self, from_id: u64, to_id: u64) -> Option<i32> {
-        self.link_costs.get(&(from_id, to_id)).copied()
-    }
-
     pub fn add_nodes_from(&mut self, other: &Self) {
+        self.node_set.reserve(other.nodes.len());
         for n in &other.nodes {
             self.node_set.insert(n.coord.pack_id());
         }
@@ -253,6 +359,19 @@ impl OsmTrack {
     /// and backfilling missing junction elevations (matching `OsmTrack.appendTrack`).
     pub fn append_track(&mut self, mut seg: Self) {
         if seg.nodes.is_empty() {
+            return;
+        }
+        if self.nodes.is_empty() {
+            self.nodes = seg.nodes;
+            if self.detour_map.is_empty() {
+                self.detour_map = seg.detour_map;
+            } else if !seg.detour_map.is_empty() {
+                self.detour_map.reserve(seg.detour_map.len());
+                for (k, v) in seg.detour_map {
+                    self.detour_map.entry(k).or_default().extend(v);
+                }
+            }
+            self.cost += seg.cost;
             return;
         }
         let our_size = self.nodes.len();
@@ -272,6 +391,13 @@ impl OsmTrack {
                 ) <= 1.5
         });
 
+        let add_len = if merge_junction {
+            seg.nodes.len() - 1
+        } else {
+            seg.nodes.len()
+        };
+        self.nodes.reserve(add_len);
+
         for (i, mut elem) in seg.nodes.drain(..).enumerate() {
             if i == 0 && our_size > 0 && merge_junction {
                 if let Some(last) = self.nodes.last_mut()
@@ -288,8 +414,15 @@ impl OsmTrack {
             }
             self.nodes.push(elem);
         }
-        for (k, v) in seg.detour_map {
-            self.detour_map.entry(k).or_default().extend(v);
+        if !seg.detour_map.is_empty() {
+            if self.detour_map.is_empty() {
+                self.detour_map = seg.detour_map;
+            } else {
+                self.detour_map.reserve(seg.detour_map.len());
+                for (k, v) in seg.detour_map {
+                    self.detour_map.entry(k).or_default().extend(v);
+                }
+            }
         }
         self.cost += seg.cost;
     }
@@ -344,7 +477,7 @@ impl OsmTrack {
                 0.0
             };
 
-            let mut last_msg = String::new();
+            let mut last_msg: Option<Arc<str>> = None;
             let mut tmp_incline = 0.0f64;
             let mut start_incline = 0.0f64;
             let mut has_incline_tags = false;
@@ -355,8 +488,8 @@ impl OsmTrack {
                 if let Some(msg) = node
                     .message
                     .as_ref()
-                    .and_then(|m| m.way_key_values.as_deref())
-                    && msg != last_msg
+                    .and_then(|m| m.way_key_values.as_ref())
+                    && last_msg.as_deref() != Some(msg.as_ref())
                 {
                     if let Some(parsed_qm) = parse_incline_qm_per_100m(msg) {
                         has_incline_tags = true;
@@ -369,8 +502,7 @@ impl OsmTrack {
                     } else if start_incline < 0.0 && tmp_incline > 0.0 && dist_rest > 0 {
                         tmp_incline = (end_elev - selev) / (f64::from(dist_rest) / 100.0);
                     }
-                    last_msg.clear();
-                    last_msg.push_str(msg);
+                    last_msg = Some(Arc::clone(msg));
                 }
                 let cur_coord = node.coord;
                 let tmp_dist = distance(
@@ -449,10 +581,9 @@ impl OsmTrack {
         self.energy = self.nodes.last().map_or(0, |n| n.energy() as i32);
     }
 
-    /// Computes speed-profile rows (`[index, vmaxExplicit, vmax, vmin, vnode, extraTime]`)
-    /// matching `OsmTrack.aggregateSpeedProfile`.
-    pub fn aggregate_speed_profile(&self) -> Vec<[i32; 6]> {
-        let mut res = Vec::new();
+    /// Visits speed-profile rows (`[index, vmaxExplicit, vmax, vmin, vnode, extraTime]`)
+    /// matching `OsmTrack.aggregateSpeedProfile` without allocating a `Vec`.
+    pub fn for_each_speed_profile(&self, mut f: impl FnMut([i32; 6])) {
         let mut vmax = -1;
         let mut vmaxe = -1;
         let mut vmin = -1;
@@ -472,9 +603,35 @@ impl OsmTrack {
                 vmin = m.vmin;
                 vmaxe = m.vmax_explicit;
                 extra_time = m.extra_time;
-                res.push([i as i32, vmaxe, vmax, vmin, vnode, extra_time]);
+                f([i as i32, vmaxe, vmax, vmin, vnode, extra_time]);
             }
         }
+    }
+
+    /// Returns whether `aggregate_speed_profile` would emit at least one row.
+    pub(crate) fn has_speed_profile(&self) -> bool {
+        for i in (1..self.nodes.len()).rev() {
+            let Some(m) = &self.nodes[i].message else {
+                continue;
+            };
+            let vnode = m.vnode0.min(m.vnode1);
+            if m.vmax != -1
+                || m.vmin != -1
+                || m.vmax_explicit != -1
+                || (vnode > 0 && vnode < m.vmax)
+                || m.extra_time != 0
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Computes speed-profile rows (`[index, vmaxExplicit, vmax, vmin, vnode, extraTime]`)
+    /// matching `OsmTrack.aggregateSpeedProfile`.
+    pub fn aggregate_speed_profile(&self) -> Vec<[i32; 6]> {
+        let mut res = Vec::new();
+        self.for_each_speed_profile(|row| res.push(row));
         res
     }
 
@@ -486,31 +643,62 @@ impl OsmTrack {
         (dt + 0.5) as i32
     }
 
-    /// Aggregates consecutive identical way-tag messages into summary TSV rows.
-    pub fn aggregate_messages(&self) -> Vec<String> {
-        let mut res = Vec::new();
-        let mut current: Option<MessageData> = None;
+    /// Visits each aggregated message row in order without cloning `MessageData` or formatting TSV strings.
+    pub fn for_each_aggregated_message(&self, mut f: impl FnMut(&AggregatedMessage<'_>)) {
+        let mut current: Option<AggregatedMessage<'_>> = None;
 
         for n in &self.nodes {
             let Some(m) = &n.message else {
                 continue;
             };
-            if m.way_key_values.is_none() {
+            let Some(way_kv) = m.way_key_values.as_deref() else {
                 continue;
-            }
-            let mut md = m.clone();
+            };
+            let mut row = AggregatedMessage {
+                lon: m.lon,
+                lat: m.lat,
+                ele: m.ele,
+                linkdist: m.linkdist,
+                costfactor: m.costfactor,
+                linkelevationcost: m.linkelevationcost,
+                linkturncost: m.linkturncost,
+                linknodecost: m.linknodecost,
+                linkinitcost: m.linkinitcost,
+                way_key_values: way_kv,
+                node_key_values: m.node_key_values.as_deref(),
+                time: m.time,
+                energy: m.energy,
+            };
             if let Some(prev) = current.take() {
-                if prev.node_key_values.is_some() || prev.way_key_values != md.way_key_values {
-                    res.push(prev.to_tsv_row());
+                let same_way = std::ptr::eq(prev.way_key_values, row.way_key_values)
+                    || prev.way_key_values == row.way_key_values;
+                if prev.node_key_values.is_some() || !same_way {
+                    f(&prev);
                 } else {
-                    md.add_from(&prev);
+                    row.linkdist += prev.linkdist;
+                    row.linkelevationcost += prev.linkelevationcost;
+                    row.linkturncost += prev.linkturncost;
+                    row.linknodecost += prev.linknodecost;
+                    row.linkinitcost += prev.linkinitcost;
                 }
             }
-            current = Some(md);
+            current = Some(row);
         }
         if let Some(last) = current {
-            res.push(last.to_tsv_row());
+            f(&last);
         }
+    }
+
+    /// Aggregates consecutive identical way-tag messages into summary TSV rows.
+    pub fn aggregate_messages(&self) -> Vec<String> {
+        let mut res = Vec::new();
+        self.for_each_aggregated_message(|row| {
+            let mut line = String::with_capacity(
+                64 + row.way_key_values.len() + row.node_key_values.map_or(0, str::len),
+            );
+            row.write_tsv_row(&mut line);
+            res.push(line);
+        });
         res
     }
 }

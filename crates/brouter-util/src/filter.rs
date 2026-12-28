@@ -22,10 +22,13 @@ impl Hasher for FastHasher {
 
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
+        const CHUNK_MARK: u64 = 0x9e37_79b9_7f4a_7c15;
         let (chunks, remainder) = bytes.as_chunks::<8>();
-        for chunk in chunks {
-            let v = u64::from_ne_bytes(*chunk);
-            self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x517c_c1b7_2722_0a95);
+        for &chunk in chunks {
+            let word = u64::from_ne_bytes(chunk);
+            let mixed = (self.0.rotate_left(5) ^ word ^ CHUNK_MARK)
+                .wrapping_mul(0x517c_c1b7_2722_0a95);
+            self.0 = mixed ^ (mixed >> 32);
         }
         for &b in remainder {
             self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
@@ -38,27 +41,12 @@ impl Hasher for FastHasher {
     }
 
     #[inline]
-    fn write_i32(&mut self, i: i32) {
-        self.write_u32(i as u32);
-    }
-
-    #[inline]
     fn write_u64(&mut self, i: u64) {
         self.0 = (self.0 ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
     }
 
     #[inline]
-    fn write_i64(&mut self, i: i64) {
-        self.write_u64(i as u64);
-    }
-
-    #[inline]
     fn write_usize(&mut self, i: usize) {
-        self.write_u64(i as u64);
-    }
-
-    #[inline]
-    fn write_isize(&mut self, i: isize) {
         self.write_u64(i as u64);
     }
 }
@@ -116,5 +104,27 @@ mod tests {
         let b = u.unify(b"highway=cycleway");
         assert!(Arc::ptr_eq(&a, &b));
         assert_eq!(u.len(), 1);
+    }
+
+    #[test]
+    fn fast_hasher_avoids_chunk_collisions_on_tag_slices() {
+        let mut hashes = HashSet::new();
+        for i in 0..10_000u32 {
+            let tag = format!("cycleway=lane_{i:04}");
+            assert!(
+                hashes.insert(FastBuildHasher.hash_one(tag.as_bytes())),
+                "collision at {tag}"
+            );
+        }
+        // Trailing-zero slices remain distinct
+        let mut tz_hashes = HashSet::new();
+        for n in 0..24usize {
+            let mut s = vec![b'a'];
+            s.resize(1 + n, 0);
+            assert!(
+                tz_hashes.insert(FastBuildHasher.hash_one(s.as_slice())),
+                "collision at trailing_zeros={n}"
+            );
+        }
     }
 }

@@ -32,6 +32,8 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 criterion = "0.5"
+reqwest = { workspace = true, features = ["json"] }
+tokio = { workspace = true, features = ["process"] }
 tower.workspace = true
 rmcp = { workspace = true, features = ["client", "transport-io"] }
 
