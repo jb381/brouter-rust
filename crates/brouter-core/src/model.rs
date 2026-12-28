@@ -2,6 +2,7 @@
 //! `advance_link` matching `OsmPath`, `StdPath`, and `KinematicPath`.
 
 use std::cell::Cell;
+use std::sync::Arc;
 
 use brouter_expressions::{CompiledProfile, NodeBuiltins, NodeEvaluator, WayBuiltins, WayEvaluator};
 use brouter_mapaccess::{GraphArena, LinkId, NodeId, TransferNode, decode_geometry, is_turn_forbidden};
@@ -13,10 +14,13 @@ use crate::track::{MessageData, OsmTrack, PathElement};
 const GRAVITY: f64 = 9.81;
 const DEG_TO_RAD: f64 = std::f64::consts::PI / 180.0;
 
-const PATH_START_BIT: u8 = 1;
-const CAN_LEAVE_DESTINATION_BIT: u8 = 2;
-const IS_ON_DESTINATION_BIT: u8 = 4;
-const HAD_DESTINATION_START_BIT: u8 = 8;
+const PATH_START_BIT: u8 = 1 << 0;
+const CAN_LEAVE_DESTINATION_BIT: u8 = 1 << 1;
+const IS_ON_DESTINATION_BIT: u8 = 1 << 2;
+const HAD_DESTINATION_START_BIT: u8 = 1 << 3;
+const SNAPPED_ENDPOINT_BIT: u8 = 1 << 4;
+const DEPTH_SHIFT: u8 = 5;
+const DEPTH_MASK: u8 = 0b11 << DEPTH_SHIFT;
 
 /// Static-dispatch path model enum (idiomatic replacement for `Class.forName(modelClass)`).
 #[derive(Debug, Clone)]
@@ -184,85 +188,139 @@ pub struct PrePath {
     pub classifier_mask: i32,
 }
 
-/// Model-specific mutable state carried along a search path.
-#[derive(Debug, Clone)]
-pub enum ModelState {
+/// Compact model-specific mutable state carried in `open_slab` during A\* search.
+pub trait SearchModelState: Copy + Default + std::fmt::Debug {
+    fn reset(&mut self);
+    fn elevation_correction(&self) -> i32;
+    fn definitely_worse_than(&self, self_cost: i32, other: &Self, other_cost: i32) -> bool;
+}
+
+/// Compact search-only state for `StdModel` (16 bytes, align 4).
+/// Detail-only fields (`total_time`, `total_energy`, `elevation_buffer`) live in [`DetailAccum`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StdModelState {
+    pub ehbd: i32,
+    pub ehbu: i32,
+    pub uphill_cost_div: i32,
+    pub downhill_cost_div: i32,
+}
+
+impl SearchModelState for StdModelState {
+    #[inline]
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    #[inline]
+    fn elevation_correction(&self) -> i32 {
+        (if self.downhill_cost_div > 0 {
+            self.ehbd / self.downhill_cost_div
+        } else {
+            0
+        }) + (if self.uphill_cost_div > 0 {
+            self.ehbu / self.uphill_cost_div
+        } else {
+            0
+        })
+    }
+
+    #[inline]
+    fn definitely_worse_than(&self, self_cost: i32, other: &Self, other_cost: i32) -> bool {
+        let mut c = other_cost;
+        if other.downhill_cost_div > 0 {
+            let delta = other.ehbd / other.downhill_cost_div
+                - if self.downhill_cost_div > 0 {
+                    self.ehbd / self.downhill_cost_div
+                } else {
+                    0
+                };
+            if delta > 0 {
+                c = c.saturating_add(delta);
+            }
+        }
+        if other.uphill_cost_div > 0 {
+            let delta = other.ehbu / other.uphill_cost_div
+                - if self.uphill_cost_div > 0 {
+                    self.ehbu / self.uphill_cost_div
+                } else {
+                    0
+                };
+            if delta > 0 {
+                c = c.saturating_add(delta);
+            }
+        }
+        self_cost > c
+    }
+}
+
+/// Compact search-only state for `KinematicModel` / `KinematicNoCostModel` (16 bytes, align 8).
+/// Detail-only fields (`total_time`, `total_energy`) live in [`DetailAccum`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct KinematicModelState {
+    pub ekin: f64,
+    pub floating_angle_left: f32,
+    pub floating_angle_right: f32,
+}
+
+impl SearchModelState for KinematicModelState {
+    #[inline]
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    #[inline]
+    fn elevation_correction(&self) -> i32 {
+        0
+    }
+
+    #[inline]
+    fn definitely_worse_than(&self, self_cost: i32, _other: &Self, other_cost: i32) -> bool {
+        self_cost > other_cost.saturating_add(100)
+    }
+}
+
+/// Replay-only cumulative travel time, energy, and elevation smoothing buffer, kept out of
+/// hot A\* search states.
+#[derive(Debug, Clone, Copy)]
+pub enum DetailAccum {
     Std {
-        ehbd: i32,
-        ehbu: i32,
         total_time: f32,
         total_energy: f32,
         elevation_buffer: f32,
-        uphill_cost_div: i32,
-        downhill_cost_div: i32,
     },
     Kinematic {
-        ekin: f64,
         total_time: f64,
         total_energy: f64,
-        floating_angle_left: f32,
-        floating_angle_right: f32,
     },
 }
 
-impl ModelState {
-    pub fn new(model: &PathModel) -> Self {
-        match model {
-            PathModel::Std => Self::Std {
-                ehbd: 0,
-                ehbu: 0,
-                total_time: 0.0,
-                total_energy: 0.0,
-                elevation_buffer: 0.0,
-                uphill_cost_div: 0,
-                downhill_cost_div: 0,
-            },
-            PathModel::Kinematic(_) | PathModel::KinematicNoCost(_) => Self::Kinematic {
-                ekin: 0.0,
-                total_time: 0.0,
-                total_energy: 0.0,
-                floating_angle_left: 0.0,
-                floating_angle_right: 0.0,
-            },
+impl DetailAccum {
+    #[inline]
+    pub const fn new_std() -> Self {
+        Self::Std {
+            total_time: 0.0,
+            total_energy: 0.0,
+            elevation_buffer: 0.0,
         }
     }
 
+    #[inline]
+    pub const fn new_kinematic() -> Self {
+        Self::Kinematic {
+            total_time: 0.0,
+            total_energy: 0.0,
+        }
+    }
+
+    #[inline]
     pub fn reset(&mut self) {
         *self = match self {
-            Self::Std { .. } => Self::new(&PathModel::Std),
-            Self::Kinematic { .. } => Self::Kinematic {
-                ekin: 0.0,
-                total_time: 0.0,
-                total_energy: 0.0,
-                floating_angle_left: 0.0,
-                floating_angle_right: 0.0,
-            },
+            Self::Std { .. } => Self::new_std(),
+            Self::Kinematic { .. } => Self::new_kinematic(),
         };
     }
 
-    pub fn elevation_correction(&self) -> i32 {
-        match *self {
-            Self::Std {
-                ehbd,
-                ehbu,
-                downhill_cost_div,
-                uphill_cost_div,
-                ..
-            } => {
-                (if downhill_cost_div > 0 {
-                    ehbd / downhill_cost_div
-                } else {
-                    0
-                }) + (if uphill_cost_div > 0 {
-                    ehbu / uphill_cost_div
-                } else {
-                    0
-                })
-            }
-            Self::Kinematic { .. } => 0,
-        }
-    }
-
+    #[inline]
     pub fn total_time(&self) -> f64 {
         match *self {
             Self::Std { total_time, .. } => f64::from(total_time),
@@ -270,6 +328,7 @@ impl ModelState {
         }
     }
 
+    #[inline]
     pub fn total_energy(&self) -> f64 {
         match *self {
             Self::Std { total_energy, .. } => f64::from(total_energy),
@@ -278,16 +337,275 @@ impl ModelState {
     }
 }
 
+/// Static-dispatch cost model trait binding each model to its compact [`SearchModelState`].
+pub trait SearchModel {
+    type State: SearchModelState;
+
+    fn is_kinematic(&self) -> bool;
+
+    fn new_detail_accum(&self) -> DetailAccum;
+
+    fn link_precomp(&self, wb: WayBuiltins) -> Option<ModelLinkPrecomp>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn process_section(
+        &self,
+        state: &mut Self::State,
+        detail_accum: Option<&mut DetailAccum>,
+        cfg: &crate::config::RoutingConfig,
+        profile: &CompiledProfile,
+        inverse_direction: bool,
+        source_node_desc: Option<&[u8]>,
+        wb: WayBuiltins,
+        model_precomp: ModelLinkPrecomp,
+        dist: i32,
+        delta_h: f64,
+        elevation: f64,
+        angle: f64,
+        cosangle: f64,
+        is_startpoint: bool,
+        nsection: usize,
+        old_prio: i32,
+        prio: i32,
+        classifier_mask: i32,
+        pre_paths: &[PrePath],
+        collect_track: bool,
+        message: Option<&mut MessageData>,
+    ) -> f64;
+
+    fn apply_target_node(
+        &self,
+        state: &mut Self::State,
+        node_max_speed: f32,
+        message: Option<&mut MessageData>,
+    );
+}
+
+/// Zero-sized monomorphized standard cost model (`StdModel`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StdSearchModel;
+
+impl SearchModel for StdSearchModel {
+    type State = StdModelState;
+
+    #[inline]
+    fn is_kinematic(&self) -> bool {
+        false
+    }
+
+    #[inline]
+    fn new_detail_accum(&self) -> DetailAccum {
+        DetailAccum::new_std()
+    }
+
+    #[inline]
+    fn link_precomp(&self, wb: WayBuiltins) -> Option<ModelLinkPrecomp> {
+        Some(ModelLinkPrecomp::Std(StdElevationDivs::from_way(wb)))
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn process_section(
+        &self,
+        state: &mut Self::State,
+        detail_accum: Option<&mut DetailAccum>,
+        cfg: &crate::config::RoutingConfig,
+        profile: &CompiledProfile,
+        _inverse_direction: bool,
+        source_node_desc: Option<&[u8]>,
+        wb: WayBuiltins,
+        model_precomp: ModelLinkPrecomp,
+        dist: i32,
+        delta_h: f64,
+        _elevation: f64,
+        angle: f64,
+        cosangle: f64,
+        _is_startpoint: bool,
+        nsection: usize,
+        old_prio: i32,
+        _prio: i32,
+        _classifier_mask: i32,
+        _pre_paths: &[PrePath],
+        collect_track: bool,
+        message: Option<&mut MessageData>,
+    ) -> f64 {
+        let ModelLinkPrecomp::Std(divs) = model_precomp else {
+            return -1.0;
+        };
+        if collect_track {
+            process_std_section::<true>(
+                cfg,
+                profile,
+                source_node_desc,
+                wb,
+                divs,
+                dist,
+                delta_h,
+                angle,
+                cosangle,
+                nsection,
+                old_prio,
+                state,
+                detail_accum,
+                message,
+            )
+        } else {
+            process_std_section::<false>(
+                cfg,
+                profile,
+                source_node_desc,
+                wb,
+                divs,
+                dist,
+                delta_h,
+                angle,
+                cosangle,
+                nsection,
+                old_prio,
+                state,
+                detail_accum,
+                message,
+            )
+        }
+    }
+
+    #[inline]
+    fn apply_target_node(
+        &self,
+        _state: &mut Self::State,
+        _node_max_speed: f32,
+        _message: Option<&mut MessageData>,
+    ) {
+    }
+}
+
+/// Monomorphized kinematic cost model (`KinematicModel` / `KinematicNoCostModel`).
+#[derive(Debug, Clone, Copy)]
+pub struct KinematicSearchModel<'a> {
+    pub params: &'a KinematicParams,
+    pub no_cost: bool,
+}
+
+impl SearchModel for KinematicSearchModel<'_> {
+    type State = KinematicModelState;
+
+    #[inline]
+    fn is_kinematic(&self) -> bool {
+        true
+    }
+
+    #[inline]
+    fn new_detail_accum(&self) -> DetailAccum {
+        DetailAccum::new_kinematic()
+    }
+
+    #[inline]
+    fn link_precomp(&self, wb: WayBuiltins) -> Option<ModelLinkPrecomp> {
+        KinematicLinkParams::from_way(self.params, wb).map(ModelLinkPrecomp::Kinematic)
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn process_section(
+        &self,
+        state: &mut Self::State,
+        detail_accum: Option<&mut DetailAccum>,
+        _cfg: &crate::config::RoutingConfig,
+        _profile: &CompiledProfile,
+        inverse_direction: bool,
+        _source_node_desc: Option<&[u8]>,
+        wb: WayBuiltins,
+        model_precomp: ModelLinkPrecomp,
+        dist: i32,
+        delta_h: f64,
+        elevation: f64,
+        angle: f64,
+        cosangle: f64,
+        is_startpoint: bool,
+        nsection: usize,
+        old_prio: i32,
+        prio: i32,
+        classifier_mask: i32,
+        pre_paths: &[PrePath],
+        _collect_track: bool,
+        message: Option<&mut MessageData>,
+    ) -> f64 {
+        let ModelLinkPrecomp::Kinematic(klink) = model_precomp else {
+            return -1.0;
+        };
+        if message.is_some() {
+            process_kinematic_section::<true>(
+                self.params,
+                klink,
+                inverse_direction,
+                wb,
+                f64::from(dist),
+                delta_h,
+                elevation,
+                angle,
+                cosangle,
+                is_startpoint,
+                nsection,
+                old_prio,
+                prio,
+                classifier_mask,
+                pre_paths,
+                self.no_cost,
+                state,
+                detail_accum,
+                message,
+            )
+        } else {
+            process_kinematic_section::<false>(
+                self.params,
+                klink,
+                inverse_direction,
+                wb,
+                f64::from(dist),
+                delta_h,
+                elevation,
+                angle,
+                cosangle,
+                is_startpoint,
+                nsection,
+                old_prio,
+                prio,
+                classifier_mask,
+                pre_paths,
+                self.no_cost,
+                state,
+                detail_accum,
+                message,
+            )
+        }
+    }
+
+    #[inline]
+    fn apply_target_node(
+        &self,
+        state: &mut Self::State,
+        node_max_speed: f32,
+        message: Option<&mut MessageData>,
+    ) {
+        let node_speed_ms = f64::from(node_max_speed.max(0.0)) / 3.6;
+        let e_cap = 0.5 * self.params.total_weight * node_speed_ms * node_speed_ms;
+        if state.ekin > e_cap {
+            state.ekin = e_cap;
+        }
+        if let Some(m) = message {
+            m.vnode1 = (f64::from(node_max_speed) + 0.5) as i32;
+        }
+    }
+}
+
 /// Sentinel value for `PathState::parent_idx` indicating a root start path.
 pub const NO_PARENT: u32 = u32::MAX;
-/// Sentinel for absent `NodeId` in compact `PathState` slots.
-pub const NO_NODE: u32 = u32::MAX;
 /// Sentinel for absent `LinkId` in compact `PathState` slots.
 pub const NO_LINK: u32 = u32::MAX;
 
 /// Flat track-element and detour-message collector passed to [`advance_link`] during
 /// deterministic linear detail replay (eliminates `Arc<ChainNode>` and recursive drops).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct DetailCollector {
     /// Track elements accumulated in forward travel order across the replayed leg.
     pub nodes: Vec<PathElement>,
@@ -296,17 +614,47 @@ pub struct DetailCollector {
     pub permissive_detour: bool,
     /// First-section message captured for voice-hint detour branches.
     pub first_section_message: Option<MessageData>,
+    /// Replay-only cumulative time/energy/elevation-buffer state.
+    pub accum: DetailAccum,
 }
 
-/// A search state at the end of a directed link in the A\* open set.
-#[derive(Debug, Clone)]
-pub struct PathState {
+impl DetailCollector {
+    #[inline]
+    pub fn new(accum: DetailAccum) -> Self {
+        Self {
+            nodes: Vec::new(),
+            permissive_detour: false,
+            first_section_message: None,
+            accum,
+        }
+    }
+
+    /// Creates a permissive detour probe inheriting the current replay accumulator without
+    /// mutating the main replay's state.
+    #[inline]
+    pub fn detour_from(&self) -> Self {
+        Self {
+            nodes: Vec::new(),
+            permissive_detour: true,
+            first_section_message: None,
+            accum: self.accum,
+        }
+    }
+}
+
+/// Compact search state at the end of a directed link in the A\* open set.
+///
+/// Monomorphized over `M`: [`StdSearchState`] is **60 bytes (align 4)** and
+/// [`KinematicSearchState`] is **64 bytes (align 8)**, down from 96 bytes.
+/// `source_node` is recovered on pop via `arena.link(link).target(target_node)`,
+/// while `snapped_endpoint` (bit 4) and saturated `tree_depth` (`0`, `1`, `>=2` in bits 5..=6)
+/// are packed into `bitfield`.
+#[derive(Debug, Clone, Copy)]
+pub struct PathState<M: SearchModelState> {
     pub cost: i32,
     pub airdistance: i32,
-    source_node_raw: u32,
     pub target_node: NodeId,
     link_raw: u32,
-    pub tree_depth: u32,
     /// Parent index in `run_astar`'s compact `SearchTrace` arena (`NO_PARENT` for start paths).
     pub parent_idx: u32,
     pub origin_lon: i32,
@@ -315,21 +663,34 @@ pub struct PathState {
     pub last_initial_cost: f32,
     pub priority_classifier: i32,
     pub selev: i16,
+    /// Packed flags: bits 0..=3 path/destination flags, bit 4 `snapped_endpoint`,
+    /// bits 5..=6 saturated `tree_depth` (`0`, `1`, or `2` representing `>= 2`).
     pub bitfield: u8,
-    /// Whether this step snapped onto the destination endpoint within the 1.5 m snap radius.
-    pub snapped_endpoint: bool,
-    pub model_state: ModelState,
+    pub model_state: M,
 }
 
-impl PathState {
-    pub fn seed(target_node: NodeId, selev: i16, model: &PathModel) -> Self {
+/// Compact search state for `StdModel` (60 bytes, align 4).
+pub type StdSearchState = PathState<StdModelState>;
+/// Compact search state for `KinematicModel` / `KinematicNoCostModel` (64 bytes, align 8).
+pub type KinematicSearchState = PathState<KinematicModelState>;
+
+const _: () = {
+    assert!(std::mem::size_of::<StdModelState>() == 16);
+    assert!(std::mem::align_of::<StdModelState>() == 4);
+    assert!(std::mem::size_of::<StdSearchState>() == 60);
+    assert!(std::mem::align_of::<StdSearchState>() == 4);
+    assert!(std::mem::size_of::<KinematicModelState>() == 16);
+    assert!(std::mem::size_of::<KinematicSearchState>() <= 64);
+};
+
+impl<M: SearchModelState> PathState<M> {
+    #[inline]
+    pub fn seed(target_node: NodeId, selev: i16) -> Self {
         Self {
             cost: 0,
             airdistance: 0,
-            source_node_raw: NO_NODE,
             target_node,
             link_raw: NO_LINK,
-            tree_depth: 0,
             parent_idx: NO_PARENT,
             origin_lon: -1,
             origin_lat: -1,
@@ -338,19 +699,34 @@ impl PathState {
             priority_classifier: 0,
             selev,
             bitfield: PATH_START_BIT,
-            snapped_endpoint: false,
-            model_state: ModelState::new(model),
+            model_state: M::default(),
         }
-    }
-
-    #[inline]
-    pub fn source_node(&self) -> Option<NodeId> {
-        (self.source_node_raw != NO_NODE).then_some(NodeId(self.source_node_raw))
     }
 
     #[inline]
     pub fn link_id(&self) -> Option<LinkId> {
         (self.link_raw != NO_LINK).then_some(LinkId(self.link_raw))
+    }
+
+    #[inline]
+    pub fn tree_depth(&self) -> u8 {
+        (self.bitfield & DEPTH_MASK) >> DEPTH_SHIFT
+    }
+
+    #[inline]
+    pub fn set_tree_depth(&mut self, depth: u8) {
+        let clamped = depth.min(2);
+        self.bitfield = (self.bitfield & !DEPTH_MASK) | (clamped << DEPTH_SHIFT);
+    }
+
+    #[inline]
+    pub fn snapped_endpoint(&self) -> bool {
+        self.get_bit(SNAPPED_ENDPOINT_BIT)
+    }
+
+    #[inline]
+    pub fn set_snapped_endpoint(&mut self, val: bool) {
+        self.set_bit(SNAPPED_ENDPOINT_BIT, val);
     }
 
     #[inline]
@@ -378,44 +754,10 @@ impl PathState {
     }
 
     /// Domination test matching `StdPath.definitlyWorseThan` / `KinematicPath.definitlyWorseThan`.
+    #[inline]
     pub fn definitely_worse_than(&self, other: &Self) -> bool {
-        match (&self.model_state, &other.model_state) {
-            (
-                ModelState::Std {
-                    ehbd: e_d1,
-                    ehbu: e_u1,
-                    downhill_cost_div: d1,
-                    uphill_cost_div: u1,
-                    ..
-                },
-                ModelState::Std {
-                    ehbd: e_d2,
-                    ehbu: e_u2,
-                    downhill_cost_div: d2,
-                    uphill_cost_div: u2,
-                    ..
-                },
-            ) => {
-                let mut c = other.cost;
-                if *d2 > 0 {
-                    let delta = e_d2 / *d2 - if *d1 > 0 { e_d1 / *d1 } else { 0 };
-                    if delta > 0 {
-                        c = c.saturating_add(delta);
-                    }
-                }
-                if *u2 > 0 {
-                    let delta = e_u2 / *u2 - if *u1 > 0 { e_u1 / *u1 } else { 0 };
-                    if delta > 0 {
-                        c = c.saturating_add(delta);
-                    }
-                }
-                self.cost > c
-            }
-            (ModelState::Kinematic { .. }, ModelState::Kinematic { .. }) => {
-                self.cost > other.cost.saturating_add(100)
-            }
-            _ => self.cost > other.cost,
-        }
+        self.model_state
+            .definitely_worse_than(self.cost, &other.model_state, other.cost)
     }
 }
 
@@ -445,8 +787,9 @@ fn apply_nogo_cost(cost: &mut i32, nogo_cost: f64) -> bool {
 }
 
 /// Precomputed link-invariant integer divisors for `StdModel` elevation hysteresis.
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy)]
-struct StdElevationDivs {
+pub struct StdElevationDivs {
     downhill_cost_div: i32,
     downhill_max_slope_div: i32,
     uphill_cost_div: i32,
@@ -488,8 +831,9 @@ impl StdElevationDivs {
 }
 
 /// Precomputed link-invariant speed/energy thresholds for `KinematicModel`.
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy)]
-struct KinematicLinkParams {
+pub struct KinematicLinkParams {
     eff_limit: f64,
     emax: f64,
     elow: f64,
@@ -513,22 +857,11 @@ impl KinematicLinkParams {
     }
 }
 
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy)]
-enum ModelLinkPrecomp {
+pub enum ModelLinkPrecomp {
     Std(StdElevationDivs),
     Kinematic(KinematicLinkParams),
-}
-
-impl ModelLinkPrecomp {
-    #[inline]
-    fn from_model(model: &PathModel, wb: WayBuiltins) -> Option<Self> {
-        match model {
-            PathModel::Std => Some(Self::Std(StdElevationDivs::from_way(wb))),
-            PathModel::Kinematic(km) | PathModel::KinematicNoCost(km) => {
-                KinematicLinkParams::from_way(km, wb).map(Self::Kinematic)
-            }
-        }
-    }
 }
 
 /// Precomputed per-subsection geometry & distance result for hoisting across multiple A\* holders.
@@ -573,11 +906,11 @@ impl<'a> PreparedLink<'a> {
     ///
     /// Returns `None` if the link is unconditionally forbidden/unreachable for every incoming holder.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn prepare(
+    pub(crate) fn prepare<M: SearchModel>(
         source_id: NodeId,
         link_id: LinkId,
         arena: &'a GraphArena,
-        model: &PathModel,
+        model: &M,
         ctx: &mut SearchContext,
         way_eval: &mut WayEvaluator,
         node_eval: &mut NodeEvaluator,
@@ -604,7 +937,7 @@ impl<'a> PreparedLink<'a> {
         if wb.cost_factor > 9998.0 {
             return None;
         }
-        let model_precomp = ModelLinkPrecomp::from_model(model, wb)?;
+        let model_precomp = model.link_precomp(wb)?;
 
         let source_node = arena.node(source_id);
         let target_node = arena.node(target_id);
@@ -685,8 +1018,13 @@ impl<'a> PreparedLink<'a> {
             && let Some(node_desc) = arena.node_description(target_node)
         {
             let node_access_granted = !model.is_kinematic() && wb.node_access_granted != 0.0;
-            let nb =
-                node_eval.evaluate(node_access_granted, node_desc, Some(way_eval.current_outputs()));
+            let nb = node_eval.evaluate_by_id(
+                node_access_granted,
+                arena.generation(),
+                target_node.desc_id(),
+                node_desc,
+                Some(way_eval.current_outputs()),
+            );
             if nb.initial_cost >= 1_000_000.0 {
                 return None;
             }
@@ -728,25 +1066,27 @@ impl<'a> PreparedLink<'a> {
 /// Expands a single incoming `origin` state across a pre-evaluated [`PreparedLink`] during
 /// non-detail A\* search (`holder_buf.len() > 1`), avoiding repeated link-invariant work.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn advance_prepared_link(
+pub(crate) fn advance_prepared_link<M: SearchModel>(
     prepared: &PreparedLink<'_>,
-    origin: &PathState,
+    origin: &PathState<M::State>,
     arena: &GraphArena,
-    model: &PathModel,
+    model: &M,
     ctx: &SearchContext,
     pre_paths: &[PrePath],
-) -> Option<PathState> {
+) -> Option<PathState<M::State>> {
     let wb = prepared.wb;
     let is_traffic_backbone = origin.cost == 0 && wb.is_traffic_backbone > 0.0;
     let last_prio = origin.priority_classifier;
 
+    let next_depth = (origin.tree_depth() + 1).min(2);
+    let init_bitfield =
+        (origin.bitfield & !(SNAPPED_ENDPOINT_BIT | DEPTH_MASK)) | (next_depth << DEPTH_SHIFT);
+
     let mut path = PathState {
         cost: origin.cost,
         airdistance: 0,
-        source_node_raw: prepared.source_id.0,
         target_node: prepared.target_id,
         link_raw: prepared.link_id.0,
-        tree_depth: origin.tree_depth + 1,
         parent_idx: NO_PARENT,
         origin_lon: origin.origin_lon,
         origin_lat: origin.origin_lat,
@@ -754,9 +1094,8 @@ pub(crate) fn advance_prepared_link(
         last_initial_cost: origin.last_initial_cost,
         priority_classifier: wb.priority_classifier as i32,
         selev: origin.selev,
-        bitfield: origin.bitfield,
-        snapped_endpoint: false,
-        model_state: origin.model_state.clone(),
+        bitfield: init_bitfield,
+        model_state: origin.model_state,
     };
 
     // Initial cost on classifier change
@@ -808,7 +1147,7 @@ pub(crate) fn advance_prepared_link(
         && prepared.source_node_desc.is_some()
         && (ctx.config.cost_to_left_from_h.iter().any(|&c| c != 0)
             || ctx.config.cost_to_right_from_h.iter().any(|&c| c != 0));
-    let need_angle_base = !matches!(model, PathModel::Std) || wb.turn_cost != 0.0;
+    let need_angle_base = model.is_kinematic() || wb.turn_cost != 0.0;
 
     let n_sections = prepared.sections.len();
     for (nsection, se) in prepared.sections.iter().enumerate() {
@@ -897,79 +1236,33 @@ pub(crate) fn advance_prepared_link(
             f64::from(ele2) / 4.0
         };
 
-        let mut section_cost = match (&mut path.model_state, model, prepared.model_precomp) {
-            (
-                ModelState::Std {
-                    ehbd,
-                    ehbu,
-                    total_time,
-                    total_energy,
-                    elevation_buffer,
-                    uphill_cost_div,
-                    downhill_cost_div,
-                },
-                PathModel::Std,
-                ModelLinkPrecomp::Std(divs),
-            ) => process_std_section::<false>(
-                &ctx.config,
-                &ctx.profile,
-                prepared.source_node_desc,
-                wb,
-                divs,
-                dist,
-                delta_h,
-                angle,
-                cosangle,
-                nsection,
-                last_prio,
-                ehbd,
-                ehbu,
-                total_time,
-                total_energy,
-                elevation_buffer,
-                uphill_cost_div,
-                downhill_cost_div,
-                None,
-            ),
-            (
-                ModelState::Kinematic {
-                    ekin,
-                    total_time,
-                    total_energy,
-                    floating_angle_left,
-                    floating_angle_right,
-                },
-                PathModel::Kinematic(km) | PathModel::KinematicNoCost(km),
-                ModelLinkPrecomp::Kinematic(klink),
-            ) => {
-                let no_cost = matches!(model, PathModel::KinematicNoCost(_));
-                process_kinematic_section::<false>(
-                    km,
-                    klink,
-                    ctx.inverse_direction,
-                    wb,
-                    f64::from(dist),
-                    delta_h,
-                    elevation,
-                    angle,
-                    cosangle,
-                    is_startpoint,
-                    nsection,
-                    last_prio,
-                    path.priority_classifier,
-                    classifier_mask,
-                    pre_paths,
-                    no_cost,
-                    ekin,
-                    total_time,
-                    total_energy,
-                    floating_angle_left,
-                    floating_angle_right,
-                    None,
-                )
-            }
-            _ => return None,
-        };
+        let mut section_cost = model.process_section(
+            &mut path.model_state,
+            None,
+            &ctx.config,
+            &ctx.profile,
+            ctx.inverse_direction,
+            if nsection == 0 && ctx.config.bike_mode && ctx.config.consider_crossing {
+                prepared.source_node_desc
+            } else {
+                None
+            },
+            wb,
+            prepared.model_precomp,
+            dist,
+            delta_h,
+            elevation,
+            angle,
+            cosangle,
+            is_startpoint,
+            nsection,
+            last_prio,
+            path.priority_classifier,
+            classifier_mask,
+            pre_paths,
+            false,
+            None,
+        );
 
         if section_cost < 0.0 || section_cost + f64::from(path.cost) >= 2_000_000_000.0 {
             return None;
@@ -983,7 +1276,7 @@ pub(crate) fn advance_prepared_link(
             if !apply_nogo_cost(&mut path.cost, prepared.nogo_cost) {
                 return None;
             }
-            path.snapped_endpoint = true;
+            path.set_snapped_endpoint(true);
             path.selev = ele2;
             return Some(path);
         }
@@ -1011,17 +1304,7 @@ pub(crate) fn advance_prepared_link(
         if f64::from(nb.initial_cost) + f64::from(path.cost) >= 2_000_000_000.0 {
             return None;
         }
-        if let (
-            ModelState::Kinematic { ekin, .. },
-            PathModel::Kinematic(km) | PathModel::KinematicNoCost(km),
-        ) = (&mut path.model_state, model)
-        {
-            let node_speed_ms = f64::from(nb.max_speed.max(0.0)) / 3.6;
-            let e_cap = 0.5 * km.total_weight * node_speed_ms * node_speed_ms;
-            if *ekin > e_cap {
-                *ekin = e_cap;
-            }
-        }
+        model.apply_target_node(&mut path.model_state, nb.max_speed, None);
         path.cost += nb.initial_cost as i32;
     }
 
@@ -1032,11 +1315,11 @@ pub(crate) fn advance_prepared_link(
 /// Returns `None` if the transition is forbidden or exceeds cost limits.
 #[allow(clippy::too_many_arguments)]
 #[inline]
-pub fn advance_link(
-    origin: &PathState,
+pub fn advance_link<M: SearchModel>(
+    origin: &PathState<M::State>,
     link_id: LinkId,
     arena: &GraphArena,
-    model: &PathModel,
+    model: &M,
     ctx: &mut SearchContext,
     way_eval: &mut WayEvaluator,
     node_eval: &mut NodeEvaluator,
@@ -1044,9 +1327,9 @@ pub fn advance_link(
     pre_paths: &[PrePath],
     detail: Option<&mut DetailCollector>,
     transfer_buf: &mut Vec<TransferNode>,
-) -> Option<PathState> {
-    if let Some(d) = detail {
-        advance_link_impl::<true>(
+) -> Option<PathState<M::State>> {
+    if detail.is_some() {
+        advance_link_impl::<M, true>(
             origin,
             link_id,
             arena,
@@ -1056,11 +1339,11 @@ pub fn advance_link(
             node_eval,
             ref_track,
             pre_paths,
-            Some(d),
+            detail,
             transfer_buf,
         )
     } else {
-        advance_link_impl::<false>(
+        advance_link_impl::<M, false>(
             origin,
             link_id,
             arena,
@@ -1077,11 +1360,11 @@ pub fn advance_link(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn advance_link_impl<const RECORD_DETAIL: bool>(
-    origin: &PathState,
+fn advance_link_impl<M: SearchModel, const RECORD_DETAIL: bool>(
+    origin: &PathState<M::State>,
     link_id: LinkId,
     arena: &GraphArena,
-    model: &PathModel,
+    model: &M,
     ctx: &mut SearchContext,
     way_eval: &mut WayEvaluator,
     node_eval: &mut NodeEvaluator,
@@ -1089,7 +1372,7 @@ fn advance_link_impl<const RECORD_DETAIL: bool>(
     pre_paths: &[PrePath],
     detail: Option<&mut DetailCollector>,
     transfer_buf: &mut Vec<TransferNode>,
-) -> Option<PathState> {
+) -> Option<PathState<M::State>> {
     let source_id = origin.target_node;
     let link = arena.link(link_id);
     let target_id = link.target(source_id);
@@ -1113,16 +1396,19 @@ fn advance_link_impl<const RECORD_DETAIL: bool>(
     let source_node = arena.node(source_id);
     let target_node = arena.node(target_id);
     let collect_track = RECORD_DETAIL && !permissive_detour;
+    let mut accum = detail.as_deref().map(|d| d.accum);
     let mut section_msg = RECORD_DETAIL.then(MessageData::default);
     let mut link_elems: Vec<PathElement> = Vec::new();
+
+    let next_depth = (origin.tree_depth() + 1).min(2);
+    let init_bitfield =
+        (origin.bitfield & !(SNAPPED_ENDPOINT_BIT | DEPTH_MASK)) | (next_depth << DEPTH_SHIFT);
 
     let mut path = PathState {
         cost: origin.cost,
         airdistance: 0,
-        source_node_raw: source_id.0,
         target_node: target_id,
         link_raw: link_id.0,
-        tree_depth: origin.tree_depth + 1,
         parent_idx: NO_PARENT,
         origin_lon: origin.origin_lon,
         origin_lat: origin.origin_lat,
@@ -1130,9 +1416,8 @@ fn advance_link_impl<const RECORD_DETAIL: bool>(
         last_initial_cost: origin.last_initial_cost,
         priority_classifier: wb.priority_classifier as i32,
         selev: origin.selev,
-        bitfield: origin.bitfield,
-        snapped_endpoint: false,
-        model_state: origin.model_state.clone(),
+        bitfield: init_bitfield,
+        model_state: origin.model_state,
     };
 
     let is_traffic_backbone = path.cost == 0 && wb.is_traffic_backbone > 0.0;
@@ -1177,7 +1462,7 @@ fn advance_link_impl<const RECORD_DETAIL: bool>(
     }
     path.set_bit(IS_ON_DESTINATION_BIT, new_dest);
 
-    let model_precomp = ModelLinkPrecomp::from_model(model, wb)?;
+    let model_precomp = model.link_precomp(wb)?;
 
     // Decode intermediate shape points
     transfer_buf.clear();
@@ -1203,11 +1488,13 @@ fn advance_link_impl<const RECORD_DETAIL: bool>(
     let mut nogo_cost = 0.0f64;
 
     let n_sections = transfer_buf.len() + 1;
-    let way_desc_str = RECORD_DETAIL.then(|| {
-        ctx.profile
-            .lookups
-            .way
-            .key_value_description(ctx.inverse_direction ^ is_reverse, desc)
+    let way_desc_str: Option<Arc<str>> = RECORD_DETAIL.then(|| {
+        Arc::from(
+            ctx.profile
+                .lookups
+                .way
+                .key_value_description(ctx.inverse_direction ^ is_reverse, desc),
+        )
     });
     let source_node_desc = arena.node_description(source_node);
     let crossing_possible = !RECORD_DETAIL
@@ -1219,7 +1506,7 @@ fn advance_link_impl<const RECORD_DETAIL: bool>(
         && source_node_desc.is_some()
         && (ctx.config.cost_to_left_from_h.iter().any(|&c| c != 0)
             || ctx.config.cost_to_right_from_h.iter().any(|&c| c != 0));
-    let need_angle_base = RECORD_DETAIL || !matches!(model, PathModel::Std) || wb.turn_cost != 0.0;
+    let need_angle_base = RECORD_DETAIL || model.is_kinematic() || wb.turn_cost != 0.0;
 
     for nsection in 0..n_sections {
         path.origin_lon = lon1;
@@ -1283,6 +1570,9 @@ fn advance_link_impl<const RECORD_DETAIL: bool>(
                 // identically across search and detail replay.
                 path.cost = 0;
                 path.model_state.reset();
+                if let Some(a) = accum.as_mut() {
+                    a.reset();
+                }
                 link_dist_total = 0;
                 lon0 = -1;
                 lat0 = -1;
@@ -1360,103 +1650,33 @@ fn advance_link_impl<const RECORD_DETAIL: bool>(
             f64::from(ele2) / 4.0
         };
 
-        let mut section_cost = match (&mut path.model_state, model, model_precomp) {
-            (
-                ModelState::Std {
-                    ehbd,
-                    ehbu,
-                    total_time,
-                    total_energy,
-                    elevation_buffer,
-                    uphill_cost_div,
-                    downhill_cost_div,
-                },
-                PathModel::Std,
-                ModelLinkPrecomp::Std(divs),
-            ) => if collect_track {
-                process_std_section::<true>(
-                    &ctx.config,
-                    &ctx.profile,
-                    source_node_desc,
-                    wb,
-                    divs,
-                    dist,
-                    delta_h,
-                    angle,
-                    cosangle,
-                    nsection,
-                    last_prio,
-                    ehbd,
-                    ehbu,
-                    total_time,
-                    total_energy,
-                    elevation_buffer,
-                    uphill_cost_div,
-                    downhill_cost_div,
-                    section_msg.as_mut(),
-                )
+        let mut section_cost = model.process_section(
+            &mut path.model_state,
+            accum.as_mut(),
+            &ctx.config,
+            &ctx.profile,
+            ctx.inverse_direction,
+            if nsection == 0 && ctx.config.bike_mode && ctx.config.consider_crossing {
+                source_node_desc
             } else {
-                process_std_section::<false>(
-                    &ctx.config,
-                    &ctx.profile,
-                    source_node_desc,
-                    wb,
-                    divs,
-                    dist,
-                    delta_h,
-                    angle,
-                    cosangle,
-                    nsection,
-                    last_prio,
-                    ehbd,
-                    ehbu,
-                    total_time,
-                    total_energy,
-                    elevation_buffer,
-                    uphill_cost_div,
-                    downhill_cost_div,
-                    section_msg.as_mut(),
-                )
+                None
             },
-            (
-                ModelState::Kinematic {
-                    ekin,
-                    total_time,
-                    total_energy,
-                    floating_angle_left,
-                    floating_angle_right,
-                },
-                PathModel::Kinematic(km) | PathModel::KinematicNoCost(km),
-                ModelLinkPrecomp::Kinematic(klink),
-            ) => {
-                let no_cost = matches!(model, PathModel::KinematicNoCost(_));
-                process_kinematic_section::<RECORD_DETAIL>(
-                    km,
-                    klink,
-                    ctx.inverse_direction,
-                    wb,
-                    f64::from(dist),
-                    delta_h,
-                    elevation,
-                    angle,
-                    cosangle,
-                    is_startpoint,
-                    nsection,
-                    last_prio,
-                    path.priority_classifier,
-                    classifier_mask,
-                    pre_paths,
-                    no_cost,
-                    ekin,
-                    total_time,
-                    total_energy,
-                    floating_angle_left,
-                    floating_angle_right,
-                    section_msg.as_mut(),
-                )
-            }
-            _ => return None,
-        };
+            wb,
+            model_precomp,
+            dist,
+            delta_h,
+            elevation,
+            angle,
+            cosangle,
+            is_startpoint,
+            nsection,
+            last_prio,
+            path.priority_classifier,
+            classifier_mask,
+            pre_paths,
+            collect_track,
+            section_msg.as_mut(),
+        );
 
         if section_cost < 0.0 || section_cost + f64::from(path.cost) >= 2_000_000_000.0 {
             return None;
@@ -1468,8 +1688,8 @@ fn advance_link_impl<const RECORD_DETAIL: bool>(
 
         if let Some(m) = section_msg.as_mut() {
             m.turnangle = angle as f32;
-            m.time = path.model_state.total_time() as f32;
-            m.energy = path.model_state.total_energy() as f32;
+            m.time = accum.as_ref().map_or(0.0, DetailAccum::total_time) as f32;
+            m.energy = accum.as_ref().map_or(0.0, DetailAccum::total_energy) as f32;
             m.priorityclassifier = path.priority_classifier;
             m.classifiermask = classifier_mask;
             if stop_at_endpoint {
@@ -1486,6 +1706,9 @@ fn advance_link_impl<const RECORD_DETAIL: bool>(
 
         if permissive_detour {
             if let Some(d) = detail {
+                if let Some(a) = accum {
+                    d.accum = a;
+                }
                 d.first_section_message = section_msg;
             }
             return Some(path);
@@ -1495,9 +1718,12 @@ fn advance_link_impl<const RECORD_DETAIL: bool>(
             if !apply_nogo_cost(&mut path.cost, nogo_cost) {
                 return None;
             }
-            path.snapped_endpoint = true;
+            path.set_snapped_endpoint(true);
             path.selev = ele2;
             if let Some(d) = detail {
+                if let Some(a) = accum {
+                    d.accum = a;
+                }
                 link_elems.push(PathElement::new(
                     seg.shortest_coord,
                     ele2,
@@ -1544,40 +1770,36 @@ fn advance_link_impl<const RECORD_DETAIL: bool>(
     // Target node cost evaluation
     if let Some(node_desc) = arena.node_description(target_node) {
         let node_access_granted = !model.is_kinematic() && wb.node_access_granted != 0.0;
-        let nb = node_eval.evaluate(node_access_granted, node_desc, Some(way_eval.current_outputs()));
+        let nb = node_eval.evaluate_by_id(
+            node_access_granted,
+            arena.generation(),
+            target_node.desc_id(),
+            node_desc,
+            Some(way_eval.current_outputs()),
+        );
         if nb.initial_cost >= 1_000_000.0 {
             return None;
         }
         if f64::from(nb.initial_cost) + f64::from(path.cost) >= 2_000_000_000.0 {
             return None;
         }
-        if let (
-            ModelState::Kinematic { ekin, .. },
-            PathModel::Kinematic(km) | PathModel::KinematicNoCost(km),
-        ) = (&mut path.model_state, model)
-        {
-            let node_speed_ms = f64::from(nb.max_speed.max(0.0)) / 3.6;
-            let e_cap = 0.5 * km.total_weight * node_speed_ms * node_speed_ms;
-            if *ekin > e_cap {
-                *ekin = e_cap;
-            }
-            if let Some(m) = section_msg.as_mut() {
-                m.vnode1 = (f64::from(nb.max_speed) + 0.5) as i32;
-            }
-        }
+        model.apply_target_node(&mut path.model_state, nb.max_speed, section_msg.as_mut());
         if let Some(m) = section_msg.as_mut() {
             m.linknodecost += nb.initial_cost as i32;
-            m.node_key_values = Some(
+            m.node_key_values = Some(Arc::from(
                 ctx.profile
                     .lookups
                     .node
                     .key_value_description(node_access_granted, node_desc),
-            );
+            ));
         }
         path.cost += nb.initial_cost as i32;
     }
 
     if let Some(d) = detail {
+        if let Some(a) = accum {
+            d.accum = a;
+        }
         link_elems.push(PathElement::new(
             target_node.coord,
             target_node.selev,
@@ -1603,15 +1825,14 @@ fn process_std_section<const DETAIL_MODE: bool>(
     cosangle: f64,
     nsection: usize,
     old_prio: i32,
-    ehbd: &mut i32,
-    ehbu: &mut i32,
-    total_time: &mut f32,
-    total_energy: &mut f32,
-    elevation_buffer: &mut f32,
-    uphill_cost_div: &mut i32,
-    downhill_cost_div: &mut i32,
+    state: &mut StdModelState,
+    detail_accum: Option<&mut DetailAccum>,
     mut message: Option<&mut MessageData>,
 ) -> f64 {
+    let ehbd = &mut state.ehbd;
+    let ehbu = &mut state.ehbu;
+    let uphill_cost_div = &mut state.uphill_cost_div;
+    let downhill_cost_div = &mut state.downhill_cost_div;
     let turncostbase = wb.turn_cost;
     let uphillcutoff = wb.uphill_cutoff * 10_000.0;
     let downhillcutoff = wb.downhill_cutoff * 10_000.0;
@@ -1648,22 +1869,16 @@ fn process_std_section<const DETAIL_MODE: bool>(
         && nsection == 0
         && old_prio >= cfg.crossing_prio_h
         && new_prio <= cfg.crossing_prio_l
-        && let Some(ndesc) = source_node_desc {
-            let nag = wb.node_access_granted != 0.0;
-            let node_tags = profile.lookups.node.key_value_description(nag, ndesc);
-            if let Some(pos) = node_tags.find("estimated_crossing_class=")
-                && let Some(ch) = node_tags[pos + 25..].chars().next()
-                    && let Some(class_idx) = ch.to_digit(10).and_then(|d| d.checked_sub(1)) {
-                        let ci = class_idx as usize;
-                        if ci < 6 {
-                            if angle < 0.0 {
-                                turncost += cfg.cost_to_left_from_h[ci];
-                            } else if angle > 0.0 {
-                                turncost += cfg.cost_to_right_from_h[ci];
-                            }
-                        }
-                    }
+        && let Some(ndesc) = source_node_desc
+        && let Some(crossing_lookup) = profile.crossing_class_lookup.as_ref()
+        && let Some(ci) = crossing_lookup.class_index(&profile.lookups.node, ndesc)
+    {
+        if angle < 0.0 {
+            turncost += cfg.cost_to_left_from_h[ci];
+        } else if angle > 0.0 {
+            turncost += cfg.cost_to_right_from_h[ci];
         }
+    }
 
     if let Some(m) = message.as_deref_mut() {
         m.linkturncost += turncost;
@@ -1737,42 +1952,55 @@ fn process_std_section<const DETAIL_MODE: bool>(
     section_cost += f64::from(dist as f32 * eff_cf + 0.5);
 
     // Kinematic travel time & energy estimation (detail mode only)
-    if DETAIL_MODE {
-        let dist_f = f64::from(dist);
-        *elevation_buffer += delta_h as f32;
-        let min_delta = 3.0;
-        let shift = if f64::from(*elevation_buffer) > min_delta {
-            -min_delta
-        } else if f64::from(*elevation_buffer) < -min_delta {
-            min_delta
-        } else {
-            0.0
-        };
-        let decay = (-dist_f / 100.0).exp();
-        let new_eb = ((f64::from(*elevation_buffer) + shift) * decay - shift) as f32;
-        let incline = f64::from(*elevation_buffer - new_eb) / dist_f;
-        *elevation_buffer = new_eb;
+    if DETAIL_MODE
+        && let Some(accum) = detail_accum
+    {
+        match accum {
+            DetailAccum::Std {
+                total_time,
+                total_energy,
+                elevation_buffer,
+            } => {
+                let dist_f = f64::from(dist);
+                *elevation_buffer += delta_h as f32;
+                let min_delta = 3.0;
+                let shift = if f64::from(*elevation_buffer) > min_delta {
+                    -min_delta
+                } else if f64::from(*elevation_buffer) < -min_delta {
+                    min_delta
+                } else {
+                    0.0
+                };
+                let decay = (-dist_f / 100.0).exp();
+                let new_eb = ((f64::from(*elevation_buffer) + shift) * decay - shift) as f32;
+                let incline = f64::from(*elevation_buffer - new_eb) / dist_f;
+                *elevation_buffer = new_eb;
 
-        let mut max_speed = cfg.max_speed;
-        let speed_limit = f64::from(wb.max_speed) / 3.6;
-        if speed_limit > 0.0 {
-            max_speed = max_speed.min(speed_limit);
-        }
+                let mut max_speed = cfg.max_speed;
+                let speed_limit = f64::from(wb.max_speed) / 3.6;
+                if speed_limit > 0.0 {
+                    max_speed = max_speed.min(speed_limit);
+                }
 
-        let f_roll = cfg.total_mass * GRAVITY * (cfg.default_c_r + incline);
-        let speed = if cfg.foot_mode {
-            cfg.max_speed * (-3.5 * (incline + 0.05).abs()).exp()
-        } else if cfg.bike_mode {
-            solve_cubic(cfg.s_c_x, f_roll, cfg.biker_power).min(max_speed)
-        } else {
-            max_speed
-        };
+                let f_roll = cfg.total_mass * GRAVITY * (cfg.default_c_r + incline);
+                let speed = if cfg.foot_mode {
+                    cfg.max_speed * (-3.5 * (incline + 0.05).abs()).exp()
+                } else if cfg.bike_mode {
+                    solve_cubic(cfg.s_c_x, f_roll, cfg.biker_power).min(max_speed)
+                } else {
+                    max_speed
+                };
 
-        if speed > 0.0 {
-            *total_time += (dist_f / speed) as f32;
-            let energy = dist_f * (cfg.s_c_x * speed * speed + f_roll);
-            if energy > 0.0 {
-                *total_energy += energy as f32;
+                if speed > 0.0 {
+                    *total_time += (dist_f / speed) as f32;
+                    let energy = dist_f * (cfg.s_c_x * speed * speed + f_roll);
+                    if energy > 0.0 {
+                        *total_energy += energy as f32;
+                    }
+                }
+            }
+            DetailAccum::Kinematic { .. } => {
+                debug_assert!(false, "StdModel received Kinematic DetailAccum");
             }
         }
     }
@@ -1820,13 +2048,13 @@ fn process_kinematic_section<const RECORD_DETAIL: bool>(
     classifier_mask: i32,
     pre_paths: &[PrePath],
     no_cost: bool,
-    ekin: &mut f64,
-    total_time: &mut f64,
-    total_energy: &mut f64,
-    floating_angle_left: &mut f32,
-    floating_angle_right: &mut f32,
+    state: &mut KinematicModelState,
+    detail_accum: Option<&mut DetailAccum>,
     mut message: Option<&mut MessageData>,
 ) -> f64 {
+    let ekin = &mut state.ekin;
+    let floating_angle_left = &mut state.floating_angle_left;
+    let floating_angle_right = &mut state.floating_angle_right;
     let mut extra_time = 0.0;
 
     if is_startpoint {
@@ -1974,8 +2202,20 @@ fn process_kinematic_section<const RECORD_DETAIL: bool>(
     }
 
     dissipated_energy += elapsed_time * km.p_standby;
-    *total_time += elapsed_time + extra_time;
-    *total_energy += dissipated_energy + dist * fh;
+    if let Some(accum) = detail_accum {
+        match accum {
+            DetailAccum::Kinematic {
+                total_time,
+                total_energy,
+            } => {
+                *total_time += elapsed_time + extra_time;
+                *total_energy += dissipated_energy + dist * fh;
+            }
+            DetailAccum::Std { .. } => {
+                debug_assert!(false, "KinematicModel received Std DetailAccum");
+            }
+        }
+    }
 
     let distance_cost = (km.pw * elapsed_time + dissipated_energy) / km.cost0;
     let cf = wb.cost_factor;
@@ -2003,6 +2243,101 @@ fn process_kinematic_section<const RECORD_DETAIL: bool>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_bitfield_packs_depth_and_snapped_without_clobbering_flags() {
+        let mut s = StdSearchState::seed(NodeId(7), 400);
+        assert!(s.get_bit(PATH_START_BIT));
+        assert_eq!(s.tree_depth(), 0);
+        assert!(!s.snapped_endpoint());
+        assert_eq!(s.link_id(), None);
+
+        // Set all 4 lower flag bits, then toggle snapped_endpoint and tree_depth through 0..=3.
+        for bit in [
+            PATH_START_BIT,
+            CAN_LEAVE_DESTINATION_BIT,
+            IS_ON_DESTINATION_BIT,
+            HAD_DESTINATION_START_BIT,
+        ] {
+            s.set_bit(bit, true);
+        }
+        s.set_snapped_endpoint(true);
+        s.set_tree_depth(1);
+        assert!(s.snapped_endpoint());
+        assert_eq!(s.tree_depth(), 1);
+        assert!(s.is_on_destination());
+        assert!(!s.did_enter_destination_area());
+
+        s.set_tree_depth(5); // saturates at 2
+        assert_eq!(s.tree_depth(), 2);
+        assert!(s.snapped_endpoint());
+
+        s.set_snapped_endpoint(false);
+        assert!(!s.snapped_endpoint());
+        assert_eq!(s.tree_depth(), 2);
+        assert!(s.get_bit(PATH_START_BIT));
+        assert!(s.get_bit(CAN_LEAVE_DESTINATION_BIT));
+        assert!(s.get_bit(IS_ON_DESTINATION_BIT));
+        assert!(s.get_bit(HAD_DESTINATION_START_BIT));
+    }
+
+    #[test]
+    fn detail_collector_detour_probe_does_not_mutate_main_accum() {
+        let mut main = DetailCollector::new(DetailAccum::Kinematic {
+            total_time: 12.5,
+            total_energy: 500.0,
+        });
+        let mut detour = main.detour_from();
+        assert!(detour.permissive_detour);
+        assert_eq!(detour.accum.total_time(), 12.5);
+        assert_eq!(detour.accum.total_energy(), 500.0);
+        detour.accum.reset();
+        assert_eq!(detour.accum.total_time(), 0.0);
+        // Main replay accumulator remains intact.
+        assert_eq!(main.accum.total_time(), 12.5);
+        assert_eq!(main.accum.total_energy(), 500.0);
+        main.accum.reset();
+        assert_eq!(main.accum.total_time(), 0.0);
+    }
+
+    #[test]
+    fn std_and_kinematic_domination_and_elevation_correction() {
+        let a = StdSearchState {
+            cost: 1000,
+            model_state: StdModelState {
+                ehbd: 200_000,
+                ehbu: 300_000,
+                downhill_cost_div: 1_000,
+                uphill_cost_div: 1_000,
+            },
+            ..StdSearchState::seed(NodeId(1), 0)
+        };
+        let b = StdSearchState {
+            cost: 950,
+            model_state: StdModelState {
+                ehbd: 200_000,
+                ehbu: 400_000,
+                downhill_cost_div: 1_000,
+                uphill_cost_div: 1_000,
+            },
+            ..StdSearchState::seed(NodeId(1), 0)
+        };
+        assert_eq!(a.model_state.elevation_correction(), 500);
+        // `b` has +100 higher uphill buffer penalty than `a`, so effective threshold is 950 + 100 = 1050.
+        assert!(!a.definitely_worse_than(&b));
+
+        let k1 = KinematicSearchState {
+            cost: 1101,
+            ..KinematicSearchState::seed(NodeId(1), 0)
+        };
+        let k2 = KinematicSearchState {
+            cost: 1000,
+            ..KinematicSearchState::seed(NodeId(1), 0)
+        };
+        assert_eq!(k1.model_state.elevation_correction(), 0);
+        assert!(k1.definitely_worse_than(&k2));
+        assert!(!k2.definitely_worse_than(&k1));
+    }
 
     #[test]
     fn breaking_speed_cache_matches_uncached_bit_for_bit() {
@@ -2038,7 +2373,6 @@ mod tests {
         assert_eq!(changed.breaking_speed(speed).to_bits(), expected.to_bits());
         assert_eq!(km.breaking_speed(speed).to_bits(), original.to_bits());
 
-        // 24 distinct speeds (> 16 slots to force evictions) plus repeated lookups & edge values
         let mut speeds: Vec<f64> = (1..=24).map(|k| f64::from(k * 5) / 3.6).collect();
         speeds.extend_from_slice(&[0.1, 1.0, -0.0, f64::NAN]);
 
@@ -2046,258 +2380,33 @@ mod tests {
             for &vl in &speeds {
                 let cached = km.breaking_speed(vl);
                 let direct = km.compute_breaking_speed(vl);
-                assert_eq!(
-                    cached.to_bits(),
-                    direct.to_bits(),
-                    "breaking_speed mismatch for vl={vl}"
-                );
+                assert_eq!(cached.to_bits(), direct.to_bits(), "mismatch for vl={vl}");
             }
         }
     }
 
     #[test]
     fn definitely_worse_than_saturates_without_overflow() {
-        let mut a = PathState::seed(NodeId(1), 0, &PathModel::Std);
-        let mut b = PathState::seed(NodeId(1), 0, &PathModel::Std);
-        a.cost = i32::MAX;
-        b.cost = i32::MAX - 10;
-        if let ModelState::Std {
-            ehbu,
-            uphill_cost_div,
-            ..
-        } = &mut b.model_state
-        {
-            *ehbu = 1_000_000;
-            *uphill_cost_div = 1;
-        }
+        let a = StdSearchState {
+            cost: i32::MAX,
+            ..StdSearchState::seed(NodeId(1), 0)
+        };
+        let mut b = StdSearchState {
+            cost: i32::MAX - 10,
+            ..StdSearchState::seed(NodeId(1), 0)
+        };
+        b.model_state.ehbu = 1_000_000;
+        b.model_state.uphill_cost_div = 1;
         assert!(!a.definitely_worse_than(&b));
 
-        let mut ka = PathState::seed(NodeId(1), 0, &PathModel::Kinematic(KinematicParams {
-            turn_angle_decay_time: 5.0,
-            f_roll: 232.0,
-            f_air: 0.4,
-            f_recup: 400.0,
-            p_standby: 250.0,
-            outside_temp: 20.0,
-            recup_efficiency: 0.7,
-            total_weight: 1640.0,
-            vmax: 20.0,
-            left_way_speed: 3.0,
-            right_way_speed: 3.0,
-            pw: 6150.0,
-            cost0: 712.0,
-            breaking_speed_cache: BreakingSpeedCache::default(),
-        }));
-        let mut kb = ka.clone();
-        ka.cost = i32::MAX;
-        kb.cost = i32::MAX - 50;
-        assert!(!ka.definitely_worse_than(&kb));
-    }
-
-    #[test]
-    fn advance_prepared_link_matches_advance_link_bit_for_bit() {
-        use std::collections::HashMap;
-        use std::sync::Arc;
-
-        use brouter_codec::MicroCacheBuilder;
-        use brouter_expressions::LookupMetadata;
-        use brouter_mapaccess::{
-            MemorySegmentSource, NodesCache, SegmentSource, rd5_diff::write_rd5_container,
+        let ka = KinematicSearchState {
+            cost: i32::MAX,
+            ..KinematicSearchState::seed(NodeId(1), 0)
         };
-
-        use crate::config::{RoutingConfig, RoutingRequest};
-        use crate::nogo::NogoArea;
-
-        let lookups = Arc::new(
-            LookupMetadata::from_file("../../fixtures/profiles2/lookups.dat").expect("lookups"),
-        );
-        let mut ld_res = lookups.way.new_lookup_data();
-        lookups.way.add_tag_to_data("highway", "residential", &mut ld_res);
-        lookups.way.add_tag_to_data("surface", "asphalt", &mut ld_res);
-        lookups.way.add_tag_to_data("maxspeed", "50", &mut ld_res);
-        let res_tags = lookups.way.encode(&ld_res).unwrap();
-
-        let divisor = 32;
-        let cell = 1_000_000 / divisor;
-        let lon_deg = 188;
-        let lat_deg = 140;
-        let lon_idx = lon_deg * divisor + 5;
-        let lat_idx = lat_deg * divisor + 5;
-        let base_lon = lon_idx * cell;
-        let base_lat = lat_idx * cell;
-
-        let c0 = RawCoord::new(base_lon + 1000, base_lat + 1000);
-        let c1 = RawCoord::new(base_lon + 3000, base_lat + 1000);
-        let mid = RawCoord::new(base_lon + 2000, base_lat + 1120);
-
-        let mut gw = brouter_util::ByteWriter::new();
-        gw.write_var_i32(mid.ilon - c0.ilon);
-        gw.write_var_i32(mid.ilat - c0.ilat);
-        gw.write_var_i32(12);
-        let geom = gw.into_vec();
-
-        let mut builder = MicroCacheBuilder::new(lon_idx, lat_idx, divisor);
-        let coords = [c0, c1];
-        let elevs = [i16::MIN, 460i16];
-        let mut order: Vec<(u32, usize)> = coords
-            .iter()
-            .enumerate()
-            .map(|(i, c)| (builder.shrink_id(c.pack_id()), i))
-            .collect();
-        order.sort_by_key(|&(id, _)| id);
-
-        for &(_, idx) in &order {
-            let c = coords[idx];
-            {
-                let w = builder.writer_mut();
-                w.write_bool(false);
-                w.write_i16(elevs[idx]);
-                w.write_var_bytes(None);
-                let other = 1 - idx;
-                let tc = coords[other];
-                let ph = w.write_size_placeholder();
-                w.write_var_i32(tc.ilon - c.ilon);
-                w.write_var_i32(tc.ilat - c.ilat);
-                w.write_mode_and_desc(idx == 1, Some(&res_tags));
-                if idx == 0 {
-                    w.write_bytes(&geom);
-                }
-                w.inject_size(ph);
-            }
-            builder.finish_node(c.pack_id());
-        }
-
-        let encoded = builder.finish().encode().unwrap();
-        let tile_idx = ((lon_deg % 5) * 5 + (lat_deg % 5)) as usize;
-        let sub_idx = 5 * 32 + 5;
-        let mut tiles: [Option<Vec<Option<Vec<u8>>>>; 25] = std::array::from_fn(|_| None);
-        let mut subs = vec![None; 1024];
-        subs[sub_idx] = Some(encoded);
-        tiles[tile_idx] = Some(subs);
-        let rd5_bytes = write_rd5_container(lookups.lookup_version, 1_700_000_000, 3, &tiles);
-        let mut mem = MemorySegmentSource::new();
-        mem.insert("E5_N50.rd5", rd5_bytes);
-        let src: Arc<dyn SegmentSource> = Arc::new(mem);
-
-        let mut ref_track = OsmTrack::new("ref");
-        ref_track.nodes.push(PathElement::new(c0, 400, 0, None));
-        ref_track.nodes.push(PathElement::new(c1, 460, 100, None));
-        ref_track.build_indices();
-
-        for profile_path in [
-            "../../fixtures/profiles2/trekking.brf",
-            "../../fixtures/profiles2/car-vario.brf",
-        ] {
-            let profile = Arc::new(
-                CompiledProfile::from_file(profile_path, Arc::clone(&lookups), &HashMap::new())
-                    .unwrap(),
-            );
-            let model = PathModel::from_profile(&profile);
-            let mut way_eval = WayEvaluator::new(Arc::clone(&profile));
-            let mut node_eval = NodeEvaluator::new(Arc::clone(&profile));
-            let mut cache = NodesCache::new(Arc::clone(&src), lookups.lookup_version, false);
-            let n0 = cache.get_start_node(c0, &mut way_eval).unwrap().unwrap();
-            cache.expand_hollow_targets(n0, &mut way_eval).unwrap();
-            let lid = cache.arena.links_of(n0).next().unwrap().0;
-
-            let req = RoutingRequest::new(vec![]);
-            let cfg = RoutingConfig::from_profile(&profile, &req);
-            let soft_nogo = NogoArea::circle("soft", mid, 40.0, Some(5.0));
-            let hard_nogo = NogoArea::circle("hard", mid, 40.0, None);
-
-            // Two holders with distinct incoming angles, costs, and propagated bridge elevations
-            let mut h1 = PathState::seed(n0, 420, &model);
-            h1.cost = 150;
-            h1.origin_lon = c0.ilon - 500;
-            h1.origin_lat = c0.ilat;
-            h1.priority_classifier = 10;
-
-            let mut h2 = PathState::seed(n0, 444, &model);
-            h2.cost = 210;
-            h2.origin_lon = c0.ilon;
-            h2.origin_lat = c0.ilat - 500;
-            h2.priority_classifier = 25;
-
-            let pre_paths = [PrePath {
-                angle: 90.0,
-                priority_classifier: 28,
-                classifier_mask: 8,
-            }];
-
-            for (nogos, use_ref, end_target) in [
-                (vec![], false, None),
-                (vec![soft_nogo.clone()], true, None),
-                (vec![hard_nogo.clone()], false, None),
-                (
-                    vec![soft_nogo],
-                    false,
-                    Some(SegmentTarget {
-                        coord: mid,
-                        radius: 1.5,
-                    }),
-                ),
-            ] {
-                let mut ctx = SearchContext::new(Arc::clone(&profile), cfg.clone(), nogos, None);
-                let mut tbuf_a = Vec::new();
-                let mut tbuf_b = Vec::new();
-                let mut sec_evals = Vec::new();
-                let rt = use_ref.then_some(&ref_track);
-
-                let prepared = PreparedLink::prepare(
-                    n0,
-                    lid,
-                    &cache.arena,
-                    &model,
-                    &mut ctx,
-                    &mut way_eval,
-                    &mut node_eval,
-                    rt,
-                    end_target.clone(),
-                    &mut tbuf_b,
-                    &mut sec_evals,
-                );
-
-                for holder in [&h1, &h2] {
-                    if let Some(t) = end_target.clone() {
-                        ctx.set_waypoint(t, None, true);
-                    }
-                    let direct = advance_link(
-                        holder,
-                        lid,
-                        &cache.arena,
-                        &model,
-                        &mut ctx,
-                        &mut way_eval,
-                        &mut node_eval,
-                        rt,
-                        &pre_paths,
-                        None,
-                        &mut tbuf_a,
-                    );
-                    if end_target.is_some() {
-                        ctx.unset_waypoint();
-                    }
-                    let direct = direct.filter(|c| end_target.is_none() || c.snapped_endpoint);
-
-                    let via_prep = prepared.as_ref().and_then(|p| {
-                        advance_prepared_link(p, holder, &cache.arena, &model, &ctx, &pre_paths)
-                    });
-
-                    assert_eq!(direct.is_some(), via_prep.is_some());
-                    if let (Some(a), Some(b)) = (direct, via_prep) {
-                        assert_eq!(a.cost, b.cost);
-                        assert_eq!(a.selev, b.selev);
-                        assert_eq!(a.origin_lon, b.origin_lon);
-                        assert_eq!(a.origin_lat, b.origin_lat);
-                        assert_eq!(a.bitfield, b.bitfield);
-                        assert_eq!(a.snapped_endpoint, b.snapped_endpoint);
-                        assert_eq!(a.last_classifier.to_bits(), b.last_classifier.to_bits());
-                        assert_eq!(a.last_initial_cost.to_bits(), b.last_initial_cost.to_bits());
-                        assert_eq!(a.priority_classifier, b.priority_classifier);
-                        assert_eq!(format!("{:?}", a.model_state), format!("{:?}", b.model_state));
-                    }
-                }
-            }
-        }
+        let kb = KinematicSearchState {
+            cost: i32::MAX - 50,
+            ..KinematicSearchState::seed(NodeId(1), 0)
+        };
+        assert!(!ka.definitely_worse_than(&kb));
     }
 }

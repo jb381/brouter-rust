@@ -13,7 +13,10 @@ use brouter_mapaccess::{
     GraphArena, LinkId, MatchedWaypoint, NodeId, NodePairSet, NodesCache, SegmentSource,
     TransferNode, WaypointType,
 };
-use brouter_util::{RawCoord, SegmentGeo, calc_angle, destination, distance, lon_lat_to_meter_scales};
+use brouter_util::{
+    FastBuildHasher, RawCoord, SegmentGeo, calc_angle, destination, distance,
+    lon_lat_to_meter_scales,
+};
 
 use crate::config::{
     EngineMode, RoutingConfig, RoutingRequest, SearchContext, SegmentTarget,
@@ -23,8 +26,9 @@ use crate::format::{
     export_filename, format_track, format_waypoints_geojson, format_waypoints_gpx,
 };
 use crate::model::{
-    DetailCollector, NO_PARENT, PathModel, PathState, PrePath, PreparedLink, SectionGeoEval,
-    advance_link, advance_prepared_link,
+    DetailCollector, KinematicModelState, KinematicSearchModel, NO_PARENT, PathModel, PathState,
+    PrePath, PreparedLink, SearchModel, SearchModelState, SectionGeoEval, StdModelState,
+    StdSearchModel, advance_link, advance_prepared_link,
 };
 use crate::track::{MessageData, OsmTrack, PathElement};
 use crate::voice_hints::process_voice_hints;
@@ -153,19 +157,8 @@ impl LinkHeads {
     }
 }
 
-/// Reusable per-request scratch buffers shared across all `run_astar` calls (island checks,
-/// Pass 1/Pass 2, inverse/forward fallback, alternatives, multi-leg) and detailed replay.
-///
-/// Uses sparse `touched_dirs` / `touched_words` resets so reset cost is strictly `O(touched)`
-/// with zero per-call heap allocations after warm-up.
-struct SearchScratch {
-    open_slab: Vec<PathState>,
-    next_holder: Vec<u32>,
-    free_slots: Vec<u32>,
-    closed_trace: Vec<SearchTraceNode>,
-    open_set: BinaryHeap<OpenEntry>,
-    link_heads: LinkHeads,
-    closed_links: ClosedBitset,
+#[derive(Debug)]
+struct SearchBuffers {
     outgoing: Vec<(LinkId, NodeId)>,
     holder_buf: Vec<(u32, u32)>,
     transfer_buf: Vec<TransferNode>,
@@ -174,16 +167,9 @@ struct SearchScratch {
     section_evals: Vec<SectionGeoEval>,
 }
 
-impl SearchScratch {
+impl SearchBuffers {
     fn new() -> Self {
         Self {
-            open_slab: Vec::new(),
-            next_holder: Vec::new(),
-            free_slots: Vec::new(),
-            closed_trace: Vec::new(),
-            open_set: BinaryHeap::new(),
-            link_heads: LinkHeads::new(),
-            closed_links: ClosedBitset::new(),
             outgoing: Vec::new(),
             holder_buf: Vec::new(),
             transfer_buf: Vec::new(),
@@ -193,14 +179,7 @@ impl SearchScratch {
         }
     }
 
-    fn prepare(&mut self, node_limit: Option<usize>) {
-        self.link_heads.clear();
-        self.closed_links.clear();
-        self.open_slab.clear();
-        self.next_holder.clear();
-        self.free_slots.clear();
-        self.closed_trace.clear();
-        self.open_set.clear();
+    fn clear_and_reserve(&mut self) {
         self.outgoing.clear();
         self.holder_buf.clear();
         self.transfer_buf.clear();
@@ -208,26 +187,6 @@ impl SearchScratch {
         self.pre_paths.clear();
         self.section_evals.clear();
 
-        let slot_hint = match node_limit {
-            Some(limit) => limit.clamp(64, 1024),
-            None => 1024,
-        };
-        if self.open_slab.capacity() < slot_hint {
-            self.open_slab.reserve(slot_hint);
-        }
-        if self.next_holder.capacity() < slot_hint {
-            self.next_holder.reserve(slot_hint);
-        }
-        let free_hint = (slot_hint / 4).max(32);
-        if self.free_slots.capacity() < free_hint {
-            self.free_slots.reserve(free_hint);
-        }
-        if self.closed_trace.capacity() < slot_hint {
-            self.closed_trace.reserve(slot_hint);
-        }
-        if self.open_set.capacity() < slot_hint {
-            self.open_set.reserve(slot_hint);
-        }
         if self.transfer_buf.capacity() < 32 {
             self.transfer_buf.reserve(32);
         }
@@ -268,12 +227,92 @@ impl SearchScratch {
     }
 }
 
+/// Reusable per-request scratch buffers shared across all `run_astar` calls (island checks,
+/// Pass 1/Pass 2, inverse/forward fallback, alternatives, multi-leg) and detailed replay.
+///
+/// Uses sparse `touched_dirs` / `touched_words` resets so reset cost is strictly `O(touched)`
+/// with zero per-call heap allocations after warm-up.
+#[derive(Debug)]
+struct SearchScratch<S: SearchModelState> {
+    open_slab: Vec<PathState<S>>,
+    next_holder: Vec<u32>,
+    free_slots: Vec<u32>,
+    closed_trace: Vec<SearchTraceNode>,
+    open_set: BinaryHeap<OpenEntry>,
+    link_heads: LinkHeads,
+    closed_links: ClosedBitset,
+    buffers: SearchBuffers,
+}
+
+impl<S: SearchModelState> SearchScratch<S> {
+    fn new() -> Self {
+        Self {
+            open_slab: Vec::new(),
+            next_holder: Vec::new(),
+            free_slots: Vec::new(),
+            closed_trace: Vec::new(),
+            open_set: BinaryHeap::new(),
+            link_heads: LinkHeads::new(),
+            closed_links: ClosedBitset::new(),
+            buffers: SearchBuffers::new(),
+        }
+    }
+
+    fn prepare(&mut self, node_limit: Option<usize>) {
+        self.link_heads.clear();
+        self.closed_links.clear();
+        self.open_slab.clear();
+        self.next_holder.clear();
+        self.free_slots.clear();
+        self.closed_trace.clear();
+        self.open_set.clear();
+        self.buffers.clear_and_reserve();
+
+        let slot_hint = match node_limit {
+            Some(limit) => limit.clamp(64, 1024),
+            None => 1024,
+        };
+        if self.open_slab.capacity() < slot_hint {
+            self.open_slab.reserve(slot_hint);
+        }
+        if self.next_holder.capacity() < slot_hint {
+            self.next_holder.reserve(slot_hint);
+        }
+        let free_hint = (slot_hint / 4).max(32);
+        if self.free_slots.capacity() < free_hint {
+            self.free_slots.reserve(free_hint);
+        }
+        if self.closed_trace.capacity() < slot_hint {
+            self.closed_trace.reserve(slot_hint);
+        }
+        if self.open_set.capacity() < slot_hint {
+            self.open_set.reserve(slot_hint);
+        }
+    }
+}
+
+/// Per-request scratch split by monomorphized `PathState` lane.
+#[derive(Debug)]
+struct EngineScratch {
+    std: SearchScratch<StdModelState>,
+    kin: SearchScratch<KinematicModelState>,
+}
+
+impl EngineScratch {
+    fn new() -> Self {
+        Self {
+            std: SearchScratch::new(),
+            kin: SearchScratch::new(),
+        }
+    }
+}
+
 #[inline]
-fn alloc_open_slot(
-    open_slab: &mut Vec<PathState>,
+fn alloc_open_slot<M: SearchModelState>(
+    open_slab: &mut Vec<PathState<M>>,
     next_holder: &mut Vec<u32>,
     free_slots: &mut Vec<u32>,
-    state: PathState,
+    state: PathState<M>,
     next_h: u32,
 ) -> u32 {
     if let Some(slot) = free_slots.pop() {
@@ -290,7 +329,11 @@ fn alloc_open_slot(
 }
 
 #[inline]
-fn recycle_open_slot(open_slab: &mut [PathState], free_slots: &mut Vec<u32>, slot: u32) {
+fn recycle_open_slot<M: SearchModelState>(
+    open_slab: &mut [PathState<M>],
+    free_slots: &mut Vec<u32>,
+    slot: u32,
+) {
     open_slab[slot as usize].airdistance = -1;
     free_slots.push(slot);
 }
@@ -321,7 +364,7 @@ struct SearchGuide {
     cost: i32,
     /// `directed_link_idx(arena, step.link, step.to) -> step_idx` for interior edges
     /// (excluding partial start/end edges).
-    splice_index: HashMap<usize, usize>,
+    splice_index: HashMap<usize, usize, FastBuildHasher>,
 }
 
 /// Reset-proof winning edge descriptor materialized before switching `NodesCache::detailed` to `true`.
@@ -336,7 +379,11 @@ struct GuideEdge {
 
 impl SearchGuide {
     fn from_steps(steps: Vec<SearchStep>, cost: i32, arena: &GraphArena) -> Self {
-        let mut splice_index = HashMap::with_capacity(steps.len());
+        let mut splice_index = if steps.len() > 2 {
+            HashMap::with_capacity_and_hasher(steps.len() - 2, FastBuildHasher)
+        } else {
+            HashMap::default()
+        };
         if steps.len() > 2 {
             for (idx, step) in steps.iter().enumerate().take(steps.len() - 1).skip(1) {
                 let d_idx = directed_link_idx(arena, step.link, step.to);
@@ -402,6 +449,13 @@ fn reverse_guide_edges(edges: &mut [GuideEdge]) {
     for edge in edges.iter_mut() {
         std::mem::swap(&mut edge.from, &mut edge.to);
         edge.canonical_reverse = !edge.canonical_reverse;
+    }
+}
+
+fn reverse_search_steps(steps: &mut [SearchStep]) {
+    steps.reverse();
+    for step in steps.iter_mut() {
+        std::mem::swap(&mut step.from, &mut step.to);
     }
 }
 
@@ -505,7 +559,24 @@ impl RoutingEngine {
         }
     }
 
-    fn do_roundtrip(&self, req: &RoutingRequest) -> Result<RouteOutput> {
+    /// Executes a routing or roundtrip request and returns the computed `OsmTrack` directly
+    /// without eagerly formatting it to GPX/GeoJSON/KML/CSV.
+    pub fn route_track(&self, req: &RoutingRequest) -> Result<OsmTrack> {
+        match req.engine_mode {
+            EngineMode::Routing | EngineMode::Seed => {
+                self.do_routing_track(req).map(|(track, _, _)| track)
+            }
+            EngineMode::Roundtrip => {
+                let rt_req = self.expand_roundtrip_request(req)?;
+                self.do_routing_track(&rt_req).map(|(track, _, _)| track)
+            }
+            EngineMode::GetElev | EngineMode::GetInfo => Err(RoutingError::InvalidRequest(
+                "route_track only supports routing and roundtrip modes".into(),
+            )),
+        }
+    }
+
+    fn expand_roundtrip_request(&self, req: &RoutingRequest) -> Result<RoutingRequest> {
         if req.waypoints.is_empty() {
             return Err(RoutingError::InvalidRequest(
                 "roundtrip requires at least one start waypoint".into(),
@@ -544,6 +615,11 @@ impl RoutingEngine {
             rt_req.waypoints.push(crate::config::WaypointInput::from_coord("rt_end", start));
         }
 
+        Ok(rt_req)
+    }
+
+    fn do_roundtrip(&self, req: &RoutingRequest) -> Result<RouteOutput> {
+        let rt_req = self.expand_roundtrip_request(req)?;
         self.do_routing(&rt_req)
     }
 
@@ -795,6 +871,37 @@ impl RoutingEngine {
     }
 
     fn do_routing(&self, req: &RoutingRequest) -> Result<RouteOutput> {
+        let (track, turn_instruction_mode, alt_target) = self.do_routing_track(req)?;
+        let formatted = if req.skip_format {
+            String::new()
+        } else {
+            format_track(&track, req.format)
+        };
+        let file_name = if let Some(name) = &req.track_name {
+            format!("{name}.{}", req.format.extension())
+        } else {
+            let turns =
+                req.format == crate::OutputFormat::Gpx && turn_instruction_mode.writes_gpx_waypoints();
+            export_filename(
+                &self.profile.name,
+                track.distance,
+                alt_target as u8,
+                req.format,
+                turns.then_some("turns"),
+            )
+        };
+        Ok(RouteOutput {
+            track: Some(track),
+            formatted,
+            mime_type: req.format.mime_type(false),
+            file_name,
+        })
+    }
+
+    fn do_routing_track(
+        &self,
+        req: &RoutingRequest,
+    ) -> Result<(OsmTrack, crate::config::TurnInstructionMode, usize)> {
         if req.waypoints.len() < 2 {
             return Err(RoutingError::InvalidRequest(
                 "at least 2 waypoints are required".into(),
@@ -820,7 +927,7 @@ impl RoutingEngine {
 
         let alt_target = req.alternative_idx.min(3) as usize;
         let mut island_pairs = NodePairSet::new();
-        let mut scratch = SearchScratch::new();
+        let mut scratch = EngineScratch::new();
 
         // Outer island-recovery loop (up to 5 freeze cycles matching upstream RoutingEngine)
         let mut final_track: Option<OsmTrack> = None;
@@ -898,10 +1005,14 @@ impl RoutingEngine {
                     let end_wp = &matched[leg + 1];
                     let heading_valid = leg == 0 && ctx.start_direction.is_some();
 
-                    let seg = if start_wp.wpt_type == WaypointType::Direct {
-                        build_beeline_segment(start_wp, end_wp, leg + 1)
-                    } else {
-                        let leg_res = self.search_routed_leg(
+                    let leg_res = if start_wp.wpt_type == WaypointType::Direct {
+                        if is_final_alt {
+                            Ok(Some(build_beeline_segment(start_wp, end_wp, leg + 1)))
+                        } else {
+                            continue;
+                        }
+                    } else if is_final_alt {
+                        self.search_routed_leg(
                             start_wp,
                             end_wp,
                             cfg.inverse_routing,
@@ -914,34 +1025,56 @@ impl RoutingEngine {
                             &mut node_eval,
                             &mut island_pairs,
                             &mut scratch,
-                        );
-                        match leg_res {
-                            Ok(t) => t,
-                            Err(RoutingError::NoTrackFound(ref msg)) if msg == "__ISLAND__" => {
-                                let island_wp = if cfg.inverse_routing {
-                                    end_wp
-                                } else {
-                                    start_wp
-                                };
-                                if try_freeze_island(&mut island_pairs, island_wp) {
-                                    retry_for_island = true;
-                                    break;
-                                }
-                                return Err(RoutingError::NoTrackFound("island detected".into()));
-                            }
-                            Err(e) => return Err(e),
-                        }
+                        )
+                        .map(Some)
+                    } else {
+                        // Intermediate alternative (`alt_idx < alt_target`): keep
+                        // `cache.detailed = false` and populate `ref_tracks[leg].node_set`
+                        // directly from the winning `SearchGuide` without resetting the
+                        // woven graph cache or running detailed telemetry/detour replay.
+                        self.search_routed_leg_ref_nodes(
+                            start_wp,
+                            end_wp,
+                            cfg.inverse_routing,
+                            heading_valid,
+                            ref_tracks[leg].as_ref(),
+                            &model,
+                            &mut ctx,
+                            &mut cache,
+                            &mut way_eval,
+                            &mut node_eval,
+                            &mut island_pairs,
+                            &mut scratch,
+                        )
+                        .map(|node_ids| {
+                            let rt = ref_tracks[leg].get_or_insert_with(|| OsmTrack::new("ref"));
+                            rt.node_set.extend(node_ids);
+                            None
+                        })
                     };
 
-                    if is_final_alt {
-                        let tt = total_track.as_mut().unwrap();
-                        if leg > 0 {
-                            matched[leg].index_in_track = tt.nodes.len().saturating_sub(1);
+                    match leg_res {
+                        Ok(Some(seg)) => {
+                            let tt = total_track.as_mut().unwrap();
+                            if leg > 0 {
+                                matched[leg].index_in_track = tt.nodes.len().saturating_sub(1);
+                            }
+                            tt.append_track(seg);
                         }
-                        tt.append_track(seg);
-                    } else {
-                        let rt = ref_tracks[leg].get_or_insert_with(|| OsmTrack::new("ref"));
-                        rt.add_nodes_from(&seg);
+                        Ok(None) => {}
+                        Err(RoutingError::NoTrackFound(ref msg)) if msg == "__ISLAND__" => {
+                            let island_wp = if cfg.inverse_routing {
+                                end_wp
+                            } else {
+                                start_wp
+                            };
+                            if try_freeze_island(&mut island_pairs, island_wp) {
+                                retry_for_island = true;
+                                break;
+                            }
+                            return Err(RoutingError::NoTrackFound("island detected".into()));
+                        }
+                        Err(e) => return Err(e),
                     }
                 }
 
@@ -987,26 +1120,7 @@ impl RoutingEngine {
         }
 
         let track = final_track.ok_or_else(|| RoutingError::NoTrackFound("empty result".into()))?;
-        let formatted = format_track(&track, req.format);
-        let file_name = if let Some(name) = &req.track_name {
-            format!("{name}.{}", req.format.extension())
-        } else {
-            let turns = req.format == crate::OutputFormat::Gpx
-                && cfg.turn_instruction_mode.writes_gpx_waypoints();
-            export_filename(
-                &self.profile.name,
-                track.distance,
-                alt_target as u8,
-                req.format,
-                turns.then_some("turns"),
-            )
-        };
-        Ok(RouteOutput {
-            track: Some(track),
-            formatted,
-            mime_type: req.format.mime_type(false),
-            file_name,
-        })
+        Ok((track, cfg.turn_instruction_mode, alt_target))
     }
 
     fn match_all_waypoints(
@@ -1072,7 +1186,7 @@ impl RoutingEngine {
         way_eval: &mut WayEvaluator,
         node_eval: &mut NodeEvaluator,
         island_pairs: &mut NodePairSet,
-        scratch: &mut SearchScratch,
+        scratch: &mut EngineScratch,
     ) -> Result<OsmTrack> {
         ctx.clean_nogo_list(&[
             start_wp.crosspoint.unwrap_or(start_wp.waypoint),
@@ -1112,7 +1226,7 @@ impl RoutingEngine {
         way_eval: &mut WayEvaluator,
         node_eval: &mut NodeEvaluator,
         island_pairs: &mut NodePairSet,
-        scratch: &mut SearchScratch,
+        scratch: &mut EngineScratch,
     ) -> Result<OsmTrack> {
         if inverse_routing {
             match self.search_guide_edges(
@@ -1188,7 +1302,7 @@ impl RoutingEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn search_guide_edges(
+    fn search_routed_leg_ref_nodes(
         &self,
         start_wp: &MatchedWaypoint,
         end_wp: &MatchedWaypoint,
@@ -1201,8 +1315,336 @@ impl RoutingEngine {
         way_eval: &mut WayEvaluator,
         node_eval: &mut NodeEvaluator,
         island_pairs: &mut NodePairSet,
-        scratch: &mut SearchScratch,
-    ) -> Result<Vec<GuideEdge>> {
+        scratch: &mut EngineScratch,
+    ) -> Result<Vec<u64>> {
+        ctx.clean_nogo_list(&[
+            start_wp.crosspoint.unwrap_or(start_wp.waypoint),
+            end_wp.crosspoint.unwrap_or(end_wp.waypoint),
+        ]);
+        let res = self.search_routed_leg_ref_nodes_inner(
+            start_wp,
+            end_wp,
+            inverse_routing,
+            heading_valid,
+            ref_track,
+            model,
+            ctx,
+            cache,
+            way_eval,
+            node_eval,
+            island_pairs,
+            scratch,
+        );
+        ctx.inverse_direction = false;
+        ctx.start_direction_valid = false;
+        ctx.restore_nogo_list();
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_routed_leg_ref_nodes_inner(
+        &self,
+        start_wp: &MatchedWaypoint,
+        end_wp: &MatchedWaypoint,
+        inverse_routing: bool,
+        heading_valid: bool,
+        ref_track: Option<&OsmTrack>,
+        model: &PathModel,
+        ctx: &mut SearchContext,
+        cache: &mut NodesCache,
+        way_eval: &mut WayEvaluator,
+        node_eval: &mut NodeEvaluator,
+        island_pairs: &mut NodePairSet,
+        scratch: &mut EngineScratch,
+    ) -> Result<Vec<u64>> {
+        if inverse_routing {
+            match self.search_guide(
+                start_wp,
+                end_wp,
+                true,
+                heading_valid,
+                ref_track,
+                model,
+                ctx,
+                cache,
+                way_eval,
+                node_eval,
+                island_pairs,
+                scratch,
+            ) {
+                Ok(mut guide) => {
+                    reverse_search_steps(&mut guide.steps);
+                    ctx.inverse_direction = false;
+                    ctx.start_direction_valid = heading_valid;
+                    if self.validate_guide_forward_lightweight(
+                        start_wp,
+                        end_wp,
+                        &guide.steps,
+                        ref_track,
+                        model,
+                        ctx,
+                        cache,
+                        way_eval,
+                        node_eval,
+                        scratch,
+                    )? {
+                        return collect_guide_ref_nodes(
+                            self,
+                            ctx.config.timeout_ms,
+                            start_wp,
+                            end_wp,
+                            &guide.steps,
+                            &cache.arena,
+                        );
+                    }
+                }
+                Err(RoutingError::NoTrackFound(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+
+        let guide = self.search_guide(
+            start_wp,
+            end_wp,
+            false,
+            heading_valid,
+            ref_track,
+            model,
+            ctx,
+            cache,
+            way_eval,
+            node_eval,
+            island_pairs,
+            scratch,
+        )?;
+        collect_guide_ref_nodes(
+            self,
+            ctx.config.timeout_ms,
+            start_wp,
+            end_wp,
+            &guide.steps,
+            &cache.arena,
+        )
+    }
+
+    /// Validates a reversed inverse `SearchGuide` in forward direction on the existing
+    /// `cache.detailed == false` graph (no graph reset, no `MessageData`, no voice-hint detours).
+    #[allow(clippy::too_many_arguments)]
+    fn validate_guide_forward_lightweight(
+        &self,
+        start_wp: &MatchedWaypoint,
+        end_wp: &MatchedWaypoint,
+        steps: &[SearchStep],
+        ref_track: Option<&OsmTrack>,
+        model: &PathModel,
+        ctx: &mut SearchContext,
+        cache: &mut NodesCache,
+        way_eval: &mut WayEvaluator,
+        node_eval: &mut NodeEvaluator,
+        scratch: &mut EngineScratch,
+    ) -> Result<bool> {
+        match model {
+            PathModel::Std => self.validate_guide_forward_lightweight_typed(
+                start_wp,
+                end_wp,
+                steps,
+                ref_track,
+                &StdSearchModel,
+                ctx,
+                cache,
+                way_eval,
+                node_eval,
+                &mut scratch.std.buffers,
+            ),
+            PathModel::Kinematic(params) => self.validate_guide_forward_lightweight_typed(
+                start_wp,
+                end_wp,
+                steps,
+                ref_track,
+                &KinematicSearchModel {
+                    params,
+                    no_cost: false,
+                },
+                ctx,
+                cache,
+                way_eval,
+                node_eval,
+                &mut scratch.kin.buffers,
+            ),
+            PathModel::KinematicNoCost(params) => self.validate_guide_forward_lightweight_typed(
+                start_wp,
+                end_wp,
+                steps,
+                ref_track,
+                &KinematicSearchModel {
+                    params,
+                    no_cost: true,
+                },
+                ctx,
+                cache,
+                way_eval,
+                node_eval,
+                &mut scratch.kin.buffers,
+            ),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn validate_guide_forward_lightweight_typed<M: SearchModel>(
+        &self,
+        start_wp: &MatchedWaypoint,
+        end_wp: &MatchedWaypoint,
+        steps: &[SearchStep],
+        ref_track: Option<&OsmTrack>,
+        model: &M,
+        ctx: &mut SearchContext,
+        cache: &mut NodesCache,
+        way_eval: &mut WayEvaluator,
+        node_eval: &mut NodeEvaluator,
+        buffers: &mut SearchBuffers,
+    ) -> Result<bool> {
+        if steps.is_empty() {
+            return Ok(false);
+        }
+        buffers.prepare_replay();
+        let SearchBuffers {
+            outgoing,
+            transfer_buf,
+            pre_transfer_buf,
+            pre_paths,
+            ..
+        } = buffers;
+
+        let timeout_ms = ctx.config.timeout_ms;
+        #[cfg(not(target_arch = "wasm32"))]
+        let pass_start = Instant::now();
+        let clock_start_ms = self.now_ms.as_ref().map(|f| f());
+
+        let start_cp = start_wp.crosspoint.unwrap_or(start_wp.waypoint);
+        let end_cp = end_wp.crosspoint.unwrap_or(end_wp.waypoint);
+
+        let first_from = steps[0].from;
+        if cache.arena.node(first_from).is_hollow() {
+            let fc = cache.arena.node(first_from).coord;
+            cache.load_tile_for(fc.ilon, fc.ilat, way_eval, None, false)?;
+        }
+        let mut cur_state =
+            PathState::<M::State>::seed(first_from, cache.arena.node(first_from).selev);
+        let mut prev_node: Option<NodeId> = None;
+
+        let n_steps = steps.len();
+        for (step_idx, step) in steps.iter().enumerate() {
+            if (step_idx & 255) == 0 {
+                self.check_cancel_and_timeout(
+                    timeout_ms,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    pass_start,
+                    clock_start_ms,
+                )?;
+            }
+
+            let cur_node = cur_state.target_node;
+            if cur_node != step.from {
+                return Ok(false);
+            }
+            if cache.arena.node(step.to).is_hollow() {
+                let tc = cache.arena.node(step.to).coord;
+                cache.load_tile_for(tc.ilon, tc.ilat, way_eval, None, false)?;
+            }
+
+            pre_paths.clear();
+            if step_idx > 0 && model.is_kinematic() && cur_state.origin_lon != -1 {
+                cache.expand_hollow_targets(cur_node, way_eval)?;
+                outgoing.clear();
+                outgoing.extend(cache.arena.links_of(cur_node).map(|(l, _, t, _)| (l, t)));
+                let src_prev = prev_node.unwrap_or(cur_node);
+                compute_kinematic_prepaths(
+                    &cache.arena,
+                    cur_node,
+                    src_prev,
+                    cur_state.origin_lon,
+                    cur_state.origin_lat,
+                    outgoing,
+                    ctx.inverse_direction,
+                    way_eval,
+                    pre_transfer_buf,
+                    pre_paths,
+                );
+            }
+
+            let is_first = step_idx == 0;
+            let is_last = step_idx + 1 == n_steps;
+            if is_first {
+                let pending = is_last.then_some(SegmentTarget {
+                    coord: end_cp,
+                    radius: 1.5,
+                });
+                ctx.set_waypoint(
+                    SegmentTarget {
+                        coord: start_cp,
+                        radius: 1.5,
+                    },
+                    pending,
+                    false,
+                );
+            } else if is_last {
+                ctx.set_waypoint(
+                    SegmentTarget {
+                        coord: end_cp,
+                        radius: 1.5,
+                    },
+                    None,
+                    true,
+                );
+            }
+
+            let next_opt = advance_link(
+                &cur_state,
+                step.link,
+                &cache.arena,
+                model,
+                ctx,
+                way_eval,
+                node_eval,
+                if is_first { None } else { ref_track },
+                pre_paths,
+                None,
+                transfer_buf,
+            );
+            let start_ok = !is_first || ctx.start_matched;
+            if is_first || is_last {
+                ctx.unset_waypoint();
+            }
+
+            let Some(next_state) = next_opt else {
+                return Ok(false);
+            };
+            if !start_ok || (is_last && !next_state.snapped_endpoint()) {
+                return Ok(false);
+            }
+            prev_node = Some(cur_node);
+            cur_state = next_state;
+        }
+
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_guide(
+        &self,
+        start_wp: &MatchedWaypoint,
+        end_wp: &MatchedWaypoint,
+        inverse_routing: bool,
+        heading_valid: bool,
+        ref_track: Option<&OsmTrack>,
+        model: &PathModel,
+        ctx: &mut SearchContext,
+        cache: &mut NodesCache,
+        way_eval: &mut WayEvaluator,
+        node_eval: &mut NodeEvaluator,
+        island_pairs: &mut NodePairSet,
+        scratch: &mut EngineScratch,
+    ) -> Result<SearchGuide> {
         let (s_wp, e_wp) = if inverse_routing {
             ctx.inverse_direction = true;
             ctx.start_direction_valid = false;
@@ -1253,7 +1695,39 @@ impl RoutingEngine {
             }
         }
 
-        let guide = guide.ok_or_else(|| RoutingError::NoTrackFound("no guide track".into()))?;
+        guide.ok_or_else(|| RoutingError::NoTrackFound("no guide track".into()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_guide_edges(
+        &self,
+        start_wp: &MatchedWaypoint,
+        end_wp: &MatchedWaypoint,
+        inverse_routing: bool,
+        heading_valid: bool,
+        ref_track: Option<&OsmTrack>,
+        model: &PathModel,
+        ctx: &mut SearchContext,
+        cache: &mut NodesCache,
+        way_eval: &mut WayEvaluator,
+        node_eval: &mut NodeEvaluator,
+        island_pairs: &mut NodePairSet,
+        scratch: &mut EngineScratch,
+    ) -> Result<Vec<GuideEdge>> {
+        let guide = self.search_guide(
+            start_wp,
+            end_wp,
+            inverse_routing,
+            heading_valid,
+            ref_track,
+            model,
+            ctx,
+            cache,
+            way_eval,
+            node_eval,
+            island_pairs,
+            scratch,
+        )?;
         guide
             .materialize_edges(&cache.arena)
             .ok_or_else(|| RoutingError::NoTrackFound("missing guide link data".into()))
@@ -1271,7 +1745,67 @@ impl RoutingEngine {
         cache: &mut NodesCache,
         way_eval: &mut WayEvaluator,
         node_eval: &mut NodeEvaluator,
-        scratch: &mut SearchScratch,
+        scratch: &mut EngineScratch,
+    ) -> Result<Option<OsmTrack>> {
+        match model {
+            PathModel::Std => self.replay_guide_detailed_typed(
+                start_wp,
+                end_wp,
+                guide_edges,
+                ref_track,
+                &StdSearchModel,
+                ctx,
+                cache,
+                way_eval,
+                node_eval,
+                &mut scratch.std.buffers,
+            ),
+            PathModel::Kinematic(params) => self.replay_guide_detailed_typed(
+                start_wp,
+                end_wp,
+                guide_edges,
+                ref_track,
+                &KinematicSearchModel {
+                    params,
+                    no_cost: false,
+                },
+                ctx,
+                cache,
+                way_eval,
+                node_eval,
+                &mut scratch.kin.buffers,
+            ),
+            PathModel::KinematicNoCost(params) => self.replay_guide_detailed_typed(
+                start_wp,
+                end_wp,
+                guide_edges,
+                ref_track,
+                &KinematicSearchModel {
+                    params,
+                    no_cost: true,
+                },
+                ctx,
+                cache,
+                way_eval,
+                node_eval,
+                &mut scratch.kin.buffers,
+            ),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn replay_guide_detailed_typed<M: SearchModel>(
+        &self,
+        start_wp: &MatchedWaypoint,
+        end_wp: &MatchedWaypoint,
+        guide_edges: &[GuideEdge],
+        ref_track: Option<&OsmTrack>,
+        model: &M,
+        ctx: &mut SearchContext,
+        cache: &mut NodesCache,
+        way_eval: &mut WayEvaluator,
+        node_eval: &mut NodeEvaluator,
+        buffers: &mut SearchBuffers,
     ) -> Result<Option<OsmTrack>> {
         if guide_edges.is_empty() {
             return Ok(None);
@@ -1280,6 +1814,14 @@ impl RoutingEngine {
             cache.reset_graph();
             cache.detailed = true;
         }
+        buffers.prepare_replay();
+        let SearchBuffers {
+            outgoing,
+            transfer_buf,
+            pre_transfer_buf,
+            pre_paths,
+            ..
+        } = buffers;
 
         let timeout_ms = ctx.config.timeout_ms;
         #[cfg(not(target_arch = "wasm32"))]
@@ -1294,14 +1836,10 @@ impl RoutingEngine {
         let Some(first_from) = cache.get_start_node(guide_edges[0].from, way_eval)? else {
             return Ok(None);
         };
-        let mut cur_state = PathState::seed(first_from, cache.arena.node(first_from).selev, model);
-        let mut collector = DetailCollector::default();
-        let mut detours: HashMap<u64, Vec<MessageData>> = HashMap::new();
-        scratch.prepare_replay();
-        let transfer_buf = &mut scratch.transfer_buf;
-        let pre_transfer_buf = &mut scratch.pre_transfer_buf;
-        let pre_paths = &mut scratch.pre_paths;
-        let outgoing = &mut scratch.outgoing;
+        let mut cur_state =
+            PathState::<M::State>::seed(first_from, cache.arena.node(first_from).selev);
+        let mut collector = DetailCollector::new(model.new_detail_accum());
+        let mut detours: HashMap<u64, Vec<MessageData>, FastBuildHasher> = HashMap::default();
         let mut prev_node: Option<NodeId> = None;
 
         let n_edges = guide_edges.len();
@@ -1373,11 +1911,7 @@ impl RoutingEngine {
                         if out_id64 == start_id1 || out_id64 == start_id2 {
                             continue;
                         }
-                        let mut detour_col = DetailCollector {
-                            nodes: Vec::new(),
-                            permissive_detour: true,
-                            first_section_message: None,
-                        };
+                        let mut detour_col = collector.detour_from();
                         if advance_link(
                             &cur_state,
                             out_lid,
@@ -1447,7 +1981,7 @@ impl RoutingEngine {
             let Some(next_state) = next_opt else {
                 return Ok(None);
             };
-            if !start_ok || (is_last && !next_state.snapped_endpoint) {
+            if !start_ok || (is_last && !next_state.snapped_endpoint()) {
                 return Ok(None);
             }
             prev_node = Some(cur_node);
@@ -1476,7 +2010,79 @@ impl RoutingEngine {
         way_eval: &mut WayEvaluator,
         node_eval: &mut NodeEvaluator,
         island_pairs: &mut NodePairSet,
-        scratch: &mut SearchScratch,
+        scratch: &mut EngineScratch,
+    ) -> Result<AstarOutcome> {
+        match model {
+            PathModel::Std => self.run_astar_typed(
+                start_wp,
+                end_wp,
+                air_distance_cost_factor,
+                cost_cutting_guide,
+                ref_track,
+                node_limit,
+                &StdSearchModel,
+                ctx,
+                cache,
+                way_eval,
+                node_eval,
+                island_pairs,
+                &mut scratch.std,
+            ),
+            PathModel::Kinematic(params) => self.run_astar_typed(
+                start_wp,
+                end_wp,
+                air_distance_cost_factor,
+                cost_cutting_guide,
+                ref_track,
+                node_limit,
+                &KinematicSearchModel {
+                    params,
+                    no_cost: false,
+                },
+                ctx,
+                cache,
+                way_eval,
+                node_eval,
+                island_pairs,
+                &mut scratch.kin,
+            ),
+            PathModel::KinematicNoCost(params) => self.run_astar_typed(
+                start_wp,
+                end_wp,
+                air_distance_cost_factor,
+                cost_cutting_guide,
+                ref_track,
+                node_limit,
+                &KinematicSearchModel {
+                    params,
+                    no_cost: true,
+                },
+                ctx,
+                cache,
+                way_eval,
+                node_eval,
+                island_pairs,
+                &mut scratch.kin,
+            ),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_astar_typed<M: SearchModel>(
+        &self,
+        start_wp: &MatchedWaypoint,
+        end_wp: &MatchedWaypoint,
+        air_distance_cost_factor: f64,
+        cost_cutting_guide: Option<&SearchGuide>,
+        ref_track: Option<&OsmTrack>,
+        node_limit: Option<usize>,
+        model: &M,
+        ctx: &mut SearchContext,
+        cache: &mut NodesCache,
+        way_eval: &mut WayEvaluator,
+        node_eval: &mut NodeEvaluator,
+        island_pairs: &mut NodePairSet,
+        scratch: &mut SearchScratch<M::State>,
     ) -> Result<AstarOutcome> {
         // Reuse already-woven tiles when `detailed == false` (e.g. pass 1 -> pass 2)
         if cache.detailed {
@@ -1520,13 +2126,16 @@ impl RoutingEngine {
             open_set,
             link_heads,
             closed_links,
+            buffers,
+        } = scratch;
+        let SearchBuffers {
             outgoing,
             holder_buf,
             transfer_buf,
             pre_transfer_buf,
             pre_paths,
             section_evals,
-        } = scratch;
+        } = buffers;
 
         // Compute the two initial start paths (start1 -> start2 and start2 -> start1)
         let start_path1 = build_start_path(
@@ -1558,7 +2167,7 @@ impl RoutingEngine {
 
         let mut next_seq = 0u32;
 
-        // Keep depth-1/0 start seeds isolated from `link_heads` and `closed_links` so a legal
+        // Keep depth-1/0 start seeds isolated from `link_head` and `closed_links` so a legal
         // loop (e.g. around a oneway block) can re-enter the starting segment at `depth >= 2`
         // without being closed, drained, or dominated by the partial start seed.
         for sp in [start_path1, start_path2].into_iter().flatten() {
@@ -1610,18 +2219,19 @@ impl RoutingEngine {
                     recycle_open_slot(open_slab, free_slots, entry.path_idx);
                     continue;
                 }
-                let (Some(cl), Some(sn)) = (p.link_id(), p.source_node()) else {
+                let Some(cl) = p.link_id() else {
                     recycle_open_slot(open_slab, free_slots, entry.path_idx);
                     continue;
                 };
+                let sn = cache.arena.link(cl).target(p.target_node);
                 (
                     cl,
                     sn,
                     p.target_node,
                     p.cost,
                     p.airdistance,
-                    p.tree_depth,
-                    p.snapped_endpoint,
+                    p.tree_depth(),
+                    p.snapped_endpoint(),
                     p.did_enter_destination_area(),
                     p.is_on_destination(),
                 )
@@ -1778,7 +2388,7 @@ impl RoutingEngine {
 
                 // Upstream BRouter approximation: pick the single lowest-cost successor across
                 // incoming holders (preserving Java `RoutingEngine` parity).
-                let mut best_candidate: Option<PathState> = None;
+                let mut best_candidate: Option<PathState<M::State>> = None;
 
                 if holder_buf.len() == 1 {
                     let (hi, hi_trace_idx) = holder_buf[0];
@@ -1809,7 +2419,7 @@ impl RoutingEngine {
                         ctx.unset_waypoint();
                     }
                     if let Some(mut c) = cand
-                        && (!is_final_link || c.snapped_endpoint)
+                        && (!is_final_link || c.snapped_endpoint())
                         && c.cost >= 0
                     {
                         c.parent_idx = hi_trace_idx;
@@ -2042,21 +2652,21 @@ fn splice_with_cost_cutting(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_start_path(
+fn build_start_path<M: SearchModel>(
     n1: NodeId,
     n2: NodeId,
     start_cp: RawCoord,
     end_cp: RawCoord,
     same_segment: bool,
     arena: &GraphArena,
-    model: &PathModel,
+    model: &M,
     ctx: &mut SearchContext,
     way_eval: &mut WayEvaluator,
     node_eval: &mut NodeEvaluator,
     transfer_buf: &mut Vec<TransferNode>,
-) -> Option<PathState> {
-    let seed = PathState::seed(n1, arena.node(n1).selev, model);
-    let mut best_path: Option<PathState> = None;
+) -> Option<PathState<M::State>> {
+    let seed = PathState::<M::State>::seed(n1, arena.node(n1).selev);
+    let mut best_path: Option<PathState<M::State>> = None;
     let mut min_radius = f64::INFINITY;
     let mut best_reached_end = false;
 
@@ -2102,7 +2712,7 @@ fn build_start_path(
         if let Some(mut p) = cand
             && start_matched
         {
-            let reached_same_seg_end = same_segment && p.snapped_endpoint;
+            let reached_same_seg_end = same_segment && p.snapped_endpoint();
             let tc = target_node.coord;
             p.airdistance = if reached_same_seg_end {
                 0
@@ -2111,7 +2721,7 @@ fn build_start_path(
                     .round()
                     .max(1.0) as i32
             };
-            p.tree_depth = if reached_same_seg_end { 0 } else { 1 };
+            p.set_tree_depth(if reached_same_seg_end { 0 } else { 1 });
             let radius_tied = (start_radius - min_radius).abs() <= 1e-9;
             let is_better = best_path.is_none()
                 || (reached_same_seg_end && !best_reached_end && start_radius <= min_radius + 1e-9)
@@ -2130,6 +2740,167 @@ fn build_start_path(
     best_path
 }
 
+fn collect_guide_ref_nodes(
+    engine: &RoutingEngine,
+    timeout_ms: Option<u64>,
+    start_wp: &MatchedWaypoint,
+    end_wp: &MatchedWaypoint,
+    steps: &[SearchStep],
+    arena: &GraphArena,
+) -> Result<Vec<u64>> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let pass_start = Instant::now();
+    let clock_start_ms = engine.now_ms.as_ref().map(|f| f());
+    let n_steps = steps.len();
+    let mut out = Vec::with_capacity(n_steps * 2);
+    if n_steps == 0 {
+        return Ok(out);
+    }
+
+    let start_cp = start_wp.crosspoint.unwrap_or(start_wp.waypoint);
+    let end_cp = end_wp.crosspoint.unwrap_or(end_wp.waypoint);
+    let mut transfer_buf: Vec<TransferNode> = Vec::with_capacity(32);
+
+    for (step_idx, step) in steps.iter().enumerate() {
+        if (step_idx & 255) == 0 {
+            engine.check_cancel_and_timeout(
+                timeout_ms,
+                #[cfg(not(target_arch = "wasm32"))]
+                pass_start,
+                clock_start_ms,
+            )?;
+        }
+        let is_first = step_idx == 0;
+        let is_last = step_idx + 1 == n_steps;
+        let source_node = arena.node(step.from);
+        let target_node = arena.node(step.to);
+        let link = arena.link(step.link);
+        let is_reverse = link.is_reverse(step.from);
+
+        transfer_buf.clear();
+        if let Some(geom) = arena.link_geometry(link)
+            && brouter_mapaccess::decode_geometry(
+                geom,
+                source_node.coord,
+                source_node.selev,
+                target_node.coord,
+                target_node.selev,
+                is_reverse,
+                &mut transfer_buf,
+            )
+            .is_err()
+        {
+            return Err(RoutingError::NoTrackFound("re-tracking failed".into()));
+        }
+
+        if !is_first && !is_last {
+            for tn in &transfer_buf {
+                out.push(tn.coord.pack_id());
+            }
+            out.push(target_node.coord.pack_id());
+            continue;
+        }
+
+        // Exact mirror of `advance_link` start/end snap node collection (`model.rs:573-613, 768-856`)
+        // so `ref_tracks[leg].node_set` is bit-for-bit identical to `replay_guide_detailed`.
+        let mut active_target = Some(SegmentTarget {
+            coord: if is_first { start_cp } else { end_cp },
+            radius: 1.5,
+        });
+        let mut pending_endpoint = (is_first && is_last).then_some(SegmentTarget {
+            coord: end_cp,
+            radius: 1.5,
+        });
+        let mut is_endpoint = !is_first;
+        let mut link_ids = Vec::with_capacity(transfer_buf.len() + 2);
+        let mut lon1 = source_node.coord.ilon;
+        let mut lat1 = source_node.coord.ilat;
+        let n_sections = transfer_buf.len() + 1;
+        let mut start_matched = false;
+        let mut stopped = false;
+
+        for nsection in 0..n_sections {
+            let (lon2, lat2) = if nsection < transfer_buf.len() {
+                let tn = transfer_buf[nsection];
+                (tn.coord.ilon, tn.coord.ilat)
+            } else {
+                (target_node.coord.ilon, target_node.coord.ilat)
+            };
+
+            let [dlon2m, dlat2m] = lon_lat_to_meter_scales((lat1 + lat2) >> 1);
+            let seg_geo = SegmentGeo::new(
+                RawCoord::new(lon1, lat1),
+                RawCoord::new(lon2, lat2),
+                dlon2m,
+                dlat2m,
+            );
+
+            let mut stop_at_endpoint = false;
+            let mut end_coord = RawCoord::new(lon1, lat1);
+
+            if let Some(target) = active_target.as_mut()
+                && let Some(proj) = seg_geo.project_point(target.coord, target.radius, false)
+            {
+                target.radius = proj.radius;
+                let shortest_coord = proj.point;
+
+                if is_endpoint {
+                    stop_at_endpoint = true;
+                    end_coord = shortest_coord;
+                } else {
+                    start_matched = true;
+                    link_ids.clear();
+                    if proj.way_fraction > 0.0 {
+                        link_ids.push(shortest_coord.pack_id());
+                    }
+                    if let Some(ep) = pending_endpoint.take() {
+                        active_target = Some(ep);
+                        is_endpoint = true;
+                        let [dl2, dlat2] =
+                            lon_lat_to_meter_scales((shortest_coord.ilat + lat2) >> 1);
+                        let sub_geo = SegmentGeo::new(
+                            shortest_coord,
+                            RawCoord::new(lon2, lat2),
+                            dl2,
+                            dlat2,
+                        );
+                        if let Some(end_target) = active_target.as_mut()
+                            && let Some(end_proj) =
+                                sub_geo.project_point(end_target.coord, end_target.radius, false)
+                        {
+                            end_target.radius = end_proj.radius;
+                            stop_at_endpoint = true;
+                            end_coord = end_proj.point;
+                        }
+                    }
+                }
+            }
+
+            if stop_at_endpoint {
+                link_ids.push(end_coord.pack_id());
+                stopped = true;
+                break;
+            }
+            if nsection + 1 == n_sections {
+                break;
+            }
+            link_ids.push(RawCoord::new(lon2, lat2).pack_id());
+            lon1 = lon2;
+            lat1 = lat2;
+        }
+
+        if (is_first && !start_matched) || (is_last && !stopped) {
+            return Err(RoutingError::NoTrackFound("re-tracking failed".into()));
+        }
+        if !stopped {
+            link_ids.push(target_node.coord.pack_id());
+        }
+        out.extend(link_ids);
+    }
+
+    Ok(out)
+}
+
 fn build_beeline_segment(start_wp: &MatchedWaypoint, end_wp: &MatchedWaypoint, seg_num: usize) -> OsmTrack {
     let c1 = start_wp.crosspoint.unwrap_or(start_wp.waypoint);
     let c2 = end_wp.crosspoint.unwrap_or(end_wp.waypoint);
@@ -2137,7 +2908,7 @@ fn build_beeline_segment(start_wp: &MatchedWaypoint, end_wp: &MatchedWaypoint, s
 
     let msg = MessageData {
         linkdist: dist,
-        way_key_values: Some(format!("direct_segment={seg_num}")),
+        way_key_values: Some(format!("direct_segment={seg_num}").into()),
         lon: c2.ilon,
         lat: c2.ilat,
         ele: i16::MIN,

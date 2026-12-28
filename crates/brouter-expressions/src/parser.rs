@@ -1,15 +1,17 @@
 //! `.brf` profile parser, constant optimizer, and `%param%` metadata extractor.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
+use brouter_util::FastBuildHasher;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
 use crate::ast::{BinOp, Expr};
 use crate::error::{ExprError, Result};
-use crate::lookup::{LookupMetadata, LookupTable};
+use crate::lookup::{CrossingClassLookup, LookupMetadata, LookupTable};
+use crate::vm::BytecodeProgram;
 
 const CONTEXT_TAG: &str = "---context:";
 const MODEL_TAG: &str = "---model:";
@@ -68,6 +70,8 @@ pub struct ProfileParamMeta {
 pub struct CompiledContext {
     pub context: String,
     pub expressions: Vec<Expr>,
+    /// Flat linear bytecode lowered from `expressions`.
+    pub program: BytecodeProgram,
     pub var_names: HashMap<String, usize>,
     pub total_vars: usize,
     pub min_write_idx: usize,
@@ -79,7 +83,15 @@ pub struct CompiledContext {
     pub lookup_idx_used: Vec<bool>,
     /// Pairs of `(lookup_name_idx, lookup_value_idx)` parsed from `# ... noStartWay` comments.
     pub no_start_ways: Vec<(usize, usize)>,
+    /// Maximum lookup key index present in `no_start_ways` (for early-stop decoding in `check_start_way`).
+    pub max_no_start_key: usize,
     pub expression_node_count: usize,
+    /// Sorted, deduplicated indices into foreign context outputs (`way:*`) referenced after constant folding.
+    pub foreign_var_indices: Vec<usize>,
+    /// True if this context references at least one foreign variable after constant folding.
+    pub uses_foreign_vars: bool,
+    /// True if a variable reads its previous evaluation's value before its first assignment.
+    pub(crate) reads_previous_vars: bool,
 }
 
 impl CompiledContext {
@@ -127,7 +139,11 @@ pub struct CompiledProfile {
     pub model_class: Option<String>,
     pub way: CompiledContext,
     pub node: CompiledContext,
+    /// True iff the compiled `node` program references at least one `way:<var>` foreign variable.
+    pub node_uses_way_outputs: bool,
     pub declared_params: Vec<ProfileParamMeta>,
+    /// Pre-resolved `estimated_crossing_class` lookup table for zero-alloc A* crossing checks.
+    pub crossing_class_lookup: Option<CrossingClassLookup>,
 }
 
 impl CompiledProfile {
@@ -153,37 +169,61 @@ impl CompiledProfile {
         key_values: &HashMap<String, String>,
         skip_constant_optimization: bool,
     ) -> Result<Self> {
-        let (mut way_ctx, model_class) = parse_context_with_global(
+        // Share global assignments unless they resolve names against the context's tag table.
+        let global = parse_global_context(
+            name,
+            source,
+            &lookups.way,
+            key_values,
+            skip_constant_optimization,
+        )?;
+
+        let (mut way_ctx, way_model) = parse_context_from_global(
             name,
             source,
             "way",
             &lookups.way,
             WAY_BUILTIN_VARS,
-            key_values,
+            &global,
             None,
             skip_constant_optimization,
         )?;
 
-        let (node_ctx, node_model) = parse_context_with_global(
+        let node_global = if global.uses_lookups {
+            Some(parse_global_context(
+                name,
+                source,
+                &lookups.node,
+                key_values,
+                skip_constant_optimization,
+            )?)
+        } else {
+            None
+        };
+        let (node_ctx, node_model) = parse_context_from_global(
             name,
             source,
             "node",
             &lookups.node,
             NODE_BUILTIN_VARS,
-            key_values,
+            node_global.as_ref().unwrap_or(&global),
             Some(&mut way_ctx),
             skip_constant_optimization,
         )?;
 
+        let node_uses_way_outputs = node_ctx.program.uses_foreign_vars;
         let declared_params = extract_profile_params(source, &way_ctx);
+        let crossing_class_lookup = lookups.node.resolve_crossing_class_lookup();
 
         Ok(Self {
             name: name.to_owned(),
             lookups,
-            model_class: model_class.or(node_model),
+            model_class: global.model_class.or(way_model).or(node_model),
             way: way_ctx,
             node: node_ctx,
+            node_uses_way_outputs,
             declared_params,
+            crossing_class_lookup,
         })
     }
 
@@ -199,79 +239,96 @@ impl CompiledProfile {
     }
 }
 
+/// Zero-allocation slice-borrowing tokenizer over a `.brf` source string.
 struct Tokenizer<'a> {
-    chars: std::iter::Peekable<std::str::Chars<'a>>,
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
     line: usize,
-    target_context: String,
+    target_context: &'a str,
     in_our_context: bool,
-    model_class: Option<String>,
-    comments: Vec<String>,
+    model_class: Option<&'a str>,
 }
 
 impl<'a> Tokenizer<'a> {
-    fn new(src: &'a str, target_context: &str) -> Self {
+    fn new(src: &'a str, target_context: &'a str) -> Self {
         Self {
-            chars: src.chars().peekable(),
+            src,
+            bytes: src.as_bytes(),
+            pos: 0,
             line: 1,
-            target_context: target_context.to_owned(),
+            target_context,
             in_our_context: false,
             model_class: None,
-            comments: Vec::new(),
         }
     }
 
-    fn next_raw_token(&mut self) -> Option<String> {
-        let mut sb = String::new();
-        let mut in_comment = false;
-        let mut comment = String::new();
+    #[inline]
+    fn next_raw_token(&mut self) -> Option<&'a str> {
+        let bytes = self.bytes;
+        let len = bytes.len();
 
-        while let Some(&c) = self.chars.peek() {
-            if in_comment {
-                self.chars.next();
-                if c == '\n' {
-                    self.line += 1;
+        while self.pos < len {
+            let b = bytes[self.pos];
+            if b < 128 {
+                if b == b'#' {
+                    self.pos += 1;
+                    while self.pos < len {
+                        let cb = bytes[self.pos];
+                        self.pos += 1;
+                        if cb == b'\n' {
+                            self.line += 1;
+                            break;
+                        }
+                        if cb == b'\r' {
+                            break;
+                        }
+                    }
+                    continue;
                 }
-                if c == '\r' || c == '\n' {
-                    in_comment = false;
-                    self.comments.push(std::mem::take(&mut comment));
+                if b.is_ascii_whitespace() || b == 0x0B {
+                    if b == b'\n' {
+                        self.line += 1;
+                    }
+                    self.pos += 1;
+                    continue;
+                }
+            } else {
+                let ch = self.src[self.pos..].chars().next()?;
+                if ch.is_whitespace() {
+                    self.pos += ch.len_utf8();
+                    continue;
+                }
+            }
+
+            let start = self.pos;
+            while self.pos < len {
+                let tb = bytes[self.pos];
+                if tb < 128 {
+                    if tb == b'#' || tb.is_ascii_whitespace() || tb == 0x0B {
+                        break;
+                    }
+                    self.pos += 1;
                 } else {
-                    comment.push(c);
+                    let ch = self.src[self.pos..].chars().next()?;
+                    if ch.is_whitespace() {
+                        break;
+                    }
+                    self.pos += ch.len_utf8();
                 }
-                continue;
             }
-            if c == '#' {
-                if !sb.is_empty() {
-                    return Some(sb);
-                }
-                self.chars.next();
-                in_comment = true;
-                continue;
-            }
-            if c.is_whitespace() {
-                if !sb.is_empty() {
-                    return Some(sb);
-                }
-                self.chars.next();
-                if c == '\n' {
-                    self.line += 1;
-                }
-                continue;
-            }
-            self.chars.next();
-            sb.push(c);
+            return Some(&self.src[start..self.pos]);
         }
-        if in_comment && !comment.is_empty() {
-            self.comments.push(comment);
-        }
-        if sb.is_empty() { None } else { Some(sb) }
+        None
     }
 
-    fn next_token(&mut self) -> Option<String> {
+    #[inline]
+    fn next_token(&mut self) -> Option<&'a str> {
         while let Some(tok) = self.next_raw_token() {
             if let Some(ctx) = tok.strip_prefix(CONTEXT_TAG) {
                 self.in_our_context = ctx == self.target_context;
             } else if let Some(model) = tok.strip_prefix(MODEL_TAG) {
-                self.model_class = Some(model.trim().to_owned());
+                self.model_class = Some(model.trim());
             } else if self.in_our_context {
                 return Some(tok);
             }
@@ -284,13 +341,28 @@ struct ParserState<'a, 'f> {
     profile_name: &'a str,
     tokenizer: Tokenizer<'a>,
     lookups: &'a LookupTable,
-    var_names: HashMap<String, usize>,
-    last_assigned: Vec<Option<(Expr, bool)>>, // (expr, do_not_change)
+    var_names: HashMap<String, usize, FastBuildHasher>,
+    /// Tracks constant numeric assignments as `(value, do_not_change)`.
+    /// Non-constant expressions store `None`, avoiding deep AST clones.
+    last_assigned: Vec<Option<(f32, bool)>>,
     min_write_idx: usize,
+    /// True if any declared variable could shadow `true`, `false`, or a numeric literal.
+    has_literal_shadow: bool,
     foreign: Option<&'f mut CompiledContext>,
     skip_const_opt: bool,
     lookup_idx_used: Vec<bool>,
+    uses_lookups: bool,
     expression_node_count: usize,
+}
+
+#[inline]
+fn could_shadow_literal(name: &str) -> bool {
+    name == "true"
+        || name == "false"
+        || matches!(
+            name.as_bytes().first(),
+            Some(b'0'..=b'9' | b'-' | b'+' | b'.')
+        )
 }
 
 impl<'a, 'f> ParserState<'a, 'f> {
@@ -310,6 +382,9 @@ impl<'a, 'f> ParserState<'a, 'f> {
             return None;
         }
         let idx = self.var_names.len();
+        if could_shadow_literal(name) {
+            self.has_literal_shadow = true;
+        }
         self.var_names.insert(name.to_owned(), idx);
         self.last_assigned.push(None);
         Some(idx)
@@ -333,17 +408,17 @@ impl<'a, 'f> ParserState<'a, 'f> {
         };
 
         if let Expr::Assign { var_idx, mut value } = expr {
-            if let Some((prev_expr, true)) = self.last_assigned[var_idx].clone() {
-                value = Box::new(prev_expr);
-                self.last_assigned[var_idx] = Some((*value.clone(), false));
+            if let Some((prev_val, true)) = self.last_assigned[var_idx] {
+                value = Box::new(Expr::Number(prev_val));
+                self.last_assigned[var_idx] = Some((prev_val, false));
             } else {
-                self.last_assigned[var_idx] = Some((*value.clone(), false));
+                self.last_assigned[var_idx] = value.as_number().map(|n| (n, false));
             }
             expr = Expr::Assign { var_idx, value };
         } else if allow_simplify {
             if let Expr::Variable(vidx) = expr {
-                if let Some((Expr::Number(n), _)) = self.last_assigned.get(vidx).and_then(|o| o.as_ref()) {
-                    expr = Expr::Number(*n);
+                if let Some((n, _)) = self.last_assigned.get(vidx).copied().flatten() {
+                    expr = Expr::Number(n);
                 }
             } else {
                 expr = expr.simplify()?;
@@ -359,7 +434,7 @@ impl<'a, 'f> ParserState<'a, 'f> {
 
     fn check_expected(&mut self, expected: &str) -> Result<()> {
         let tok = self.tokenizer.next_token();
-        if tok.as_deref() != Some(expected) {
+        if tok != Some(expected) {
             return Err(self.err(format!(
                 "unexpected token: {:?}, expected: '{expected}'",
                 tok
@@ -376,10 +451,10 @@ impl<'a, 'f> ParserState<'a, 'f> {
     ) -> Result<Option<Expr>> {
         let mut brackets = false;
         let mut op = self.tokenizer.next_token();
-        if optional_token.is_some() && op.as_deref() == optional_token {
+        if optional_token.is_some() && op == optional_token {
             op = self.tokenizer.next_token();
         }
-        if op.as_deref() == Some("(") {
+        if op == Some("(") {
             brackets = true;
             op = self.tokenizer.next_token();
         }
@@ -397,7 +472,7 @@ impl<'a, 'f> ParserState<'a, 'f> {
             )));
         }
 
-        let expr = match operator.as_str() {
+        let expr = match operator {
             "switch" => {
                 let cond = self.parse_required(level + 1, None, allow_simplify)?;
                 let (opt_then, opt_else) = match cond.as_number() {
@@ -456,11 +531,9 @@ impl<'a, 'f> ParserState<'a, 'f> {
                     return Err(self.err(format!("variable name cannot contain '=': {var}")));
                 }
                 if var.contains(':') {
-                    return Err(self.err(format!(
-                        "cannot assign context-prefixed variable: {var}"
-                    )));
+                    return Err(self.err(format!("cannot assign context-prefixed variable: {var}")));
                 }
-                let var_idx = self.get_or_create_var(&var, true).unwrap();
+                let var_idx = self.get_or_create_var(var, true).unwrap();
                 if var_idx < self.min_write_idx {
                     return Err(self.err(format!("cannot assign to readonly variable '{var}'")));
                 }
@@ -472,11 +545,13 @@ impl<'a, 'f> ParserState<'a, 'f> {
             }
             other => {
                 if let Some((name, values)) = other.split_once('=') {
+                    self.uses_lookups = true;
                     let name_idx = self
                         .lookups
                         .name_idx(name)
                         .ok_or_else(|| self.err(format!("unknown lookup name: {name}")))?;
-                    let mut value_indices = Vec::new();
+                    let mut mask = 0u64;
+                    let mut overflow: Option<Vec<i32>> = None;
                     for p in values.split('|') {
                         let vidx = self.lookups.value_idx(name_idx, p).ok_or_else(|| {
                             if p.is_empty() {
@@ -485,13 +560,23 @@ impl<'a, 'f> ParserState<'a, 'f> {
                                 self.err(format!("unknown lookup value '{p}' for '{name}'"))
                             }
                         })?;
-                        value_indices.push(vidx as i32);
+                        if vidx < 64 {
+                            mask |= 1u64 << vidx;
+                        } else {
+                            let vec = overflow.get_or_insert_with(Vec::new);
+                            let idx_i32 = vidx as i32;
+                            if !vec.contains(&idx_i32) {
+                                vec.push(idx_i32);
+                            }
+                        }
                     }
                     Expr::Lookup {
                         name_idx,
-                        value_indices,
+                        mask,
+                        overflow: overflow.map(Vec::into_boxed_slice),
                     }
                 } else if let Some(vname) = other.strip_prefix("v:") {
+                    self.uses_lookups = true;
                     // Preserve unresolved lookup names through constant folding (matches Java)
                     Expr::VariableGet(self.lookups.name_idx(vname))
                 } else if let Some((ctx_name, var_name)) = other.split_once(':') {
@@ -503,6 +588,18 @@ impl<'a, 'f> ParserState<'a, 'f> {
                     }
                     let fidx = foreign.output_var_index(var_name)?;
                     Expr::ForeignVariable(fidx)
+                } else if !self.has_literal_shadow && other == "true" {
+                    Expr::Number(1.0)
+                } else if !self.has_literal_shadow && other == "false" {
+                    Expr::Number(0.0)
+                } else if !self.has_literal_shadow
+                    && matches!(
+                        other.as_bytes().first(),
+                        Some(b'0'..=b'9' | b'-' | b'+' | b'.')
+                    )
+                    && let Ok(num) = parse_java_float(other)
+                {
+                    Expr::Number(num)
                 } else if let Some(vidx) = self.get_or_create_var(other, false) {
                     Expr::Variable(vidx)
                 } else if other == "true" {
@@ -534,28 +631,36 @@ impl<'a, 'f> ParserState<'a, 'f> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn parse_context_with_global(
+struct ParsedGlobal {
+    var_names: HashMap<String, usize, FastBuildHasher>,
+    global_vars: Vec<f32>,
+    last_assigned: Vec<Option<(f32, bool)>>,
+    min_write_idx: usize,
+    has_literal_shadow: bool,
+    model_class: Option<String>,
+    check_start_enabled: bool,
+    uses_lookups: bool,
+}
+
+fn parse_global_context(
     profile_name: &str,
     source: &str,
-    context: &str,
     lookups: &LookupTable,
-    builtin_vars: &[&str],
     key_values: &HashMap<String, String>,
-    foreign: Option<&mut CompiledContext>,
     skip_const_opt: bool,
-) -> Result<(CompiledContext, Option<String>)> {
-    // 1. Parse and evaluate `---context:global` (read-only base variables)
+) -> Result<ParsedGlobal> {
     let mut state = ParserState {
         profile_name,
         tokenizer: Tokenizer::new(source, "global"),
         lookups,
-        var_names: HashMap::new(),
-        last_assigned: Vec::new(),
+        var_names: HashMap::with_capacity_and_hasher(64, FastBuildHasher),
+        last_assigned: Vec::with_capacity(64),
         min_write_idx: 0,
+        has_literal_shadow: false,
         foreign: None,
         skip_const_opt,
         lookup_idx_used: vec![false; lookups.len()],
+        uses_lookups: false,
         expression_node_count: 0,
     };
 
@@ -581,61 +686,78 @@ fn parse_context_with_global(
             num
         };
         let var_idx = state.get_or_create_var(k, true).unwrap();
-        let num_expr = Expr::Number(parsed_val);
-        state.last_assigned[var_idx] = Some((num_expr.clone(), true));
+        state.last_assigned[var_idx] = Some((parsed_val, true));
         global_exprs.push(Expr::Assign {
             var_idx,
-            value: Box::new(num_expr),
+            value: Box::new(Expr::Number(parsed_val)),
         });
     }
 
     while let Some(e) = state.parse_expr(0, None)? {
         global_exprs.push(e);
     }
-    let global_model = state.tokenizer.model_class.clone();
+    let model_class = state.tokenizer.model_class.map(str::to_owned);
 
     // Evaluate global expressions once to obtain immutable global variable values.
     let mut global_vars = vec![0.0f32; state.var_names.len()];
-    let dummy_ld = lookups.new_lookup_data();
+    let dummy_ld = if state.uses_lookups {
+        lookups.new_lookup_data()
+    } else {
+        Vec::new()
+    };
     for e in &global_exprs {
         e.evaluate(&mut global_vars, &dummy_ld, lookups, None);
     }
 
-    // Parse any `noStartWay` comments from global section if `check_start_way` == 1.0
-    let mut no_start_ways = Vec::new();
     let check_start_enabled = state
         .var_names
         .get("check_start_way")
         .and_then(|&idx| global_vars.get(idx))
         .is_some_and(|&v| v == 1.0);
-    if check_start_enabled {
-        for c in &state.tokenizer.comments {
-            if no_start_ways.is_empty() && c.contains("noStartWay") {
-                parse_no_start_way_comment(c, lookups, &mut no_start_ways);
-            }
-        }
-    }
 
-    // 2. Parse actual context (`way` or `node`)
     let min_write_idx = global_vars.len();
-    // Freeze global values as constants in last_assigned if optimization is enabled
     let mut last_assigned = state.last_assigned;
     if !skip_const_opt {
         for (i, &val) in global_vars.iter().enumerate() {
-            last_assigned[i] = Some((Expr::Number(val), false));
+            last_assigned[i] = Some((val, false));
         }
     }
 
+    Ok(ParsedGlobal {
+        var_names: state.var_names,
+        global_vars,
+        last_assigned,
+        min_write_idx,
+        has_literal_shadow: state.has_literal_shadow,
+        model_class,
+        check_start_enabled,
+        uses_lookups: state.uses_lookups,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_context_from_global(
+    profile_name: &str,
+    source: &str,
+    context: &str,
+    lookups: &LookupTable,
+    builtin_vars: &[&str],
+    global: &ParsedGlobal,
+    foreign: Option<&mut CompiledContext>,
+    skip_const_opt: bool,
+) -> Result<(CompiledContext, Option<String>)> {
     let mut ctx_state = ParserState {
         profile_name,
         tokenizer: Tokenizer::new(source, context),
         lookups,
-        var_names: state.var_names,
-        last_assigned,
-        min_write_idx,
+        var_names: global.var_names.clone(),
+        last_assigned: global.last_assigned.clone(),
+        min_write_idx: global.min_write_idx,
+        has_literal_shadow: global.has_literal_shadow,
         foreign,
         skip_const_opt,
         lookup_idx_used: vec![false; lookups.len()],
+        uses_lookups: false,
         expression_node_count: 0,
     };
 
@@ -649,13 +771,14 @@ fn parse_context_with_global(
             context: context.to_owned(),
         });
     }
-    if check_start_enabled && no_start_ways.is_empty() {
-        for c in &ctx_state.tokenizer.comments {
-            if no_start_ways.is_empty() && c.contains("noStartWay") {
-                parse_no_start_way_comment(c, lookups, &mut no_start_ways);
-            }
-        }
+
+    // Only scan source comments for `noStartWay` when `check_start_way == 1.0`.
+    let mut no_start_ways = Vec::new();
+    if global.check_start_enabled {
+        collect_no_start_ways(source, lookups, &mut no_start_ways);
     }
+    let max_no_start_key = no_start_ways.iter().map(|&(k, _)| k).max().unwrap_or(0);
+
     for &(nidx, _) in &no_start_ways {
         if let Some(slot) = ctx_state.lookup_idx_used.get_mut(nidx) {
             *slot = true;
@@ -673,23 +796,65 @@ fn parse_context_with_global(
         .map(|&name| ctx_state.var_names.get(name).copied())
         .collect();
 
-    let model_class = global_model.or(ctx_state.tokenizer.model_class);
+    let mut foreign_var_indices = Vec::new();
+    for expr in &expressions {
+        expr.collect_foreign_vars(&mut foreign_var_indices);
+    }
+    foreign_var_indices.sort_unstable();
+    foreign_var_indices.dedup();
+    let uses_foreign_vars = !foreign_var_indices.is_empty();
+
+    // The parser introduces a local variable at its first assignment. Only that
+    // assignment can read a value left behind by a previous evaluation.
+    let mut assigned = vec![false; ctx_state.var_names.len()];
+    let reads_previous_vars = expressions.iter().any(|expr| {
+        let Expr::Assign { var_idx, value } = expr else {
+            return false;
+        };
+        let is_first_assignment = !std::mem::replace(&mut assigned[*var_idx], true);
+        is_first_assignment && value.reads_variable(*var_idx)
+    });
+
+    let program = BytecodeProgram::compile(profile_name, &expressions)?;
+    let model_class = ctx_state.tokenizer.model_class.map(str::to_owned);
+    let total_vars = ctx_state.var_names.len();
+    let var_names: HashMap<String, usize> = ctx_state.var_names.into_iter().collect();
 
     Ok((
         CompiledContext {
             context: context.to_owned(),
             expressions,
-            total_vars: ctx_state.var_names.len(),
-            var_names: ctx_state.var_names,
-            min_write_idx,
-            initial_global_vars: global_vars,
+            program,
+            total_vars,
+            var_names,
+            min_write_idx: global.min_write_idx,
+            initial_global_vars: global.global_vars.clone(),
             output_var_indices,
             lookup_idx_used: ctx_state.lookup_idx_used,
             no_start_ways,
+            max_no_start_key,
             expression_node_count: ctx_state.expression_node_count,
+            foreign_var_indices,
+            uses_foreign_vars,
+            reads_previous_vars,
         },
         model_class,
     ))
+}
+
+fn collect_no_start_ways(source: &str, lookups: &LookupTable, out: &mut Vec<(usize, usize)>) {
+    // Split on both `\n` and bare `\r` to match `Tokenizer` comment termination exactly.
+    for line in source.split(['\n', '\r']) {
+        let Some((_, comment)) = line.split_once('#') else {
+            continue;
+        };
+        if comment.contains("noStartWay") {
+            parse_no_start_way_comment(comment, lookups, out);
+            if !out.is_empty() {
+                return;
+            }
+        }
+    }
 }
 
 fn parse_java_float(s: &str) -> std::result::Result<f32, std::num::ParseFloatError> {
@@ -700,16 +865,18 @@ fn parse_java_float(s: &str) -> std::result::Result<f32, std::num::ParseFloatErr
     stripped.parse::<f32>()
 }
 
-fn parse_no_start_way_comment(
-    comment: &str,
-    lookups: &LookupTable,
-    out: &mut Vec<(usize, usize)>,
-) {
-    let parts: Vec<&str> = comment.trim().split('|').collect();
-    if parts.len() != 4 {
+fn parse_no_start_way_comment(comment: &str, lookups: &LookupTable, out: &mut Vec<(usize, usize)>) {
+    let mut parts = comment.trim().split('|');
+    let (Some(_), Some(_), Some(_), Some(field4), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
         return;
-    }
-    let Some((_, rhs)) = parts[3].split_once('=') else {
+    };
+    let Some((_, rhs)) = field4.split_once('=') else {
         return;
     };
     for pair in rhs.trim().split(';') {
@@ -728,27 +895,30 @@ fn parse_no_start_way_comment(
 /// Extracts BRouter-Web `%param% | Description | type` declarations from a `.brf` file.
 fn extract_profile_params(source: &str, way_ctx: &CompiledContext) -> Vec<ProfileParamMeta> {
     let mut params = Vec::new();
-    let mut seen = HashMap::<String, usize>::new();
+    let mut seen: HashSet<&str, FastBuildHasher> = HashSet::with_hasher(FastBuildHasher);
 
     for line in source.lines() {
         let Some((_, comment)) = line.split_once('#') else {
             continue;
         };
-        let parts: Vec<&str> = comment.splitn(3, '|').map(str::trim).collect();
-        if parts.len() < 3 {
+        let mut parts = comment.splitn(3, '|');
+        let Some(p0) = parts.next().map(str::trim) else {
+            continue;
+        };
+        let Some(p1) = parts.next().map(str::trim) else {
+            continue;
+        };
+        let Some(p2) = parts.next().map(str::trim) else {
+            continue;
+        };
+        if !(p0.starts_with('%') && p0.ends_with('%') && p0.len() > 2) {
             continue;
         }
-        let name_tok = parts[0];
-        if !(name_tok.starts_with('%') && name_tok.ends_with('%') && name_tok.len() > 2) {
+        let name_str = &p0[1..p0.len() - 1];
+        if !seen.insert(name_str) {
             continue;
         }
-        let name = name_tok[1..name_tok.len() - 1].to_owned();
-        if seen.contains_key(&name) {
-            continue;
-        }
-        let description = parts[1].to_owned();
-        let type_spec = parts[2];
-        let param_type = if let Some(rest) = type_spec.strip_prefix('[')
+        let param_type = if let Some(rest) = p2.strip_prefix('[')
             && let Some((inner, _)) = rest.split_once(']')
         {
             let sep = if inner.contains('|') { '|' } else { ',' };
@@ -768,18 +938,17 @@ fn extract_profile_params(source: &str, way_ctx: &CompiledContext) -> Vec<Profil
                 .collect();
             ParamType::Choice { options }
         } else {
-            let type_str = type_spec.split('|').next().unwrap_or("").trim();
+            let type_str = p2.split('|').next().unwrap_or("").trim();
             if type_str.eq_ignore_ascii_case("boolean") {
                 ParamType::Boolean
             } else {
                 ParamType::Number
             }
         };
-        let default_value = way_ctx.global_var(&name, 0.0);
-        seen.insert(name.clone(), params.len());
+        let default_value = way_ctx.global_var(name_str, 0.0);
         params.push(ProfileParamMeta {
-            name,
-            description,
+            name: name_str.to_owned(),
+            description: p1.to_owned(),
             default_value,
             param_type,
         });
@@ -844,7 +1013,10 @@ mod tests {
             ov.insert("x".to_owned(), bad.to_owned());
             let err = CompiledProfile::compile("bad_ov", src, Arc::clone(&lookups), &ov, false)
                 .expect_err("non-finite override must be rejected");
-            assert!(err.to_string().contains("non-finite"), "unexpected err: {err}");
+            assert!(
+                err.to_string().contains("non-finite"),
+                "unexpected err: {err}"
+            );
         }
     }
 
@@ -852,7 +1024,8 @@ mod tests {
     fn tokenizer_tracks_exact_lines_and_inline_comments() {
         let lookups =
             Arc::new(LookupMetadata::from_file("../../fixtures/profiles2/lookups.dat").unwrap());
-        let src = "---context:way\nassign costfactor = 1#inline comment\nassign bad = unknown_tok\n";
+        let src =
+            "---context:way\nassign costfactor = 1#inline comment\nassign bad = unknown_tok\n";
         let err = CompiledProfile::compile("lines", src, lookups, &HashMap::new(), false)
             .expect_err("expected parse error");
         match err {
@@ -917,8 +1090,14 @@ assign costfactor = add 1 dead_and
 ---context:node
 assign initialcost = 0
 ";
-        let prof = CompiledProfile::compile("short_circuit_meta", src, Arc::clone(&lookups), &HashMap::new(), false)
-            .expect("dead short-circuit branch must not fail with DivisionByZero");
+        let prof = CompiledProfile::compile(
+            "short_circuit_meta",
+            src,
+            Arc::clone(&lookups),
+            &HashMap::new(),
+            false,
+        )
+        .expect("dead short-circuit branch must not fail with DivisionByZero");
         let hw_idx = lookups.way.name_idx("highway").expect("highway lookup");
         let inc_idx = lookups.way.name_idx("incline").expect("incline lookup");
         assert!(

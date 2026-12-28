@@ -5,10 +5,12 @@ pub mod error;
 pub mod eval;
 pub mod lookup;
 pub mod parser;
+pub mod vm;
 
 pub use error::{ExprError, Result};
 pub use eval::{NodeBuiltins, NodeEvaluator, WayBuiltins, WayEvaluator};
-pub use lookup::{LookupMetadata, LookupTable, LookupValue};
+pub use lookup::{CrossingClassLookup, LookupMetadata, LookupTable, LookupValue};
 pub use parser::{
     CompiledContext, CompiledProfile, ParamType, ProfileParamMeta,
 };
+pub use vm::{BytecodeProgram, Instr};

@@ -37,14 +37,14 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 flate2 = "1"
 axum = "0.8"
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "net", "signal", "fs", "io-util"] }
 tokio-util = "0.7"
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["cors", "compression-gzip", "fs", "trace"] }
 clap = { version = "4", features = ["derive"] }
 prost = "0.13"
 rmcp = { version = "3.12", default-features = false, features = ["base64", "macros", "server", "transport-io", "transport-streamable-http-server"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 schemars = "1"
 
 [workspace.lints.rust]
@@ -54,8 +54,15 @@ missing_debug_implementations = "warn"
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
 # Fast optimized profile for CI E2E server builds (~4x faster workspace rebuilds than --release).
 [profile.ci]
 inherits = "release"
 opt-level = 1
+lto = false
 codegen-units = 256
+strip = "none"
