@@ -1,79 +1,16 @@
 //! Bit-exact port of `btools.util.BitCoderContext` split into a zero-copy
 //! `BitReader<'a>` and an owning `BitWriter`.
 
-use std::sync::LazyLock;
-
-struct LookupTables {
-    vl_values: [i32; 4096],
-    vl_length: [u8; 4096],
-    vc_values: [u32; 4096],
-    vc_length: [u8; 4096],
-    reverse_byte: [u8; 256],
-}
-
-static TABLES: LazyLock<LookupTables> = LazyLock::new(|| {
-    let mut vl_values = [0i32; 4096];
-    let mut vl_length = [0u8; 4096];
-    let mut vc_values = [0u32; 4096];
-    let mut vc_length = [0u8; 4096];
-    let mut reverse_byte = [0u8; 256];
-
-    let dummy = [0u8; 8];
-    for i in 0..4096u32 {
-        let mut reader = BitReader {
-            data: &dummy,
-            idx: 2,
-            bits: 14,
-            b: 0x1000 + i,
-        };
-        let b0 = reader.bit_position();
-        vl_values[i as usize] = reader.decode_var_bits_slow();
-        vl_length[i as usize] = (reader.bit_position() - b0) as u8;
-    }
-
-    for i in 0..4096u32 {
-        let mut w = BitWriter::with_capacity(4);
-        w.encode_var_bits_slow(i);
-        // Up to 23 bits fit in `w.b` if we haven't flushed; flush into u32 representation.
-        let bit_len = w.bit_position();
-        let bytes = w.finish();
-        let mut word = 0u32;
-        for (j, &byte) in bytes.iter().take(4).enumerate() {
-            word |= u32::from(byte) << (j * 8);
-        }
-        vc_values[i as usize] = word;
-        vc_length[i as usize] = bit_len as u8;
-    }
-
-    for byte in 0..256u16 {
-        let mut r = 0u8;
-        for i in 0..8 {
-            if (byte & (1 << i)) != 0 {
-                r |= 1 << (7 - i);
-            }
-        }
-        reverse_byte[byte as usize] = r;
-    }
-
-    LookupTables {
-        vl_values,
-        vl_length,
-        vc_values,
-        vc_length,
-        reverse_byte,
-    }
-});
-
 /// Zero-copy bit-level decoder matching `btools.util.BitCoderContext` read operations.
 #[derive(Debug, Clone)]
 pub struct BitReader<'a> {
     data: &'a [u8],
-    /// Index of the next unread byte in `data`.
+    /// Index of the next unread byte in `data` (may advance past `data.len()` as virtual zero bytes).
     idx: usize,
-    /// Number of valid unread bits currently in `b`.
+    /// Number of valid unread bits currently in `b` (`0..=64`).
     bits: u32,
     /// Bit buffer (LSB-first).
-    b: u32,
+    b: u64,
 }
 
 impl<'a> BitReader<'a> {
@@ -99,28 +36,47 @@ impl<'a> BitReader<'a> {
 
     #[inline]
     fn fill_buffer(&mut self) {
-        while self.bits < 24 {
-            if self.idx < self.data.len() {
-                self.b |= u32::from(self.data[self.idx]) << self.bits;
-                self.idx += 1;
-            } else {
-                // Match Java's idx++ behavior past idxMax so bit_position() stays exact
-                self.idx += 1;
+        if self.bits < 32 {
+            if let Some(chunk) = self.data.get(self.idx..).and_then(|s| s.first_chunk::<4>()) {
+                let word = u32::from_le_bytes(*chunk);
+                self.b |= u64::from(word) << self.bits;
+                self.idx += 4;
+                self.bits += 32;
+                return;
             }
+            self.fill_buffer_tail();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fill_buffer_tail(&mut self) {
+        while self.bits < 32 {
+            if let Some(&byte) = self.data.get(self.idx) {
+                self.b |= u64::from(byte) << self.bits;
+            }
+            // Match Java's idx++ behavior past idxMax so bit_position() stays exact.
+            self.idx += 1;
             self.bits += 8;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refill_empty(&mut self) {
+        if let Some(chunk) = self.data.get(self.idx..).and_then(|s| s.first_chunk::<8>()) {
+            self.b = u64::from_le_bytes(*chunk);
+            self.idx += 8;
+            self.bits = 64;
+        } else {
+            self.fill_buffer_tail();
         }
     }
 
     #[inline]
     pub fn decode_bit(&mut self) -> bool {
         if self.bits == 0 {
-            self.bits = 8;
-            self.b = if self.idx < self.data.len() {
-                u32::from(self.data[self.idx])
-            } else {
-                0
-            };
-            self.idx += 1;
+            self.refill_empty();
         }
         let value = (self.b & 1) != 0;
         self.b >>= 1;
@@ -131,28 +87,21 @@ impl<'a> BitReader<'a> {
     /// Decodes an unsigned integer in `0..=max` matching `BitCoderContext.decodeBounded`.
     #[inline]
     pub fn decode_bounded(&mut self, max: u32) -> u32 {
-        let mut value = 0u32;
-        let mut im = 1u32;
-        while (value | im) <= max {
-            if self.bits == 0 {
-                self.bits = 8;
-                self.b = if self.idx < self.data.len() {
-                    u32::from(self.data[self.idx])
-                } else {
-                    0
-                };
-                self.idx += 1;
-            }
-            if (self.b & 1) != 0 {
-                value |= im;
-            }
-            self.b >>= 1;
-            self.bits -= 1;
-            match im.checked_shl(1) {
-                Some(next) if next != 0 => im = next,
-                _ => break,
-            }
+        if max == 0 {
+            return 0;
         }
+        self.fill_buffer();
+        let k = max.ilog2();
+        let base = 1u32 << k;
+        let low_mask = base - 1;
+        let low = (self.b as u32) & low_mask;
+        let r = max - base;
+        let extra_mask = 0u32.wrapping_sub(u32::from(low <= r));
+        let high_bit = (((self.b >> k) as u32) & 1) << k;
+        let value = low | (high_bit & extra_mask);
+        let consumed = k + (extra_mask & 1);
+        self.b >>= consumed;
+        self.bits -= consumed;
         value
     }
 
@@ -169,91 +118,71 @@ impl<'a> BitReader<'a> {
         0
     }
 
-    /// Fast table-accelerated `decodeVarBits`.
+    /// Branchless `decodeVarBits` accelerated via `trailing_zeros()` with zero lookup tables.
     #[inline]
     pub fn decode_var_bits(&mut self) -> u32 {
-        let tables = &*TABLES;
         self.fill_buffer();
-        let b12 = (self.b & 0xfff) as usize;
-        let len = u32::from(tables.vl_length[b12]);
-        if len <= 12 {
-            self.b >>= len;
-            self.bits -= len;
-            return tables.vl_values[b12] as u32;
+        let z = self.b.trailing_zeros();
+        if z <= 15 {
+            let range = (1u32 << z) - 1;
+            let value = ((self.b >> (z + 1)) as u32) & range;
+            let consumed = 2 * z + 1;
+            self.b >>= consumed;
+            self.bits -= consumed;
+            return range + value;
         }
-        if len <= 23 {
-            let len2 = len >> 1;
-            self.b >>= len2 + 1;
-            let mask = u32::MAX >> (32 - len2);
-            let res = mask + (self.b & mask);
-            self.b >>= len2;
-            self.bits -= len;
-            return res;
-        }
-        if (self.b & 0xff_ffff) != 0 {
-            self.b >>= 12;
-            let len3 = 1 + (u32::from(tables.vl_length[(self.b & 0xfff) as usize]) >> 1);
-            self.b >>= len3;
-            let len2 = 11 + len3;
-            self.bits -= len2 + 1;
+        self.decode_var_bits_large(z)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn decode_var_bits_large(&mut self, z: u32) -> u32 {
+        if z <= 30 {
+            let consumed = 2 * z + 1;
+            let range = (1u32 << z) - 1;
+            if consumed <= self.bits {
+                let value = ((self.b >> (z + 1)) as u32) & range;
+                self.b >>= consumed;
+                self.bits -= consumed;
+                return range + value;
+            }
+            self.b >>= z + 1;
+            self.bits -= z + 1;
             self.fill_buffer();
-            let mask = u32::MAX >> (32 - len2);
-            let res = mask + (self.b & mask);
-            self.b >>= len2;
-            self.bits -= len2;
-            return res;
+            let value = (self.b as u32) & range;
+            self.b >>= z;
+            self.bits -= z;
+            return range + value;
         }
-        self.decode_var_bits_slow() as u32
+        // Truncated/corrupt stream with >= 31 leading zeros: consume exactly 31 bits and return 0.
+        self.b >>= 31;
+        self.bits -= 31;
+        0
     }
 
     /// Decodes `count` LSB-first bits (`0..=32`).
     #[inline]
-    pub fn decode_bits(&mut self, mut count: u32) -> u32 {
+    pub fn decode_bits(&mut self, count: u32) -> u32 {
         if count == 0 {
             return 0;
         }
-        count = count.min(32);
-        if count <= 24 {
-            self.fill_buffer();
-            let mask = u32::MAX >> (32 - count);
-            let value = self.b & mask;
-            self.b >>= count;
-            self.bits -= count;
-            return value;
-        }
-        let mut value = 0u32;
-        let mut shift = 0u32;
-        while count > 0 {
-            let chunk = count.min(24);
-            let part = self.decode_bits(chunk);
-            value |= part << shift;
-            shift += chunk;
-            count -= chunk;
-        }
+        let count = count.min(32);
+        self.fill_buffer();
+        let mask = u32::MAX >> (32 - count);
+        let value = (self.b as u32) & mask;
+        self.b >>= count;
+        self.bits -= count;
         value
     }
 
     /// Decodes `count` bits in reversed bit order (matching `BitCoderContext.decodeBitsReverse`).
     #[inline]
-    pub fn decode_bits_reverse(&mut self, mut count: u32) -> u32 {
+    pub fn decode_bits_reverse(&mut self, count: u32) -> u32 {
         if count == 0 {
             return 0;
         }
-        count = count.min(32);
-        let rev = &TABLES.reverse_byte;
-        self.fill_buffer();
-        let mut value = 0u32;
-        while count > 8 {
-            value = (value << 8) | u32::from(rev[(self.b & 0xff) as usize]);
-            self.b >>= 8;
-            count -= 8;
-            self.bits -= 8;
-            self.fill_buffer();
-        }
-        value = (value << count) | (u32::from(rev[(self.b & 0xff) as usize]) >> (8 - count));
-        self.bits -= count;
-        self.b >>= count;
-        value
+        let count = count.min(32);
+        self.decode_bits(count).reverse_bits() >> (32 - count)
     }
 }
 
@@ -285,6 +214,11 @@ impl BitWriter {
 
     #[inline]
     fn flush_bytes(&mut self) {
+        if self.bits >= 32 {
+            self.buf.extend_from_slice(&(self.b as u32).to_le_bytes());
+            self.b >>= 32;
+            self.bits -= 32;
+        }
         while self.bits >= 8 {
             self.buf.push((self.b & 0xff) as u8);
             self.b >>= 8;
@@ -295,9 +229,9 @@ impl BitWriter {
     #[inline]
     pub fn encode_bit(&mut self, value: bool) {
         if self.bits >= 32 {
-            self.buf.push((self.b & 0xff) as u8);
-            self.b >>= 8;
-            self.bits -= 8;
+            self.buf.extend_from_slice(&(self.b as u32).to_le_bytes());
+            self.b >>= 32;
+            self.bits -= 32;
         }
         if value {
             self.b |= 1u64 << self.bits;
@@ -333,15 +267,42 @@ impl BitWriter {
         self.encode_bounded(range, value);
     }
 
+    #[cold]
+    #[inline(never)]
+    fn write_bits_wide(&mut self, code: u64, total: u32) {
+        self.flush_bytes();
+        let room = 64 - self.bits;
+        if total <= room {
+            self.b |= code << self.bits;
+            self.bits += total;
+            return;
+        }
+        if room == 64 {
+            // Only reachable for `total == 65` (`value == u32::MAX`), whose 65th bit is 0.
+            self.buf.extend_from_slice(&code.to_le_bytes());
+            self.b = 0;
+            self.bits = total - 64;
+        } else {
+            let mask = (1u64 << room) - 1;
+            self.b |= (code & mask) << self.bits;
+            self.buf.extend_from_slice(&self.b.to_le_bytes());
+            self.b = code >> room;
+            self.bits = total - room;
+        }
+    }
+
     #[inline]
     pub fn encode_var_bits(&mut self, value: u32) {
-        if value < 4096 {
-            let tables = &*TABLES;
-            self.flush_bytes();
-            self.b |= u64::from(tables.vc_values[value as usize]) << self.bits;
-            self.bits += u32::from(tables.vc_length[value as usize]);
+        let n = u64::from(value) + 1;
+        let z = n.ilog2(); // 0..=32
+        let low = n - (1u64 << z);
+        let code = (1u64 << z) | (low << (z + 1));
+        let total = 2 * z + 1; // 1..=65
+        if self.bits + total <= 64 {
+            self.b |= code << self.bits;
+            self.bits += total;
         } else {
-            self.encode_var_bits_slow(value);
+            self.write_bits_wide(code, total);
         }
     }
 
@@ -390,6 +351,66 @@ mod tests {
     }
 
     #[test]
+    fn var_bits_matches_slow_across_boundaries_and_truncation() {
+        let mut values = Vec::new();
+        values.extend(0..=512u32);
+        for k in 1..=31u32 {
+            let p = 1u32 << k;
+            for delta in [-2i64, -1, 0, 1, 2] {
+                let cand = i64::from(p) + delta;
+                if cand >= 0 && cand <= i64::from(0x7fff_fffe_u32) {
+                    values.push(cand as u32);
+                }
+            }
+        }
+        values.push(0x7fff_fffe);
+
+        // Verify encoder equivalence (including u32::MAX and arbitrary bit offsets)
+        for offset in 0..8u32 {
+            let mut fast = BitWriter::new();
+            let mut slow = BitWriter::new();
+            for _ in 0..offset {
+                fast.encode_bit(true);
+                slow.encode_bit(true);
+            }
+            for &v in values.iter().chain(&[0x7fff_ffff, u32::MAX - 1, u32::MAX]) {
+                fast.encode_var_bits(v);
+                slow.encode_var_bits_slow(v);
+                assert_eq!(fast.bit_position(), slow.bit_position(), "offset={offset} v={v}");
+            }
+            assert_eq!(fast.finish(), slow.finish(), "offset={offset}");
+        }
+
+        // Verify decoder equivalence against decode_var_bits_slow
+        let mut w = BitWriter::new();
+        for &v in &values {
+            w.encode_var_bits(v);
+        }
+        let data = w.finish();
+        let mut rf = BitReader::new(&data);
+        let mut rs = BitReader::new(&data);
+        for &expected in &values {
+            let vf = rf.decode_var_bits();
+            let vs = rs.decode_var_bits_slow() as u32;
+            assert_eq!(vf, expected);
+            assert_eq!(vf, vs);
+            assert_eq!(rf.bit_position(), rs.bit_position());
+        }
+
+        // Truncated / all-zero stream: 31 leading zeros returns 0 and consumes exactly 31 bits
+        for buf in [&[][..], &[0u8; 1][..], &[0u8; 4][..], &[0, 0, 0, 0x80][..], &[0u8; 8][..]] {
+            let mut rf = BitReader::new(buf);
+            let mut rs = BitReader::new(buf);
+            assert_eq!(rf.decode_var_bits(), rs.decode_var_bits_slow() as u32);
+            assert_eq!(rf.bit_position(), 31);
+            assert_eq!(rf.bit_position(), rs.bit_position());
+            // Next bit must also match (e.g., bit 31 == 1 for [0, 0, 0, 0x80])
+            assert_eq!(rf.decode_bit(), rs.decode_bit());
+            assert_eq!(rf.bit_position(), 32);
+        }
+    }
+
+    #[test]
     fn bounded_round_trip() {
         let mut w = BitWriter::new();
         for max in 0..=300u32 {
@@ -407,9 +428,80 @@ mod tests {
     }
 
     #[test]
+    fn bounded_edge_values_and_bit_positions() {
+        let mut maxes = vec![0u32, 1, 2, 3, 4, 7, 8, 15, 16, 255, 256, u32::MAX - 1, u32::MAX];
+        for k in 1..=31u32 {
+            let p = 1u32 << k;
+            maxes.push(p - 1);
+            maxes.push(p);
+            if let Some(next) = p.checked_add(1) {
+                maxes.push(next);
+            }
+        }
+        let mut w = BitWriter::new();
+        let mut cases = Vec::new();
+        for &max in &maxes {
+            let vals = [0, 1.min(max), max / 2, max.saturating_sub(1), max];
+            for val in vals {
+                w.encode_bounded(max, val);
+                cases.push((max, val, w.bit_position()));
+            }
+        }
+        let data = w.finish();
+        let mut r = BitReader::new(&data);
+        for (max, expected, expected_pos) in cases {
+            assert_eq!(r.decode_bounded(max), expected, "max={max}");
+            assert_eq!(r.bit_position(), expected_pos, "max={max} pos");
+        }
+    }
+
+    #[test]
+    fn bit_position_exact_past_eof() {
+        for len in 0..=9usize {
+            let data: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(37) ^ 0xa5).collect();
+            let mut r = BitReader::new(&data);
+            let mut expected = 0usize;
+            for step in 0..40usize {
+                match step % 5 {
+                    0 => {
+                        let _ = r.decode_bit();
+                        expected += 1;
+                    }
+                    1 => {
+                        let c = ((step * 7) % 33) as u32;
+                        let _ = r.decode_bits(c);
+                        expected += c as usize;
+                    }
+                    2 => {
+                        let c = ((step * 5) % 33) as u32;
+                        let _ = r.decode_bits_reverse(c);
+                        expected += c as usize;
+                    }
+                    3 => {
+                        let _ = r.decode_bounded(0);
+                    }
+                    _ => {
+                        let _ = r.decode_bounded(u32::MAX);
+                        expected += 32;
+                    }
+                }
+                assert_eq!(r.bit_position(), expected, "len={len} step={step}");
+            }
+        }
+    }
+
+    #[test]
     fn bits_reverse_round_trip() {
         let mut w = BitWriter::new();
-        let cases = [(1, 1), (4, 0b1011), (8, 0xa5), (13, 0x1a5b), (20, 0xd_ef12)];
+        let cases = [
+            (0, 0),
+            (1, 1),
+            (4, 0b1011),
+            (8, 0xa5),
+            (13, 0x1a5b),
+            (20, 0xd_ef12),
+            (32, 0xdead_beef),
+        ];
         for &(count, val) in &cases {
             w.encode_bits_reverse(count, val);
         }

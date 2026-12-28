@@ -1,3 +1,5 @@
+use std::fmt;
+
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
@@ -78,18 +80,57 @@ impl RawCoord {
         }
     }
 
-    /// Formats `ilon` or `ilat` with exact 6-decimal-place precision matching BRouter GPX/GeoJSON output.
-    pub fn format_deg(raw: i32, offset: i32) -> String {
+    /// Writes `ilon` or `ilat` with exact 6-decimal-place precision into `out` without heap allocation.
+    #[inline]
+    pub fn write_deg<W: fmt::Write + ?Sized>(out: &mut W, raw: i32, offset: i32) -> fmt::Result {
         let v = i64::from(raw) - i64::from(offset);
         let neg = v < 0;
         let abs = v.unsigned_abs();
-        let deg = abs / 1_000_000;
-        let frac = abs % 1_000_000;
-        if neg {
-            format!("-{deg}.{frac:06}")
-        } else {
-            format!("{deg}.{frac:06}")
+        let mut deg = abs / 1_000_000;
+        let mut frac = (abs % 1_000_000) as u32;
+
+        let mut buf = [0u8; 16];
+        let mut pos = buf.len();
+        for _ in 0..6 {
+            pos -= 1;
+            buf[pos] = b'0' + (frac % 10) as u8;
+            frac /= 10;
         }
+        pos -= 1;
+        buf[pos] = b'.';
+        loop {
+            pos -= 1;
+            buf[pos] = b'0' + (deg % 10) as u8;
+            deg /= 10;
+            if deg == 0 {
+                break;
+            }
+        }
+        if neg {
+            pos -= 1;
+            buf[pos] = b'-';
+        }
+        let s = std::str::from_utf8(&buf[pos..]).unwrap_or("");
+        out.write_str(s)
+    }
+
+    /// Writes longitude with exact 6-decimal-place precision into `out` without heap allocation.
+    #[inline]
+    pub fn write_lon<W: fmt::Write + ?Sized>(self, out: &mut W) -> fmt::Result {
+        Self::write_deg(out, self.ilon, Self::LON_OFFSET)
+    }
+
+    /// Writes latitude with exact 6-decimal-place precision into `out` without heap allocation.
+    #[inline]
+    pub fn write_lat<W: fmt::Write + ?Sized>(self, out: &mut W) -> fmt::Result {
+        Self::write_deg(out, self.ilat, Self::LAT_OFFSET)
+    }
+
+    /// Formats `ilon` or `ilat` with exact 6-decimal-place precision matching BRouter GPX/GeoJSON output.
+    pub fn format_deg(raw: i32, offset: i32) -> String {
+        let mut s = String::with_capacity(12);
+        let _ = Self::write_deg(&mut s, raw, offset);
+        s
     }
 
     pub fn format_lon(self) -> String {
@@ -120,6 +161,9 @@ mod tests {
         let c = RawCoord::from_lon_lat(-0.123456, -12.000001);
         assert_eq!(c.format_lon(), "-0.123456");
         assert_eq!(c.format_lat(), "-12.000001");
+        assert_eq!(RawCoord::format_deg(RawCoord::LON_OFFSET, RawCoord::LON_OFFSET), "0.000000");
+        assert_eq!(RawCoord::format_deg(RawCoord::LON_OFFSET - 1, RawCoord::LON_OFFSET), "-0.000001");
+        assert_eq!(RawCoord::format_deg(RawCoord::LON_OFFSET + 1, RawCoord::LON_OFFSET), "0.000001");
     }
 
     #[test]
@@ -130,7 +174,9 @@ mod tests {
         let ll = c.to_lon_lat();
         assert_eq!(ll.lon, c.lon_deg());
         assert_eq!(ll.lat, c.lat_deg());
-        assert!(c.format_lon().starts_with('-'));
-        assert!(c.format_lat().starts_with('-'));
+        assert_eq!(c.format_lon(), "-2327.483648");
+        assert_eq!(c.format_lat(), "-2237.483648");
+        assert_eq!(RawCoord::format_deg(i32::MIN, i32::MAX), "-4294.967295");
+        assert_eq!(RawCoord::format_deg(i32::MAX, i32::MIN), "4294.967295");
     }
 }

@@ -2,6 +2,8 @@
 //! - OpenStreetMap POIs via Geofabrik Postpass with Overpass fallback (corridor & viewport search, via-point insert, GPX pinning)
 //! - Route weather & headwind/tailwind forecast via Open-Meteo + offline solar daylight warnings
 
+use std::collections::HashSet;
+
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -12,14 +14,15 @@ use crate::components::icons::{
 use crate::components::sidebar::format_distance;
 use crate::components::squadrats_panel::SquadratsPanel;
 use crate::enrichment::{
-    PoiCategory, PoiSearchScope, count_pois_by_category, evaluate_daylight, fetch_osm_pois,
-    fetch_route_weather, format_datetime_local_input, format_hhmm_local,
+    PoiCategory, PoiSearchScope, build_weather_samples, count_pois_by_category, evaluate_daylight,
+    fetch_osm_pois, fetch_route_weather, format_datetime_local_input, format_hhmm_local,
     parse_datetime_local_input, wmo_weather_label,
 };
 use crate::map_bridge;
 use crate::state::{ExploreSection, UiState};
 
 const MAX_VIEWPORT_BBOX_DEG_SQ: f64 = 0.85;
+const POI_PAGE_SIZE: usize = 50;
 
 fn run_poi_search(state: UiState, scope: PoiSearchScope) {
     let cats = state.poi_categories.get_untracked();
@@ -82,8 +85,26 @@ fn StopIcon(category: PoiCategory) -> impl IntoView {
 pub fn ExplorePanel(state: UiState) -> impl IntoView {
     let picker_open = RwSignal::new(false);
     let picker_button = NodeRef::<leptos::html::Button>::new();
+    let visible_pois = RwSignal::new(POI_PAGE_SIZE);
+    Effect::new(move |_| {
+        state.pois.track();
+        visible_pois.set(POI_PAGE_SIZE);
+    });
     let no_categories = move || state.poi_categories.read().is_empty();
     let counts = Memo::new(move |_| count_pois_by_category(&state.pois.read()));
+    let pinned_ids = Memo::new(move |_| {
+        state
+            .pinned_pois
+            .with(|pins| pins.iter().map(|p| p.id.clone()).collect::<HashSet<String>>())
+    });
+    let poi_count = Memo::new(move |_| state.pois.read().len());
+    let has_pois = Memo::new(move |_| poi_count.get() > 0);
+    let visible_poi_slice = Memo::new(move |_| {
+        let limit = visible_pois.get();
+        state
+            .pois
+            .with(|pois| pois.iter().take(limit).cloned().collect::<Vec<_>>())
+    });
     let route_points = move || state.route.with_untracked(|route| {
         route.as_ref().map(|route| route.points.clone())
     });
@@ -117,20 +138,23 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
     };
 
     let load_weather = move |_| {
-        let Some(route) = state.route.get_untracked() else {
+        let dep = state.departure_utc_secs.get_untracked();
+        let Some(samples) = state
+            .route
+            .with_untracked(|r| r.as_ref().map(|route| build_weather_samples(route, dep, 6)))
+        else {
             state
                 .weather_error
                 .set(Some("Plan a route first to check weather & wind.".to_owned()));
             return;
         };
-        let dep = state.departure_utc_secs.get_untracked();
         let seq = state.weather_seq.get_untracked() + 1;
         state.weather_seq.set(seq);
         state.weather_loading.set(true);
         state.weather_error.set(None);
 
         spawn_local(async move {
-            let res = fetch_route_weather(&route, dep).await;
+            let res = fetch_route_weather(&samples).await;
             if state.weather_seq.get_untracked() != seq {
                 return;
             }
@@ -319,15 +343,30 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
                     })
                 }}
 
-                // Discovered POI results
-                {move || {
-                    let pois = state.pois.get();
-                    let pinned = state.pinned_pois.get();
-                    (!pois.is_empty()).then(|| view! {
-                        <div class="poi-results-list" role="list" aria-label="Discovered POIs">
-                            {pois.into_iter().map(|poi| {
-                                let is_pinned = pinned.iter().any(|p| p.id == poi.id);
+                // Discovered POI results (paginated with fine-grained pin reactivity)
+                {move || has_pois.get().then(|| view! {
+                    <div class="poi-results-list" role="list" aria-label="Discovered POIs">
+                        <For
+                            each=move || visible_poi_slice.get()
+                            // Rows capture these fields when mounted. A fresh search can
+                            // return the same OSM ID with different details or distances.
+                            key=|poi| (
+                                poi.id.clone(),
+                                poi.category,
+                                poi.name.clone(),
+                                poi.lon.to_bits(),
+                                poi.lat.to_bits(),
+                                poi.detail.clone(),
+                                poi.opening_hours.clone(),
+                                poi.route_dist_m.map(f64::to_bits),
+                                poi.off_route_m.map(f64::to_bits),
+                            )
+                            children=move |poi| {
+                                let poi_id_check = poi.id.clone();
                                 let poi_id_pin = poi.id.clone();
+                                let is_pinned = Memo::new(move |_| {
+                                    pinned_ids.with(|set| set.contains(&poi_id_check))
+                                });
                                 let lon = poi.lon;
                                 let lat = poi.lat;
                                 let km_tag = poi.route_dist_m.map(|d| format!("km {:.1}", d / 1000.0));
@@ -370,17 +409,31 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
                                             >"+ Via"</button>
                                             <button
                                                 class="btn-compact"
-                                                class:poi-pinned-btn=is_pinned
+                                                class:poi-pinned-btn=move || is_pinned.get()
                                                 title="Include this POI as a waypoint in GPX/GeoJSON/KML exports"
                                                 on:click=move |_| state.toggle_pin_poi_by_id(&poi_id_pin)
-                                            >{if is_pinned { "Pinned" } else { "Pin" }}</button>
+                                            >{move || if is_pinned.get() { "Pinned" } else { "Pin" }}</button>
                                         </div>
                                     </div>
                                 }
-                            }).collect_view()}
-                        </div>
-                    })
-                }}
+                            }
+                        />
+                    </div>
+                    {move || {
+                        let total = poi_count.get();
+                        let limit = visible_pois.get().min(total);
+                        (limit < total).then(|| view! {
+                            <div class="btn-row" style="margin-top:8px;">
+                                <button on:click=move |_| visible_pois.update(|n| *n += POI_PAGE_SIZE)>
+                                    {format!("Show more (+{})", (total - limit).min(POI_PAGE_SIZE))}
+                                </button>
+                                <button on:click=move |_| visible_pois.set(total)>
+                                    {format!("Show all ({total})")}
+                                </button>
+                            </div>
+                        })
+                    }}
+                })}
             </div>
 
             // ----------------------------------------------------------------
@@ -437,11 +490,14 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
 
                 // Instant offline daylight / sunset check whenever a route exists
                 {move || {
-                    let route = state.route.get()?;
-                    let last = route.points.last()?;
                     let dep = state.departure_utc_secs.get();
                     let tz = state.tz_offset_east_min.get();
-                    let dl = evaluate_daylight(dep, route.total_time_s, route.points.first()?, last);
+                    let dl = state.route.with(|r| {
+                        let route = r.as_ref()?;
+                        let first = route.points.first()?;
+                        let last = route.points.last()?;
+                        Some(evaluate_daylight(dep, route.total_time_s, first, last))
+                    })?;
                     let start_str = format_hhmm_local(dl.departure_utc_secs, tz);
                     let eta_str = format_hhmm_local(dl.eta_utc_secs, tz);
                     let sunset_str = dl.sunset_utc_secs.map(|s| format_hhmm_local(s, tz));
@@ -500,68 +556,77 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
 
                 // Open-Meteo Forecast Summary & Checkpoints
                 {move || {
-                    let report = state.weather_report.get()?;
                     let tz = state.tz_offset_east_min.get();
-                    let wind_kind = report.overall_wind_kind();
-                    let wind_summary = if report.avg_wind_speed_kmh < 5.0 {
-                        format!("Calm ({:.0} km/h)", report.avg_wind_speed_kmh)
-                    } else if report.avg_tailwind_kmh >= 3.0 {
-                        format!("Tailwind +{:.0} km/h", report.avg_tailwind_kmh)
-                    } else if report.avg_tailwind_kmh <= -3.0 {
-                        format!("Headwind {:.0} km/h", report.avg_tailwind_kmh.abs())
-                    } else {
-                        format!("Crosswind {:.0} km/h", report.avg_wind_speed_kmh)
-                    };
-                    let wind_style = format!("color:{};", wind_kind.color());
-
-                    Some(view! {
-                        <div class="weather-report-wrap">
-                            <div class="weather-summary-grid">
-                                <div class="stat-box">
-                                    <div class="label">"Temperature"</div>
-                                    <div class="val">{format!("{:.0}° – {:.0}°C", report.min_temp_c, report.max_temp_c)}</div>
-                                </div>
-                                <div class="stat-box">
-                                    <div class="label">"Max rain"</div>
-                                    <div class="val">{format!("{}%", report.max_precip_prob_pct)}</div>
-                                </div>
-                                <div class="stat-box weather-wind-box">
-                                    <div class="label">"Avg wind effect"</div>
-                                    <div class="val" style=wind_style>{wind_summary}</div>
-                                </div>
-                            </div>
-                            <div class="weather-checkpoints">
-                                {report.checkpoints.into_iter().map(|cp| {
-                                    let eta = format_hhmm_local(cp.eta_utc_secs, tz);
-                                    let cond = wmo_weather_label(cp.weather_code);
-                                    let wcol = format!("color:{};", cp.wind_effect.kind.color());
-                                    let lat = cp.lat;
-                                    let lon = cp.lon;
-                                    view! {
-                                        <button
-                                            class="weather-cp-row"
-                                            on:click=move |_| {
-                                                state.reveal_map();
-                                                map_bridge::pan_to(lon, lat);
-                                            }
-                                        >
-                                            <span class="weather-cp-km">{format!("km {:.0}", cp.dist_m / 1000.0)}</span>
-                                            <span class="weather-cp-eta">{eta}</span>
-                                            <span class="weather-cp-cond">{format!("{:.0}°C · {cond}", cp.temp_c)}</span>
-                                            <span class="weather-cp-rain">{format!("{}%", cp.precip_prob_pct)}</span>
-                                            <span class="weather-cp-wind" style=wcol>
-                                                {format!("{} {:.0}", cp.wind_effect.kind.label(), cp.wind_speed_kmh)}
-                                            </span>
-                                        </button>
+                    state.weather_report.with(|report_opt| {
+                        let report = report_opt.as_ref()?;
+                        let wind_kind = report.overall_wind_kind();
+                        let wind_summary = if report.avg_wind_speed_kmh < 5.0 {
+                            format!("Calm ({:.0} km/h)", report.avg_wind_speed_kmh)
+                        } else if report.avg_tailwind_kmh >= 3.0 {
+                            format!("Tailwind +{:.0} km/h", report.avg_tailwind_kmh)
+                        } else if report.avg_tailwind_kmh <= -3.0 {
+                            format!("Headwind {:.0} km/h", report.avg_tailwind_kmh.abs())
+                        } else {
+                            format!("Crosswind {:.0} km/h", report.avg_wind_speed_kmh)
+                        };
+                        let wind_style = format!("color:{};", wind_kind.color());
+                        let temp_str = format!("{:.0}° – {:.0}°C", report.min_temp_c, report.max_temp_c);
+                        let rain_str = format!("{}%", report.max_precip_prob_pct);
+                        let checkpoints_view = report.checkpoints.iter().map(|cp| {
+                            let eta = format_hhmm_local(cp.eta_utc_secs, tz);
+                            let cond = wmo_weather_label(cp.weather_code);
+                            let wcol = format!("color:{};", cp.wind_effect.kind.color());
+                            let lat = cp.lat;
+                            let lon = cp.lon;
+                            let km_str = format!("km {:.0}", cp.dist_m / 1000.0);
+                            let cond_str = format!("{:.0}°C · {cond}", cp.temp_c);
+                            let cp_rain = format!("{}%", cp.precip_prob_pct);
+                            let cp_wind = format!("{} {:.0}", cp.wind_effect.kind.label(), cp.wind_speed_kmh);
+                            view! {
+                                <button
+                                    class="weather-cp-row"
+                                    on:click=move |_| {
+                                        state.reveal_map();
+                                        map_bridge::pan_to(lon, lat);
                                     }
-                                }).collect_view()}
+                                >
+                                    <span class="weather-cp-km">{km_str}</span>
+                                    <span class="weather-cp-eta">{eta}</span>
+                                    <span class="weather-cp-cond">{cond_str}</span>
+                                    <span class="weather-cp-rain">{cp_rain}</span>
+                                    <span class="weather-cp-wind" style=wcol>
+                                        {cp_wind}
+                                    </span>
+                                </button>
+                            }
+                        }).collect_view();
+
+                        Some(view! {
+                            <div class="weather-report-wrap">
+                                <div class="weather-summary-grid">
+                                    <div class="stat-box">
+                                        <div class="label">"Temperature"</div>
+                                        <div class="val">{temp_str}</div>
+                                    </div>
+                                    <div class="stat-box">
+                                        <div class="label">"Max rain"</div>
+                                        <div class="val">{rain_str}</div>
+                                    </div>
+                                    <div class="stat-box weather-wind-box">
+                                        <div class="label">"Avg wind effect"</div>
+                                        <div class="val" style=wind_style>{wind_summary}</div>
+                                    </div>
+                                </div>
+                                <div class="weather-checkpoints">
+                                    {checkpoints_view}
+                                </div>
+                                <p class="explore-attrib">
+                                    "Forecast via "
+                                    <a href="https://open-meteo.com/" target="_blank" rel="noopener noreferrer">"Open-Meteo"</a>
+                                    " (CC BY 4.0)."
+                                </p>
                             </div>
-                            <p class="explore-attrib">
-                                "Forecast via "
-                                <a href="https://open-meteo.com/" target="_blank" rel="noopener noreferrer">"Open-Meteo"</a>
-                                " (CC BY 4.0)."
-                            </p>
-                        </div>
+                        })
                     })
                 }}
 
