@@ -175,9 +175,9 @@ impl PoiManifest {
 pub enum PoiCoverage {
     /// Every required spatial cell is covered by verified, schema-compatible index data.
     Complete,
-    /// At least one required cell is covered, and at least one required cell is unverified/unavailable.
+    /// Local data is useful but incomplete. Live fallback is still required.
     Partial,
-    /// No required spatial cells are covered.
+    /// No required spatial cells are covered and no local records matched.
     Uncovered,
 }
 
@@ -208,7 +208,7 @@ pub fn evaluate_coverage(
         if let Some((entry, tile_mask)) = manifest_tiles.get(&tile) {
             let hit = req_mask.intersect(tile_mask).count_covered();
             covered_cells = covered_cells.saturating_add(hit);
-            if hit > 0 && entry.state == TileState::Present {
+            if entry.state == TileState::Present {
                 present_tiles.push(tile);
             }
         }

@@ -358,6 +358,15 @@ pub fn execute_poi_query(
     let mut covered_cells = eval.covered_cells;
     let mut tiles_read = 0usize;
     let mut scanned_records = 0usize;
+    // The blocking query can outlive its HTTP timeout. Bound the product of route
+    // length and candidate count as well as each input independently.
+    let mut remaining = limits.max_projection_segments;
+    let mut charge_projection = |segments: usize| -> Result<()> {
+        remaining = remaining.checked_sub(segments).ok_or_else(|| {
+            PoiError::LimitExceeded("POI route projection budget exceeded".into())
+        })?;
+        Ok(())
+    };
     let mut seen_ids: HashSet<OsmId> = HashSet::new();
     let mut matches: Vec<OsmPoi> = Vec::new();
 
@@ -370,9 +379,6 @@ pub fn execute_poi_query(
         };
         let effective_mask = req_mask.intersect(manifest_mask);
         let expected_tile_covered = effective_mask.count_covered();
-        if expected_tile_covered == 0 {
-            continue;
-        }
 
         let loaded = match source.load_tile(&snapshot.manifest.release, tile_coord) {
             Ok(Some(tile)) => tile,
@@ -386,7 +392,8 @@ pub fn execute_poi_query(
         // Cross-check decoded header CRC32 and record_count against the manifest entry so a stale
         // or mismatched tile file can never certify coverage for a different release.
         let expected_crc = manifest_entry.parsed_crc32().ok();
-        if expected_crc != Some(loaded.header.crc32)
+        if loaded.tile != tile_coord
+            || expected_crc != Some(loaded.header.crc32)
             || loaded.header.record_count != manifest_entry.records
         {
             covered_cells = covered_cells.saturating_sub(expected_tile_covered);
@@ -401,7 +408,9 @@ pub fn execute_poi_query(
         }
         tiles_read += 1;
 
-        for cell in verified_mask.iter_set_cells() {
+        // The coverage mask certifies completeness, not the existence of individual
+        // records. Clipped extracts may still supply valid POIs for a hybrid query.
+        for cell in req_mask.iter_set_cells() {
             let range = loaded.cell_record_range(cell);
             for rec_idx in range {
                 scanned_records += 1;
@@ -436,6 +445,9 @@ pub fn execute_poi_query(
                             continue;
                         }
                         if let Ok(rec) = loaded.read_record(rec_idx) {
+                            if let Some(points) = route_points {
+                                charge_projection(points.len() - 1)?;
+                            }
                             matches.push(materialize_osm_poi(&rec, route_points.as_deref()));
                         }
                     }
@@ -450,6 +462,7 @@ pub fn execute_poi_query(
                             .get(&(tile_coord, cell as u16))
                             .map(Vec::as_slice)
                             .unwrap_or(&[]);
+                        charge_projection(segs.len())?;
                         let Some(proj) = project_onto_route_segments(points, segs, lon, lat) else {
                             continue;
                         };
@@ -484,7 +497,9 @@ pub fn execute_poi_query(
     };
 
     let mut final_coverage = classify_coverage_counts(eval.required_cells, covered_cells);
-    if final_coverage == PoiCoverage::Complete && (!categories_supported || !elements_complete) {
+    if (final_coverage == PoiCoverage::Complete && (!categories_supported || !elements_complete))
+        || (final_coverage == PoiCoverage::Uncovered && !pois.is_empty())
+    {
         final_coverage = PoiCoverage::Partial;
     }
     Ok(PoiQueryResponse {

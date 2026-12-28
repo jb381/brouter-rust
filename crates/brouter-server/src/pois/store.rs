@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -87,6 +88,17 @@ pub struct FilePoiStore {
     active: RwLock<ActiveRelease>,
     cache: Mutex<TileLruCache>,
     negative_cache: Mutex<HashMap<(String, TileCoord), Instant>>,
+}
+
+/// Enforce the container limit while reading, even if a mounted object changes size.
+pub(super) fn read_tile_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
+    let limit = brouter_pois::BPOI_HEADER_LEN + brouter_pois::MAX_STORED_TILE_BYTES;
+    let mut bytes = Vec::new();
+    fs::File::open(path)?.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "oversized POI tile"));
+    }
+    Ok(bytes)
 }
 
 impl FilePoiStore {
@@ -299,7 +311,7 @@ impl PoiSource for FilePoiStore {
             .join("tiles")
             .join(format!("{}.bpoi", tile.name()));
 
-        let raw = match fs::read(&path) {
+        let raw = match read_tile_bytes(&path) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 self.mark_negative(key);
@@ -439,7 +451,7 @@ pub fn check_poi_dataset(root_dir: &Path, deep: bool) -> Result<PoiCheckSummary>
             }
             TileState::Present => {
                 let path = tiles_dir.join(format!("{}.bpoi", coord.name()));
-                let raw = fs::read(&path).map_err(|e| {
+                let raw = read_tile_bytes(&path).map_err(|e| {
                     PoiError::Storage(format!("missing present tile {}: {e}", path.display()))
                 })?;
                 if raw.len() != entry.bytes as usize {
@@ -463,6 +475,11 @@ pub fn check_poi_dataset(root_dir: &Path, deep: bool) -> Result<PoiCheckSummary>
                 } else {
                     verify_bpoi_container(&raw)?
                 };
+                if header.tile_coord()? != *coord {
+                    return Err(PoiError::InvalidTile(format!(
+                        "tile {coord} coordinates do not match manifest"
+                    )));
+                }
                 if header.crc32 != expected_crc {
                     return Err(PoiError::InvalidTile(format!(
                         "tile {} CRC mismatch against manifest: manifest={expected_crc:08x}, tile={:08x}",

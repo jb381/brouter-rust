@@ -192,5 +192,27 @@ async fn poi_http_api_check_and_mirror_download_end_to_end() {
     let dl_chk = check_poi_dataset(&mirror_dl_dir, true).unwrap();
     assert_eq!(dl_chk.total_records, published.total_records);
 
+    // A valid container under the wrong name still has a valid CRC and count.
+    // Reject it before publishing the local release, in both check modes and on download.
+    let release = poi_dir.join("v1/releases/20261223-e2e");
+    let path = release.join("manifest.json");
+    let mut manifest: brouter_pois::PoiManifest = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let entry = manifest.tiles.iter_mut().find(|t| t.records > 0).unwrap();
+    let wrong = brouter_pois::TileCoord::new(9, 50).unwrap().name();
+    fs::rename(
+        release.join(format!("tiles/{}.bpoi", entry.tile)),
+        release.join(format!("tiles/{wrong}.bpoi")),
+    ).unwrap();
+    entry.tile = wrong;
+    fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    for deep in [false, true] {
+        let err = check_poi_dataset(&poi_dir, deep).unwrap_err();
+        assert!(err.to_string().contains("coordinates do not match"));
+    }
+    let invalid_dir = tmp.path().join("invalid");
+    let err = download_poi_release(&base_url, &invalid_dir, None, false).await.unwrap_err();
+    assert!(err.contains("does not match manifest"), "{err}");
+    assert!(!invalid_dir.join("v1/current.json").exists());
+
     mirror_task.abort();
 }

@@ -269,6 +269,38 @@ fn query_rejects_mismatched_tile_crc_and_downgrades_no_relations_release() {
             source_timestamp: Some(1_779_999_000),
         }],
     };
+    // A clipped extract can contain valid records even with no certified cells.
+    // These records must never suppress fallback, including on an empty search.
+    let mut partial = no_rel_manifest.clone();
+    partial.supported_element_types.push("relation".into());
+    partial.tiles[0].coverage = CoverageMask::EMPTY.to_hex();
+    let mut partial_tiles = tile_map.clone();
+    Arc::make_mut(partial_tiles.get_mut(&tile).unwrap()).coverage = CoverageMask::EMPTY;
+    let source = MemoryPoiSource::from_snapshot(
+        PoiManifestSnapshot::from_manifest(partial).unwrap(),
+        partial_tiles,
+    );
+    for (category, expected, count) in [
+        (PoiCategory::Bike, PoiCoverage::Partial, 1),
+        (PoiCategory::Water, PoiCoverage::Uncovered, 0),
+    ] {
+        let response = execute_poi_query(
+            &source,
+            &PoiQueryRequest {
+                scope: PoiQueryScope::Bbox {
+                    bounds: [8.2, 50.2, 8.3, 50.3],
+                    route_points: None,
+                },
+                categories: vec![category],
+                limit: None,
+            },
+            &PoiQueryLimits::default(),
+        ).unwrap();
+        assert_eq!(response.coverage, expected);
+        assert_eq!(response.covered_cells, 0);
+        assert_eq!(response.pois.len(), count);
+    }
+
     let src_norel = MemoryPoiSource::from_snapshot(
         PoiManifestSnapshot::from_manifest(no_rel_manifest).unwrap(),
         tile_map,
@@ -287,6 +319,23 @@ fn query_rejects_mismatched_tile_crc_and_downgrades_no_relations_release() {
     )
     .unwrap();
     assert_eq!(res_norel.coverage, PoiCoverage::Partial);
+
+    let limits = PoiQueryLimits {
+        max_projection_segments: 1,
+        ..Default::default()
+    };
+    let request = PoiQueryRequest {
+        scope: PoiQueryScope::Bbox {
+            bounds: [8.2, 50.2, 8.3, 50.3],
+            route_points: Some(vec![[8.2, 50.2, 0.0], [8.25, 50.25, 6500.0], [8.3, 50.3, 13000.0]]),
+        },
+        categories: vec![PoiCategory::Bike],
+        limit: Some(1),
+    };
+    assert!(matches!(
+        execute_poi_query(&src_norel, &request, &limits),
+        Err(PoiError::LimitExceeded(_))
+    ));
 }
 
 #[test]

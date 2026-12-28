@@ -285,11 +285,9 @@ pub async fn run_poi_sync(cfg: &PoiSyncConfig) -> Result<PoiReleaseResult, Strin
             coverage_polygons: vec![poly],
             work_dir: Some(spool_dir.clone()),
             include_relations: cfg.include_relations,
-            fallback_source_timestamp: Some(
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_or(0, |d| d.as_secs()),
-            ),
+            // The download time is not the OSM snapshot time. An unknown
+            // timestamp must not outrank a dated record from another shard.
+            fallback_source_timestamp: None,
         };
 
         let shard = tokio::task::spawn_blocking(move || extract_pois_from_pbf(&extract_cfg))
@@ -474,7 +472,7 @@ pub async fn download_poi_release(
     let mut empty_tiles_recorded = 0usize;
     let mut total_bytes = 0u64;
 
-    for (coord, (entry, _mask)) in &snapshot.tiles {
+    for (coord, (entry, mask)) in &snapshot.tiles {
         if let Some(allowed) = &filter_set
             && !allowed.contains(coord)
         {
@@ -494,9 +492,11 @@ pub async fn download_poi_release(
                     && let Some(prev_dir) = &prev_tiles_dir
                     && let prev_path = prev_dir.join(format!("{tile_name}.bpoi"))
                     && prev_path.is_file()
-                    && let Ok(existing) = fs::read(&prev_path)
+                    && let Ok(existing) = super::store::read_tile_bytes(&prev_path)
                     && existing.len() == entry.bytes as usize
                     && let Ok(decoded) = decode_bpoi_tile(&existing, false)
+                    && decoded.tile == *coord
+                    && decoded.coverage == *mask
                     && decoded.header.crc32 == expected_crc
                     && decoded.header.record_count == entry.records
                 {
@@ -521,16 +521,21 @@ pub async fn download_poi_release(
                 .await?;
 
                 // Strict verification after download
-                let raw = fs::read(&dest)
+                let raw = super::store::read_tile_bytes(&dest)
                     .map_err(|e| format!("failed reading downloaded tile {tile_name}: {e}"))?;
                 let decoded = decode_bpoi_tile(&raw, false).map_err(|e| {
                     let _ = fs::remove_file(&dest);
                     format!("downloaded tile {tile_name} failed verification: {e}")
                 })?;
-                if decoded.header.crc32 != expected_crc || decoded.header.record_count != entry.records {
+                if decoded.tile != *coord
+                    || decoded.coverage != *mask
+                    || raw.len() != entry.bytes as usize
+                    || decoded.header.crc32 != expected_crc
+                    || decoded.header.record_count != entry.records
+                {
                     let _ = fs::remove_file(&dest);
                     return Err(format!(
-                        "downloaded tile {tile_name} does not match manifest CRC/record count"
+                        "downloaded tile {tile_name} does not match manifest identity, coverage, length, CRC or record count"
                     ));
                 }
 

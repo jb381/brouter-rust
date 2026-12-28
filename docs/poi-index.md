@@ -22,6 +22,14 @@ indistinguishable from unindexed or missing data:
 - If a `present` tile is missing or fails CRC32/schema validation at query time, coverage is
   explicitly **downgraded** — it is never treated as `empty`.
 
+An incomplete way or relation can make the extent of missing data unknowable. The extractor
+then withholds completeness for that source. Searches still return matching records from
+validated tiles as partial results and request live data. With no matches and no verified
+cells, the result stays uncovered. The same rules apply to a build without coverage polygons.
+
+Bounding box and corridor queries share a budget of 16 million route segment comparisons
+per query. The server returns HTTP 422 when the budget is exceeded, allowing live fallback.
+
 ## Immutable Release Layout
 
 ```text

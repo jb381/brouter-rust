@@ -20,6 +20,8 @@ pub struct PoiQueryLimits {
     pub max_required_cells: usize,
     pub max_results: usize,
     pub max_candidate_records: usize,
+    /// Aggregate record/segment comparisons, including projections in dense cells.
+    pub max_projection_segments: usize,
 }
 
 impl Default for PoiQueryLimits {
@@ -34,6 +36,7 @@ impl Default for PoiQueryLimits {
             max_required_cells: 16_384,
             max_results: DEFAULT_POI_QUERY_LIMIT,
             max_candidate_records: 250_000,
+            max_projection_segments: 16_000_000,
         }
     }
 }
