@@ -194,14 +194,14 @@ impl StatBitWriter {
         if values.is_empty() {
             return;
         }
-        self.encode_sorted_array_rec(values, next_bit, 0);
+        self.encode_sorted_array_rec(values, next_bit);
     }
 
-    fn encode_sorted_array_rec(&mut self, slice: &[u32], mut next_bit: u32, mut mask: u32) {
+    fn encode_sorted_array_rec(&mut self, slice: &[u32], next_bit: u32) {
         if slice.len() == 1 {
-            while next_bit != 0 {
-                self.inner.encode_bit((slice[0] & next_bit) != 0);
-                next_bit >>= 1;
+            if next_bit != 0 {
+                let count = 32 - next_bit.leading_zeros();
+                self.inner.encode_bits_reverse(count, slice[0]);
             }
             return;
         }
@@ -209,18 +209,16 @@ impl StatBitWriter {
             return;
         }
 
-        let data = mask & slice[0];
-        mask |= next_bit;
-
-        let size1 = slice.iter().take_while(|&&v| (v & mask) == data).count();
+        let size1 = slice.partition_point(|&v| (v & next_bit) == 0);
         let (left, right) = slice.split_at(size1);
 
         self.inner.encode_bounded(slice.len() as u32, size1 as u32);
+        let next = next_bit >> 1;
         if !left.is_empty() {
-            self.encode_sorted_array_rec(left, next_bit >> 1, mask);
+            self.encode_sorted_array_rec(left, next);
         }
         if !right.is_empty() {
-            self.encode_sorted_array_rec(right, next_bit >> 1, mask);
+            self.encode_sorted_array_rec(right, next);
         }
     }
 
