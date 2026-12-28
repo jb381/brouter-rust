@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use brouter_mapaccess::{
     FileSegmentReader, FileSegmentSource, OsmFile, PhysicalFile, SegmentBounds, SegmentReader,
-    SegmentSource, parse_segment_name, segment_base_name,
+    SegmentSource, SubTileBytes, parse_segment_name, segment_base_name,
 };
 use brouter_mcp::TempFileGuard;
 use brouter_util::crc32_update;
@@ -708,7 +708,7 @@ impl SegmentSource for DownloadOnDemandSegmentSource {
         &self,
         osmf: &Arc<OsmFile>,
         sub_idx: usize,
-    ) -> brouter_mapaccess::Result<Option<Arc<[u8]>>> {
+    ) -> brouter_mapaccess::Result<Option<Arc<SubTileBytes>>> {
         self.inner.read_verified_sub_tile(osmf, sub_idx)
     }
 }

@@ -395,6 +395,17 @@ struct CacheDecodeVisitor {
     link_valid: bool,
 }
 
+struct ValidateVisitor;
+
+impl MicroCacheVisitor for ValidateVisitor {
+    fn on_header(&mut self, _: &[u32], _: &[RawCoord], _: usize) {}
+    fn on_restriction(&mut self, _: usize, _: i16, _: bool, _: i32, _: i32, _: i32, _: i32) {}
+    fn on_node_meta(&mut self, _: usize, _: i16, _: Option<&TagValueWrapper>) {}
+    fn on_link_start(&mut self, _: usize, _: usize, _: bool, _: i32, _: i32, _: Option<&TagValueWrapper>) {}
+    fn on_transfer_node(&mut self, _: i32, _: i32, _: i32, _: Option<&TagValueWrapper>) {}
+    fn on_link_end(&mut self, _: usize, _: usize, _: bool, _: RawCoord, _: Option<&TagValueWrapper>) {}
+}
+
 impl MicroCacheVisitor for CacheDecodeVisitor {
     fn on_header(&mut self, faid: &[u32], _coords: &[RawCoord], net_data_size: usize) {
         let n = faid.len();
@@ -500,6 +511,12 @@ impl MicroCacheVisitor for CacheDecodeVisitor {
 }
 
 impl MicroCache {
+    /// Validates the compressed bit stream without assembling a graph or node payloads.
+    pub fn validate_encoded(encoded: &[u8], lon_idx: i32, lat_idx: i32, divisor: i32) -> Result<()> {
+        decode_micro_cache(encoded, lon_idx, lat_idx, divisor, None, None, &mut ValidateVisitor)?;
+        Ok(())
+    }
+
     /// Creates an empty micro-cache (used for cells with no OSM data).
     pub fn empty(lon_idx: i32, lat_idx: i32, divisor: i32) -> Self {
         let divisor = divisor.max(1);

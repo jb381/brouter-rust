@@ -248,6 +248,7 @@ dependencies = [
  "brouter-codec",
  "brouter-expressions",
  "brouter-util",
+ "criterion",
  "serde",
  "thiserror",
 ]

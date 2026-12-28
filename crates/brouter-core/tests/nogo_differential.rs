@@ -638,7 +638,7 @@ mod oracle {
                 );
             }
 
-            if seg.d > 0.0 {
+            if seg.d() > 0.0 {
                 for nogo in &self.active_nogos {
                     if seg.project_point(nogo.center, nogo.radius, false).is_none() {
                         continue;
@@ -650,7 +650,7 @@ mod oracle {
                             Some(w) => {
                                 if nogo_cost >= 0.0 {
                                     nogo_cost +=
-                                        nogo.distance_within_circle(lon1, lat1, lon2, lat2, seg.d)
+                                        nogo.distance_within_circle(lon1, lat1, lon2, lat2, seg.d())
                                             * w;
                                 }
                             }
@@ -682,7 +682,7 @@ mod oracle {
             }
 
             SegmentEval {
-                dist_m: seg.d.round().max(1.0) as i32,
+                dist_m: seg.d().round().max(1.0) as i32,
                 nogo_cost,
                 shortest_match,
                 way_fraction,

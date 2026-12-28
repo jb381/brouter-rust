@@ -173,7 +173,7 @@ pub struct SegmentGeo {
     pub p2: crate::coord::RawCoord,
     pub dx: f64,
     pub dy: f64,
-    pub d: f64,
+    pub d2: f64,
     pub dlon2m: f64,
     pub dlat2m: f64,
 }
@@ -227,10 +227,16 @@ impl SegmentGeo {
             p2,
             dx,
             dy,
-            d: (dy * dy + dx * dx).sqrt(),
+            d2: dy * dy + dx * dx,
             dlon2m,
             dlat2m,
         }
+    }
+
+    /// Segment length in meters (`sqrt(d2)`).
+    #[inline]
+    pub fn d(&self) -> f64 {
+        self.d2.sqrt()
     }
 
     /// Projects `target` onto this segment if within `max_radius` meters.
@@ -244,13 +250,18 @@ impl SegmentGeo {
         max_radius: f64,
         inclusive_perp: bool,
     ) -> Option<SegmentProjection> {
+        const SQ_REJECT_GUARD: f64 = 1.0 + 16.0 * f64::EPSILON;
+
         let x1 = f64::from(self.p1.ilon - target.ilon) * self.dlon2m;
         let y1 = f64::from(self.p1.ilat - target.ilat) * self.dlat2m;
         let x2 = f64::from(self.p2.ilon - target.ilon) * self.dlon2m;
         let y2 = f64::from(self.p2.ilat - target.ilat) * self.dlat2m;
         let r12 = x1 * x1 + y1 * y1;
         let r22 = x2 * x2 + y2 * y2;
-        if self.d == 0.0 {
+        let max_r2 = max_radius * max_radius;
+        let finite_max = max_radius.is_finite();
+
+        if self.d2 == 0.0 {
             if reject_radius2_fast(r12, max_radius, inclusive_perp) {
                 return None;
             }
@@ -268,27 +279,49 @@ impl SegmentGeo {
                 point: self.p1,
             });
         }
-        let num = if r12 < r22 {
+        let cross = if r12 < r22 {
             (y1 * self.dx - x1 * self.dy).abs()
         } else {
             (y2 * self.dx - x2 * self.dy).abs()
         };
-        if reject_perp_fast(num, max_radius, self.d) {
+
+        // Fast squared-distance perpendicular reject (skips sqrt + division).
+        // Uses a 16-ULP guard band so boundary values fall through to exact legacy math.
+        if finite_max && max_radius >= 0.0 {
+            let lim2 = max_r2 * self.d2 * SQ_REJECT_GUARD;
+            if lim2.is_finite() && cross * cross > lim2 {
+                return None;
+            }
+        }
+
+        let mut s1 = x1 * self.dx + y1 * self.dy;
+        let mut s2 = x2 * self.dx + y2 * self.dy;
+        if s1 < 0.0 {
+            s1 = -s1;
+            s2 = -s2;
+        }
+
+        // Fast squared-distance endpoint reject before paying for sqrt(d2) or sqrt(r2).
+        if s2 > 0.0 && finite_max && max_radius >= 0.0 {
+            let end_r2 = if s1 < s2 { r12 } else { r22 };
+            let lim = max_r2 * SQ_REJECT_GUARD;
+            if lim.is_finite() && end_r2 > lim {
+                return None;
+            }
+        }
+
+        // Exact legacy perpendicular & endpoint distance checks for bit-identical parity.
+        let d = self.d2.sqrt();
+        if reject_perp_fast(cross, max_radius, d) {
             return None;
         }
-        let mut radius = num / self.d;
+        let mut radius = cross / d;
         if if inclusive_perp {
             radius > max_radius
         } else {
             radius >= max_radius
         } {
             return None;
-        }
-        let mut s1 = x1 * self.dx + y1 * self.dy;
-        let mut s2 = x2 * self.dx + y2 * self.dy;
-        if s1 < 0.0 {
-            s1 = -s1;
-            s2 = -s2;
         }
         if s2 > 0.0 {
             let r2 = if s1 < s2 { r12 } else { r22 };
@@ -301,7 +334,7 @@ impl SegmentGeo {
             }
         }
         let (way_fraction, point) = if s2 < 0.0 {
-            let wf = -s2 / (self.d * self.d);
+            let wf = -s2 / (d * d);
             let xm = x2 - wf * self.dx;
             let ym = y2 - wf * self.dy;
             (
@@ -393,7 +426,7 @@ mod tests {
         let p = RawCoord::from_lon_lat(8.7, 50.0);
         let [kx, ky] = lon_lat_to_meter_scales(p.ilat);
         let seg = SegmentGeo::new(p, p, kx, ky);
-        assert_eq!(seg.d, 0.0);
+        assert_eq!(seg.d(), 0.0);
 
         // Exact hit: inclusive vs exclusive at max_radius == 0.0
         let hit_inc = seg.project_point(p, 0.0, true).expect("inclusive exact hit");

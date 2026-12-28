@@ -17,8 +17,8 @@ pub use graph::{GraphArena, GraphMemoryStats, LinkId, NodeId, NodesCache, OsmLin
 pub use osm_file::OsmFile;
 pub use physical_file::PhysicalFile;
 pub use source::{
-    MemorySegmentSource, SegmentBounds, SegmentReader, SegmentSource, parse_segment_name,
-    segment_base_name,
+    MemorySegmentSource, SegmentBounds, SegmentReader, SegmentSource, SubTileBytes,
+    parse_segment_name, segment_base_name,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use source::{FileSegmentReader, FileSegmentSource};

@@ -761,7 +761,7 @@ impl NogoSpatialIndex {
                     }
                 } else if segment_hits_circle(seg, e.center, e.radius) {
                     ControlFlow::Continue(Some(
-                        area.distance_within_circle(lon1, lat1, lon2, lat2, seg.d) * e.weight,
+                        area.distance_within_circle(lon1, lat1, lon2, lat2, seg.d()) * e.weight,
                     ))
                 } else {
                     ControlFlow::Continue(None)
@@ -796,7 +796,7 @@ impl NogoSpatialIndex {
                 let total_dist = if shortest_match {
                     distance(lon1, lat1, lon2, lat2)
                 } else {
-                    seg.d
+                    seg.d()
                 };
                 match poly.eval_closed_soft_with_scratch(
                     lon1,
@@ -1280,7 +1280,8 @@ impl SearchContext {
         }
 
         // 2. Check nogo areas against the (possibly truncated) segment
-        if seg.d > 0.0 {
+        let seg_d = seg.d();
+        if seg.d2 > 0.0 {
             nogo_cost = self.nogo_index.eval_segment(
                 &self.all_nogos,
                 lon1,
@@ -1294,7 +1295,7 @@ impl SearchContext {
         }
 
         SegmentEval {
-            dist_m: seg.d.round().max(1.0) as i32,
+            dist_m: seg_d.round().max(1.0) as i32,
             nogo_cost,
             shortest_match,
             way_fraction,

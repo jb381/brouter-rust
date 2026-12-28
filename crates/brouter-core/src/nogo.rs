@@ -170,10 +170,11 @@ pub(crate) fn segment_hits_circle(seg: &SegmentGeo, target: RawCoord, max_radius
     let y2 = f64::from(seg.p2.ilat - target.ilat) * seg.dlat2m;
     let r12 = x1 * x1 + y1 * y1;
     let r22 = x2 * x2 + y2 * y2;
+    let d = seg.d();
     let perp = if r12 < r22 {
-        (y1 * seg.dx - x1 * seg.dy).abs() / seg.d
+        (y1 * seg.dx - x1 * seg.dy).abs() / d
     } else {
-        (y2 * seg.dx - x2 * seg.dy).abs() / seg.d
+        (y2 * seg.dx - x2 * seg.dy).abs() / d
     };
     if perp >= max_radius {
         return false;
@@ -207,10 +208,11 @@ pub(crate) fn eval_soft_circle_geo(
     let y2 = f64::from(seg.p2.ilat - target.ilat) * seg.dlat2m;
     let r12 = x1 * x1 + y1 * y1;
     let r22 = x2 * x2 + y2 * y2;
+    let d = seg.d();
     let perp = if r12 < r22 {
-        (y1 * seg.dx - x1 * seg.dy).abs() / seg.d
+        (y1 * seg.dx - x1 * seg.dy).abs() / d
     } else {
-        (y2 * seg.dx - x2 * seg.dy).abs() / seg.d
+        (y2 * seg.dx - x2 * seg.dy).abs() / d
     };
     if perp >= radius {
         return None;
@@ -241,7 +243,7 @@ pub(crate) fn eval_soft_circle_geo(
     let sqrt_disc = disc.sqrt();
     let t1 = ((-b - sqrt_disc) / (2.0 * a)).clamp(0.0, 1.0);
     let t2 = ((-b + sqrt_disc) / (2.0 * a)).clamp(0.0, 1.0);
-    Some((t2 - t1).max(0.0) * seg.d)
+    Some((t2 - t1).max(0.0) * d)
 }
 
 /// A nogo obstacle (hard exclusion when `weight` is `None`, or soft cost penalty when `Some(w)`).

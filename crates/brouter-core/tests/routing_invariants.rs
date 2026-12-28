@@ -13,7 +13,7 @@ use brouter_core::{
 use brouter_expressions::{CompiledProfile, LookupMetadata};
 use brouter_mapaccess::{
     GraphArena, MemorySegmentSource, NodesCache, OsmFile, PhysicalFile, Result as MapResult,
-    SegmentBounds, SegmentReader, SegmentSource, rd5_diff::write_rd5_container,
+    SegmentBounds, SegmentReader, SegmentSource, SubTileBytes, rd5_diff::write_rd5_container,
 };
 use brouter_util::{RawCoord, destination};
 
@@ -1149,7 +1149,7 @@ impl<S: SegmentSource> SegmentSource for CountingSegmentSource<S> {
         &self,
         osmf: &Arc<OsmFile>,
         sub_idx: usize,
-    ) -> MapResult<Option<Arc<[u8]>>> {
+    ) -> MapResult<Option<Arc<SubTileBytes>>> {
         self.sub_tile_reads.fetch_add(1, Ordering::SeqCst);
         self.inner.read_verified_sub_tile(osmf, sub_idx)
     }
