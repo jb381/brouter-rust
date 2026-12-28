@@ -59,7 +59,7 @@ fn scroll_drag(drag: StoredValue<Option<Drag>>, target: RwSignal<Option<usize>>,
 #[component]
 pub fn WaypointList(
     state: UiState,
-    #[prop(optional)] anchors: Option<(String, String)>,
+    #[prop(optional)] leg_number: Option<Signal<usize>>,
 ) -> impl IntoView {
     let drag = StoredValue::new(None::<Drag>);
     let source = RwSignal::new(None::<usize>);
@@ -73,7 +73,7 @@ pub fn WaypointList(
         let len = points.len();
         let movable = state.movable_waypoints();
         let locked = state.active_leg.get().is_some();
-        let leg = anchors.is_some();
+        let leg = leg_number.is_some();
 
         let start = move |ev: PointerEvent, from| {
             if !ev.is_primary() || ev.button() != 0 || drag.get_value().is_some() {
@@ -140,9 +140,6 @@ pub fn WaypointList(
                     let last = i + 1 == len;
                     let fixed = locked && (first || last);
                     let can_move = movable.len() > 1 && movable.contains(&i);
-                    let anchor = anchors.as_ref().and_then(|(a, b)| {
-                        if first { Some(a.clone()) } else if last { Some(b.clone()) } else { None }
-                    });
                     let badge = if first { "A".to_string() } else if last { "B".to_string() } else { i.to_string() };
                     let precision = if leg { 4 } else { 5 };
                     let direct = wp.direct;
@@ -184,10 +181,14 @@ pub fn WaypointList(
                                     }
                                 }
                             >
-                                {if let Some(label) = anchor {
+                                {if let Some(number) = leg_number.filter(|_| first || last) {
                                     view! {
                                         <span class=if first { "leg-anchor-pill start" } else { "leg-anchor-pill end" }>
-                                            <IconLock /><span>{label}</span>
+                                            <IconLock />
+                                            <span>{move || {
+                                                let number = number.get();
+                                                if first { format!("P{number} End") } else { format!("P{} Start", number + 1) }
+                                            }}</span>
                                         </span>
                                     }.into_any()
                                 } else {

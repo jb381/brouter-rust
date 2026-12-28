@@ -4,6 +4,7 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt::Write;
+use std::sync::Arc;
 
 use brouter_util::escape_xml10;
 use serde::{Deserialize, Serialize};
@@ -48,7 +49,7 @@ pub struct ParsedGpxTrack {
 pub struct ParcoursSegment {
     pub id: u64,
     pub name: String,
-    pub points: Vec<GpxTrackPoint>,
+    pub points: Arc<[GpxTrackPoint]>,
     pub distance_m: i32,
     pub ascent_m: i32,
     pub descent_m: i32,
@@ -75,7 +76,7 @@ impl ParcoursSegment {
         }
         let (mut west, mut east) = (f64::INFINITY, f64::NEG_INFINITY);
         let (mut south, mut north) = (f64::INFINITY, f64::NEG_INFINITY);
-        for p in &self.points {
+        for p in self.points.iter() {
             west = west.min(p.lon);
             east = east.max(p.lon);
             south = south.min(p.lat);
@@ -85,7 +86,9 @@ impl ParcoursSegment {
     }
 
     pub fn reverse_direction(&mut self) {
-        self.points.reverse();
+        let mut reversed = self.points.to_vec();
+        reversed.reverse();
+        self.points = Arc::from(reversed);
         std::mem::swap(&mut self.ascent_m, &mut self.descent_m);
     }
 }
@@ -103,7 +106,7 @@ pub struct SavedFreeLeg {
     pub custom_profile_id: Option<String>,
     pub param_overrides: HashMap<String, String>,
     pub alternative_idx: u8,
-    pub route: Option<ComputedRoute>,
+    pub route: Option<Arc<ComputedRoute>>,
     pub error: Option<String>,
 }
 
@@ -313,17 +316,35 @@ fn unescape_xml(s: &str) -> String {
     out
 }
 
-fn extract_tag_text(xml: &str, open_tag: &str, close_tag: &str) -> Option<String> {
+fn extract_tag_slice<'a>(xml: &'a str, open_tag: &str, close_tag: &str) -> Option<&'a str> {
     let start = xml.find(open_tag)? + open_tag.len();
     let rest = &xml[start..];
     let end = rest.find(close_tag)?;
-    let text = unescape_xml(&rest[..end]);
+    Some(&rest[..end])
+}
+
+fn extract_tag_text(xml: &str, open_tag: &str, close_tag: &str) -> Option<String> {
+    let raw = extract_tag_slice(xml, open_tag, close_tag)?;
+    let text = unescape_xml(raw);
     let trimmed = text.trim();
     if trimmed.is_empty() {
         None
     } else {
         Some(trimmed.to_owned())
     }
+}
+
+fn extract_ele_value(inner: &str) -> Option<f64> {
+    let raw = extract_tag_slice(inner, "<ele>", "</ele>")?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let val = if !raw.contains('&') && !raw.starts_with("<![CDATA[") {
+        raw.parse::<f64>().ok()
+    } else {
+        unescape_xml(raw).trim().parse::<f64>().ok()
+    };
+    val.filter(|v| v.is_finite())
 }
 
 fn extract_gpx_track_name(xml: &str) -> Option<String> {
@@ -347,14 +368,47 @@ fn extract_gpx_track_name(xml: &str) -> Option<String> {
 }
 
 fn extract_xml_attr<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
-    for quote in ['"', '\''] {
-        let needle = format!("{name}={quote}");
-        if let Some(start) = attrs.find(&needle) {
-            let val_start = start + needle.len();
-            let rest = &attrs[val_start..];
-            if let Some(end) = rest.find(quote) {
-                return Some(rest[..end].trim());
+    let bytes = attrs.as_bytes();
+    let name_bytes = name.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let key_start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
+            i += 1;
+        }
+        let key = &bytes[key_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || (bytes[i] != b'"' && bytes[i] != b'\'') {
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                i += 1;
             }
+            continue;
+        }
+        let quote = bytes[i];
+        i += 1;
+        let val_start = i;
+        while i < bytes.len() && bytes[i] != quote {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return None;
+        }
+        let val_end = i;
+        i += 1;
+        if key == name_bytes {
+            return Some(attrs[val_start..val_end].trim());
         }
     }
     None
@@ -393,9 +447,7 @@ pub fn parse_gpx_track(xml: &str, filename: &str) -> Result<ParsedGpxTrack, Stri
                 (None, after_open)
             } else if let Some(close_pos) = after_open.find(close_tag) {
                 let inner = &after_open[..close_pos];
-                let ele = extract_tag_text(inner, "<ele>", "</ele>")
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .filter(|v| v.is_finite());
+                let ele = extract_ele_value(inner);
                 (ele, &after_open[close_pos + close_tag.len()..])
             } else {
                 (None, after_open)
@@ -492,14 +544,13 @@ pub fn natural_filename_cmp(a: &str, b: &str) -> Ordering {
 fn write_trkpt(out: &mut String, lat: f64, lon: f64, ele: Option<f64>) {
     match ele {
         Some(e) if e.is_finite() => {
-            out.push_str(&format!(
-                "      <trkpt lat=\"{lat:.6}\" lon=\"{lon:.6}\"><ele>{e:.2}</ele></trkpt>\n"
-            ));
+            let _ = writeln!(
+                out,
+                "      <trkpt lat=\"{lat:.6}\" lon=\"{lon:.6}\"><ele>{e:.2}</ele></trkpt>"
+            );
         }
         _ => {
-            out.push_str(&format!(
-                "      <trkpt lat=\"{lat:.6}\" lon=\"{lon:.6}\" />\n"
-            ));
+            let _ = writeln!(out, "      <trkpt lat=\"{lat:.6}\" lon=\"{lon:.6}\" />");
         }
     }
 }
@@ -507,12 +558,18 @@ fn write_trkpt(out: &mut String, lat: f64, lon: f64, ele: Option<f64>) {
 fn write_wpt(out: &mut String, lat: f64, lon: f64, name: &str, sym: Option<&str>) {
     let name_xml = escape_xml10(name);
     match sym {
-        Some(s) => out.push_str(&format!(
-            "  <wpt lat=\"{lat:.6}\" lon=\"{lon:.6}\"><name>{name_xml}</name><sym>{s}</sym></wpt>\n"
-        )),
-        None => out.push_str(&format!(
-            "  <wpt lat=\"{lat:.6}\" lon=\"{lon:.6}\"><name>{name_xml}</name></wpt>\n"
-        )),
+        Some(s) => {
+            let _ = writeln!(
+                out,
+                "  <wpt lat=\"{lat:.6}\" lon=\"{lon:.6}\"><name>{name_xml}</name><sym>{s}</sym></wpt>"
+            );
+        }
+        None => {
+            let _ = writeln!(
+                out,
+                "  <wpt lat=\"{lat:.6}\" lon=\"{lon:.6}\"><name>{name_xml}</name></wpt>"
+            );
+        }
     }
 }
 
@@ -526,10 +583,10 @@ fn write_gpx_document(
     let mut out = String::with_capacity(est_pts * 72 + 1024);
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     out.push_str("<gpx xmlns=\"http://www.topografix.com/GPX/1/1\" version=\"1.1\" creator=\"BRouter.rs Ultra-Cycling Planner\">\n");
-    out.push_str(&format!("  <metadata><name>{title_xml}</name></metadata>\n"));
+    let _ = writeln!(out, "  <metadata><name>{title_xml}</name></metadata>");
     write_wpts(&mut out);
     out.push_str("  <trk>\n");
-    out.push_str(&format!("    <name>{title_xml}</name>\n"));
+    let _ = writeln!(out, "    <name>{title_xml}</name>");
     out.push_str("    <trkseg>\n");
     write_trkpts(&mut out);
     out.push_str("    </trkseg>\n");
@@ -684,7 +741,7 @@ pub fn export_stitched_race_gpx(
                 last_written = Some((lon, lat));
             };
             for (idx, seg) in segments.iter().enumerate() {
-                for pt in &seg.points {
+                for pt in seg.points.iter() {
                     push_point(pt.lat, pt.lon, pt.ele);
                 }
                 if let Some(next_seg) = segments.get(idx + 1)
@@ -855,26 +912,28 @@ mod tests {
 
     #[test]
     fn race_totals_and_stitched_gpx_combine_mandatory_and_routed_legs() {
+        let seg1_pts: Arc<[GpxTrackPoint]> = Arc::from(vec![
+            GpxTrackPoint { lon: 16.37, lat: 48.20, ele: Some(170.0) },
+            GpxTrackPoint { lon: 16.30, lat: 48.18, ele: Some(210.0) },
+        ]);
         let seg1 = ParcoursSegment {
             id: 1,
             name: "Start <Vienna>".into(),
-            points: vec![
-                GpxTrackPoint { lon: 16.37, lat: 48.20, ele: Some(170.0) },
-                GpxTrackPoint { lon: 16.30, lat: 48.18, ele: Some(210.0) },
-            ],
+            points: seg1_pts,
             distance_m: 10_000,
             ascent_m: 120,
             descent_m: 80,
             color: PARCOURS_PALETTE[0],
             visible: true,
         };
+        let seg2_pts: Arc<[GpxTrackPoint]> = Arc::from(vec![
+            GpxTrackPoint { lon: 10.45, lat: 46.52, ele: Some(1200.0) },
+            GpxTrackPoint { lon: 10.46, lat: 46.53, ele: Some(2758.0) },
+        ]);
         let seg2 = ParcoursSegment {
             id: 2,
             name: "Peak 1".into(),
-            points: vec![
-                GpxTrackPoint { lon: 10.45, lat: 46.52, ele: Some(1200.0) },
-                GpxTrackPoint { lon: 10.46, lat: 46.53, ele: Some(2758.0) },
-            ],
+            points: seg2_pts,
             distance_m: 25_000,
             ascent_m: 1558,
             descent_m: 0,
@@ -883,7 +942,7 @@ mod tests {
         };
         let mut leg = SavedFreeLeg::new("fastbike".into(), None, HashMap::new());
         // Include duplicate junction points to verify deduplication
-        leg.route = Some(sample_route(
+        leg.route = Some(Arc::new(sample_route(
             &[
                 (16.30, 48.18, 210.0),
                 (13.00, 47.20, 600.0),
@@ -892,7 +951,7 @@ mod tests {
             500_000,
             4200,
             72_000,
-        ));
+        )));
         let mut legs = HashMap::new();
         legs.insert((1, 2), leg);
 
@@ -959,5 +1018,19 @@ mod tests {
             natural_filename_cmp("00010_a.gpx", "9_a.gpx"),
             Ordering::Greater
         );
+    }
+
+    #[test]
+    fn extract_xml_attr_handles_quotes_whitespace_and_name_boundaries() {
+        assert_eq!(extract_xml_attr(r#" lat="48.2082" lon="16.3738" "#, "lat"), Some("48.2082"));
+        assert_eq!(extract_xml_attr(r#" lat='46.5' lon='10.4' "#, "lon"), Some("10.4"));
+        assert_eq!(extract_xml_attr(r#" lat = " 50.11 " lon = '8.68' "#, "lat"), Some("50.11"));
+        assert_eq!(extract_xml_attr(r#" flat="99.0" lat="48.2" "#, "lat"), Some("48.2"));
+        assert_eq!(
+            extract_xml_attr(r#" desc="lat='0.0'" lat="48.2" "#, "lat"),
+            Some("48.2")
+        );
+        assert_eq!(extract_xml_attr(r#" lat="unterminated "#, "lat"), None);
+        assert_eq!(extract_xml_attr(r#" lon="16.37" "#, "lat"), None);
     }
 }

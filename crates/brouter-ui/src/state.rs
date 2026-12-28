@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use leptos::prelude::*;
 
@@ -74,7 +75,7 @@ pub struct NormalPlannerSnapshot {
     pub engine_backend: EngineBackend,
     pub nogos: Vec<NogoCircle>,
     pub nogo_polygons: Vec<NogoPolygon>,
-    pub route: Option<ComputedRoute>,
+    pub route: Option<Arc<ComputedRoute>>,
     pub local_exports: Option<LocalExports>,
 }
 
@@ -107,7 +108,7 @@ pub struct UiState {
     pub sidebar_open: RwSignal<bool>,
     pub elevation_open: RwSignal<bool>,
     pub route_color_mode: RwSignal<RouteColorMode>,
-    pub route: RwSignal<Option<ComputedRoute>>,
+    pub route: RwSignal<Option<Arc<ComputedRoute>>>,
     pub loading: RwSignal<bool>,
     pub error: RwSignal<Option<String>>,
     pub route_request_seq: RwSignal<u64>,
@@ -371,10 +372,11 @@ impl UiState {
         let id = self.next_parcours_id.get_untracked();
         self.next_parcours_id.set(id + 1);
         let color = parcours_color_for_index((id as usize).saturating_sub(1));
+        let points: Arc<[crate::parcours::GpxTrackPoint]> = Arc::from(parsed.points);
         let seg = ParcoursSegment {
             id,
             name: parsed.name,
-            points: parsed.points,
+            points,
             distance_m: parsed.distance_m,
             ascent_m: parsed.ascent_m,
             descent_m: parsed.descent_m,
@@ -422,9 +424,10 @@ impl UiState {
 
     /// Returns `(from_seg_end, to_seg_start)` for a consecutive parcours pair.
     pub fn leg_anchor_coords(&self, key: FreeLegKey) -> Option<((f64, f64), (f64, f64))> {
-        let segs = self.parcours_segments.get_untracked();
-        let pair = segs.windows(2).find(|w| (w[0].id, w[1].id) == key)?;
-        Some((pair[0].end_coord()?, pair[1].start_coord()?))
+        self.parcours_segments.with_untracked(|segs| {
+            let pair = segs.windows(2).find(|w| (w[0].id, w[1].id) == key)?;
+            Some((pair[0].end_coord()?, pair[1].start_coord()?))
+        })
     }
 
     /// Activates a free leg between two consecutive mandatory parcours segments for live editing.
@@ -455,7 +458,9 @@ impl UiState {
             self.snapshot_active_leg();
         }
 
-        let existing = self.free_legs.get_untracked().get(&key).cloned();
+        let existing = self
+            .free_legs
+            .with_untracked(|legs| legs.get(&key).cloned());
         let leg = existing.unwrap_or_else(|| {
             SavedFreeLeg::new(
                 self.selected_profile.get_untracked(),
@@ -593,11 +598,16 @@ impl UiState {
     /// Inserts a POI coordinate as a via-point along the closest leg of the active route
     /// (or appends cleanly when fewer than two waypoints exist).
     pub fn insert_via_point_smart(&self, lon: f64, lat: f64) {
-        let wpts = self.waypoints.get_untracked();
-        if wpts.len() >= 2
-            && let Some(ref route) = self.route.get_untracked()
-        {
-            let insert_at = find_via_insert_index(&wpts, &route.points, lon, lat);
+        let insert_at = self.waypoints.with_untracked(|wpts| {
+            if wpts.len() < 2 {
+                return None;
+            }
+            self.route.with_untracked(|r| {
+                r.as_ref()
+                    .map(|route| find_via_insert_index(wpts, &route.points, lon, lat))
+            })
+        });
+        if let Some(insert_at) = insert_at {
             self.push_history();
             self.waypoints.update(|v| {
                 let pos = insert_at.clamp(1, v.len().saturating_sub(1).max(1));
@@ -624,17 +634,15 @@ impl UiState {
     pub fn toggle_pin_poi_by_id(&self, id: &str) {
         let already_pinned = self
             .pinned_pois
-            .get_untracked()
-            .iter()
-            .any(|p| p.id == id);
+            .with_untracked(|list| list.iter().any(|p| p.id == id));
         if already_pinned {
             self.pinned_pois.update(|list| list.retain(|p| p.id != id));
             return;
         }
-        let found = self
+        let pin = self
             .pois
             .with_untracked(|list| list.iter().find(|p| p.id == id).map(PinnedPoi::from_osm));
-        if let Some(pin) = found {
+        if let Some(pin) = pin {
             self.pinned_pois.update(|list| list.push(pin));
         }
     }
@@ -655,7 +663,7 @@ impl UiState {
 
     /// Moves parcours segment at `idx` by `delta` (`-1` up, `+1` down).
     pub fn move_parcours_segment(&self, idx: usize, delta: isize) {
-        let len = self.parcours_segments.get_untracked().len();
+        let len = self.parcours_segments.read_untracked().len();
         let target = idx as isize + delta;
         if idx >= len || target < 0 || (target as usize) >= len {
             return;
@@ -985,7 +993,7 @@ mod tests {
             let normal_wpts = vec![WaypointPt::new(8.68, 50.11), WaypointPt::new(8.80, 50.20)];
             let mut normal_overrides = HashMap::new();
             normal_overrides.insert("avoid_main_roads".to_owned(), "2.0".to_owned());
-            let normal_route = ComputedRoute {
+            let normal_route = Arc::new(ComputedRoute {
                 distance_m: 15_000,
                 filtered_ascend_m: 120,
                 total_time_s: 3600,
@@ -998,14 +1006,14 @@ mod tests {
                 highway_breakdown: Vec::new(),
                 surface_breakdown: Vec::new(),
                 climbs: Vec::new(),
-            };
+            });
 
             state.waypoints.set(normal_wpts.clone());
             state.selected_profile.set("gravel".to_owned());
             state.custom_profile_id.set(Some("custom_abc".to_owned()));
             state.param_overrides.set(normal_overrides.clone());
             state.alternative_idx.set(2);
-            state.route.set(Some(normal_route.clone()));
+            state.route.set(Some(Arc::clone(&normal_route)));
 
             let id1 = state.add_parcours_segment(mk_parsed(
                 "Start",
@@ -1071,7 +1079,7 @@ mod tests {
                 state.waypoints.set(normal_wpts.clone());
                 state.selected_profile.set("gravel".to_owned());
                 state.engine_backend.set(EngineBackend::Server);
-                state.route.set(Some(mk_route()));
+                state.route.set(Some(Arc::new(mk_route())));
 
                 let id1 = state.add_parcours_segment(mk_parsed(
                     "Start",

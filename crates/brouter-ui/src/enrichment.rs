@@ -1078,12 +1078,11 @@ thread_local! {
     static WEATHER_CACHE: RefCell<WeatherCache> = RefCell::new(WeatherCache::default());
 }
 
-/// Fetches a batched route weather & wind report from Open-Meteo (with a small 10-min TTL cache).
+/// Fetches a batched route weather & wind report from Open-Meteo for precomputed route samples,
+/// reusing a small 10-minute TTL cache keyed by URL and departure bucket.
 pub async fn fetch_route_weather(
-    route: &ComputedRoute,
-    departure_utc_secs: i64,
+    samples: &[WeatherSampleSpec],
 ) -> Result<RouteWeatherReport, String> {
-    let samples = build_weather_samples(route, departure_utc_secs, 6);
     // The request specifies UTC and forecast_days=7. Avoid sending coordinates
     // for a ride we already know is outside that window.
     let now_ms = js_sys::Date::now();
@@ -1094,14 +1093,17 @@ pub async fn fetch_route_weather(
     if samples.iter().any(|s| !window.contains(&s.eta_utc_secs)) {
         return Err(FORECAST_RANGE_ERROR.to_owned());
     }
-    let Some(url) = build_open_meteo_url(&samples) else {
+    let Some(url) = build_open_meteo_url(samples) else {
         return Err("Plan a route with at least two waypoints first.".to_owned());
     };
-    let dep_bucket = departure_utc_secs.div_euclid(600);
+    let dep_bucket = samples
+        .first()
+        .map_or(0, |s| s.eta_utc_secs)
+        .div_euclid(600);
     if let Some(cached) =
         WEATHER_CACHE.with(|c| c.borrow_mut().lookup(&url, utc_day, dep_bucket, now_ms))
     {
-        return parse_open_meteo_response(&cached, &samples);
+        return parse_open_meteo_response(&cached, samples);
     }
     let resp = Request::get(&url)
         .send()
@@ -1114,7 +1116,7 @@ pub async fn fetch_route_weather(
         .text()
         .await
         .map_err(|e| format!("Open-Meteo read error: {e}"))?;
-    let report = parse_open_meteo_response(&text, &samples)?;
+    let report = parse_open_meteo_response(&text, samples)?;
     let stored_ms = js_sys::Date::now();
     let stored_day = ((stored_ms / 1000.0) as i64).div_euclid(86_400);
     WEATHER_CACHE.with(|c| {

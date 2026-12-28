@@ -2,6 +2,8 @@
 //! URL hash permalinks, AbortController request cancellation, undo/redo, click-to-insert via-points,
 //! drag-and-drop GPX overlay, collapsible planner, and bottom elevation drawer.
 
+use std::sync::Arc;
+
 use leptos::ev;
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
@@ -24,7 +26,7 @@ use crate::components::search_box::SearchBox;
 use crate::components::sidebar::{Sidebar, format_distance};
 use crate::components::squadrats_panel::SquadratsPopover;
 use crate::map_bridge;
-use crate::parcours::{FreeLegKey, SavedFreeLeg, compute_race_totals};
+use crate::parcours::{FreeLegKey, RaceTotals, SavedFreeLeg, compute_race_totals};
 use crate::squadrats::{
     analyze_route_impact, import_squadrats_file, is_squadrats_filename, save_prefs as save_squadrats_prefs,
     sync_squadrats_uid,
@@ -72,6 +74,42 @@ fn handle_draw_click(state: UiState, lon: f64, lat: f64, on_waypoint: impl FnOnc
     }
 }
 
+#[derive(Clone)]
+struct ArcPtrEq(Arc<ComputedRoute>);
+
+impl PartialEq for ArcPtrEq {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct SavedLegEntryFp {
+    key: FreeLegKey,
+    route: Option<ArcPtrEq>,
+    profile: String,
+    start_bits: Option<(u64, u64)>,
+    end_bits: Option<(u64, u64)>,
+}
+
+#[derive(Clone, PartialEq)]
+struct SavedLegsFingerprint {
+    active_leg: Option<FreeLegKey>,
+    segment_meta: Vec<(u64, String)>,
+    entries: Vec<SavedLegEntryFp>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum ParcoursPillState {
+    Empty,
+    Single {
+        color: &'static str,
+        name: String,
+        pt_count: usize,
+    },
+    Multi(RaceTotals),
+}
+
 fn commit_route_result(
     state: UiState,
     active_leg_key: Option<FreeLegKey>,
@@ -80,10 +118,11 @@ fn commit_route_result(
     state.loading.set(false);
     match res {
         Ok((route, exports)) => {
+            let route = Arc::new(route);
             state.error.set(None);
             state.local_exports.set(exports);
             if let Some(key) = active_leg_key {
-                let r_clone = route.clone();
+                let r_clone = Arc::clone(&route);
                 state.free_legs.update(|legs| {
                     if let Some(entry) = legs.get_mut(&key) {
                         entry.route = Some(r_clone);
@@ -120,10 +159,11 @@ fn commit_roundtrip_result(state: UiState, res: Result<RoundtripResult, String>)
     state.loading.set(false);
     match res {
         Ok(rt) => {
-            let bounds = rt.route.geo_bounds();
+            let route = Arc::new(rt.route);
+            let bounds = route.geo_bounds();
             state.error.set(None);
             state.local_exports.set(rt.exports);
-            state.route.set(Some(rt.route));
+            state.route.set(Some(route));
             if let Some(wpts) = rt.loop_waypoints
                 && wpts.len() >= 2
             {
@@ -321,11 +361,12 @@ pub fn App() -> impl IntoView {
             move |lon, lat| {
                 handle_draw_click(state, lon, lat, || {
                     // Click on route line inserts a via-point into the matching leg
-                    let wpts = state.waypoints.get_untracked();
-                    let insert_at = match state.route.get_untracked() {
-                        Some(ref r) => find_via_insert_index(&wpts, &r.points, lon, lat),
-                        None => wpts.len().saturating_sub(1),
-                    };
+                    let insert_at = state.waypoints.with_untracked(|wpts| {
+                        state.route.with_untracked(|r| match r {
+                            Some(r) => find_via_insert_index(wpts, &r.points, lon, lat),
+                            None => wpts.len().saturating_sub(1),
+                        })
+                    });
                     state.push_history();
                     state.waypoints.update(|v| {
                         let pos = insert_at.min(v.len());
@@ -381,21 +422,21 @@ pub fn App() -> impl IntoView {
 
     // Sync waypoints, nogos, polygons, active segments, parcours overlays, and saved free legs to Leaflet
     Effect::new(move |_| {
-        let wpts = state.waypoints.get();
         let lock_endpoints = state.active_leg.get().is_some();
-        map_bridge::sync_waypoints(&wpts, lock_endpoints);
+        state.waypoints.with(|wpts| map_bridge::sync_waypoints(wpts, lock_endpoints));
     });
     Effect::new(move |_| {
-        let nogos = state.nogos.get();
-        map_bridge::sync_nogos(&nogos);
+        state.nogos.with(|nogos| map_bridge::sync_nogos(nogos));
     });
     Effect::new(move |_| {
-        let polys = state.nogo_polygons.get();
-        map_bridge::sync_nogo_polygons(&polys);
+        state
+            .nogo_polygons
+            .with(|polys| map_bridge::sync_nogo_polygons(polys));
     });
     Effect::new(move |_| {
-        let draft = state.draft_polygon.get();
-        map_bridge::sync_draft_polygon(&draft);
+        state
+            .draft_polygon
+            .with(|draft| map_bridge::sync_draft_polygon(draft));
     });
     Effect::new(move |_| {
         if state.roundtrip_open.get() {
@@ -406,37 +447,79 @@ pub fn App() -> impl IntoView {
     Effect::new(move |_| {
         state.squadrats_popover_open.set(false);
         if state.draw_mode.get() != DrawMode::NogoPolygon
-            && !state.draft_polygon.get_untracked().is_empty()
+            && !state.draft_polygon.read_untracked().is_empty()
         {
             state.draft_polygon.set(Vec::new());
         }
     });
-    Effect::new(move |_| {
-        let segs = match state.engine_backend.get() {
-            EngineBackend::Server => state.segments.get(),
-            EngineBackend::LocalWasm => state.local_segments.get(),
-        };
-        map_bridge::sync_segments(&segs);
+    Effect::new(move |_| match state.engine_backend.get() {
+        EngineBackend::Server => state.segments.with(|segs| map_bridge::sync_segments(segs)),
+        EngineBackend::LocalWasm => state
+            .local_segments
+            .with(|segs| map_bridge::sync_segments(segs)),
     });
     Effect::new(move |_| {
-        let segs = state.parcours_segments.get();
-        map_bridge::sync_parcours_segments(&segs);
+        state
+            .parcours_segments
+            .with(|segs| map_bridge::sync_parcours_segments(segs));
     });
-    Effect::new(move |_| {
-        let segs = state.parcours_segments.get();
-        let legs = state.free_legs.get();
+    // Decouple active-leg metadata/route writes from tearing down `savedLegsLayer`,
+    // which intentionally skips the currently active leg anyway.
+    let saved_legs_fp = Memo::new(move |_| {
         let active = state.active_leg.get();
-        map_bridge::sync_saved_free_legs(&segs, &legs, active);
+        state.parcours_segments.with(|segs| {
+            state.free_legs.with(|legs| {
+                let segment_meta = segs.iter().map(|s| (s.id, s.name.clone())).collect();
+                let mut entries = Vec::with_capacity(segs.len().saturating_sub(1));
+                for pair in segs.windows(2) {
+                    let key = (pair[0].id, pair[1].id);
+                    if active == Some(key) {
+                        continue;
+                    }
+                    let (route, profile) = match legs.get(&key) {
+                        Some(leg) => (
+                            leg.route.as_ref().map(|r| ArcPtrEq(Arc::clone(r))),
+                            leg.effective_profile().to_owned(),
+                        ),
+                        None => (None, String::new()),
+                    };
+                    entries.push(SavedLegEntryFp {
+                        key,
+                        route,
+                        profile,
+                        start_bits: pair[0].end_coord().map(|(x, y)| (x.to_bits(), y.to_bits())),
+                        end_bits: pair[1].start_coord().map(|(x, y)| (x.to_bits(), y.to_bits())),
+                    });
+                }
+                SavedLegsFingerprint {
+                    active_leg: active,
+                    segment_meta,
+                    entries,
+                }
+            })
+        })
     });
     Effect::new(move |_| {
-        let pois = state.pois.get();
-        let pinned = state.pinned_pois.get();
-        map_bridge::sync_pois(&pois, &pinned);
+        saved_legs_fp.track();
+        let active = state.active_leg.get_untracked();
+        state.parcours_segments.with_untracked(|segs| {
+            state.free_legs.with_untracked(|legs| {
+                map_bridge::sync_saved_free_legs(segs, legs, active);
+            });
+        });
     });
     Effect::new(move |_| {
-        let report = state.weather_report.get();
+        state.pois.with(|pois| {
+            state.pinned_pois.with(|pinned| {
+                map_bridge::sync_pois(pois, pinned);
+            });
+        });
+    });
+    Effect::new(move |_| {
         let tz = state.tz_offset_east_min.get();
-        map_bridge::sync_weather(report.as_ref(), tz);
+        state
+            .weather_report
+            .with(|report| map_bridge::sync_weather(report.as_ref(), tz));
     });
     // Persist Squadrats preferences in localStorage only when preferences themselves change
     Effect::new(move |_| {
@@ -498,7 +581,7 @@ pub fn App() -> impl IntoView {
     Effect::new(move |_| {
         state.route.with(|route| {
             let use_slope = state.route_color_mode.get_untracked() == RouteColorMode::Slope;
-            map_bridge::sync_route(route.as_ref(), use_slope);
+            map_bridge::sync_route(route.as_deref(), use_slope);
         });
     });
     // Swap cached Classic/Slope layers in place without re-transferring coordinates
@@ -509,11 +592,12 @@ pub fn App() -> impl IntoView {
 
     // Sync elevation hover marker to Leaflet map
     Effect::new(move |_| {
-        let route = state.route.read();
         let pos = state.hovered_point_idx.get().and_then(|idx| {
-            route
-                .as_ref()
-                .and_then(|r| r.points.get(idx).map(|p| (p.lon, p.lat)))
+            state.route.with(|route| {
+                route
+                    .as_ref()
+                    .and_then(|r| r.points.get(idx).map(|p| (p.lon, p.lat)))
+            })
         });
         map_bridge::set_hover_marker(pos);
     });
@@ -727,7 +811,7 @@ pub fn App() -> impl IntoView {
             .route
             .read_untracked()
             .as_ref()
-            .and_then(ComputedRoute::geo_bounds)
+            .and_then(|route| route.geo_bounds())
         {
             map_bridge::fit_geo_bounds(w, s, e, n);
         }
@@ -795,6 +879,20 @@ pub fn App() -> impl IntoView {
         },
         false,
     );
+
+    let parcours_pill = Memo::new(move |_| {
+        state.parcours_segments.with(|segs| match segs.as_slice() {
+            [] => ParcoursPillState::Empty,
+            [seg] => ParcoursPillState::Single {
+                color: seg.color,
+                name: seg.name.clone(),
+                pt_count: seg.points.len(),
+            },
+            _ => state
+                .free_legs
+                .with(|legs| ParcoursPillState::Multi(compute_race_totals(segs, legs))),
+        })
+    });
 
     view! {
         <div class="app-shell">
@@ -973,13 +1071,12 @@ pub fn App() -> impl IntoView {
 
                         // Floating polygon drawing pill when NogoPolygon tool is active
                         {move || (state.draw_mode.get() == DrawMode::NogoPolygon && !state.squadrats_popover_open.get()).then(|| {
-                            let count = state.draft_polygon.get().len();
                             view! {
                                 <div class="nogo-floating-pill">
                                     <span class="nogo-pill-icon"><IconPolygon /></span>
-                                    <span>{format!("Click vertices ({count} pts)")}</span>
+                                    <span>{move || format!("Click vertices ({} pts)", state.draft_polygon.read().len())}</span>
                                     <button
-                                        disabled=move || state.draft_polygon.get().len() < 3
+                                        disabled=move || state.draft_polygon.read().len() < 3
                                         on:click=move |_| {
                                             let pts = state.draft_polygon.get_untracked();
                                             if pts.len() >= 3 {
@@ -1067,77 +1164,70 @@ pub fn App() -> impl IntoView {
                         })}
 
                         // Imported GPX / multi-parcours status pill
-                        {move || {
-                            let segs = state.parcours_segments.get();
-                            if segs.is_empty() {
-                                return None;
-                            }
-                            if segs.len() == 1 {
-                                let seg = segs[0].clone();
-                                let pt_count = seg.points.len();
-                                let coords_for_route = seg.coords();
-                                Some(view! {
-                                    <div class="gpx-ref-pill">
-                                        <span class="gpx-ref-dot" style=format!("background:{};", seg.color)></span>
-                                        <span class="gpx-ref-name">{format!("{} ({pt_count} pts)", seg.name)}</span>
-                                        <button
-                                            class="gpx-ref-btn"
-                                            title="Create waypoints sampled from this GPX track"
-                                            on:click=move |_| {
-                                                if state.active_leg.get_untracked().is_some() {
-                                                    state.exit_free_leg(true);
-                                                }
-                                                state.skip_next_route_calc.set(false);
-                                                state.push_history();
-                                                state.waypoints.set(sample_gpx_waypoints(&coords_for_route, 8));
+                        {move || match parcours_pill.get() {
+                            ParcoursPillState::Empty => None,
+                            ParcoursPillState::Single { color, name, pt_count } => Some(view! {
+                                <div class="gpx-ref-pill">
+                                    <span class="gpx-ref-dot" style=format!("background:{color};")></span>
+                                    <span class="gpx-ref-name">{format!("{name} ({pt_count} pts)")}</span>
+                                    <button
+                                        class="gpx-ref-btn"
+                                        title="Create waypoints sampled from this GPX track"
+                                        on:click=move |_| {
+                                            let coords = state
+                                                .parcours_segments
+                                                .with_untracked(|segs| segs.first().map(crate::parcours::ParcoursSegment::coords))
+                                                .unwrap_or_default();
+                                            if state.active_leg.get_untracked().is_some() {
+                                                state.exit_free_leg(true);
                                             }
-                                        >"Route"</button>
-                                        <button
-                                            class="gpx-ref-btn"
-                                            title="Open Parcours & Race planner to add more mandatory GPX segments"
-                                            on:click=move |_| {
-                                                state.sidebar_tab.set(SidebarTab::Parcours);
-                                                state.sidebar_open.set(true);
-                                            }
-                                        >"Parcours"</button>
-                                        <button
-                                            class="gpx-ref-close"
-                                            title="Remove imported GPX parcours"
-                                            on:click=move |_| state.clear_parcours()
-                                        >"×"</button>
-                                    </div>
-                                }.into_any())
-                            } else {
-                                let legs = state.free_legs.get();
-                                let totals = compute_race_totals(&segs, &legs);
-                                Some(view! {
-                                    <div class="gpx-ref-pill">
-                                        <span class="gpx-ref-dot"></span>
-                                        <span class="gpx-ref-name">
-                                            {format!(
-                                                "{} parcours · {}/{} legs · {}",
-                                                totals.segment_count,
-                                                totals.routed_legs,
-                                                totals.total_legs,
-                                                format_distance(totals.total_distance_m())
-                                            )}
-                                        </span>
-                                        <button
-                                            class="gpx-ref-btn"
-                                            title="Open Parcours & Race planner"
-                                            on:click=move |_| {
-                                                state.sidebar_tab.set(SidebarTab::Parcours);
-                                                state.sidebar_open.set(true);
-                                            }
-                                        >"Plan legs"</button>
-                                        <button
-                                            class="gpx-ref-close"
-                                            title="Clear all parcours segments"
-                                            on:click=move |_| state.clear_parcours()
-                                        >"×"</button>
-                                    </div>
-                                }.into_any())
-                            }
+                                            state.skip_next_route_calc.set(false);
+                                            state.push_history();
+                                            state.waypoints.set(sample_gpx_waypoints(&coords, 8));
+                                        }
+                                    >"Route"</button>
+                                    <button
+                                        class="gpx-ref-btn"
+                                        title="Open Parcours & Race planner to add more mandatory GPX segments"
+                                        on:click=move |_| {
+                                            state.sidebar_tab.set(SidebarTab::Parcours);
+                                            state.sidebar_open.set(true);
+                                        }
+                                    >"Parcours"</button>
+                                    <button
+                                        class="gpx-ref-close"
+                                        title="Remove imported GPX parcours"
+                                        on:click=move |_| state.clear_parcours()
+                                    >"×"</button>
+                                </div>
+                            }.into_any()),
+                            ParcoursPillState::Multi(totals) => Some(view! {
+                                <div class="gpx-ref-pill">
+                                    <span class="gpx-ref-dot"></span>
+                                    <span class="gpx-ref-name">
+                                        {format!(
+                                            "{} parcours · {}/{} legs · {}",
+                                            totals.segment_count,
+                                            totals.routed_legs,
+                                            totals.total_legs,
+                                            format_distance(totals.total_distance_m())
+                                        )}
+                                    </span>
+                                    <button
+                                        class="gpx-ref-btn"
+                                        title="Open Parcours & Race planner"
+                                        on:click=move |_| {
+                                            state.sidebar_tab.set(SidebarTab::Parcours);
+                                            state.sidebar_open.set(true);
+                                        }
+                                    >"Plan legs"</button>
+                                    <button
+                                        class="gpx-ref-close"
+                                        title="Clear all parcours segments"
+                                        on:click=move |_| state.clear_parcours()
+                                    >"×"</button>
+                                </div>
+                            }.into_any()),
                         }}
 
                         {move || state.gpx_dragging.get().then(|| view! {

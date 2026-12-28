@@ -154,7 +154,10 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather & Overlays)", () => {
 
     // Pin Radhaus Mitte -> included in Pinned card and GPX export URL (&pois=...)
     const radhausRow = page.locator(".poi-item").filter({ hasText: "Radhaus Mitte" });
+    const originalRow = await radhausRow.elementHandle();
     await radhausRow.getByRole("button", { name: "Pin", exact: true }).click();
+    await expect(radhausRow.getByRole("button", { name: "Pinned", exact: true })).toBeVisible();
+    expect(await originalRow.evaluate((row) => row.isConnected)).toBe(true);
     await expect(page.locator(".pinned-pois-box")).toContainText("Pinned for GPX (1)");
     await expect(page.locator(".pinned-pois-box")).toContainText("Radhaus Mitte");
 
@@ -336,6 +339,39 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather & Overlays)", () => {
     tracker.assertNoErrors();
   });
 
+  test("paginates places and refreshes details for an existing OSM ID", async ({ page }) => {
+    const tracker = await setupPage(page);
+    await page.route("https://postpass.geofabrik.de/api/interpreter", (route) => {
+      const query = new URLSearchParams(route.request().postData()).get("data");
+      const areaSearch = !query.includes("ST_DWithin");
+      const features = Array.from({ length: 55 }, (_, i) => ({
+        type: "Feature",
+        geometry: { type: "Point", coordinates: [MOCK_POIS[0].lon, MOCK_POIS[0].lat] },
+        properties: {
+          osm_type: "N",
+          osm_id: 4000 + i,
+          tags: { shop: "bicycle", name: areaSearch ? `Updated shop ${i + 1}` : `Shop ${i + 1}` },
+        },
+      }));
+      return route.fulfill({ json: { type: "FeatureCollection", features } });
+    });
+
+    await openExploreOnTestRoute(page);
+    await page.getByRole("button", { name: "Along route", exact: true }).click();
+    const rows = page.locator(".poi-item");
+    await expect(rows).toHaveCount(50);
+    await expect(rows.first()).not.toContainText("Updated shop");
+    const first = await rows.first().elementHandle();
+    await page.getByRole("button", { name: "Show more (+5)", exact: true }).click();
+    await expect(rows).toHaveCount(55);
+    expect(await first.evaluate((row) => row.isConnected)).toBe(true);
+
+    await page.getByRole("button", { name: "This area", exact: true }).click();
+    await expect(rows).toHaveCount(50);
+    await expect(rows.first()).toContainText("Updated shop");
+    tracker.assertNoErrors();
+  });
+
   test("reports area search progress and accepts a valid empty result", async ({ page }) => {
     const tracker = await setupPage(page);
     let releasePrimary, releaseRegional;
@@ -424,7 +460,8 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather & Overlays)", () => {
     await page.getByRole("button", { name: "Tools", exact: true }).click();
     await page.getByRole("button", { name: "Squadrats overlay" }).click();
     const popover = page.locator(".squadrats-popover");
-    const field = popover.getByLabel("Squadrats UID or URL");
+    const field = popover.getByLabel("Squadrats link or UID");
+    await expect(field).toHaveAccessibleDescription(/My achievements.*UID.*\/u\/.*\/map\//);
     await field.fill(`https://squadrats.com/map/${uid}`);
     await field.press("Enter");
     const toggle = popover.getByRole("switch", { name: "Show on map" });
@@ -461,15 +498,29 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather & Overlays)", () => {
       route.fulfill({ headers: { "access-control-allow-origin": "*" }, json: { raw: {} } })
     );
     await page.locator(".sq-panel details summary").click();
-    const switchField = page.locator(".sq-panel details").getByLabel("Squadrats UID or URL");
+    const switchField = page.locator(".sq-panel details").getByLabel("Squadrats link or UID");
+    await expect(switchField).toHaveAccessibleDescription(/My achievements/);
     await switchField.fill("missing-rider");
     await switchField.press("Enter");
-    await expect(page.locator(".sq-panel .explore-notice-err")).toContainText("No visited tiles");
+    const switchError = page.locator(".sq-panel details").getByRole("alert");
+    await expect(switchError).toContainText("No visited tiles");
+    await expect(switchError).toBeInViewport({ ratio: 1 });
+    await expect(switchField).toBeInViewport({ ratio: 1 });
     expect(await page.evaluate(() => JSON.parse(localStorage.getItem("brouter_squadrats_prefs_v1")).uid)).toBe(uid);
 
     await page.getByRole("button", { name: "Disconnect" }).click();
     await expect(badge).toHaveCount(0);
     await expect.poll(() => page.evaluate(id => window.__brouterMap.loadSquadratsCache(id), uid)).toBeNull();
+
+    // Reconnect from Explore with the whole My achievements link, no manual UID extraction.
+    const panel = page.locator(".sq-panel");
+    await expect(panel.getByRole("link", { name: "squadrats.com" })).toHaveAttribute("href", "https://squadrats.com/");
+    const link = panel.getByLabel("Squadrats link or UID");
+    await expect(link).toHaveAccessibleDescription(/My achievements/);
+    await link.fill(`https://squadrats.com/u/${uid}`);
+    await panel.getByRole("button", { name: "Sync", exact: true }).click();
+    await expect(panel.getByRole("switch", { name: "Show on map" })).toBeChecked();
+    await expect(panel.locator(".sq-trophies")).toBeVisible();
     tracker.assertNoErrors();
   });
 });

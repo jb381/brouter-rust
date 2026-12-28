@@ -1,5 +1,7 @@
 //! Ultra-cycling Multi-GPX Mandatory Parcours & In-Between Free-Leg Planner panel.
 
+use std::sync::Arc;
+
 use brouter_core::OutputFormat;
 use brouter_core::format::export_filename;
 use leptos::prelude::*;
@@ -56,12 +58,16 @@ pub fn import_gpx_files(mut gpx_files: Vec<web_sys::File>, state: UiState, open_
         }
 
         if added_count > 0 {
-            let segs = state.parcours_segments.get_untracked();
-            let legs = state.free_legs.get_untracked();
-            if let Some((w, s, e, n)) = collect_race_fit_bounds(&segs, &legs) {
+            let (fit_bounds, segs_len) = state.parcours_segments.with_untracked(|segs| {
+                let fit = state
+                    .free_legs
+                    .with_untracked(|legs| collect_race_fit_bounds(segs, legs));
+                (fit, segs.len())
+            });
+            if let Some((w, s, e, n)) = fit_bounds {
                 map_bridge::fit_geo_bounds(w, s, e, n);
             }
-            if open_tab_when_multi && (batch_len > 1 || segs.len() > 1) {
+            if open_tab_when_multi && (batch_len > 1 || segs_len > 1) {
                 state.sidebar_tab.set(SidebarTab::Parcours);
                 state.sidebar_open.set(true);
             }
@@ -85,11 +91,6 @@ pub fn ParcoursPanel(
 
     let route_legs_batch = move |only_unrouted: bool| {
         state.snapshot_active_leg();
-        let segs = state.parcours_segments.get_untracked();
-        if segs.len() < 2 {
-            return;
-        }
-        let existing_legs = state.free_legs.get_untracked();
         let nogos = state.nogos.get_untracked();
         let polys = state.nogo_polygons.get_untracked();
         let default_profile = state.selected_profile.get_untracked();
@@ -97,25 +98,33 @@ pub fn ParcoursPanel(
         let default_overrides = state.param_overrides.get_untracked();
         let backend = state.engine_backend.get_untracked();
 
-        // Build target list of legs to compute
-        let mut jobs = Vec::new();
-        for (idx, pair) in segs.windows(2).enumerate() {
-            let key: FreeLegKey = (pair[0].id, pair[1].id);
-            let existing = existing_legs.get(&key).cloned();
-            if only_unrouted && existing.as_ref().is_some_and(|l| l.route.is_some()) {
-                continue;
+        // Build target list of legs to compute without cloning all segments/free-legs maps
+        let jobs = state.parcours_segments.with_untracked(|segs| {
+            if segs.len() < 2 {
+                return Vec::new();
             }
-            if let (Some(start), Some(end)) = (pair[0].end_coord(), pair[1].start_coord()) {
-                let leg = existing.unwrap_or_else(|| {
-                    SavedFreeLeg::new(
-                        default_profile.clone(),
-                        default_custom.clone(),
-                        default_overrides.clone(),
-                    )
-                });
-                jobs.push((idx + 1, key, pair[0].name.clone(), pair[1].name.clone(), start, end, leg));
-            }
-        }
+            state.free_legs.with_untracked(|existing_legs| {
+                let mut jobs = Vec::new();
+                for (idx, pair) in segs.windows(2).enumerate() {
+                    let key: FreeLegKey = (pair[0].id, pair[1].id);
+                    let existing = existing_legs.get(&key);
+                    if only_unrouted && existing.is_some_and(|l| l.route.is_some()) {
+                        continue;
+                    }
+                    if let (Some(start), Some(end)) = (pair[0].end_coord(), pair[1].start_coord()) {
+                        let leg = existing.cloned().unwrap_or_else(|| {
+                            SavedFreeLeg::new(
+                                default_profile.clone(),
+                                default_custom.clone(),
+                                default_overrides.clone(),
+                            )
+                        });
+                        jobs.push((idx + 1, key, start, end, leg));
+                    }
+                }
+                jobs
+            })
+        });
         if jobs.is_empty() {
             return;
         }
@@ -130,7 +139,7 @@ pub fn ParcoursPanel(
 
         spawn_local(async move {
             let mut failed = 0usize;
-            for (done_idx, (leg_num, key, _from_name, _to_name, start, end, mut leg)) in
+            for (done_idx, (leg_num, key, start, end, mut leg)) in
                 jobs.into_iter().enumerate()
             {
                 if state.batch_route_gen.get_untracked() != batch_gen {
@@ -190,7 +199,8 @@ pub fn ParcoursPanel(
 
                 match result {
                     Ok((route, exports)) => {
-                        leg.route = Some(route.clone());
+                        let route = Arc::new(route);
+                        leg.route = Some(Arc::clone(&route));
                         leg.error = None;
                         state.free_legs.update(|map| {
                             map.insert(key, leg);
@@ -219,9 +229,12 @@ pub fn ParcoursPanel(
             state.batch_routing_legs.set(false);
             let _ = batch_status.try_set(None);
 
-            let segs_now = state.parcours_segments.get_untracked();
-            let legs_now = state.free_legs.get_untracked();
-            if let Some((w, s, e, n)) = collect_race_fit_bounds(&segs_now, &legs_now) {
+            let fit_bounds = state.parcours_segments.with_untracked(|segs_now| {
+                state
+                    .free_legs
+                    .with_untracked(|legs_now| collect_race_fit_bounds(segs_now, legs_now))
+            });
+            if let Some((w, s, e, n)) = fit_bounds {
                 map_bridge::fit_geo_bounds(w, s, e, n);
             }
             if failed > 0 {
@@ -231,6 +244,20 @@ pub fn ParcoursPanel(
             }
         });
     };
+
+    let has_segments = Memo::new(move |_| !state.parcours_segments.read().is_empty());
+    let totals = Memo::new(move |_| {
+        state.parcours_segments.with(|segs| {
+            state
+                .free_legs
+                .with(|legs| compute_race_totals(segs, legs))
+        })
+    });
+    let segment_ids = Memo::new(move |_| {
+        state
+            .parcours_segments
+            .with(|segs| segs.iter().map(|s| s.id).collect::<Vec<u64>>())
+    });
 
     view! {
         <div class="tab-section parcours-tab">
@@ -251,76 +278,71 @@ pub fn ParcoursPanel(
                 }
             />
 
-            {move || {
-                let segs = state.parcours_segments.get();
-                let legs_map = state.free_legs.get();
-                let active_leg = state.active_leg.get();
-                let is_batch = state.batch_routing_legs.get();
-
-                if segs.is_empty() {
-                    return view! {
-                        <div class="empty-hint parcours-empty">
-                            <IconFlag />
-                            <strong>"Ultra-cycling parcours planner"</strong>
-                            <p>
-                                "Import your race’s mandatory parcours GPX files (e.g. Startparcour, Peak 1, Peak 2, Finish) and plan the free routing legs in between."
-                            </p>
-                            <button
-                                class="primary"
-                                on:click=move |_| {
-                                    if let Some(el) = gpx_add_ref.get() {
-                                        el.click();
-                                    }
+            {move || if !has_segments.get() {
+                view! {
+                    <div class="empty-hint parcours-empty">
+                        <IconFlag />
+                        <strong>"Ultra-cycling parcours planner"</strong>
+                        <p>
+                            "Import your race’s mandatory parcours GPX files (e.g. Startparcour, Peak 1, Peak 2, Finish) and plan the free routing legs in between."
+                        </p>
+                        <button
+                            class="primary"
+                            on:click=move |_| {
+                                if let Some(el) = gpx_add_ref.get() {
+                                    el.click();
                                 }
-                            >
-                                <IconUpload />
-                                <span>"Import GPX parcours"</span>
-                            </button>
-                            <span class="hint-sub">"Select multiple .gpx files at once or drag & drop them onto the map."</span>
-                        </div>
-                    }.into_any();
-                }
-
-                let totals = compute_race_totals(&segs, &legs_map);
-                let has_unrouted = totals.routed_legs < totals.total_legs;
-                let has_any_legs = totals.total_legs > 0;
-                let seg_count = segs.len();
-
+                            }
+                        >
+                            <IconUpload />
+                            <span>"Import GPX parcours"</span>
+                        </button>
+                        <span class="hint-sub">"Select multiple .gpx files at once or drag & drop them onto the map."</span>
+                    </div>
+                }.into_any()
+            } else {
                 view! {
                     <div class="parcours-body">
                         <div class="subcard race-overview-card">
                             <div class="subcard-header">
                                 <span class="subcard-title">"Race overview"</span>
-                                <span class="race-progress-pill" class:complete=has_any_legs && !has_unrouted>
-                                    {if has_any_legs {
-                                        format!("{}/{} legs routed", totals.routed_legs, totals.total_legs)
-                                    } else {
-                                        "Add 1+ more GPX for legs".to_owned()
-                                    }}
+                                <span
+                                    class="race-progress-pill"
+                                    class:complete=move || totals.with(|t| t.total_legs > 0 && t.routed_legs >= t.total_legs)
+                                >
+                                    {move || totals.with(|t| {
+                                        if t.total_legs > 0 {
+                                            format!("{}/{} legs routed", t.routed_legs, t.total_legs)
+                                        } else {
+                                            "Add 1+ more GPX for legs".to_owned()
+                                        }
+                                    })}
                                 </span>
                             </div>
 
                             <div class="stats-grid">
                                 <div class="stat-box">
                                     <div class="label">"Total distance"</div>
-                                    <div class="val">{format_distance(totals.total_distance_m())}</div>
+                                    <div class="val">{move || totals.with(|t| format_distance(t.total_distance_m()))}</div>
                                     <div class="stat-sub">
-                                        {format!(
+                                        {move || totals.with(|t| format!(
                                             "{} fixed · {} free",
-                                            format_distance(totals.mandatory_distance_m),
-                                            format_distance(totals.free_distance_m)
-                                        )}
+                                            format_distance(t.mandatory_distance_m),
+                                            format_distance(t.free_distance_m)
+                                        ))}
                                     </div>
                                 </div>
                                 <div class="stat-box">
                                     <div class="label">"Total ascent"</div>
-                                    <div class="val">{format!("+{} m", format_thousands(totals.total_ascent_m()))}</div>
+                                    <div class="val">{move || totals.with(|t| format!("+{} m", format_thousands(t.total_ascent_m())))}</div>
                                     <div class="stat-sub">
-                                        {if totals.free_time_s > 0 {
-                                            format!("Free legs ~{}", format_duration(totals.free_time_s))
-                                        } else {
-                                            format!("+{} m mandatory", format_thousands(totals.mandatory_ascent_m))
-                                        }}
+                                        {move || totals.with(|t| {
+                                            if t.free_time_s > 0 {
+                                                format!("Free legs ~{}", format_duration(t.free_time_s))
+                                            } else {
+                                                format!("+{} m mandatory", format_thousands(t.mandatory_ascent_m))
+                                            }
+                                        })}
                                     </div>
                                 </div>
                             </div>
@@ -350,28 +372,31 @@ pub fn ParcoursPanel(
                                     <IconPlus />
                                     <span>"Add GPX"</span>
                                 </button>
-                                {has_any_legs.then(|| {
-                                    let label = if has_unrouted {
-                                        "Route all legs"
-                                    } else {
-                                        "Re-route all"
-                                    };
-                                    view! {
-                                        <button
-                                            class="primary"
-                                            disabled=is_batch
-                                            on:click=move |_| route_legs_batch(has_unrouted)
-                                        >
-                                            <span>{label}</span>
-                                        </button>
-                                    }
+                                {move || totals.with(|t| t.total_legs > 0).then(|| view! {
+                                    <button
+                                        class="primary"
+                                        disabled=move || state.batch_routing_legs.get()
+                                        on:click=move |_| {
+                                            let only_unrouted = totals.with_untracked(|t| t.routed_legs < t.total_legs);
+                                            route_legs_batch(only_unrouted);
+                                        }
+                                    >
+                                        <span>{move || totals.with(|t| {
+                                            if t.routed_legs < t.total_legs {
+                                                "Route all legs"
+                                            } else {
+                                                "Re-route all"
+                                            }
+                                        })}</span>
+                                    </button>
                                 })}
                                 <button
                                     title="Zoom map to fit all parcours segments and routed legs"
                                     on:click=move |_| {
-                                        let s = state.parcours_segments.get_untracked();
-                                        let l = state.free_legs.get_untracked();
-                                        if let Some((w, s, e, n)) = collect_race_fit_bounds(&s, &l) {
+                                        let bounds = state.parcours_segments.with_untracked(|s| {
+                                            state.free_legs.with_untracked(|l| collect_race_fit_bounds(s, l))
+                                        });
+                                        if let Some((w, s, e, n)) = bounds {
                                             state.reveal_map();
                                             map_bridge::fit_geo_bounds(w, s, e, n);
                                         }
@@ -397,326 +422,521 @@ pub fn ParcoursPanel(
                                 title="Download a single stitched GPX combining mandatory parcours and routed free legs"
                                 on:click=move |_| {
                                     state.snapshot_active_leg();
-                                    let s = state.parcours_segments.get_untracked();
-                                    let l = state.free_legs.get_untracked();
-                                    let gpx = export_stitched_race_gpx("Full Race Route", &s, &l);
-                                    let distance = compute_race_totals(&s, &l).total_distance_m();
+                                    let (gpx, distance) = state.parcours_segments.with_untracked(|s| {
+                                        state.free_legs.with_untracked(|l| {
+                                            (
+                                                export_stitched_race_gpx("Full Race Route", s, l),
+                                                compute_race_totals(s, l).total_distance_m(),
+                                            )
+                                        })
+                                    });
                                     let name = export_filename("race", distance, 0, OutputFormat::Gpx, None);
                                     trigger_blob_download(&name, "application/gpx+xml", &gpx);
                                 }
                             >
                                 <IconDownload />
                                 <span>
-                                    {if has_any_legs && has_unrouted {
-                                        format!(
-                                            "Export stitched Race GPX ({}/{} legs)",
-                                            totals.routed_legs, totals.total_legs
-                                        )
-                                    } else {
-                                        "Export stitched Race GPX".to_owned()
-                                    }}
+                                    {move || totals.with(|t| {
+                                        if t.total_legs > 0 && t.routed_legs < t.total_legs {
+                                            format!(
+                                                "Export stitched Race GPX ({}/{} legs)",
+                                                t.routed_legs, t.total_legs
+                                            )
+                                        } else {
+                                            "Export stitched Race GPX".to_owned()
+                                        }
+                                    })}
                                 </span>
                             </button>
                         </div>
 
                         <div class="parcours-timeline">
-                            {segs.iter().enumerate().map(|(idx, seg)| {
-                                let num = idx + 1;
-                                let seg_color = seg.color;
-                                let seg_name = seg.name.clone();
-                                let seg_dist = seg.distance_m;
-                                let seg_asc = seg.ascent_m;
-                                let seg_pts_len = seg.points.len();
-                                let seg_visible = seg.visible;
-                                let is_last_seg = idx + 1 >= seg_count;
-                                let seg_bounds = seg.geo_bounds();
-
-                                // Build optional Free Leg card immediately after this segment
-                                let next_leg_view = segs.get(idx + 1).map(|next_seg| {
-                                    let key: FreeLegKey = (seg.id, next_seg.id);
-                                    let leg_num = idx + 1;
-                                    let from_name = seg.name.clone();
-                                    let to_name = next_seg.name.clone();
-                                    let is_active = active_leg == Some(key);
-                                    let saved = legs_map.get(&key).cloned();
-                                    let active_route_opt = if is_active {
-                                        state.route.get().or_else(|| saved.as_ref().and_then(|s| s.route.clone()))
-                                    } else {
-                                        saved.as_ref().and_then(|s| s.route.clone())
-                                    };
-                                    let leg_error = if is_active {
-                                        state.error.get().or_else(|| saved.as_ref().and_then(|s| s.error.clone()))
-                                    } else {
-                                        saved.as_ref().and_then(|s| s.error.clone())
-                                    };
-                                    let leg_profile = if is_active {
-                                        state.active_profile_name()
-                                    } else {
-                                        saved
-                                            .as_ref()
-                                            .map(|s| s.effective_profile().to_owned())
-                                            .unwrap_or_default()
-                                    };
-                                    let via_count = if is_active {
-                                        state.waypoints.read().len().saturating_sub(2)
-                                    } else {
-                                        saved.as_ref().map_or(0, |s| s.via_waypoints.len())
-                                    };
-                                    let has_saved_data = saved.is_some();
-
-                                    let route_for_dl = active_route_opt.clone();
-                                    let from_for_dl = from_name.clone();
-                                    let to_for_dl = to_name.clone();
-                                    let fit_leg_bounds = active_route_opt
-                                        .as_ref()
-                                        .and_then(|r| r.geo_bounds());
-
-                                    let status_text = if is_active && state.loading.get() {
-                                        "Routing…"
-                                    } else if is_active {
-                                        "Editing"
-                                    } else if active_route_opt.is_some() {
-                                        "Routed"
-                                    } else if leg_error.is_some() {
-                                        "Error"
-                                    } else {
-                                        "Unplanned"
-                                    };
-
-                                    let status_cls = if is_active {
-                                        "leg-badge editing"
-                                    } else if active_route_opt.is_some() {
-                                        "leg-badge routed"
-                                    } else if leg_error.is_some() {
-                                        "leg-badge error"
-                                    } else {
-                                        "leg-badge unplanned"
-                                    };
-
-                                    let from_anchor_label = format!("P{num} End");
-                                    let to_anchor_label = format!("P{} Start", num + 1);
-
-                                    view! {
-                                        <div class="free-leg-card" class:active=is_active class:routed=active_route_opt.is_some()>
-                                            <div class="free-leg-head">
-                                                <div class="free-leg-title-col">
-                                                    <div class="free-leg-title-row">
-                                                        <span class="free-leg-name">{format!("Free Leg {leg_num}")}</span>
-                                                        <span class=status_cls>{status_text}</span>
-                                                    </div>
-                                                    <div class="free-leg-sub">
-                                                        {format!("P{num} End → P{} Start", num + 1)}
-                                                    </div>
-                                                </div>
-                                                <div class="free-leg-btns">
-                                                    {if is_active {
-                                                        view! {
-                                                            <button
-                                                                class="btn-compact primary"
-                                                                on:click=move |_| state.exit_free_leg(true)
-                                                            >"Done"</button>
-                                                        }.into_any()
-                                                    } else {
-                                                        let label = if active_route_opt.is_some() { "Edit" } else { "Plan" };
-                                                        view! {
-                                                            <button
-                                                                class="btn-compact"
-                                                                class:primary=active_route_opt.is_none()
-                                                                on:click=move |_| {
-                                                                    if let Some((start, end)) = state.select_free_leg(key) {
-                                                                        map_bridge::fit_geo_bounds(
-                                                                            start.0.min(end.0),
-                                                                            start.1.min(end.1),
-                                                                            start.0.max(end.0),
-                                                                            start.1.max(end.1),
-                                                                        );
-                                                                    }
-                                                                }
-                                                            >{label}</button>
-                                                        }.into_any()
-                                                    }}
-                                                    {route_for_dl.map(|route_dl| {
-                                                        let alt = if is_active {
-                                                            state.alternative_idx.get()
-                                                        } else {
-                                                            saved.as_ref().map_or(0, |leg| leg.alternative_idx)
-                                                        };
-                                                        let fname = export_filename(
-                                                            &format!("race-leg-{leg_num:02}-{from_for_dl}-to-{to_for_dl}"),
-                                                            route_dl.distance_m,
-                                                            alt,
-                                                            OutputFormat::Gpx,
-                                                            None,
-                                                        );
-                                                        let f_name = from_for_dl.clone();
-                                                        let t_name = to_for_dl.clone();
-                                                        view! {
-                                                            <button
-                                                                class="btn-compact"
-                                                                title="Download this free leg as GPX"
-                                                                on:click=move |_| {
-                                                                    let gpx = export_free_leg_gpx(leg_num, &f_name, &t_name, &route_dl);
-                                                                    trigger_blob_download(&fname, "application/gpx+xml", &gpx);
-                                                                }
-                                                            >
-                                                                <IconDownload />
-                                                                <span>"GPX"</span>
-                                                            </button>
-                                                        }
-                                                    })}
-                                                    {has_saved_data.then(|| view! {
-                                                        <button
-                                                            class="icon-del"
-                                                            title="Clear saved route and via-points for this leg"
-                                                            on:click=move |_| state.reset_free_leg(key)
-                                                        >"×"</button>
-                                                    })}
-                                                </div>
-                                            </div>
-
-                                            {active_route_opt.as_ref().map(|r| view! {
-                                                <div class="free-leg-metrics">
-                                                    <span><strong>{format_distance(r.distance_m)}</strong></span>
-                                                    <span>"·"</span>
-                                                    <span>{format!("+{} m", format_thousands(r.filtered_ascend_m))}</span>
-                                                    <span>"·"</span>
-                                                    <span>{format_duration(r.total_time_s)}</span>
-                                                    {(!leg_profile.is_empty()).then(|| view! {
-                                                        <span>"·"</span>
-                                                        <span class="leg-prof-chip">{leg_profile.clone()}</span>
-                                                    })}
-                                                    {(via_count > 0).then(|| view! {
-                                                        <span>"·"</span>
-                                                        <span>{format!("{via_count} via")}</span>
-                                                    })}
-                                                </div>
-                                            })}
-
-                                            {leg_error.map(|err| view! {
-                                                <div class="leg-error-msg">{err}</div>
-                                            })}
-
-                                            {is_active.then(|| {
-                                                view! {
-                                                    <div class="active-leg-editor">
-                                                        <ProfilePicker state=state />
-                                                        <AlternativesSelector state=state aria_label="Leg Route Alternatives" main_label="Main" />
-
-                                                        <WaypointList state=state anchors=(from_anchor_label.clone(), to_anchor_label.clone()) />
-
-                                                        <div class="active-leg-foot">
-                                                            <span class="hint-sub">"Click map or route line to add via-points."</span>
-                                                            {fit_leg_bounds.map(|(w, s, e, n)| view! {
-                                                                <button
-                                                                    class="btn-compact"
-                                                                    on:click=move |_| {
-                                                                        state.reveal_map();
-                                                                        map_bridge::fit_geo_bounds(w, s, e, n);
-                                                                    }
-                                                                >"Fit leg"</button>
-                                                            })}
-                                                        </div>
-                                                    </div>
-                                                }
-                                            })}
-                                        </div>
-                                    }
-                                });
-
-                                view! {
-                                    <div class="parcours-group">
-                                        <div class="parcours-card" class:hidden-seg=!seg_visible>
-                                            <div class="parcours-card-main">
-                                                <button
-                                                    class="parcours-jump"
-                                                    title="Zoom map to this mandatory parcours segment"
-                                                    on:click=move |_| {
-                                                        if let Some((w, s, e, n)) = seg_bounds {
-                                                            state.reveal_map();
-                                                            map_bridge::fit_geo_bounds(w, s, e, n);
-                                                        }
-                                                    }
-                                                >
-                                                    <span class="parcours-badge" style=format!("background:{seg_color};")>
-                                                        {format!("P{num}")}
-                                                    </span>
-                                                    <div class="parcours-info">
-                                                        <span class="parcours-name">{seg_name}</span>
-                                                        <span class="parcours-meta">
-                                                            {if seg_asc > 0 {
-                                                                format!(
-                                                                    "{} · +{} m · {} pts",
-                                                                    format_distance(seg_dist),
-                                                                    format_thousands(seg_asc),
-                                                                    seg_pts_len
-                                                                )
-                                                            } else {
-                                                                format!(
-                                                                    "{} · {} pts",
-                                                                    format_distance(seg_dist),
-                                                                    seg_pts_len
-                                                                )
-                                                            }}
-                                                        </span>
-                                                    </div>
-                                                </button>
-                                                <div class="parcours-seg-controls">
-                                                    <button
-                                                        class="seg-icon-btn"
-                                                        title=if seg_visible { "Hide segment on map" } else { "Show segment on map" }
-                                                        aria-label=if seg_visible { "Hide segment" } else { "Show segment" }
-                                                        on:click=move |_| state.toggle_parcours_visibility(idx)
-                                                    >
-                                                        {if seg_visible {
-                                                            view! { <IconEye /> }.into_any()
-                                                        } else {
-                                                            view! { <IconEyeOff /> }.into_any()
-                                                        }}
-                                                    </button>
-                                                    <button
-                                                        class="seg-icon-btn"
-                                                        title="Reverse parcours direction (swap start & end)"
-                                                        aria-label="Reverse parcours direction"
-                                                        on:click=move |_| state.reverse_parcours_segment(idx)
-                                                    >
-                                                        <IconReverse />
-                                                    </button>
-                                                    <button
-                                                        class="seg-icon-btn"
-                                                        title="Move segment earlier"
-                                                        aria-label="Move segment up"
-                                                        disabled=idx == 0
-                                                        on:click=move |_| state.move_parcours_segment(idx, -1)
-                                                    >
-                                                        <IconChevronUp />
-                                                    </button>
-                                                    <button
-                                                        class="seg-icon-btn"
-                                                        title="Move segment later"
-                                                        aria-label="Move segment down"
-                                                        disabled=is_last_seg
-                                                        on:click=move |_| state.move_parcours_segment(idx, 1)
-                                                    >
-                                                        <IconChevronDown />
-                                                    </button>
-                                                    <button
-                                                        class="icon-del"
-                                                        title="Remove parcours segment"
-                                                        aria-label="Remove parcours segment"
-                                                        on:click=move |_| state.remove_parcours_segment(idx)
-                                                    >"×"</button>
-                                                </div>
-                                            </div>
-                                        </div>
-
-                                        {next_leg_view}
-                                    </div>
+                            <For
+                                each=move || segment_ids.get()
+                                key=|id| *id
+                                children=move |seg_id| view! {
+                                    <ParcoursGroup state=state seg_id=seg_id />
                                 }
-                            }).collect_view()}
+                            />
                         </div>
                     </div>
                 }.into_any()
             }}
+        </div>
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct SegmentCardInfo {
+    idx: usize,
+    seg_count: usize,
+    color: &'static str,
+    name: String,
+    distance_m: i32,
+    ascent_m: i32,
+    points_len: usize,
+    visible: bool,
+}
+
+#[component]
+fn ParcoursGroup(state: UiState, seg_id: u64) -> impl IntoView {
+    let seg_info = Memo::new(move |_| {
+        state.parcours_segments.with(|segs| {
+            let idx = segs.iter().position(|s| s.id == seg_id)?;
+            let seg = &segs[idx];
+            Some(SegmentCardInfo {
+                idx,
+                seg_count: segs.len(),
+                color: seg.color,
+                name: seg.name.clone(),
+                distance_m: seg.distance_m,
+                ascent_m: seg.ascent_m,
+                points_len: seg.points.len(),
+                visible: seg.visible,
+            })
+        })
+    });
+    let next_leg_key = Memo::new(move |_| {
+        state.parcours_segments.with(|segs| {
+            let idx = segs.iter().position(|s| s.id == seg_id)?;
+            let next = segs.get(idx + 1)?;
+            Some((seg_id, next.id))
+        })
+    });
+    let current_idx = move || {
+        state
+            .parcours_segments
+            .with_untracked(|segs| segs.iter().position(|s| s.id == seg_id))
+    };
+
+    view! {
+        <div class="parcours-group">
+            {move || seg_info.get().map(|info| {
+                let num = info.idx + 1;
+                let is_last_seg = info.idx + 1 >= info.seg_count;
+                let meta_text = if info.ascent_m > 0 {
+                    format!(
+                        "{} · +{} m · {} pts",
+                        format_distance(info.distance_m),
+                        format_thousands(info.ascent_m),
+                        info.points_len
+                    )
+                } else {
+                    format!(
+                        "{} · {} pts",
+                        format_distance(info.distance_m),
+                        info.points_len
+                    )
+                };
+                view! {
+                    <div class="parcours-card" class:hidden-seg=!info.visible>
+                        <div class="parcours-card-main">
+                            <button
+                                class="parcours-jump"
+                                title="Zoom map to this mandatory parcours segment"
+                                on:click=move |_| {
+                                    let bounds = state.parcours_segments.with_untracked(|segs| {
+                                        segs.iter()
+                                            .find(|s| s.id == seg_id)
+                                            .and_then(|s| s.geo_bounds())
+                                    });
+                                    if let Some((w, s, e, n)) = bounds {
+                                        state.reveal_map();
+                                        map_bridge::fit_geo_bounds(w, s, e, n);
+                                    }
+                                }
+                            >
+                                <span class="parcours-badge" style=format!("background:{};", info.color)>
+                                    {format!("P{num}")}
+                                </span>
+                                <div class="parcours-info">
+                                    <span class="parcours-name">{info.name}</span>
+                                    <span class="parcours-meta">{meta_text}</span>
+                                </div>
+                            </button>
+                            <div class="parcours-seg-controls">
+                                <button
+                                    class="seg-icon-btn"
+                                    title=if info.visible { "Hide segment on map" } else { "Show segment on map" }
+                                    aria-label=if info.visible { "Hide segment" } else { "Show segment" }
+                                    on:click=move |_| {
+                                        if let Some(idx) = current_idx() {
+                                            state.toggle_parcours_visibility(idx);
+                                        }
+                                    }
+                                >
+                                    {if info.visible {
+                                        view! { <IconEye /> }.into_any()
+                                    } else {
+                                        view! { <IconEyeOff /> }.into_any()
+                                    }}
+                                </button>
+                                <button
+                                    class="seg-icon-btn"
+                                    title="Reverse parcours direction (swap start & end)"
+                                    aria-label="Reverse parcours direction"
+                                    on:click=move |_| {
+                                        if let Some(idx) = current_idx() {
+                                            state.reverse_parcours_segment(idx);
+                                        }
+                                    }
+                                >
+                                    <IconReverse />
+                                </button>
+                                <button
+                                    class="seg-icon-btn"
+                                    title="Move segment earlier"
+                                    aria-label="Move segment up"
+                                    disabled=info.idx == 0
+                                    on:click=move |_| {
+                                        if let Some(idx) = current_idx() {
+                                            state.move_parcours_segment(idx, -1);
+                                        }
+                                    }
+                                >
+                                    <IconChevronUp />
+                                </button>
+                                <button
+                                    class="seg-icon-btn"
+                                    title="Move segment later"
+                                    aria-label="Move segment down"
+                                    disabled=is_last_seg
+                                    on:click=move |_| {
+                                        if let Some(idx) = current_idx() {
+                                            state.move_parcours_segment(idx, 1);
+                                        }
+                                    }
+                                >
+                                    <IconChevronDown />
+                                </button>
+                                <button
+                                    class="icon-del"
+                                    title="Remove parcours segment"
+                                    aria-label="Remove parcours segment"
+                                    on:click=move |_| {
+                                        if let Some(idx) = current_idx() {
+                                            state.remove_parcours_segment(idx);
+                                        }
+                                    }
+                                >"×"</button>
+                            </div>
+                        </div>
+                    </div>
+                }
+            })}
+
+            {move || next_leg_key.get().map(|key| view! {
+                <FreeLegCard state=state key=key />
+            })}
+        </div>
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct FreeLegPos {
+    leg_num: usize,
+    from_name: String,
+    to_name: String,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct FreeLegSummary {
+    has_route: bool,
+    distance_m: i32,
+    filtered_ascend_m: i32,
+    total_time_s: i32,
+    error: Option<String>,
+    profile: String,
+    via_count: usize,
+    has_saved_data: bool,
+    is_loading: bool,
+}
+
+#[component]
+fn FreeLegCard(state: UiState, key: FreeLegKey) -> impl IntoView {
+    let is_active = Memo::new(move |_| state.active_leg.get() == Some(key));
+    let leg_pos = Memo::new(move |_| {
+        state.parcours_segments.with(|segs| {
+            let idx = segs.windows(2).position(|w| (w[0].id, w[1].id) == key)?;
+            Some(FreeLegPos {
+                leg_num: idx + 1,
+                from_name: segs[idx].name.clone(),
+                to_name: segs[idx + 1].name.clone(),
+            })
+        })
+    });
+    let summary = Memo::new(move |_| {
+        let active = is_active.get();
+        if active {
+            let is_loading = state.loading.get();
+            let profile = state.active_profile_name();
+            let via_count = state.waypoints.read().len().saturating_sub(2);
+            let (has_saved_data, saved_metrics, saved_err) = state.free_legs.with(|legs| {
+                match legs.get(&key) {
+                    Some(s) => (
+                        true,
+                        s.route
+                            .as_ref()
+                            .map(|r| (r.distance_m, r.filtered_ascend_m, r.total_time_s)),
+                        s.error.clone(),
+                    ),
+                    None => (false, None, None),
+                }
+            });
+            let live_metrics = state.route.with(|r| {
+                r.as_ref()
+                    .map(|r| (r.distance_m, r.filtered_ascend_m, r.total_time_s))
+            });
+            let live_err = state.error.get();
+            let metrics = live_metrics.or(saved_metrics);
+            let error = live_err.or(saved_err);
+            FreeLegSummary {
+                has_route: metrics.is_some(),
+                distance_m: metrics.map_or(0, |m| m.0),
+                filtered_ascend_m: metrics.map_or(0, |m| m.1),
+                total_time_s: metrics.map_or(0, |m| m.2),
+                error,
+                profile,
+                via_count,
+                has_saved_data,
+                is_loading,
+            }
+        } else {
+            state.free_legs.with(|legs| match legs.get(&key) {
+                Some(s) => {
+                    let metrics = s
+                        .route
+                        .as_ref()
+                        .map(|r| (r.distance_m, r.filtered_ascend_m, r.total_time_s));
+                    FreeLegSummary {
+                        has_route: metrics.is_some(),
+                        distance_m: metrics.map_or(0, |m| m.0),
+                        filtered_ascend_m: metrics.map_or(0, |m| m.1),
+                        total_time_s: metrics.map_or(0, |m| m.2),
+                        error: s.error.clone(),
+                        profile: s.effective_profile().to_owned(),
+                        via_count: s.via_waypoints.len(),
+                        has_saved_data: true,
+                        is_loading: false,
+                    }
+                }
+                None => FreeLegSummary {
+                    has_route: false,
+                    distance_m: 0,
+                    filtered_ascend_m: 0,
+                    total_time_s: 0,
+                    error: None,
+                    profile: String::new(),
+                    via_count: 0,
+                    has_saved_data: false,
+                    is_loading: false,
+                },
+            })
+        }
+    });
+
+    let has_route = Memo::new(move |_| summary.with(|s| s.has_route));
+    let has_saved_data = Memo::new(move |_| summary.with(|s| s.has_saved_data));
+
+    let download_leg_gpx = move |_| {
+        let Some(pos) = leg_pos.get_untracked() else {
+            return;
+        };
+        let active_now = state.active_leg.get_untracked() == Some(key);
+        let route_and_alt = if active_now {
+            let alt = state.alternative_idx.get_untracked();
+            let route = state.route.get_untracked().or_else(|| {
+                state
+                    .free_legs
+                    .with_untracked(|legs| legs.get(&key).and_then(|s| s.route.clone()))
+            });
+            route.map(|r| (r, alt))
+        } else {
+            state.free_legs.with_untracked(|legs| {
+                legs.get(&key)
+                    .and_then(|s| s.route.as_ref().map(|r| (Arc::clone(r), s.alternative_idx)))
+            })
+        };
+        if let Some((route_dl, alt)) = route_and_alt {
+            let fname = export_filename(
+                &format!(
+                    "race-leg-{:02}-{}-to-{}",
+                    pos.leg_num, pos.from_name, pos.to_name
+                ),
+                route_dl.distance_m,
+                alt,
+                OutputFormat::Gpx,
+                None,
+            );
+            let gpx = export_free_leg_gpx(pos.leg_num, &pos.from_name, &pos.to_name, &route_dl);
+            trigger_blob_download(&fname, "application/gpx+xml", &gpx);
+        }
+    };
+
+    let fit_active_leg = move |_| {
+        let active_now = state.active_leg.get_untracked() == Some(key);
+        let bounds = if active_now {
+            state
+                .route
+                .with_untracked(|r| r.as_ref().and_then(|r| r.geo_bounds()))
+                .or_else(|| {
+                    state.free_legs.with_untracked(|legs| {
+                        legs.get(&key)
+                            .and_then(|s| s.route.as_ref().and_then(|r| r.geo_bounds()))
+                    })
+                })
+        } else {
+            state.free_legs.with_untracked(|legs| {
+                legs.get(&key)
+                    .and_then(|s| s.route.as_ref().and_then(|r| r.geo_bounds()))
+            })
+        };
+        if let Some((w, s, e, n)) = bounds {
+            state.reveal_map();
+            map_bridge::fit_geo_bounds(w, s, e, n);
+        }
+    };
+
+    view! {
+        <div
+            class="free-leg-card"
+            class:active=move || is_active.get()
+            class:routed=move || has_route.get()
+        >
+            <div class="free-leg-head">
+                <div class="free-leg-title-col">
+                    <div class="free-leg-title-row">
+                        <span class="free-leg-name">
+                            {move || format!("Free Leg {}", leg_pos.with(|p| p.as_ref().map_or(1, |p| p.leg_num)))}
+                        </span>
+                        <span class=move || {
+                            if is_active.get() {
+                                "leg-badge editing"
+                            } else if has_route.get() {
+                                "leg-badge routed"
+                            } else if summary.with(|s| s.error.is_some()) {
+                                "leg-badge error"
+                            } else {
+                                "leg-badge unplanned"
+                            }
+                        }>
+                            {move || {
+                                let active = is_active.get();
+                                summary.with(|s| {
+                                    if active && s.is_loading {
+                                        "Routing…"
+                                    } else if active {
+                                        "Editing"
+                                    } else if s.has_route {
+                                        "Routed"
+                                    } else if s.error.is_some() {
+                                        "Error"
+                                    } else {
+                                        "Unplanned"
+                                    }
+                                })
+                            }}
+                        </span>
+                    </div>
+                    <div class="free-leg-sub">
+                        {move || {
+                            let num = leg_pos.with(|p| p.as_ref().map_or(1, |p| p.leg_num));
+                            format!("P{num} End → P{} Start", num + 1)
+                        }}
+                    </div>
+                </div>
+                <div class="free-leg-btns">
+                    {move || if is_active.get() {
+                        view! {
+                            <button
+                                class="btn-compact primary"
+                                on:click=move |_| state.exit_free_leg(true)
+                            >"Done"</button>
+                        }.into_any()
+                    } else {
+                        view! {
+                            <button
+                                class="btn-compact"
+                                class:primary=move || !has_route.get()
+                                on:click=move |_| {
+                                    if let Some((start, end)) = state.select_free_leg(key) {
+                                        map_bridge::fit_geo_bounds(
+                                            start.0.min(end.0),
+                                            start.1.min(end.1),
+                                            start.0.max(end.0),
+                                            start.1.max(end.1),
+                                        );
+                                    }
+                                }
+                            >{move || if has_route.get() { "Edit" } else { "Plan" }}</button>
+                        }.into_any()
+                    }}
+                    {move || has_route.get().then(|| view! {
+                        <button
+                            class="btn-compact"
+                            title="Download this free leg as GPX"
+                            on:click=download_leg_gpx
+                        >
+                            <IconDownload />
+                            <span>"GPX"</span>
+                        </button>
+                    })}
+                    {move || has_saved_data.get().then(|| view! {
+                        <button
+                            class="icon-del"
+                            title="Clear saved route and via-points for this leg"
+                            on:click=move |_| state.reset_free_leg(key)
+                        >"×"</button>
+                    })}
+                </div>
+            </div>
+
+            {move || {
+                let s = summary.get();
+                s.has_route.then(|| view! {
+                    <div class="free-leg-metrics">
+                        <span><strong>{format_distance(s.distance_m)}</strong></span>
+                        <span>"·"</span>
+                        <span>{format!("+{} m", format_thousands(s.filtered_ascend_m))}</span>
+                        <span>"·"</span>
+                        <span>{format_duration(s.total_time_s)}</span>
+                        {(!s.profile.is_empty()).then(|| view! {
+                            <span>"·"</span>
+                            <span class="leg-prof-chip">{s.profile}</span>
+                        })}
+                        {(s.via_count > 0).then(|| view! {
+                            <span>"·"</span>
+                            <span>{format!("{} via", s.via_count)}</span>
+                        })}
+                    </div>
+                })
+            }}
+
+            {move || summary.with(|s| s.error.clone()).map(|err| view! {
+                <div class="leg-error-msg">{err}</div>
+            })}
+
+            {move || is_active.get().then(|| {
+                let leg_number = Signal::derive(move || leg_pos.with(|p| p.as_ref().map_or(1, |p| p.leg_num)));
+                view! {
+                    <div class="active-leg-editor">
+                        <ProfilePicker state=state />
+                        <AlternativesSelector state=state aria_label="Leg Route Alternatives" main_label="Main" />
+
+                        <WaypointList state=state leg_number=leg_number />
+
+                        <div class="active-leg-foot">
+                            <span class="hint-sub">"Click map or route line to add via-points."</span>
+                            {move || has_route.get().then(|| view! {
+                                <button
+                                    class="btn-compact"
+                                    on:click=fit_active_leg
+                                >"Fit leg"</button>
+                            })}
+                        </div>
+                    </div>
+                }
+            })}
         </div>
     }
 }
