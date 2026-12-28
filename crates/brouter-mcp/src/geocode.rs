@@ -245,7 +245,9 @@ impl GeocodeCache {
     }
 
     fn insert(&self, key: GeocodeCacheKey, value: CachedGeocode) {
-        if self.capacity == 0 || self.ttl.is_zero() {
+        // The lenient Photon parser also returns no hits for a 200 response
+        // without a valid features array. Never cache that as a ten-minute miss.
+        if self.capacity == 0 || self.ttl.is_zero() || value.results.is_empty() {
             return;
         }
         let now = (self.clock)();
@@ -1771,6 +1773,12 @@ mod tests {
             }],
         };
 
+        let malformed = parse_photon_response(br#"{"error":"unavailable"}"#, 1).unwrap();
+        cache.insert(key_a1.clone(), CachedGeocode {
+            provider: "photon",
+            results: malformed,
+        });
+        assert!(cache.get(&key_a1).is_none());
         cache.insert(key_a1.clone(), mk("A"));
         cache.insert(key_b.clone(), mk("B"));
         // Touch A so B becomes LRU
@@ -1804,9 +1812,13 @@ mod tests {
             key,
             CachedGeocode {
                 provider: "photon",
-                results: Vec::new(),
+                results: parse_photon_response(
+                    br#"{"features":[{"geometry":{"type":"Point","coordinates":[8.68,50.11]},"properties":{"name":"Frankfurt"}}]}"#,
+                    1,
+                ).unwrap(),
             },
         );
+        assert_eq!(cache.inner.lock().unwrap().map.len(), 1);
         let ct = CancellationToken::new();
         ct.cancel();
         let client = build_geocode_client().unwrap();

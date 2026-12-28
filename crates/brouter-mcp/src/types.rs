@@ -1191,7 +1191,7 @@ mod tests {
         let mut track = OsmTrack::new("matrix");
         let msg1 = MessageData {
             linkdist: 60,
-            way_key_values: Some("highway=cycleway surface=asphalt".to_owned()),
+            way_key_values: Some("highway=cycleway surface=asphalt".into()),
             ..Default::default()
         };
         track.nodes.push(PathElement::new(
@@ -1202,7 +1202,7 @@ mod tests {
         ));
         let msg2 = MessageData {
             linkdist: 40,
-            way_key_values: Some("highway=track surface=gravel".to_owned()),
+            way_key_values: Some("highway=track surface=gravel".into()),
             ..Default::default()
         };
         track.nodes.push(PathElement::new(
@@ -1368,7 +1368,7 @@ mod tests {
         // Repeated highway tags -> first ("track") wins; explicit surface=unspecified
         let m1 = MessageData {
             linkdist: 100,
-            way_key_values: Some("highway=track highway=path surface=unspecified".to_owned()),
+            way_key_values: Some("highway=track highway=path surface=unspecified".into()),
             ..Default::default()
         };
         track.nodes.push(PathElement::new(
@@ -1380,7 +1380,7 @@ mod tests {
         // Tie distance (100m) with "cycleway" (< "track" lexicographically), empty "surface="
         let m2 = MessageData {
             linkdist: 100,
-            way_key_values: Some("highway=cycleway surface=".to_owned()),
+            way_key_values: Some("highway=cycleway surface=".into()),
             ..Default::default()
         };
         track.nodes.push(PathElement::new(
