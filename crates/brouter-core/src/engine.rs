@@ -26,8 +26,9 @@ use crate::format::{
     export_filename, format_track, format_waypoints_geojson, format_waypoints_gpx,
 };
 use crate::model::{
-    DetailCollector, KinematicSearchModel, NO_PARENT, PathModel, PathState, PrePath, SearchModel,
-    SearchModelState, StdSearchModel, advance_link,
+    DetailCollector, KinematicModelState, KinematicSearchModel, NO_PARENT, PathModel, PathState,
+    PrePath, PreparedLink, SearchModel, SearchModelState, SectionGeoEval, StdModelState,
+    StdSearchModel, advance_link, advance_prepared_link,
 };
 use crate::track::{MessageData, OsmTrack, PathElement};
 use crate::voice_hints::process_voice_hints;
@@ -37,9 +38,23 @@ const MAX_DYNAMIC_RANGE: f64 = 60_000.0;
 
 #[derive(Debug, Clone, Copy)]
 struct OpenEntry {
-    f_cost: i32,
-    seq: u32,
+    /// Packed min-heap sort key: upper 32 bits = sign-flipped `f_cost`, lower 32 bits = `seq`,
+    /// bitwise-inverted so Rust's max-heap `BinaryHeap` pops minimum `(f_cost, seq)` in a single
+    /// `u64` comparison.
+    inv_key: u64,
     path_idx: u32,
+}
+
+impl OpenEntry {
+    #[inline]
+    fn new(f_cost: i32, seq: u32, path_idx: u32) -> Self {
+        let ordered_f = (f_cost as u32) ^ 0x8000_0000;
+        let key = (u64::from(ordered_f) << 32) | u64::from(seq);
+        Self {
+            inv_key: !key,
+            path_idx,
+        }
+    }
 }
 
 const NO_HOLDER: u32 = u32::MAX;
@@ -53,13 +68,22 @@ fn directed_link_idx(arena: &GraphArena, lid: LinkId, target: NodeId) -> usize {
 #[derive(Debug)]
 struct ClosedBitset {
     words: Vec<u64>,
+    touched_words: Vec<usize>,
 }
 
 impl ClosedBitset {
-    fn with_bits(bits: usize) -> Self {
+    fn new() -> Self {
         Self {
-            words: vec![0u64; bits.div_ceil(64)],
+            words: Vec::new(),
+            touched_words: Vec::new(),
         }
+    }
+
+    fn clear(&mut self) {
+        for &w in &self.touched_words {
+            self.words[w] = 0;
+        }
+        self.touched_words.clear();
     }
 
     #[inline]
@@ -74,15 +98,212 @@ impl ClosedBitset {
         if w >= self.words.len() {
             self.words.resize((w + 1).next_power_of_two().max(64), 0);
         }
-        self.words[w] |= 1u64 << (idx & 63);
+        let word = &mut self.words[w];
+        if *word == 0 {
+            self.touched_words.push(w);
+        }
+        *word |= 1u64 << (idx & 63);
     }
 }
 
-#[inline]
-fn ensure_head_capacity(vec: &mut Vec<u32>, idx: usize) {
-    if idx >= vec.len() {
-        let grown = vec.len().saturating_add(vec.len() / 2);
-        vec.resize((idx + 1).max(grown).max(4096), NO_HOLDER);
+#[derive(Debug)]
+struct LinkHeads {
+    heads: Vec<u32>,
+    touched_dirs: Vec<usize>,
+}
+
+impl LinkHeads {
+    fn new() -> Self {
+        Self {
+            heads: Vec::new(),
+            touched_dirs: Vec::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        for &d in &self.touched_dirs {
+            self.heads[d] = NO_HOLDER;
+        }
+        self.touched_dirs.clear();
+    }
+
+    #[inline]
+    fn get(&self, d_idx: usize) -> u32 {
+        self.heads.get(d_idx).copied().unwrap_or(NO_HOLDER)
+    }
+
+    #[inline]
+    fn take(&mut self, d_idx: usize) -> u32 {
+        if let Some(slot) = self.heads.get_mut(d_idx) {
+            let h = *slot;
+            *slot = NO_HOLDER;
+            h
+        } else {
+            NO_HOLDER
+        }
+    }
+
+    #[inline]
+    fn set(&mut self, d_idx: usize, head: u32) {
+        if d_idx >= self.heads.len() {
+            let grown = self.heads.len().saturating_add(self.heads.len() / 2);
+            self.heads.resize((d_idx + 1).max(grown).max(1024), NO_HOLDER);
+        }
+        let slot = &mut self.heads[d_idx];
+        if *slot == NO_HOLDER && head != NO_HOLDER {
+            self.touched_dirs.push(d_idx);
+        }
+        *slot = head;
+    }
+}
+
+#[derive(Debug)]
+struct SearchBuffers {
+    outgoing: Vec<(LinkId, NodeId)>,
+    holder_buf: Vec<(u32, u32)>,
+    transfer_buf: Vec<TransferNode>,
+    pre_transfer_buf: Vec<TransferNode>,
+    pre_paths: Vec<PrePath>,
+    section_evals: Vec<SectionGeoEval>,
+}
+
+impl SearchBuffers {
+    fn new() -> Self {
+        Self {
+            outgoing: Vec::new(),
+            holder_buf: Vec::new(),
+            transfer_buf: Vec::new(),
+            pre_transfer_buf: Vec::new(),
+            pre_paths: Vec::new(),
+            section_evals: Vec::new(),
+        }
+    }
+
+    fn clear_and_reserve(&mut self) {
+        self.outgoing.clear();
+        self.holder_buf.clear();
+        self.transfer_buf.clear();
+        self.pre_transfer_buf.clear();
+        self.pre_paths.clear();
+        self.section_evals.clear();
+
+        if self.transfer_buf.capacity() < 32 {
+            self.transfer_buf.reserve(32);
+        }
+        if self.pre_transfer_buf.capacity() < 16 {
+            self.pre_transfer_buf.reserve(16);
+        }
+        if self.pre_paths.capacity() < 8 {
+            self.pre_paths.reserve(8);
+        }
+        if self.outgoing.capacity() < 16 {
+            self.outgoing.reserve(16);
+        }
+        if self.holder_buf.capacity() < 8 {
+            self.holder_buf.reserve(8);
+        }
+        if self.section_evals.capacity() < 16 {
+            self.section_evals.reserve(16);
+        }
+    }
+
+    fn prepare_replay(&mut self) {
+        self.transfer_buf.clear();
+        self.pre_transfer_buf.clear();
+        self.pre_paths.clear();
+        self.outgoing.clear();
+        if self.transfer_buf.capacity() < 32 {
+            self.transfer_buf.reserve(32);
+        }
+        if self.pre_transfer_buf.capacity() < 16 {
+            self.pre_transfer_buf.reserve(16);
+        }
+        if self.pre_paths.capacity() < 8 {
+            self.pre_paths.reserve(8);
+        }
+        if self.outgoing.capacity() < 16 {
+            self.outgoing.reserve(16);
+        }
+    }
+}
+
+/// Reusable per-request scratch buffers shared across all `run_astar` calls (island checks,
+/// Pass 1/Pass 2, inverse/forward fallback, alternatives, multi-leg) and detailed replay.
+///
+/// Uses sparse `touched_dirs` / `touched_words` resets so reset cost is strictly `O(touched)`
+/// with zero per-call heap allocations after warm-up.
+#[derive(Debug)]
+struct SearchScratch<S: SearchModelState> {
+    open_slab: Vec<PathState<S>>,
+    next_holder: Vec<u32>,
+    free_slots: Vec<u32>,
+    closed_trace: Vec<SearchTraceNode>,
+    open_set: BinaryHeap<OpenEntry>,
+    link_heads: LinkHeads,
+    closed_links: ClosedBitset,
+    buffers: SearchBuffers,
+}
+
+impl<S: SearchModelState> SearchScratch<S> {
+    fn new() -> Self {
+        Self {
+            open_slab: Vec::new(),
+            next_holder: Vec::new(),
+            free_slots: Vec::new(),
+            closed_trace: Vec::new(),
+            open_set: BinaryHeap::new(),
+            link_heads: LinkHeads::new(),
+            closed_links: ClosedBitset::new(),
+            buffers: SearchBuffers::new(),
+        }
+    }
+
+    fn prepare(&mut self, node_limit: Option<usize>) {
+        self.link_heads.clear();
+        self.closed_links.clear();
+        self.open_slab.clear();
+        self.next_holder.clear();
+        self.free_slots.clear();
+        self.closed_trace.clear();
+        self.open_set.clear();
+        self.buffers.clear_and_reserve();
+
+        let slot_hint = match node_limit {
+            Some(limit) => limit.clamp(64, 1024),
+            None => 1024,
+        };
+        if self.open_slab.capacity() < slot_hint {
+            self.open_slab.reserve(slot_hint);
+        }
+        if self.next_holder.capacity() < slot_hint {
+            self.next_holder.reserve(slot_hint);
+        }
+        let free_hint = (slot_hint / 4).max(32);
+        if self.free_slots.capacity() < free_hint {
+            self.free_slots.reserve(free_hint);
+        }
+        if self.closed_trace.capacity() < slot_hint {
+            self.closed_trace.reserve(slot_hint);
+        }
+        if self.open_set.capacity() < slot_hint {
+            self.open_set.reserve(slot_hint);
+        }
+    }
+}
+
+/// Per-request scratch split by monomorphized `PathState` lane.
+#[derive(Debug)]
+struct EngineScratch {
+    std: SearchScratch<StdModelState>,
+    kin: SearchScratch<KinematicModelState>,
+}
+
+impl EngineScratch {
+    fn new() -> Self {
+        Self {
+            std: SearchScratch::new(),
+            kin: SearchScratch::new(),
+        }
     }
 }
 
@@ -239,25 +460,24 @@ fn reverse_search_steps(steps: &mut [SearchStep]) {
 }
 
 impl PartialEq for OpenEntry {
+    #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.f_cost == other.f_cost && self.seq == other.seq
+        self.inv_key == other.inv_key
     }
 }
 impl Eq for OpenEntry {}
 
 impl PartialOrd for OpenEntry {
+    #[inline]
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
 impl Ord for OpenEntry {
+    #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
-        // Min-heap by f_cost, preserving exact FIFO tie-breaking via monotonic `seq`
-        other
-            .f_cost
-            .cmp(&self.f_cost)
-            .then_with(|| other.seq.cmp(&self.seq))
+        self.inv_key.cmp(&other.inv_key)
     }
 }
 
@@ -707,6 +927,7 @@ impl RoutingEngine {
 
         let alt_target = req.alternative_idx.min(3) as usize;
         let mut island_pairs = NodePairSet::new();
+        let mut scratch = EngineScratch::new();
 
         // Outer island-recovery loop (up to 5 freeze cycles matching upstream RoutingEngine)
         let mut final_track: Option<OsmTrack> = None;
@@ -746,6 +967,7 @@ impl RoutingEngine {
                     &mut way_eval,
                     &mut node_eval,
                     &mut island_pairs,
+                    &mut scratch,
                 );
                 ctx.restore_nogo_list();
                 if matches!(check_res?, AstarOutcome::Island)
@@ -802,6 +1024,7 @@ impl RoutingEngine {
                             &mut way_eval,
                             &mut node_eval,
                             &mut island_pairs,
+                            &mut scratch,
                         )
                         .map(Some)
                     } else {
@@ -821,6 +1044,7 @@ impl RoutingEngine {
                             &mut way_eval,
                             &mut node_eval,
                             &mut island_pairs,
+                            &mut scratch,
                         )
                         .map(|node_ids| {
                             let rt = ref_tracks[leg].get_or_insert_with(|| OsmTrack::new("ref"));
@@ -962,6 +1186,7 @@ impl RoutingEngine {
         way_eval: &mut WayEvaluator,
         node_eval: &mut NodeEvaluator,
         island_pairs: &mut NodePairSet,
+        scratch: &mut EngineScratch,
     ) -> Result<OsmTrack> {
         ctx.clean_nogo_list(&[
             start_wp.crosspoint.unwrap_or(start_wp.waypoint),
@@ -979,6 +1204,7 @@ impl RoutingEngine {
             way_eval,
             node_eval,
             island_pairs,
+            scratch,
         );
         ctx.inverse_direction = false;
         ctx.start_direction_valid = false;
@@ -1000,6 +1226,7 @@ impl RoutingEngine {
         way_eval: &mut WayEvaluator,
         node_eval: &mut NodeEvaluator,
         island_pairs: &mut NodePairSet,
+        scratch: &mut EngineScratch,
     ) -> Result<OsmTrack> {
         if inverse_routing {
             match self.search_guide_edges(
@@ -1014,6 +1241,7 @@ impl RoutingEngine {
                 way_eval,
                 node_eval,
                 island_pairs,
+                scratch,
             ) {
                 Ok(mut guide_edges) => {
                     reverse_guide_edges(&mut guide_edges);
@@ -1029,6 +1257,7 @@ impl RoutingEngine {
                         cache,
                         way_eval,
                         node_eval,
+                        scratch,
                     )? {
                         return Ok(track);
                     }
@@ -1053,6 +1282,7 @@ impl RoutingEngine {
             way_eval,
             node_eval,
             island_pairs,
+            scratch,
         )?;
         ctx.inverse_direction = false;
         ctx.start_direction_valid = heading_valid;
@@ -1066,6 +1296,7 @@ impl RoutingEngine {
             cache,
             way_eval,
             node_eval,
+            scratch,
         )?
         .ok_or_else(|| RoutingError::NoTrackFound("re-tracking failed".into()))
     }
@@ -1084,6 +1315,7 @@ impl RoutingEngine {
         way_eval: &mut WayEvaluator,
         node_eval: &mut NodeEvaluator,
         island_pairs: &mut NodePairSet,
+        scratch: &mut EngineScratch,
     ) -> Result<Vec<u64>> {
         ctx.clean_nogo_list(&[
             start_wp.crosspoint.unwrap_or(start_wp.waypoint),
@@ -1101,6 +1333,7 @@ impl RoutingEngine {
             way_eval,
             node_eval,
             island_pairs,
+            scratch,
         );
         ctx.inverse_direction = false;
         ctx.start_direction_valid = false;
@@ -1122,6 +1355,7 @@ impl RoutingEngine {
         way_eval: &mut WayEvaluator,
         node_eval: &mut NodeEvaluator,
         island_pairs: &mut NodePairSet,
+        scratch: &mut EngineScratch,
     ) -> Result<Vec<u64>> {
         if inverse_routing {
             match self.search_guide(
@@ -1136,6 +1370,7 @@ impl RoutingEngine {
                 way_eval,
                 node_eval,
                 island_pairs,
+                scratch,
             ) {
                 Ok(mut guide) => {
                     reverse_search_steps(&mut guide.steps);
@@ -1151,6 +1386,7 @@ impl RoutingEngine {
                         cache,
                         way_eval,
                         node_eval,
+                        scratch,
                     )? {
                         return collect_guide_ref_nodes(
                             self,
@@ -1179,6 +1415,7 @@ impl RoutingEngine {
             way_eval,
             node_eval,
             island_pairs,
+            scratch,
         )?;
         collect_guide_ref_nodes(
             self,
@@ -1204,6 +1441,7 @@ impl RoutingEngine {
         cache: &mut NodesCache,
         way_eval: &mut WayEvaluator,
         node_eval: &mut NodeEvaluator,
+        scratch: &mut EngineScratch,
     ) -> Result<bool> {
         match model {
             PathModel::Std => self.validate_guide_forward_lightweight_typed(
@@ -1216,6 +1454,7 @@ impl RoutingEngine {
                 cache,
                 way_eval,
                 node_eval,
+                &mut scratch.std.buffers,
             ),
             PathModel::Kinematic(params) => self.validate_guide_forward_lightweight_typed(
                 start_wp,
@@ -1230,6 +1469,7 @@ impl RoutingEngine {
                 cache,
                 way_eval,
                 node_eval,
+                &mut scratch.kin.buffers,
             ),
             PathModel::KinematicNoCost(params) => self.validate_guide_forward_lightweight_typed(
                 start_wp,
@@ -1244,6 +1484,7 @@ impl RoutingEngine {
                 cache,
                 way_eval,
                 node_eval,
+                &mut scratch.kin.buffers,
             ),
         }
     }
@@ -1260,10 +1501,19 @@ impl RoutingEngine {
         cache: &mut NodesCache,
         way_eval: &mut WayEvaluator,
         node_eval: &mut NodeEvaluator,
+        buffers: &mut SearchBuffers,
     ) -> Result<bool> {
         if steps.is_empty() {
             return Ok(false);
         }
+        buffers.prepare_replay();
+        let SearchBuffers {
+            outgoing,
+            transfer_buf,
+            pre_transfer_buf,
+            pre_paths,
+            ..
+        } = buffers;
 
         let timeout_ms = ctx.config.timeout_ms;
         #[cfg(not(target_arch = "wasm32"))]
@@ -1280,10 +1530,6 @@ impl RoutingEngine {
         }
         let mut cur_state =
             PathState::<M::State>::seed(first_from, cache.arena.node(first_from).selev);
-        let mut transfer_buf: Vec<TransferNode> = Vec::with_capacity(32);
-        let mut pre_transfer_buf: Vec<TransferNode> = Vec::with_capacity(16);
-        let mut pre_paths: Vec<PrePath> = Vec::with_capacity(8);
-        let mut outgoing: Vec<(LinkId, NodeId)> = Vec::with_capacity(16);
         let mut prev_node: Option<NodeId> = None;
 
         let n_steps = steps.len();
@@ -1318,11 +1564,11 @@ impl RoutingEngine {
                     src_prev,
                     cur_state.origin_lon,
                     cur_state.origin_lat,
-                    &outgoing,
+                    outgoing,
                     ctx.inverse_direction,
                     way_eval,
-                    &mut pre_transfer_buf,
-                    &mut pre_paths,
+                    pre_transfer_buf,
+                    pre_paths,
                 );
             }
 
@@ -1361,9 +1607,9 @@ impl RoutingEngine {
                 way_eval,
                 node_eval,
                 if is_first { None } else { ref_track },
-                &pre_paths,
+                pre_paths,
                 None,
-                &mut transfer_buf,
+                transfer_buf,
             );
             let start_ok = !is_first || ctx.start_matched;
             if is_first || is_last {
@@ -1397,6 +1643,7 @@ impl RoutingEngine {
         way_eval: &mut WayEvaluator,
         node_eval: &mut NodeEvaluator,
         island_pairs: &mut NodePairSet,
+        scratch: &mut EngineScratch,
     ) -> Result<SearchGuide> {
         let (s_wp, e_wp) = if inverse_routing {
             ctx.inverse_direction = true;
@@ -1428,6 +1675,7 @@ impl RoutingEngine {
                 way_eval,
                 node_eval,
                 island_pairs,
+                scratch,
             )? {
                 AstarOutcome::Found(g) => {
                     guide = Some(g);
@@ -1464,6 +1712,7 @@ impl RoutingEngine {
         way_eval: &mut WayEvaluator,
         node_eval: &mut NodeEvaluator,
         island_pairs: &mut NodePairSet,
+        scratch: &mut EngineScratch,
     ) -> Result<Vec<GuideEdge>> {
         let guide = self.search_guide(
             start_wp,
@@ -1477,6 +1726,7 @@ impl RoutingEngine {
             way_eval,
             node_eval,
             island_pairs,
+            scratch,
         )?;
         guide
             .materialize_edges(&cache.arena)
@@ -1495,6 +1745,7 @@ impl RoutingEngine {
         cache: &mut NodesCache,
         way_eval: &mut WayEvaluator,
         node_eval: &mut NodeEvaluator,
+        scratch: &mut EngineScratch,
     ) -> Result<Option<OsmTrack>> {
         match model {
             PathModel::Std => self.replay_guide_detailed_typed(
@@ -1507,6 +1758,7 @@ impl RoutingEngine {
                 cache,
                 way_eval,
                 node_eval,
+                &mut scratch.std.buffers,
             ),
             PathModel::Kinematic(params) => self.replay_guide_detailed_typed(
                 start_wp,
@@ -1521,6 +1773,7 @@ impl RoutingEngine {
                 cache,
                 way_eval,
                 node_eval,
+                &mut scratch.kin.buffers,
             ),
             PathModel::KinematicNoCost(params) => self.replay_guide_detailed_typed(
                 start_wp,
@@ -1535,6 +1788,7 @@ impl RoutingEngine {
                 cache,
                 way_eval,
                 node_eval,
+                &mut scratch.kin.buffers,
             ),
         }
     }
@@ -1551,6 +1805,7 @@ impl RoutingEngine {
         cache: &mut NodesCache,
         way_eval: &mut WayEvaluator,
         node_eval: &mut NodeEvaluator,
+        buffers: &mut SearchBuffers,
     ) -> Result<Option<OsmTrack>> {
         if guide_edges.is_empty() {
             return Ok(None);
@@ -1559,6 +1814,14 @@ impl RoutingEngine {
             cache.reset_graph();
             cache.detailed = true;
         }
+        buffers.prepare_replay();
+        let SearchBuffers {
+            outgoing,
+            transfer_buf,
+            pre_transfer_buf,
+            pre_paths,
+            ..
+        } = buffers;
 
         let timeout_ms = ctx.config.timeout_ms;
         #[cfg(not(target_arch = "wasm32"))]
@@ -1577,10 +1840,6 @@ impl RoutingEngine {
             PathState::<M::State>::seed(first_from, cache.arena.node(first_from).selev);
         let mut collector = DetailCollector::new(model.new_detail_accum());
         let mut detours: HashMap<u64, Vec<MessageData>, FastBuildHasher> = HashMap::default();
-        let mut transfer_buf: Vec<TransferNode> = Vec::with_capacity(32);
-        let mut pre_transfer_buf: Vec<TransferNode> = Vec::with_capacity(16);
-        let mut pre_paths: Vec<PrePath> = Vec::with_capacity(8);
-        let mut outgoing: Vec<(LinkId, NodeId)> = Vec::with_capacity(16);
         let mut prev_node: Option<NodeId> = None;
 
         let n_edges = guide_edges.len();
@@ -1628,11 +1887,11 @@ impl RoutingEngine {
                         src_prev,
                         cur_state.origin_lon,
                         cur_state.origin_lat,
-                        &outgoing,
+                        outgoing,
                         ctx.inverse_direction,
                         way_eval,
-                        &mut pre_transfer_buf,
-                        &mut pre_paths,
+                        pre_transfer_buf,
+                        pre_paths,
                     );
                 }
 
@@ -1640,7 +1899,7 @@ impl RoutingEngine {
                 // winning route itself strictly validated below).
                 if ctx.config.turn_instruction_mode.code() > 0 {
                     let cur_id64 = cache.arena.node(cur_node).coord.pack_id();
-                    for &(out_lid, out_nid) in &outgoing {
+                    for &(out_lid, out_nid) in outgoing.iter() {
                         if out_lid == lid || out_nid == src_prev {
                             continue;
                         }
@@ -1662,9 +1921,9 @@ impl RoutingEngine {
                             way_eval,
                             node_eval,
                             ref_track,
-                            &pre_paths,
+                            pre_paths,
                             Some(&mut detour_col),
-                            &mut transfer_buf,
+                            transfer_buf,
                         )
                         .is_some()
                             && let Some(msg) = detour_col.first_section_message.take()
@@ -1710,9 +1969,9 @@ impl RoutingEngine {
                 way_eval,
                 node_eval,
                 if is_first { None } else { ref_track },
-                &pre_paths,
+                pre_paths,
                 Some(&mut collector),
-                &mut transfer_buf,
+                transfer_buf,
             );
             let start_ok = !is_first || ctx.start_matched;
             if is_first || is_last {
@@ -1751,6 +2010,7 @@ impl RoutingEngine {
         way_eval: &mut WayEvaluator,
         node_eval: &mut NodeEvaluator,
         island_pairs: &mut NodePairSet,
+        scratch: &mut EngineScratch,
     ) -> Result<AstarOutcome> {
         match model {
             PathModel::Std => self.run_astar_typed(
@@ -1766,6 +2026,7 @@ impl RoutingEngine {
                 way_eval,
                 node_eval,
                 island_pairs,
+                &mut scratch.std,
             ),
             PathModel::Kinematic(params) => self.run_astar_typed(
                 start_wp,
@@ -1783,6 +2044,7 @@ impl RoutingEngine {
                 way_eval,
                 node_eval,
                 island_pairs,
+                &mut scratch.kin,
             ),
             PathModel::KinematicNoCost(params) => self.run_astar_typed(
                 start_wp,
@@ -1800,6 +2062,7 @@ impl RoutingEngine {
                 way_eval,
                 node_eval,
                 island_pairs,
+                &mut scratch.kin,
             ),
         }
     }
@@ -1819,6 +2082,7 @@ impl RoutingEngine {
         way_eval: &mut WayEvaluator,
         node_eval: &mut NodeEvaluator,
         island_pairs: &mut NodePairSet,
+        scratch: &mut SearchScratch<M::State>,
     ) -> Result<AstarOutcome> {
         // Reuse already-woven tiles when `detailed == false` (e.g. pass 1 -> pass 2)
         if cache.detailed {
@@ -1853,9 +2117,25 @@ impl RoutingEngine {
             return Ok(AstarOutcome::NotFound);
         };
 
-        let mut transfer_buf: Vec<TransferNode> = Vec::with_capacity(32);
-        let mut pre_transfer_buf: Vec<TransferNode> = Vec::with_capacity(16);
-        let mut pre_paths: Vec<PrePath> = Vec::with_capacity(8);
+        scratch.prepare(node_limit);
+        let SearchScratch {
+            open_slab,
+            next_holder,
+            free_slots,
+            closed_trace,
+            open_set,
+            link_heads,
+            closed_links,
+            buffers,
+        } = scratch;
+        let SearchBuffers {
+            outgoing,
+            holder_buf,
+            transfer_buf,
+            pre_transfer_buf,
+            pre_paths,
+            section_evals,
+        } = buffers;
 
         // Compute the two initial start paths (start1 -> start2 and start2 -> start1)
         let start_path1 = build_start_path(
@@ -1869,7 +2149,7 @@ impl RoutingEngine {
             ctx,
             way_eval,
             node_eval,
-            &mut transfer_buf,
+            transfer_buf,
         );
         let start_path2 = build_start_path(
             start2,
@@ -1882,20 +2162,8 @@ impl RoutingEngine {
             ctx,
             way_eval,
             node_eval,
-            &mut transfer_buf,
+            transfer_buf,
         );
-
-        let mut open_slab: Vec<PathState<M::State>> = Vec::with_capacity(4096);
-        let mut next_holder: Vec<u32> = Vec::with_capacity(4096);
-        let mut free_slots: Vec<u32> = Vec::with_capacity(1024);
-        let mut closed_trace: Vec<SearchTraceNode> = Vec::with_capacity(4096);
-        let mut open_set: BinaryHeap<OpenEntry> = BinaryHeap::with_capacity(4096);
-        // Flat O(1) per-directed-link arrays indexed by `directed_link_idx(arena, lid, target)`
-        let initial_dirs = (cache.arena.link_count() * 2).max(4096);
-        let mut link_head: Vec<u32> = vec![NO_HOLDER; initial_dirs];
-        let mut closed_links = ClosedBitset::with_bits(initial_dirs);
-        let mut outgoing: Vec<(LinkId, NodeId)> = Vec::with_capacity(16);
-        let mut holder_buf: Vec<(u32, u32)> = Vec::with_capacity(8);
 
         let mut next_seq = 0u32;
 
@@ -1906,20 +2174,10 @@ impl RoutingEngine {
             let f_cost = sp
                 .cost
                 .saturating_add((f64::from(sp.airdistance) * air_distance_cost_factor) as i32);
-            let idx = alloc_open_slot(
-                &mut open_slab,
-                &mut next_holder,
-                &mut free_slots,
-                sp,
-                NO_HOLDER,
-            );
+            let idx = alloc_open_slot(open_slab, next_holder, free_slots, sp, NO_HOLDER);
             let seq = next_seq;
             next_seq = next_seq.wrapping_add(1);
-            open_set.push(OpenEntry {
-                f_cost,
-                seq,
-                path_idx: idx,
-            });
+            open_set.push(OpenEntry::new(f_cost, seq, idx));
         }
 
         let max_total_cost: i32 = cost_cutting_guide
@@ -1958,11 +2216,11 @@ impl RoutingEngine {
             ) = {
                 let p = &open_slab[entry_idx];
                 if p.airdistance == -1 {
-                    recycle_open_slot(&mut open_slab, &mut free_slots, entry.path_idx);
+                    recycle_open_slot(open_slab, free_slots, entry.path_idx);
                     continue;
                 }
                 let Some(cl) = p.link_id() else {
-                    recycle_open_slot(&mut open_slab, &mut free_slots, entry.path_idx);
+                    recycle_open_slot(open_slab, free_slots, entry.path_idx);
                     continue;
                 };
                 let sn = cache.arena.link(cl).target(p.target_node);
@@ -1981,7 +2239,7 @@ impl RoutingEngine {
 
             let d_idx = directed_link_idx(&cache.arena, cur_link, current_node);
             if path_depth > 1 && closed_links.get(d_idx) {
-                recycle_open_slot(&mut open_slab, &mut free_slots, entry.path_idx);
+                recycle_open_slot(open_slab, free_slots, entry.path_idx);
                 continue;
             }
 
@@ -2006,7 +2264,7 @@ impl RoutingEngine {
                     cost: path_cost,
                 });
                 let guide = SearchGuide::from_trace(
-                    &closed_trace,
+                    closed_trace,
                     end_trace_idx,
                     current_node,
                     &cache.arena,
@@ -2018,14 +2276,11 @@ impl RoutingEngine {
             // depth-1 start seeds remain isolated so loops can re-enter the starting segment).
             holder_buf.clear();
             if path_depth > 1 {
-                if d_idx < link_head.len() {
-                    let mut h = link_head[d_idx];
-                    link_head[d_idx] = NO_HOLDER;
-                    while h != NO_HOLDER {
-                        open_slab[h as usize].airdistance = -1;
-                        holder_buf.push((h, NO_PARENT));
-                        h = next_holder[h as usize];
-                    }
+                let mut h = link_heads.take(d_idx);
+                while h != NO_HOLDER {
+                    open_slab[h as usize].airdistance = -1;
+                    holder_buf.push((h, NO_PARENT));
+                    h = next_holder[h as usize];
                 }
                 closed_links.set(d_idx);
             } else {
@@ -2060,18 +2315,17 @@ impl RoutingEngine {
 
             if path_depth > 1 && !ctx.config.consider_turn_restrictions {
                 let rev_idx = d_idx ^ 1;
-                let rev_empty = rev_idx >= link_head.len() || link_head[rev_idx] == NO_HOLDER;
-                if rev_empty {
+                if link_heads.get(rev_idx) == NO_HOLDER {
                     closed_links.set(rev_idx);
                 }
             }
 
             if i64::from(path_cost) + i64::from(path_airdist) > i64::from(max_total_cost) + 100 {
-                recycle_open_slot(&mut open_slab, &mut free_slots, entry.path_idx);
+                recycle_open_slot(open_slab, free_slots, entry.path_idx);
                 continue;
             }
 
-            for (hi, trace_slot) in &mut holder_buf {
+            for (hi, trace_slot) in holder_buf.iter_mut() {
                 if *hi == entry.path_idx && entry_trace_idx != NO_PARENT {
                     *trace_slot = entry_trace_idx;
                 } else {
@@ -2104,17 +2358,17 @@ impl RoutingEngine {
                     source_node,
                     path_origin_lon,
                     path_origin_lat,
-                    &outgoing,
+                    outgoing,
                     ctx.inverse_direction,
                     way_eval,
-                    &mut pre_transfer_buf,
-                    &mut pre_paths,
+                    pre_transfer_buf,
+                    pre_paths,
                 );
             }
 
             let enqueue_limit: i64 = i64::from(max_total_cost);
 
-            for &(lid, next_nid) in &outgoing {
+            for &(lid, next_nid) in outgoing.iter() {
                 if next_nid == source_node {
                     continue;
                 }
@@ -2136,7 +2390,8 @@ impl RoutingEngine {
                 // incoming holders (preserving Java `RoutingEngine` parity).
                 let mut best_candidate: Option<PathState<M::State>> = None;
 
-                for &(hi, hi_trace_idx) in &holder_buf {
+                if holder_buf.len() == 1 {
+                    let (hi, hi_trace_idx) = holder_buf[0];
                     if is_final_link {
                         ctx.set_waypoint(
                             SegmentTarget {
@@ -2156,24 +2411,54 @@ impl RoutingEngine {
                         way_eval,
                         node_eval,
                         ref_track,
-                        &pre_paths,
+                        pre_paths,
                         None,
-                        &mut transfer_buf,
+                        transfer_buf,
                     );
                     if is_final_link {
                         ctx.unset_waypoint();
                     }
-                    if let Some(mut c) = cand {
-                        if is_final_link && !c.snapped_endpoint() {
-                            continue;
-                        }
-                        if c.cost >= 0
-                            && best_candidate
-                                .as_ref()
-                                .is_none_or(|b| c.cost < b.cost)
-                        {
-                            c.parent_idx = hi_trace_idx;
-                            best_candidate = Some(c);
+                    if let Some(mut c) = cand
+                        && (!is_final_link || c.snapped_endpoint())
+                        && c.cost >= 0
+                    {
+                        c.parent_idx = hi_trace_idx;
+                        best_candidate = Some(c);
+                    }
+                } else if !holder_buf.is_empty() {
+                    let end_target = is_final_link.then_some(SegmentTarget {
+                        coord: end_cp,
+                        radius: 1.5,
+                    });
+                    if let Some(prepared) = PreparedLink::prepare(
+                        current_node,
+                        lid,
+                        &cache.arena,
+                        model,
+                        ctx,
+                        way_eval,
+                        node_eval,
+                        ref_track,
+                        end_target,
+                        transfer_buf,
+                        section_evals,
+                    ) {
+                        for &(hi, hi_trace_idx) in holder_buf.iter() {
+                            if let Some(mut c) = advance_prepared_link(
+                                &prepared,
+                                &open_slab[hi as usize],
+                                &cache.arena,
+                                model,
+                                ctx,
+                                pre_paths,
+                            ) && c.cost >= 0
+                                && best_candidate
+                                    .as_ref()
+                                    .is_none_or(|b| c.cost < b.cost)
+                            {
+                                c.parent_idx = hi_trace_idx;
+                                best_candidate = Some(c);
+                            }
                         }
                     }
                 }
@@ -2195,9 +2480,9 @@ impl RoutingEngine {
                     }
 
                     // Check domination against existing paths on `next_d_idx`
-                    ensure_head_capacity(&mut link_head, next_d_idx);
+                    let head = link_heads.get(next_d_idx);
                     let mut dominated = false;
-                    let mut dom_idx = link_head[next_d_idx];
+                    let mut dom_idx = head;
                     while dom_idx != NO_HOLDER {
                         let dp = &open_slab[dom_idx as usize];
                         if dp.airdistance != -1 && best.definitely_worse_than(dp) {
@@ -2210,36 +2495,28 @@ impl RoutingEngine {
                         continue;
                     }
 
+                    // Keep earlier holders as in the original search. Lower cost alone
+                    // does not imply identical kinetic or destination state.
                     let f_cost = best
                         .cost
                         .saturating_add((f64::from(best.airdistance) * air_distance_cost_factor) as i32);
-                    let idx = alloc_open_slot(
-                        &mut open_slab,
-                        &mut next_holder,
-                        &mut free_slots,
-                        best,
-                        link_head[next_d_idx],
-                    );
-                    link_head[next_d_idx] = idx;
+                    let idx = alloc_open_slot(open_slab, next_holder, free_slots, best, head);
+                    link_heads.set(next_d_idx, idx);
                     let seq = next_seq;
                     next_seq = next_seq.wrapping_add(1);
-                    open_set.push(OpenEntry {
-                        f_cost,
-                        seq,
-                        path_idx: idx,
-                    });
+                    open_set.push(OpenEntry::new(f_cost, seq, idx));
                 }
             }
 
             // Recycle the popped slot. Other holders on `d_idx` stay marked `airdistance == -1`
             // and are recycled once their stale `OpenEntry` pops from `open_set` (preventing ABA reuse).
-            recycle_open_slot(&mut open_slab, &mut free_slots, entry.path_idx);
+            recycle_open_slot(open_slab, free_slots, entry.path_idx);
         }
 
         // If cost-cutting pruned the suffix, splice best matching prefix onto `cost_cutting_guide`
         if let (Some(cct), Some((mp_idx, mp_node, split_idx))) = (cost_cutting_guide, match_path) {
             let spliced = splice_with_cost_cutting(
-                &closed_trace,
+                closed_trace,
                 mp_idx as usize,
                 mp_node,
                 split_idx,
@@ -2645,4 +2922,73 @@ fn build_beeline_segment(start_wp: &MatchedWaypoint, end_wp: &MatchedWaypoint, s
     t.cost = 0;
     t.build_indices();
     t
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_entry_packed_key_matches_min_heap_f_cost_seq_order() {
+        let cases = [
+            (i32::MIN, 0u32),
+            (i32::MIN, 1),
+            (i32::MIN, u32::MAX),
+            (-1000, 0),
+            (-1, 5),
+            (-1, 6),
+            (0, 0),
+            (0, 1),
+            (0, u32::MAX),
+            (1, 0),
+            (42, 10),
+            (42, 11),
+            (i32::MAX, 0),
+            (i32::MAX, u32::MAX),
+        ];
+
+        let mut heap = BinaryHeap::new();
+        for (i, &(f_cost, seq)) in cases.iter().enumerate().rev() {
+            heap.push(OpenEntry::new(f_cost, seq, i as u32));
+        }
+
+        let mut popped = Vec::with_capacity(cases.len());
+        while let Some(e) = heap.pop() {
+            popped.push(cases[e.path_idx as usize]);
+        }
+        assert_eq!(popped, cases);
+    }
+
+    #[test]
+    fn sparse_link_heads_and_closed_bitset_reset_cleanly_across_searches() {
+        let mut heads = LinkHeads::new();
+        let mut closed = ClosedBitset::new();
+
+        for round in 0u32..4 {
+            heads.clear();
+            closed.clear();
+
+            for &d in &[0usize, 1, 63, 64, 500, 5000] {
+                assert_eq!(heads.get(d), NO_HOLDER);
+                assert!(!closed.get(d));
+            }
+
+            heads.set(5000, round * 10 + 1);
+            heads.set(5000, round * 10 + 2);
+            heads.set(64, round * 10 + 3);
+            assert_eq!(heads.get(5000), round * 10 + 2);
+            assert_eq!(heads.take(64), round * 10 + 3);
+            assert_eq!(heads.get(64), NO_HOLDER);
+
+            closed.set(0);
+            closed.set(63);
+            closed.set(64);
+            closed.set(5000);
+            assert!(closed.get(0));
+            assert!(closed.get(63));
+            assert!(closed.get(64));
+            assert!(closed.get(5000));
+            assert!(!closed.get(65));
+        }
+    }
 }

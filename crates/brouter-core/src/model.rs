@@ -1,13 +1,14 @@
 //! Path cost models (`StdModel`, `KinematicModel`, `KinematicNoCostModel`) and
 //! `advance_link` matching `OsmPath`, `StdPath`, and `KinematicPath`.
 
+use std::cell::Cell;
 use std::sync::Arc;
 
-use brouter_expressions::{CompiledProfile, NodeEvaluator, WayEvaluator};
+use brouter_expressions::{CompiledProfile, NodeBuiltins, NodeEvaluator, WayBuiltins, WayEvaluator};
 use brouter_mapaccess::{GraphArena, LinkId, NodeId, TransferNode, decode_geometry, is_turn_forbidden};
 use brouter_util::{RawCoord, calc_angle, lon_lat_to_meter_scales};
 
-use crate::config::SearchContext;
+use crate::config::{SearchContext, SegmentTarget};
 use crate::track::{MessageData, OsmTrack, PathElement};
 
 const GRAVITY: f64 = 9.81;
@@ -47,7 +48,33 @@ impl PathModel {
     }
 }
 
+const BREAKING_SPEED_CACHE_SLOTS: usize = 16;
+
+/// Small direct-mapped per-slot `Cell` cache for `KinematicParams::breaking_speed`.
+///
+/// Keyed by `vl.to_bits()` for bit-exact `f64` parity (including signed zero and NaN).
+#[derive(Debug, Clone)]
+struct BreakingSpeedCache {
+    keys: [Cell<u64>; BREAKING_SPEED_CACHE_SLOTS],
+    vals: [Cell<f64>; BREAKING_SPEED_CACHE_SLOTS],
+    valid: Cell<u16>,
+    physics: Cell<[u64; 4]>,
+}
+
+impl Default for BreakingSpeedCache {
+    fn default() -> Self {
+        Self {
+            keys: std::array::from_fn(|_| Cell::new(0)),
+            vals: std::array::from_fn(|_| Cell::new(0.0)),
+            valid: Cell::new(0),
+            physics: Cell::default(),
+        }
+    }
+}
+
 /// Physics parameters for `KinematicModel` / `KinematicNoCostModel`.
+///
+/// [`Self::breaking_speed`] invalidates its per-speed cache when its physics inputs change.
 #[derive(Debug, Clone)]
 pub struct KinematicParams {
     pub turn_angle_decay_time: f64,
@@ -63,6 +90,7 @@ pub struct KinematicParams {
     pub right_way_speed: f64,
     pub pw: f64,
     pub cost0: f64,
+    breaking_speed_cache: BreakingSpeedCache,
 }
 
 impl KinematicParams {
@@ -95,6 +123,7 @@ impl KinematicParams {
             right_way_speed,
             pw,
             cost0,
+            breaking_speed_cache: BreakingSpeedCache::default(),
         }
     }
 
@@ -105,7 +134,36 @@ impl KinematicParams {
         max_s.min(espeed)
     }
 
+    #[inline]
     pub fn breaking_speed(&self, vl: f64) -> f64 {
+        // The parameters are public and can change between calls, including on a clone
+        // with a populated cache. Compare the exact inputs used by compute_breaking_speed.
+        let physics = [
+            (self.pw + self.p_standby).to_bits(),
+            self.recup_efficiency.to_bits(),
+            self.f_air.to_bits(),
+            self.f_roll.to_bits(),
+        ];
+        if self.breaking_speed_cache.physics.get() != physics {
+            self.breaking_speed_cache.valid.set(0);
+            self.breaking_speed_cache.physics.set(physics);
+        }
+        let key = vl.to_bits();
+        let slot = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 60) as usize;
+        let bit = 1u16 << slot;
+        let valid = self.breaking_speed_cache.valid.get();
+        if (valid & bit) != 0 && self.breaking_speed_cache.keys[slot].get() == key {
+            return self.breaking_speed_cache.vals[slot].get();
+        }
+        let result = self.compute_breaking_speed(vl);
+        self.breaking_speed_cache.keys[slot].set(key);
+        self.breaking_speed_cache.vals[slot].set(result);
+        self.breaking_speed_cache.valid.set(valid | bit);
+        result
+    }
+
+    #[cold]
+    fn compute_breaking_speed(&self, vl: f64) -> f64 {
         let mut v = vl * 0.8;
         let pw2 = self.pw + self.p_standby;
         let e = self.recup_efficiency;
@@ -177,7 +235,7 @@ impl SearchModelState for StdModelState {
                     0
                 };
             if delta > 0 {
-                c += delta;
+                c = c.saturating_add(delta);
             }
         }
         if other.uphill_cost_div > 0 {
@@ -188,7 +246,7 @@ impl SearchModelState for StdModelState {
                     0
                 };
             if delta > 0 {
-                c += delta;
+                c = c.saturating_add(delta);
             }
         }
         self_cost > c
@@ -217,7 +275,7 @@ impl SearchModelState for KinematicModelState {
 
     #[inline]
     fn definitely_worse_than(&self, self_cost: i32, _other: &Self, other_cost: i32) -> bool {
-        self_cost > other_cost + 100
+        self_cost > other_cost.saturating_add(100)
     }
 }
 
@@ -287,6 +345,8 @@ pub trait SearchModel {
 
     fn new_detail_accum(&self) -> DetailAccum;
 
+    fn link_precomp(&self, wb: WayBuiltins) -> Option<ModelLinkPrecomp>;
+
     #[allow(clippy::too_many_arguments)]
     fn process_section(
         &self,
@@ -296,7 +356,8 @@ pub trait SearchModel {
         profile: &CompiledProfile,
         inverse_direction: bool,
         source_node_desc: Option<&[u8]>,
-        wb: brouter_expressions::WayBuiltins,
+        wb: WayBuiltins,
+        model_precomp: ModelLinkPrecomp,
         dist: i32,
         delta_h: f64,
         elevation: f64,
@@ -338,6 +399,11 @@ impl SearchModel for StdSearchModel {
     }
 
     #[inline]
+    fn link_precomp(&self, wb: WayBuiltins) -> Option<ModelLinkPrecomp> {
+        Some(ModelLinkPrecomp::Std(StdElevationDivs::from_way(wb)))
+    }
+
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     fn process_section(
         &self,
@@ -347,7 +413,8 @@ impl SearchModel for StdSearchModel {
         profile: &CompiledProfile,
         _inverse_direction: bool,
         source_node_desc: Option<&[u8]>,
-        wb: brouter_expressions::WayBuiltins,
+        wb: WayBuiltins,
+        model_precomp: ModelLinkPrecomp,
         dist: i32,
         delta_h: f64,
         _elevation: f64,
@@ -362,22 +429,44 @@ impl SearchModel for StdSearchModel {
         collect_track: bool,
         message: Option<&mut MessageData>,
     ) -> f64 {
-        process_std_section(
-            cfg,
-            profile,
-            source_node_desc,
-            wb,
-            dist,
-            delta_h,
-            angle,
-            cosangle,
-            nsection,
-            old_prio,
-            collect_track,
-            state,
-            detail_accum,
-            message,
-        )
+        let ModelLinkPrecomp::Std(divs) = model_precomp else {
+            return -1.0;
+        };
+        if collect_track {
+            process_std_section::<true>(
+                cfg,
+                profile,
+                source_node_desc,
+                wb,
+                divs,
+                dist,
+                delta_h,
+                angle,
+                cosangle,
+                nsection,
+                old_prio,
+                state,
+                detail_accum,
+                message,
+            )
+        } else {
+            process_std_section::<false>(
+                cfg,
+                profile,
+                source_node_desc,
+                wb,
+                divs,
+                dist,
+                delta_h,
+                angle,
+                cosangle,
+                nsection,
+                old_prio,
+                state,
+                detail_accum,
+                message,
+            )
+        }
     }
 
     #[inline]
@@ -411,6 +500,11 @@ impl SearchModel for KinematicSearchModel<'_> {
     }
 
     #[inline]
+    fn link_precomp(&self, wb: WayBuiltins) -> Option<ModelLinkPrecomp> {
+        KinematicLinkParams::from_way(self.params, wb).map(ModelLinkPrecomp::Kinematic)
+    }
+
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     fn process_section(
         &self,
@@ -420,7 +514,8 @@ impl SearchModel for KinematicSearchModel<'_> {
         _profile: &CompiledProfile,
         inverse_direction: bool,
         _source_node_desc: Option<&[u8]>,
-        wb: brouter_expressions::WayBuiltins,
+        wb: WayBuiltins,
+        model_precomp: ModelLinkPrecomp,
         dist: i32,
         delta_h: f64,
         elevation: f64,
@@ -435,26 +530,54 @@ impl SearchModel for KinematicSearchModel<'_> {
         _collect_track: bool,
         message: Option<&mut MessageData>,
     ) -> f64 {
-        process_kinematic_section(
-            self.params,
-            inverse_direction,
-            wb,
-            f64::from(dist),
-            delta_h,
-            elevation,
-            angle,
-            cosangle,
-            is_startpoint,
-            nsection,
-            old_prio,
-            prio,
-            classifier_mask,
-            pre_paths,
-            self.no_cost,
-            state,
-            detail_accum,
-            message,
-        )
+        let ModelLinkPrecomp::Kinematic(klink) = model_precomp else {
+            return -1.0;
+        };
+        if message.is_some() {
+            process_kinematic_section::<true>(
+                self.params,
+                klink,
+                inverse_direction,
+                wb,
+                f64::from(dist),
+                delta_h,
+                elevation,
+                angle,
+                cosangle,
+                is_startpoint,
+                nsection,
+                old_prio,
+                prio,
+                classifier_mask,
+                pre_paths,
+                self.no_cost,
+                state,
+                detail_accum,
+                message,
+            )
+        } else {
+            process_kinematic_section::<false>(
+                self.params,
+                klink,
+                inverse_direction,
+                wb,
+                f64::from(dist),
+                delta_h,
+                elevation,
+                angle,
+                cosangle,
+                is_startpoint,
+                nsection,
+                old_prio,
+                prio,
+                classifier_mask,
+                pre_paths,
+                self.no_cost,
+                state,
+                detail_accum,
+                message,
+            )
+        }
     }
 
     #[inline]
@@ -663,10 +786,581 @@ fn apply_nogo_cost(cost: &mut i32, nogo_cost: f64) -> bool {
     true
 }
 
+/// Precomputed link-invariant integer divisors for `StdModel` elevation hysteresis.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub struct StdElevationDivs {
+    downhill_cost_div: i32,
+    downhill_max_slope_div: i32,
+    uphill_cost_div: i32,
+    uphill_max_slope_div: i32,
+}
+
+impl StdElevationDivs {
+    #[inline]
+    fn from_way(wb: WayBuiltins) -> Self {
+        let mut downhill_cost_div = wb.downhill_cost as i32;
+        if downhill_cost_div > 0 {
+            downhill_cost_div = 1_000_000 / downhill_cost_div;
+        }
+        let mut downhill_max_slope_div = wb.downhill_max_slope_cost as i32;
+        if downhill_max_slope_div > 0 {
+            downhill_max_slope_div = 1_000_000 / downhill_max_slope_div;
+        } else {
+            downhill_max_slope_div = downhill_cost_div;
+        }
+
+        let mut uphill_cost_div = wb.uphill_cost as i32;
+        if uphill_cost_div > 0 {
+            uphill_cost_div = 1_000_000 / uphill_cost_div;
+        }
+        let mut uphill_max_slope_div = wb.uphill_max_slope_cost as i32;
+        if uphill_max_slope_div > 0 {
+            uphill_max_slope_div = 1_000_000 / uphill_max_slope_div;
+        } else {
+            uphill_max_slope_div = uphill_cost_div;
+        }
+
+        Self {
+            downhill_cost_div,
+            downhill_max_slope_div,
+            uphill_cost_div,
+            uphill_max_slope_div,
+        }
+    }
+}
+
+/// Precomputed link-invariant speed/energy thresholds for `KinematicModel`.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub struct KinematicLinkParams {
+    eff_limit: f64,
+    emax: f64,
+    elow: f64,
+}
+
+impl KinematicLinkParams {
+    #[inline]
+    fn from_way(km: &KinematicParams, wb: WayBuiltins) -> Option<Self> {
+        let eff_limit = km.effective_speed_limit(wb.max_speed, wb.min_speed);
+        let emax = 0.5 * km.total_weight * eff_limit * eff_limit;
+        if emax <= 0.0 {
+            return None;
+        }
+        let vb = km.breaking_speed(eff_limit);
+        let elow = 0.5 * km.total_weight * vb * vb;
+        Some(Self {
+            eff_limit,
+            emax,
+            elow,
+        })
+    }
+}
+
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub enum ModelLinkPrecomp {
+    Std(StdElevationDivs),
+    Kinematic(KinematicLinkParams),
+}
+
+/// Precomputed per-subsection geometry & distance result for hoisting across multiple A\* holders.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SectionGeoEval {
+    pub lon2: i32,
+    pub lat2: i32,
+    pub origin_ele2: i16,
+    pub dist_m: i32,
+    pub way_fraction: f64,
+    pub stop_at_endpoint: bool,
+}
+
+/// Link-invariant state precomputed once when expanding multiple incoming holders (`holder_buf.len() > 1`)
+/// over the same outgoing link in `run_astar`.
+#[derive(Debug)]
+pub(crate) struct PreparedLink<'a> {
+    source_id: NodeId,
+    target_id: NodeId,
+    link_id: LinkId,
+    source_lon: i32,
+    source_lat: i32,
+    source_has_restrictions: bool,
+    source_node_desc: Option<&'a [u8]>,
+    wb: WayBuiltins,
+    classifier_mask: i32,
+    model_precomp: ModelLinkPrecomp,
+    nogo_cost: f64,
+    reached_endpoint: bool,
+    ref_track_penalty: i32,
+    target_node_eval: Option<NodeBuiltins>,
+    sections: &'a [SectionGeoEval],
+}
+
+impl<'a> PreparedLink<'a> {
+    /// Precomputes all link-invariant evaluation (way builtins, geometry decode, section distances,
+    /// nogos, endpoint snap, and target node evaluation) once for a non-detail A\* expansion.
+    ///
+    /// Precondition: `ctx` must not have an active start-snap target (`ctx.active_target` and
+    /// `ctx.pending_endpoint` must be `None`); `end_target` is strictly for endpoint snapping
+    /// (`is_endpoint = true`). Start-segment matching and detail replay must use [`advance_link`].
+    ///
+    /// Returns `None` if the link is unconditionally forbidden/unreachable for every incoming holder.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare<M: SearchModel>(
+        source_id: NodeId,
+        link_id: LinkId,
+        arena: &'a GraphArena,
+        model: &M,
+        ctx: &mut SearchContext,
+        way_eval: &mut WayEvaluator,
+        node_eval: &mut NodeEvaluator,
+        ref_track: Option<&OsmTrack>,
+        end_target: Option<SegmentTarget>,
+        transfer_buf: &mut Vec<TransferNode>,
+        section_evals: &'a mut Vec<SectionGeoEval>,
+    ) -> Option<Self> {
+        debug_assert!(
+            ctx.active_target.is_none() && ctx.pending_endpoint.is_none(),
+            "PreparedLink::prepare is strictly for non-detail A* transitions without a start target"
+        );
+        let link = arena.link(link_id);
+        let target_id = link.target(source_id);
+        let is_reverse = link.is_reverse(source_id);
+        let desc = arena.link_description(link)?;
+
+        let wb = way_eval.evaluate_by_id(
+            ctx.inverse_direction ^ is_reverse,
+            arena.generation(),
+            link.desc_id(),
+            desc,
+        );
+        if wb.cost_factor > 9998.0 {
+            return None;
+        }
+        let model_precomp = model.link_precomp(wb)?;
+
+        let source_node = arena.node(source_id);
+        let target_node = arena.node(target_id);
+
+        transfer_buf.clear();
+        if let Some(geom) = arena.link_geometry(link) {
+            decode_geometry(
+                geom,
+                source_node.coord,
+                source_node.selev,
+                target_node.coord,
+                target_node.selev,
+                is_reverse,
+                transfer_buf,
+            )
+            .ok()?;
+        }
+
+        let is_final_link = end_target.is_some();
+        if let Some(target) = end_target {
+            ctx.set_waypoint(target, None, true);
+        }
+
+        section_evals.clear();
+        let n_sections = transfer_buf.len() + 1;
+        let mut lon1 = source_node.coord.ilon;
+        let mut lat1 = source_node.coord.ilat;
+        let mut nogo_cost = 0.0f64;
+        let mut link_dist_total = 0i32;
+        let mut reached_endpoint = false;
+
+        for nsection in 0..n_sections {
+            let (lon2, lat2, origin_ele2) = if nsection < transfer_buf.len() {
+                let tn = transfer_buf[nsection];
+                (tn.coord.ilon, tn.coord.ilat, tn.selev)
+            } else {
+                (
+                    target_node.coord.ilon,
+                    target_node.coord.ilat,
+                    target_node.selev,
+                )
+            };
+
+            let seg = ctx.calc_distance(lon1, lat1, lon2, lat2, nogo_cost);
+            nogo_cost = seg.nogo_cost;
+            let stop_at_endpoint = seg.shortest_match && ctx.is_endpoint;
+            link_dist_total += seg.dist_m;
+
+            section_evals.push(SectionGeoEval {
+                lon2,
+                lat2,
+                origin_ele2,
+                dist_m: seg.dist_m,
+                way_fraction: seg.way_fraction,
+                stop_at_endpoint,
+            });
+
+            if stop_at_endpoint {
+                reached_endpoint = true;
+                break;
+            }
+            lon1 = lon2;
+            lat1 = lat2;
+        }
+
+        if is_final_link {
+            ctx.unset_waypoint();
+            if !reached_endpoint {
+                return None;
+            }
+        }
+
+        if !nogo_cost.is_finite() || nogo_cost < 0.0 {
+            return None;
+        }
+
+        let target_node_eval = if !reached_endpoint
+            && let Some(node_desc) = arena.node_description(target_node)
+        {
+            let node_access_granted = !model.is_kinematic() && wb.node_access_granted != 0.0;
+            let nb = node_eval.evaluate_by_id(
+                node_access_granted,
+                arena.generation(),
+                target_node.desc_id(),
+                node_desc,
+                Some(way_eval.current_outputs()),
+            );
+            if nb.initial_cost >= 1_000_000.0 {
+                return None;
+            }
+            Some(nb)
+        } else {
+            None
+        };
+
+        let ref_track_penalty = if !reached_endpoint
+            && let Some(rt) = ref_track
+            && rt.contains_node(target_node.coord.pack_id())
+            && rt.contains_node(source_node.coord.pack_id())
+        {
+            link_dist_total
+        } else {
+            0
+        };
+
+        Some(Self {
+            source_id,
+            target_id,
+            link_id,
+            source_lon: source_node.coord.ilon,
+            source_lat: source_node.coord.ilat,
+            source_has_restrictions: source_node.has_restrictions(),
+            source_node_desc: arena.node_description(source_node),
+            wb,
+            classifier_mask: wb.classifier_mask as i32,
+            model_precomp,
+            nogo_cost,
+            reached_endpoint,
+            ref_track_penalty,
+            target_node_eval,
+            sections: section_evals.as_slice(),
+        })
+    }
+}
+
+/// Expands a single incoming `origin` state across a pre-evaluated [`PreparedLink`] during
+/// non-detail A\* search (`holder_buf.len() > 1`), avoiding repeated link-invariant work.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn advance_prepared_link<M: SearchModel>(
+    prepared: &PreparedLink<'_>,
+    origin: &PathState<M::State>,
+    arena: &GraphArena,
+    model: &M,
+    ctx: &SearchContext,
+    pre_paths: &[PrePath],
+) -> Option<PathState<M::State>> {
+    let wb = prepared.wb;
+    let is_traffic_backbone = origin.cost == 0 && wb.is_traffic_backbone > 0.0;
+    let last_prio = origin.priority_classifier;
+
+    let next_depth = (origin.tree_depth() + 1).min(2);
+    let init_bitfield =
+        (origin.bitfield & !(SNAPPED_ENDPOINT_BIT | DEPTH_MASK)) | (next_depth << DEPTH_SHIFT);
+
+    let mut path = PathState {
+        cost: origin.cost,
+        airdistance: 0,
+        target_node: prepared.target_id,
+        link_raw: prepared.link_id.0,
+        parent_idx: NO_PARENT,
+        origin_lon: origin.origin_lon,
+        origin_lat: origin.origin_lat,
+        last_classifier: origin.last_classifier,
+        last_initial_cost: origin.last_initial_cost,
+        priority_classifier: wb.priority_classifier as i32,
+        selev: origin.selev,
+        bitfield: init_bitfield,
+        model_state: origin.model_state,
+    };
+
+    // Initial cost on classifier change
+    let new_classifier = wb.initial_classifier;
+    let new_initial_cost = wb.initial_cost;
+    let classifier_diff = new_classifier - path.last_classifier;
+    if new_classifier != 0.0 && path.last_classifier != 0.0 && classifier_diff.abs() > 0.0005 {
+        let ic = if ctx.inverse_direction {
+            path.last_initial_cost
+        } else {
+            new_initial_cost
+        };
+        if ic >= 1_000_000.0 {
+            return None;
+        }
+        path.cost += ic as i32;
+    }
+    path.last_classifier = new_classifier;
+    path.last_initial_cost = new_initial_cost;
+
+    // Destination-only access logic (bit 64 in classifier_mask)
+    let classifier_mask = prepared.classifier_mask;
+    let new_dest = (classifier_mask & 64) != 0;
+    let old_dest = path.get_bit(IS_ON_DESTINATION_BIT);
+    if path.get_bit(PATH_START_BIT) {
+        path.set_bit(PATH_START_BIT, false);
+        path.set_bit(CAN_LEAVE_DESTINATION_BIT, new_dest);
+        path.set_bit(HAD_DESTINATION_START_BIT, new_dest);
+    } else if old_dest && !new_dest {
+        if path.get_bit(CAN_LEAVE_DESTINATION_BIT) {
+            path.set_bit(CAN_LEAVE_DESTINATION_BIT, false);
+        } else {
+            return None;
+        }
+    }
+    path.set_bit(IS_ON_DESTINATION_BIT, new_dest);
+
+    let mut lon0 = origin.origin_lon;
+    let mut lat0 = origin.origin_lat;
+    let mut lon1 = prepared.source_lon;
+    let mut lat1 = prepared.source_lat;
+    let mut ele1 = origin.selev;
+
+    let crossing_possible = ctx.config.bike_mode
+        && ctx.config.consider_crossing
+        && last_prio > 0
+        && last_prio >= ctx.config.crossing_prio_h
+        && path.priority_classifier <= ctx.config.crossing_prio_l
+        && prepared.source_node_desc.is_some()
+        && (ctx.config.cost_to_left_from_h.iter().any(|&c| c != 0)
+            || ctx.config.cost_to_right_from_h.iter().any(|&c| c != 0));
+    let need_angle_base = model.is_kinematic() || wb.turn_cost != 0.0;
+
+    let n_sections = prepared.sections.len();
+    for (nsection, se) in prepared.sections.iter().enumerate() {
+        path.origin_lon = lon1;
+        path.origin_lat = lat1;
+
+        let lon2 = se.lon2;
+        let lat2 = se.lat2;
+        let is_startpoint = lon0 == -1 && lat0 == -1;
+
+        // Turn restriction check on first section
+        if nsection == 0
+            && ctx.config.consider_turn_restrictions
+            && !is_startpoint
+            && prepared.source_has_restrictions
+        {
+            let restrictions = arena.node_restrictions(prepared.source_id);
+            let bike_or_foot = ctx.config.bike_mode || ctx.config.foot_mode;
+            let forbidden = if ctx.inverse_direction {
+                is_turn_forbidden(
+                    restrictions,
+                    lon2,
+                    lat2,
+                    lon0,
+                    lat0,
+                    bike_or_foot,
+                    ctx.config.car_mode,
+                )
+            } else {
+                is_turn_forbidden(
+                    restrictions,
+                    lon0,
+                    lat0,
+                    lon2,
+                    lat2,
+                    bike_or_foot,
+                    ctx.config.car_mode,
+                )
+            };
+            if forbidden {
+                return None;
+            }
+        }
+
+        let mut ele2 = if se.stop_at_endpoint {
+            interpolate_ele(ele1, se.origin_ele2, se.way_fraction)
+        } else {
+            se.origin_ele2
+        };
+
+        let dist = se.dist_m;
+        let need_angle = need_angle_base || (nsection == 0 && crossing_possible);
+        let (angle, cosangle) = if need_angle {
+            if is_startpoint {
+                if ctx.start_direction_valid {
+                    if let Some(sd) = ctx.start_direction {
+                        let dir = f64::from(sd) * DEG_TO_RAD;
+                        let [lon2m, lat2m] = lon_lat_to_meter_scales(lat1);
+                        lon0 = lon1 - (1000.0 * dir.sin() / lon2m) as i32;
+                        lat0 = lat1 - (1000.0 * dir.cos() / lat2m) as i32;
+                    }
+                } else {
+                    lon0 = lon1 - (lon2 - lon1);
+                    lat0 = lat1 - (lat2 - lat1);
+                }
+            }
+            let ang = calc_angle(lon0, lat0, lon1, lat1, lon2, lat2);
+            (ang.angle_deg, ang.cos_angle)
+        } else {
+            (0.0, 1.0)
+        };
+
+        let mut delta_h = 0.0;
+        if ele2 == i16::MIN {
+            ele2 = ele1;
+        }
+        if ele1 != i16::MIN {
+            delta_h = f64::from(i32::from(ele2) - i32::from(ele1)) / 4.0;
+            if ctx.inverse_direction {
+                delta_h = -delta_h;
+            }
+        }
+        let elevation = if ele2 == i16::MIN {
+            100.0
+        } else {
+            f64::from(ele2) / 4.0
+        };
+
+        let mut section_cost = model.process_section(
+            &mut path.model_state,
+            None,
+            &ctx.config,
+            &ctx.profile,
+            ctx.inverse_direction,
+            if nsection == 0 && ctx.config.bike_mode && ctx.config.consider_crossing {
+                prepared.source_node_desc
+            } else {
+                None
+            },
+            wb,
+            prepared.model_precomp,
+            dist,
+            delta_h,
+            elevation,
+            angle,
+            cosangle,
+            is_startpoint,
+            nsection,
+            last_prio,
+            path.priority_classifier,
+            classifier_mask,
+            pre_paths,
+            false,
+            None,
+        );
+
+        if section_cost < 0.0 || section_cost + f64::from(path.cost) >= 2_000_000_000.0 {
+            return None;
+        }
+        if is_traffic_backbone {
+            section_cost = 0.0;
+        }
+        path.cost += section_cost as i32;
+
+        if se.stop_at_endpoint {
+            if !apply_nogo_cost(&mut path.cost, prepared.nogo_cost) {
+                return None;
+            }
+            path.set_snapped_endpoint(true);
+            path.selev = ele2;
+            return Some(path);
+        }
+
+        if nsection + 1 == n_sections {
+            path.cost += prepared.ref_track_penalty;
+            path.selev = ele2;
+            break;
+        }
+
+        lon0 = lon1;
+        lat0 = lat1;
+        lon1 = lon2;
+        lat1 = lat2;
+        ele1 = ele2;
+    }
+
+    if !apply_nogo_cost(&mut path.cost, prepared.nogo_cost) {
+        return None;
+    }
+
+    if !prepared.reached_endpoint
+        && let Some(nb) = prepared.target_node_eval
+    {
+        if f64::from(nb.initial_cost) + f64::from(path.cost) >= 2_000_000_000.0 {
+            return None;
+        }
+        model.apply_target_node(&mut path.model_state, nb.max_speed, None);
+        path.cost += nb.initial_cost as i32;
+    }
+
+    Some(path)
+}
+
 /// Expands `origin` across `link_id`, computing all way, turn, elevation, nogo, and node costs.
 /// Returns `None` if the transition is forbidden or exceeds cost limits.
 #[allow(clippy::too_many_arguments)]
+#[inline]
 pub fn advance_link<M: SearchModel>(
+    origin: &PathState<M::State>,
+    link_id: LinkId,
+    arena: &GraphArena,
+    model: &M,
+    ctx: &mut SearchContext,
+    way_eval: &mut WayEvaluator,
+    node_eval: &mut NodeEvaluator,
+    ref_track: Option<&OsmTrack>,
+    pre_paths: &[PrePath],
+    detail: Option<&mut DetailCollector>,
+    transfer_buf: &mut Vec<TransferNode>,
+) -> Option<PathState<M::State>> {
+    if detail.is_some() {
+        advance_link_impl::<M, true>(
+            origin,
+            link_id,
+            arena,
+            model,
+            ctx,
+            way_eval,
+            node_eval,
+            ref_track,
+            pre_paths,
+            detail,
+            transfer_buf,
+        )
+    } else {
+        advance_link_impl::<M, false>(
+            origin,
+            link_id,
+            arena,
+            model,
+            ctx,
+            way_eval,
+            node_eval,
+            ref_track,
+            pre_paths,
+            None,
+            transfer_buf,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn advance_link_impl<M: SearchModel, const RECORD_DETAIL: bool>(
     origin: &PathState<M::State>,
     link_id: LinkId,
     arena: &GraphArena,
@@ -684,16 +1378,26 @@ pub fn advance_link<M: SearchModel>(
     let target_id = link.target(source_id);
     let is_reverse = link.is_reverse(source_id);
 
-    let source_node = arena.node(source_id);
-    let target_node = arena.node(target_id);
-
     let desc = arena.link_description(link)?;
 
-    let record_detail = detail.is_some();
-    let permissive_detour = detail.as_deref().is_some_and(|d| d.permissive_detour);
-    let collect_track = record_detail && !permissive_detour;
+    let permissive_detour = RECORD_DETAIL && detail.as_deref().is_some_and(|d| d.permissive_detour);
+
+    let wb = way_eval.evaluate_by_id(
+        ctx.inverse_direction ^ is_reverse,
+        arena.generation(),
+        link.desc_id(),
+        desc,
+    );
+    let cost_factor = wb.cost_factor;
+    if cost_factor > 9998.0 && !permissive_detour {
+        return None;
+    }
+
+    let source_node = arena.node(source_id);
+    let target_node = arena.node(target_id);
+    let collect_track = RECORD_DETAIL && !permissive_detour;
     let mut accum = detail.as_deref().map(|d| d.accum);
-    let mut section_msg = record_detail.then(MessageData::default);
+    let mut section_msg = RECORD_DETAIL.then(MessageData::default);
     let mut link_elems: Vec<PathElement> = Vec::new();
 
     let next_depth = (origin.tree_depth() + 1).min(2);
@@ -710,22 +1414,14 @@ pub fn advance_link<M: SearchModel>(
         origin_lat: origin.origin_lat,
         last_classifier: origin.last_classifier,
         last_initial_cost: origin.last_initial_cost,
-        priority_classifier: origin.priority_classifier,
+        priority_classifier: wb.priority_classifier as i32,
         selev: origin.selev,
         bitfield: init_bitfield,
         model_state: origin.model_state,
     };
 
-    let wb = way_eval.evaluate_by_id(
-        ctx.inverse_direction ^ is_reverse,
-        arena.generation(),
-        link.desc_id(),
-        desc,
-    );
-    let cost_factor = wb.cost_factor;
     let is_traffic_backbone = path.cost == 0 && wb.is_traffic_backbone > 0.0;
-    let last_prio = path.priority_classifier;
-    path.priority_classifier = wb.priority_classifier as i32;
+    let last_prio = origin.priority_classifier;
 
     // Initial cost on classifier change
     let new_classifier = wb.initial_classifier;
@@ -766,6 +1462,8 @@ pub fn advance_link<M: SearchModel>(
     }
     path.set_bit(IS_ON_DESTINATION_BIT, new_dest);
 
+    let model_precomp = model.link_precomp(wb)?;
+
     // Decode intermediate shape points
     transfer_buf.clear();
     if let Some(geom) = arena.link_geometry(link) {
@@ -790,7 +1488,7 @@ pub fn advance_link<M: SearchModel>(
     let mut nogo_cost = 0.0f64;
 
     let n_sections = transfer_buf.len() + 1;
-    let way_desc_str: Option<Arc<str>> = record_detail.then(|| {
+    let way_desc_str: Option<Arc<str>> = RECORD_DETAIL.then(|| {
         Arc::from(
             ctx.profile
                 .lookups
@@ -798,6 +1496,17 @@ pub fn advance_link<M: SearchModel>(
                 .key_value_description(ctx.inverse_direction ^ is_reverse, desc),
         )
     });
+    let source_node_desc = arena.node_description(source_node);
+    let crossing_possible = !RECORD_DETAIL
+        && ctx.config.bike_mode
+        && ctx.config.consider_crossing
+        && last_prio > 0
+        && last_prio >= ctx.config.crossing_prio_h
+        && path.priority_classifier <= ctx.config.crossing_prio_l
+        && source_node_desc.is_some()
+        && (ctx.config.cost_to_left_from_h.iter().any(|&c| c != 0)
+            || ctx.config.cost_to_right_from_h.iter().any(|&c| c != 0));
+    let need_angle_base = RECORD_DETAIL || model.is_kinematic() || wb.turn_cost != 0.0;
 
     for nsection in 0..n_sections {
         path.origin_lon = lon1;
@@ -903,23 +1612,27 @@ pub fn advance_link<M: SearchModel>(
         }
         link_dist_total += dist;
 
-        if is_startpoint {
-            if ctx.start_direction_valid {
-                if let Some(sd) = ctx.start_direction {
-                    let dir = f64::from(sd) * DEG_TO_RAD;
-                    let [lon2m, lat2m] = lon_lat_to_meter_scales(lat1);
-                    lon0 = lon1 - (1000.0 * dir.sin() / lon2m) as i32;
-                    lat0 = lat1 - (1000.0 * dir.cos() / lat2m) as i32;
+        let need_angle = need_angle_base || (nsection == 0 && crossing_possible);
+        let (angle, cosangle) = if need_angle {
+            if is_startpoint {
+                if ctx.start_direction_valid {
+                    if let Some(sd) = ctx.start_direction {
+                        let dir = f64::from(sd) * DEG_TO_RAD;
+                        let [lon2m, lat2m] = lon_lat_to_meter_scales(lat1);
+                        lon0 = lon1 - (1000.0 * dir.sin() / lon2m) as i32;
+                        lat0 = lat1 - (1000.0 * dir.cos() / lat2m) as i32;
+                    }
+                } else {
+                    lon0 = lon1 - (lon2 - lon1);
+                    lat0 = lat1 - (lat2 - lat1);
                 }
-            } else {
-                lon0 = lon1 - (lon2 - lon1);
-                lat0 = lat1 - (lat2 - lat1);
             }
-        }
 
-        let ang = calc_angle(lon0, lat0, lon1, lat1, lon2, lat2);
-        let angle = ang.angle_deg;
-        let cosangle = ang.cos_angle;
+            let ang = calc_angle(lon0, lat0, lon1, lat1, lon2, lat2);
+            (ang.angle_deg, ang.cos_angle)
+        } else {
+            (0.0, 1.0)
+        };
 
         let mut delta_h = 0.0;
         if ele2 == i16::MIN {
@@ -944,11 +1657,12 @@ pub fn advance_link<M: SearchModel>(
             &ctx.profile,
             ctx.inverse_direction,
             if nsection == 0 && ctx.config.bike_mode && ctx.config.consider_crossing {
-                arena.node_description(source_node)
+                source_node_desc
             } else {
                 None
             },
             wb,
+            model_precomp,
             dist,
             delta_h,
             elevation,
@@ -964,10 +1678,7 @@ pub fn advance_link<M: SearchModel>(
             section_msg.as_mut(),
         );
 
-        if section_cost < 0.0
-            || (cost_factor > 9998.0 && !permissive_detour)
-            || section_cost + f64::from(path.cost) >= 2_000_000_000.0
-        {
+        if section_cost < 0.0 || section_cost + f64::from(path.cost) >= 2_000_000_000.0 {
             return None;
         }
         if is_traffic_backbone {
@@ -1101,18 +1812,19 @@ pub fn advance_link<M: SearchModel>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn process_std_section(
+#[inline]
+fn process_std_section<const DETAIL_MODE: bool>(
     cfg: &crate::config::RoutingConfig,
     profile: &CompiledProfile,
     source_node_desc: Option<&[u8]>,
-    wb: brouter_expressions::WayBuiltins,
+    wb: WayBuiltins,
+    divs: StdElevationDivs,
     dist: i32,
     delta_h: f64,
     angle: f64,
     cosangle: f64,
     nsection: usize,
     old_prio: i32,
-    detail_mode: bool,
     state: &mut StdModelState,
     detail_accum: Option<&mut DetailAccum>,
     mut message: Option<&mut MessageData>,
@@ -1138,29 +1850,16 @@ fn process_std_section(
         wb.downhill_cost_factor
     };
 
-    *downhill_cost_div = wb.downhill_cost as i32;
-    if *downhill_cost_div > 0 {
-        *downhill_cost_div = 1_000_000 / *downhill_cost_div;
-    }
-    let mut downhill_max_slope_div = wb.downhill_max_slope_cost as i32;
-    if downhill_max_slope_div > 0 {
-        downhill_max_slope_div = 1_000_000 / downhill_max_slope_div;
-    } else {
-        downhill_max_slope_div = *downhill_cost_div;
-    }
+    *downhill_cost_div = divs.downhill_cost_div;
+    let downhill_max_slope_div = divs.downhill_max_slope_div;
+    *uphill_cost_div = divs.uphill_cost_div;
+    let uphill_max_slope_div = divs.uphill_max_slope_div;
 
-    *uphill_cost_div = wb.uphill_cost as i32;
-    if *uphill_cost_div > 0 {
-        *uphill_cost_div = 1_000_000 / *uphill_cost_div;
-    }
-    let mut uphill_max_slope_div = wb.uphill_max_slope_cost as i32;
-    if uphill_max_slope_div > 0 {
-        uphill_max_slope_div = 1_000_000 / uphill_max_slope_div;
+    let mut turncost = if turncostbase == 0.0 {
+        0
     } else {
-        uphill_max_slope_div = *uphill_cost_div;
-    }
-
-    let mut turncost = ((1.0 - cosangle) * f64::from(turncostbase) + 0.2) as i32;
+        ((1.0 - cosangle) * f64::from(turncostbase) + 0.2) as i32
+    };
 
     // Bike crossing penalty (matches StdPath lines 94-140)
     let new_prio = wb.priority_classifier as i32;
@@ -1253,7 +1952,7 @@ fn process_std_section(
     section_cost += f64::from(dist as f32 * eff_cf + 0.5);
 
     // Kinematic travel time & energy estimation (detail mode only)
-    if detail_mode
+    if DETAIL_MODE
         && let Some(accum) = detail_accum
     {
         match accum {
@@ -1331,10 +2030,12 @@ fn solve_cubic(a: f64, c: f64, d: f64) -> f64 {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn process_kinematic_section(
+#[inline]
+fn process_kinematic_section<const RECORD_DETAIL: bool>(
     km: &KinematicParams,
+    klink: KinematicLinkParams,
     inverse_direction: bool,
-    wb: brouter_expressions::WayBuiltins,
+    wb: WayBuiltins,
     dist: f64,
     delta_h: f64,
     elevation: f64,
@@ -1420,7 +2121,9 @@ fn process_kinematic_section(
             if turn_speed > junction_speed {
                 turn_speed = junction_speed;
             }
-            if let Some(m) = message.as_deref_mut() {
+            if RECORD_DETAIL
+                && let Some(m) = message.as_deref_mut()
+            {
                 m.vnode0 = (junction_speed * 3.6 + 0.5) as i32;
             }
         }
@@ -1435,13 +2138,9 @@ fn process_kinematic_section(
     let f_air = km.f_air * (1.0 + tcorr - ecorr);
 
     let fh = delta_h * km.total_weight * GRAVITY / dist;
-    let eff_limit = km.effective_speed_limit(wb.max_speed, wb.min_speed);
-    let emax = 0.5 * km.total_weight * eff_limit * eff_limit;
-    if emax <= 0.0 {
-        return -1.0;
-    }
-    let vb = km.breaking_speed(eff_limit);
-    let elow = 0.5 * km.total_weight * vb * vb;
+    let eff_limit = klink.eff_limit;
+    let emax = klink.emax;
+    let elow = klink.elow;
 
     let mut elapsed_time = 0.0;
     let mut dissipated_energy = 0.0;
@@ -1521,7 +2220,9 @@ fn process_kinematic_section(
     let distance_cost = (km.pw * elapsed_time + dissipated_energy) / km.cost0;
     let cf = wb.cost_factor;
 
-    if let Some(m) = message {
+    if RECORD_DETAIL
+        && let Some(m) = message
+    {
         m.costfactor = (distance_cost / dist) as f32;
         m.vmax = (f64::from(wb.max_speed) + 0.5) as i32;
         m.vmax_explicit = (f64::from(wb.max_speed_explicit) + 0.5) as i32;
@@ -1636,5 +2337,76 @@ mod tests {
         assert_eq!(k1.model_state.elevation_correction(), 0);
         assert!(k1.definitely_worse_than(&k2));
         assert!(!k2.definitely_worse_than(&k1));
+    }
+
+    #[test]
+    fn breaking_speed_cache_matches_uncached_bit_for_bit() {
+        let vmax = 80.0 / 3.6;
+        let f_air = 0.4;
+        let p_standby = 250.0;
+        let f_roll = 232.0;
+        let pw = 2.0 * f_air * vmax * vmax * vmax - p_standby;
+        let cost0 = (pw + p_standby) / vmax + f_roll + f_air * vmax * vmax;
+        let km = KinematicParams {
+            turn_angle_decay_time: 5.0,
+            f_roll,
+            f_air,
+            f_recup: 400.0,
+            p_standby,
+            outside_temp: 20.0,
+            recup_efficiency: 0.7,
+            total_weight: 1640.0,
+            vmax,
+            left_way_speed: 12.0 / 3.6,
+            right_way_speed: 12.0 / 3.6,
+            pw,
+            cost0,
+            breaking_speed_cache: BreakingSpeedCache::default(),
+        };
+
+        let speed = 10.0;
+        let original = km.breaking_speed(speed);
+        let mut changed = km.clone();
+        changed.f_roll *= 2.0;
+        let expected = changed.compute_breaking_speed(speed);
+        assert_ne!(original.to_bits(), expected.to_bits());
+        assert_eq!(changed.breaking_speed(speed).to_bits(), expected.to_bits());
+        assert_eq!(km.breaking_speed(speed).to_bits(), original.to_bits());
+
+        let mut speeds: Vec<f64> = (1..=24).map(|k| f64::from(k * 5) / 3.6).collect();
+        speeds.extend_from_slice(&[0.1, 1.0, -0.0, f64::NAN]);
+
+        for _round in 0..3 {
+            for &vl in &speeds {
+                let cached = km.breaking_speed(vl);
+                let direct = km.compute_breaking_speed(vl);
+                assert_eq!(cached.to_bits(), direct.to_bits(), "mismatch for vl={vl}");
+            }
+        }
+    }
+
+    #[test]
+    fn definitely_worse_than_saturates_without_overflow() {
+        let a = StdSearchState {
+            cost: i32::MAX,
+            ..StdSearchState::seed(NodeId(1), 0)
+        };
+        let mut b = StdSearchState {
+            cost: i32::MAX - 10,
+            ..StdSearchState::seed(NodeId(1), 0)
+        };
+        b.model_state.ehbu = 1_000_000;
+        b.model_state.uphill_cost_div = 1;
+        assert!(!a.definitely_worse_than(&b));
+
+        let ka = KinematicSearchState {
+            cost: i32::MAX,
+            ..KinematicSearchState::seed(NodeId(1), 0)
+        };
+        let kb = KinematicSearchState {
+            cost: i32::MAX - 50,
+            ..KinematicSearchState::seed(NodeId(1), 0)
+        };
+        assert!(!ka.definitely_worse_than(&kb));
     }
 }
