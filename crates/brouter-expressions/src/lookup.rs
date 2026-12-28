@@ -219,19 +219,41 @@ impl LookupTable {
 
     /// Sets a lookup slot directly by numeric index (used for pseudo-tags / relations).
     pub fn set_value_index(&self, name: &str, value_index: i32, ld: &mut [i32]) {
-        let Some(&num) = self.name_to_idx.get(name) else {
-            return;
-        };
-        if value_index >= 0 && (value_index as usize) < self.values[num].len() {
+        if let Some(&num) = self.name_to_idx.get(name) {
+            self.set_value_index_by_idx(num, value_index, ld);
+        }
+    }
+
+    /// Sets a lookup slot directly by pre-resolved name index and value index.
+    #[inline]
+    pub fn set_value_index_by_idx(&self, num: usize, value_index: i32, ld: &mut [i32]) {
+        if num < self.values.len()
+            && num < ld.len()
+            && value_index >= 0
+            && (value_index as usize) < self.values[num].len()
+        {
             ld[num] = value_index;
         }
     }
 
     /// Special relation helper matching `BExpressionContext.addSmallestLookupValue`.
-    pub fn add_smallest_value_index(&self, name: &str, mut value_index: i32, ld: &mut [i32]) {
-        let Some(&num) = self.name_to_idx.get(name) else {
+    pub fn add_smallest_value_index(&self, name: &str, value_index: i32, ld: &mut [i32]) {
+        if let Some(&num) = self.name_to_idx.get(name) {
+            self.add_smallest_value_index_by_idx(num, value_index, ld);
+        }
+    }
+
+    /// Special relation helper by pre-resolved name index matching `addSmallestLookupValue`.
+    #[inline]
+    pub fn add_smallest_value_index_by_idx(
+        &self,
+        num: usize,
+        mut value_index: i32,
+        ld: &mut [i32],
+    ) {
+        if num >= self.values.len() || num >= ld.len() {
             return;
-        };
+        }
         let nvalues = self.values[num].len() as i32;
         let old = ld[num];
         if old > 1 && old < value_index {
