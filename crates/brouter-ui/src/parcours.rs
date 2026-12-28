@@ -9,8 +9,8 @@ use std::sync::Arc;
 use brouter_util::escape_xml10;
 use serde::{Deserialize, Serialize};
 
-use crate::api::{ComputedRoute, WaypointPt, downsample_lon_lat, haversine_m, is_valid_lon_lat};
-use crate::enrichment::{PinnedPoi, project_onto_route};
+use crate::api::{ComputedRoute, WaypointPt, haversine_m, is_valid_lon_lat};
+use crate::enrichment::{PinnedPoi, RouteProjectionIndex};
 
 /// High-contrast jewel/magenta/teal palette for mandatory parcours overlays,
 /// deliberately distinct from BRouter's green-blue-yellow-orange-red slope ramp.
@@ -50,28 +50,11 @@ pub struct ParcoursSegment {
     pub id: u64,
     pub name: String,
     pub points: Arc<[GpxTrackPoint]>,
-    pub fit_json: Arc<str>,
     pub distance_m: i32,
     pub ascent_m: i32,
     pub descent_m: i32,
     pub color: &'static str,
     pub visible: bool,
-}
-
-/// Precomputes the two corners Leaflet needs to fit the full segment.
-pub fn build_segment_fit_json(points: &[GpxTrackPoint]) -> Arc<str> {
-    let Some(first) = points.first() else {
-        return Arc::from("[]");
-    };
-    let mut min = [first.lon, first.lat];
-    let mut max = min;
-    for point in &points[1..] {
-        min[0] = min[0].min(point.lon);
-        min[1] = min[1].min(point.lat);
-        max[0] = max[0].max(point.lon);
-        max[1] = max[1].max(point.lat);
-    }
-    Arc::from(serde_json::to_string(&[min, max]).expect("coordinates serialize to JSON"))
 }
 
 impl ParcoursSegment {
@@ -85,6 +68,21 @@ impl ParcoursSegment {
 
     pub fn coords(&self) -> Vec<(f64, f64)> {
         self.points.iter().map(|p| (p.lon, p.lat)).collect()
+    }
+
+    pub fn geo_bounds(&self) -> Option<(f64, f64, f64, f64)> {
+        if self.points.len() < 2 {
+            return None;
+        }
+        let (mut west, mut east) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut south, mut north) = (f64::INFINITY, f64::NEG_INFINITY);
+        for p in self.points.iter() {
+            west = west.min(p.lon);
+            east = east.max(p.lon);
+            south = south.min(p.lat);
+            north = north.max(p.lat);
+        }
+        Some((west, south, east, north))
     }
 
     pub fn reverse_direction(&mut self) {
@@ -632,11 +630,10 @@ pub fn export_course_gpx(
 // Garmin Connect can skip waypoints away from the track. Place reminders on
 // the course without moving the actual pins or adding detours.
 fn write_course_reminders(out: &mut String, route: &ComputedRoute, pins: &[PinnedPoi]) {
+    let route_index = RouteProjectionIndex::new(&route.points);
     let mut reminders: Vec<_> = pins
         .iter()
-        .filter_map(|pin| {
-            project_onto_route(&route.points, pin.lon, pin.lat).map(|pos| (pos, pin))
-        })
+        .filter_map(|pin| route_index.project(pin.lon, pin.lat).map(|pos| (pos, pin)))
         .collect();
     reminders.sort_by(|(a, _), (b, _)| a.cum_dist_m.total_cmp(&b.cum_dist_m));
 
@@ -760,27 +757,33 @@ pub fn export_stitched_race_gpx(
     )
 }
 
-/// Builds a JSON coordinate array `[[lon, lat], ...]` covering all visible parcours segments
-/// and routed free legs for `map_bridge::fit_route`.
-pub fn collect_race_fit_coords_json(
+/// Computes the combined geographic bounding box `(west, south, east, north)` covering all
+/// visible parcours segments and routed free legs for `map_bridge::fit_geo_bounds`.
+pub fn collect_race_fit_bounds(
     segments: &[ParcoursSegment],
     free_legs: &HashMap<FreeLegKey, SavedFreeLeg>,
-) -> Option<String> {
-    let mut coords: Vec<[f64; 2]> = Vec::new();
+) -> Option<(f64, f64, f64, f64)> {
+    let mut bounds: Option<(f64, f64, f64, f64)> = None;
+    let mut extend = |b: (f64, f64, f64, f64)| {
+        bounds = Some(match bounds {
+            Some((w, s, e, n)) => (w.min(b.0), s.min(b.1), e.max(b.2), n.max(b.3)),
+            None => b,
+        });
+    };
     for seg in segments.iter().filter(|s| s.visible) {
-        coords.extend(downsample_lon_lat(&seg.points, 200, |p| [p.lon, p.lat]));
+        if let Some(b) = seg.geo_bounds() {
+            extend(b);
+        }
     }
     for pair in segments.windows(2) {
         if let Some(leg) = free_legs.get(&(pair[0].id, pair[1].id))
             && let Some(ref r) = leg.route
+            && let Some(b) = r.geo_bounds()
         {
-            coords.extend(downsample_lon_lat(&r.points, 200, |p| [p.lon, p.lat]));
+            extend(b);
         }
     }
-    if coords.len() < 2 {
-        return None;
-    }
-    serde_json::to_string(&coords).ok()
+    bounds
 }
 
 #[cfg(test)]
@@ -793,8 +796,10 @@ mod tests {
             distance_m: dist_m,
             filtered_ascend_m: asc_m,
             total_time_s: time_s,
-            coords_json: "[]".into(),
-            slope_segments_json: "[]".into(),
+            bounds: None,
+            slope_lat_lon: Vec::new(),
+            slope_run_colors: Vec::new(),
+            slope_run_counts: Vec::new(),
             points: pts
                 .iter()
                 .enumerate()
@@ -851,7 +856,7 @@ mod tests {
     #[test]
     fn projection_uses_the_short_segment_across_the_date_line() {
         let route = sample_route(&[(179.99, 2.0, 0.0), (-179.99, 2.0, 0.0)], 2225, 0, 300);
-        let point = project_onto_route(&route.points, -179.995, 2.001).unwrap();
+        let point = crate::enrichment::project_onto_route(&route.points, -179.995, 2.001).unwrap();
         assert!((point.lon + 179.995).abs() < 1e-8);
         assert!((point.lat - 2.0).abs() < 1e-8);
         assert!((point.off_route_m - 111.32).abs() < 0.01);
@@ -914,7 +919,6 @@ mod tests {
         let seg1 = ParcoursSegment {
             id: 1,
             name: "Start <Vienna>".into(),
-            fit_json: build_segment_fit_json(&seg1_pts),
             points: seg1_pts,
             distance_m: 10_000,
             ascent_m: 120,
@@ -929,7 +933,6 @@ mod tests {
         let seg2 = ParcoursSegment {
             id: 2,
             name: "Peak 1".into(),
-            fit_json: build_segment_fit_json(&seg2_pts),
             points: seg2_pts,
             distance_m: 25_000,
             ascent_m: 1558,

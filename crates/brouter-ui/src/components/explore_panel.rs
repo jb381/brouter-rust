@@ -364,6 +364,7 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
                             children=move |poi| {
                                 let poi_id_check = poi.id.clone();
                                 let poi_id_pin = poi.id.clone();
+                                let poi_name = poi.name.clone();
                                 let is_pinned = Memo::new(move |_| {
                                     pinned_ids.with(|set| set.contains(&poi_id_check))
                                 });
@@ -371,7 +372,7 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
                                 let lat = poi.lat;
                                 let km_tag = poi.route_dist_m.map(|d| format!("km {:.1}", d / 1000.0));
                                 let detour_tag = poi.off_route_m.map(|d| format!("±{}", format_distance(d.round() as i32)));
-                                let sub_line = [poi.detail.clone(), poi.opening_hours.clone()]
+                                let sub_line = [poi.detail.as_deref(), poi.opening_hours.as_deref()]
                                     .into_iter()
                                     .flatten()
                                     .collect::<Vec<_>>()
@@ -388,7 +389,7 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
                                             <StopIcon category=poi.category />
                                             <span class="poi-item-body">
                                                 <span class="poi-item-title-row">
-                                                    <span class="poi-item-name">{poi.name}</span>
+                                                    <span class="poi-item-name">{poi_name}</span>
                                                     {km_tag.map(|k| view! {
                                                         <span class="poi-item-km">{k}</span>
                                                     })}

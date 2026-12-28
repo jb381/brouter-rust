@@ -2,6 +2,7 @@
 //! for the BRouter Web UI.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use leptos::prelude::*;
@@ -12,8 +13,7 @@ use crate::api::{
 };
 use crate::enrichment::{OsmPoi, PinnedPoi, PoiCategory, RouteWeatherReport};
 use crate::parcours::{
-    FreeLegKey, ParcoursSegment, ParsedGpxTrack, SavedFreeLeg, build_segment_fit_json,
-    parcours_color_for_index,
+    FreeLegKey, ParcoursSegment, ParsedGpxTrack, SavedFreeLeg, parcours_color_for_index,
 };
 use crate::squadrats::{
     SquadratsDataset, SquadratsPrefs, SquadratsRouteImpact, load_prefs as load_squadrats_prefs,
@@ -135,7 +135,7 @@ pub struct UiState {
     // Enrichment: OSM POIs, Open-Meteo weather & daylight
     pub poi_categories: RwSignal<Vec<PoiCategory>>,
     pub poi_corridor_m: RwSignal<u32>,
-    pub pois: RwSignal<Vec<OsmPoi>>,
+    pub pois: RwSignal<Rc<[OsmPoi]>, LocalStorage>,
     pub pinned_pois: RwSignal<Vec<PinnedPoi>>,
     pub poi_loading: RwSignal<bool>,
     pub poi_error: RwSignal<Option<String>>,
@@ -235,7 +235,7 @@ impl UiState {
                 PoiCategory::Lodging,
             ]),
             poi_corridor_m: RwSignal::new(500),
-            pois: RwSignal::new(Vec::new()),
+            pois: RwSignal::new_local(Rc::from([])),
             pinned_pois: RwSignal::new(Vec::new()),
             poi_loading: RwSignal::new(false),
             poi_error: RwSignal::new(None),
@@ -373,12 +373,10 @@ impl UiState {
         self.next_parcours_id.set(id + 1);
         let color = parcours_color_for_index((id as usize).saturating_sub(1));
         let points: Arc<[crate::parcours::GpxTrackPoint]> = Arc::from(parsed.points);
-        let fit_json = build_segment_fit_json(&points);
         let seg = ParcoursSegment {
             id,
             name: parsed.name,
             points,
-            fit_json,
             distance_m: parsed.distance_m,
             ascent_m: parsed.ascent_m,
             descent_m: parsed.descent_m,
@@ -585,7 +583,7 @@ impl UiState {
     pub fn clear_pois(&self) {
         self.poi_seq.update(|seq| *seq += 1);
         self.poi_loading.set(false);
-        self.pois.set(Vec::new());
+        self.pois.set(Rc::from([]));
         self.poi_status.set(None);
         self.poi_error.set(None);
     }
@@ -961,7 +959,7 @@ mod tests {
             assert!(state.poi_categories.get_untracked().contains(&PoiCategory::Cafe));
 
             // Pinning & unpinning a discovered POI
-            state.pois.set(vec![OsmPoi {
+            state.pois.set(Rc::from([OsmPoi {
                 id: "node/42".into(),
                 category: PoiCategory::Bike,
                 name: "Cycle Lab".into(),
@@ -974,7 +972,7 @@ mod tests {
                 osm_url: "https://www.openstreetmap.org/node/42".into(),
                 route_dist_m: Some(1500.0),
                 off_route_m: Some(40.0),
-            }]);
+            }]));
             state.toggle_pin_poi_by_id("node/42");
             assert_eq!(state.pinned_pois.get_untracked().len(), 1);
             assert_eq!(state.pinned_pois.get_untracked()[0].name, "Cycle Lab");
@@ -999,8 +997,10 @@ mod tests {
                 distance_m: 15_000,
                 filtered_ascend_m: 120,
                 total_time_s: 3600,
-                coords_json: "[[8.68,50.11],[8.80,50.20]]".into(),
-                slope_segments_json: "[]".into(),
+                bounds: Some((8.68, 50.11, 8.80, 50.20)),
+                slope_lat_lon: Vec::new(),
+                slope_run_colors: Vec::new(),
+                slope_run_counts: Vec::new(),
                 points: Vec::new(),
                 message_rows: Vec::new(),
                 highway_breakdown: Vec::new(),
@@ -1060,8 +1060,10 @@ mod tests {
             distance_m: 15_000,
             filtered_ascend_m: 120,
             total_time_s: 3600,
-            coords_json: "[[8.68,50.11],[8.80,50.20]]".into(),
-            slope_segments_json: "[]".into(),
+            bounds: Some((8.68, 50.11, 8.80, 50.20)),
+            slope_lat_lon: Vec::new(),
+            slope_run_colors: Vec::new(),
+            slope_run_counts: Vec::new(),
             points: Vec::new(),
             message_rows: Vec::new(),
             highway_breakdown: Vec::new(),

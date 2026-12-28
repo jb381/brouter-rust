@@ -19,7 +19,7 @@ use crate::components::sidebar::{
 use crate::components::waypoint_list::WaypointList;
 use crate::map_bridge;
 use crate::parcours::{
-    FreeLegKey, SavedFreeLeg, collect_race_fit_coords_json, compute_race_totals,
+    FreeLegKey, SavedFreeLeg, collect_race_fit_bounds, compute_race_totals,
     export_free_leg_gpx, export_stitched_race_gpx, natural_filename_cmp, parse_gpx_track,
 };
 use crate::state::{EngineBackend, SidebarTab, UiState};
@@ -58,14 +58,14 @@ pub fn import_gpx_files(mut gpx_files: Vec<web_sys::File>, state: UiState, open_
         }
 
         if added_count > 0 {
-            let (fit_json, segs_len) = state.parcours_segments.with_untracked(|segs| {
+            let (fit_bounds, segs_len) = state.parcours_segments.with_untracked(|segs| {
                 let fit = state
                     .free_legs
-                    .with_untracked(|legs| collect_race_fit_coords_json(segs, legs));
+                    .with_untracked(|legs| collect_race_fit_bounds(segs, legs));
                 (fit, segs.len())
             });
-            if let Some(fit_json) = fit_json {
-                map_bridge::fit_route(&fit_json);
+            if let Some((w, s, e, n)) = fit_bounds {
+                map_bridge::fit_geo_bounds(w, s, e, n);
             }
             if open_tab_when_multi && (batch_len > 1 || segs_len > 1) {
                 state.sidebar_tab.set(SidebarTab::Parcours);
@@ -229,13 +229,13 @@ pub fn ParcoursPanel(
             state.batch_routing_legs.set(false);
             let _ = batch_status.try_set(None);
 
-            let fit_json = state.parcours_segments.with_untracked(|segs_now| {
+            let fit_bounds = state.parcours_segments.with_untracked(|segs_now| {
                 state
                     .free_legs
-                    .with_untracked(|legs_now| collect_race_fit_coords_json(segs_now, legs_now))
+                    .with_untracked(|legs_now| collect_race_fit_bounds(segs_now, legs_now))
             });
-            if let Some(fit_json) = fit_json {
-                map_bridge::fit_route(&fit_json);
+            if let Some((w, s, e, n)) = fit_bounds {
+                map_bridge::fit_geo_bounds(w, s, e, n);
             }
             if failed > 0 {
                 state.error.set(Some(format!(
@@ -393,12 +393,12 @@ pub fn ParcoursPanel(
                                 <button
                                     title="Zoom map to fit all parcours segments and routed legs"
                                     on:click=move |_| {
-                                        let json = state.parcours_segments.with_untracked(|s| {
-                                            state.free_legs.with_untracked(|l| collect_race_fit_coords_json(s, l))
+                                        let bounds = state.parcours_segments.with_untracked(|s| {
+                                            state.free_legs.with_untracked(|l| collect_race_fit_bounds(s, l))
                                         });
-                                        if let Some(json) = json {
+                                        if let Some((w, s, e, n)) = bounds {
                                             state.reveal_map();
-                                            map_bridge::fit_route(&json);
+                                            map_bridge::fit_geo_bounds(w, s, e, n);
                                         }
                                     }
                                 >
@@ -535,14 +535,14 @@ fn ParcoursGroup(state: UiState, seg_id: u64) -> impl IntoView {
                                 class="parcours-jump"
                                 title="Zoom map to this mandatory parcours segment"
                                 on:click=move |_| {
-                                    let fit_json = state.parcours_segments.with_untracked(|segs| {
+                                    let bounds = state.parcours_segments.with_untracked(|segs| {
                                         segs.iter()
                                             .find(|s| s.id == seg_id)
-                                            .map(|s| Arc::clone(&s.fit_json))
+                                            .and_then(|s| s.geo_bounds())
                                     });
-                                    if let Some(fit_json) = fit_json {
+                                    if let Some((w, s, e, n)) = bounds {
                                         state.reveal_map();
-                                        map_bridge::fit_route(&fit_json);
+                                        map_bridge::fit_geo_bounds(w, s, e, n);
                                     }
                                 }
                             >
@@ -775,25 +775,25 @@ fn FreeLegCard(state: UiState, key: FreeLegKey) -> impl IntoView {
 
     let fit_active_leg = move |_| {
         let active_now = state.active_leg.get_untracked() == Some(key);
-        let coords_json = if active_now {
+        let bounds = if active_now {
             state
                 .route
-                .with_untracked(|r| r.as_ref().map(|r| r.coords_json.clone()))
+                .with_untracked(|r| r.as_ref().and_then(|r| r.geo_bounds()))
                 .or_else(|| {
                     state.free_legs.with_untracked(|legs| {
                         legs.get(&key)
-                            .and_then(|s| s.route.as_ref().map(|r| r.coords_json.clone()))
+                            .and_then(|s| s.route.as_ref().and_then(|r| r.geo_bounds()))
                     })
                 })
         } else {
             state.free_legs.with_untracked(|legs| {
                 legs.get(&key)
-                    .and_then(|s| s.route.as_ref().map(|r| r.coords_json.clone()))
+                    .and_then(|s| s.route.as_ref().and_then(|r| r.geo_bounds()))
             })
         };
-        if let Some(cj) = coords_json {
+        if let Some((w, s, e, n)) = bounds {
             state.reveal_map();
-            map_bridge::fit_route(&cj);
+            map_bridge::fit_geo_bounds(w, s, e, n);
         }
     };
 
@@ -860,9 +860,12 @@ fn FreeLegCard(state: UiState, key: FreeLegKey) -> impl IntoView {
                                 class:primary=move || !has_route.get()
                                 on:click=move |_| {
                                     if let Some((start, end)) = state.select_free_leg(key) {
-                                        let bounds_json = serde_json::to_string(&[[start.0, start.1], [end.0, end.1]])
-                                            .unwrap_or_else(|_| "[]".to_owned());
-                                        map_bridge::fit_route(&bounds_json);
+                                        map_bridge::fit_geo_bounds(
+                                            start.0.min(end.0),
+                                            start.1.min(end.1),
+                                            start.0.max(end.0),
+                                            start.1.max(end.1),
+                                        );
                                     }
                                 }
                             >{move || if has_route.get() { "Edit" } else { "Plan" }}</button>
