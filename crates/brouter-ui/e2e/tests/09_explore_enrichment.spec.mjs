@@ -343,7 +343,7 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather & Overlays)", () => {
     const tracker = await setupPage(page);
     await page.route("https://postpass.geofabrik.de/api/interpreter", (route) => {
       const query = new URLSearchParams(route.request().postData()).get("data");
-      const areaSearch = query.includes("ST_MakeEnvelope");
+      const areaSearch = !query.includes("ST_DWithin");
       const features = Array.from({ length: 55 }, (_, i) => ({
         type: "Feature",
         geometry: { type: "Point", coordinates: [MOCK_POIS[0].lon, MOCK_POIS[0].lat] },
@@ -360,6 +360,7 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather & Overlays)", () => {
     await page.getByRole("button", { name: "Along route", exact: true }).click();
     const rows = page.locator(".poi-item");
     await expect(rows).toHaveCount(50);
+    await expect(rows.first()).not.toContainText("Updated shop");
     const first = await rows.first().elementHandle();
     await page.getByRole("button", { name: "Show more (+5)", exact: true }).click();
     await expect(rows).toHaveCount(55);
