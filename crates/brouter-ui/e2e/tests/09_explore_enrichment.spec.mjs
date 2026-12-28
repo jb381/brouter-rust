@@ -154,7 +154,10 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather & Overlays)", () => {
 
     // Pin Radhaus Mitte -> included in Pinned card and GPX export URL (&pois=...)
     const radhausRow = page.locator(".poi-item").filter({ hasText: "Radhaus Mitte" });
+    const originalRow = await radhausRow.elementHandle();
     await radhausRow.getByRole("button", { name: "Pin", exact: true }).click();
+    await expect(radhausRow.getByRole("button", { name: "Pinned", exact: true })).toBeVisible();
+    expect(await originalRow.evaluate((row) => row.isConnected)).toBe(true);
     await expect(page.locator(".pinned-pois-box")).toContainText("Pinned for GPX (1)");
     await expect(page.locator(".pinned-pois-box")).toContainText("Radhaus Mitte");
 
