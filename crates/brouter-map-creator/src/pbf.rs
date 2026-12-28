@@ -633,7 +633,7 @@ fn run_pass1<R: Read + Send>(
     // Multi-core pipelined reader -> worker pool -> deterministic ordered collector.
     // Memory is strictly bounded by `pool_size` recycled slots; result & recycle channels
     // are unbounded so workers/collector can never deadlock on out-of-order completion.
-    let pool_size = (workers * 2).max(4);
+    let pool_size = workers + 1;
     let cancel = AtomicBool::new(false);
     let (recycle_tx, recycle_rx) = mpsc::channel::<Pass1Slot>();
     let (work_tx, work_rx) = mpsc::channel::<Pass1Slot>();
@@ -967,7 +967,7 @@ fn run_pass2_parallel<F>(
 where
     F: FnMut(&mut Pass2Slot, usize) -> Result<bool> + Send,
 {
-    let pool_size = (workers * 2).max(4);
+    let pool_size = workers + 1;
     let cancel = AtomicBool::new(false);
     let (recycle_tx, recycle_rx) = mpsc::channel::<Pass2Slot>();
     let (work_tx, work_rx) = mpsc::channel::<Pass2Slot>();
@@ -1128,15 +1128,6 @@ fn visit_nodes<'a>(
 ) -> Result<()> {
     let fast_100 = granularity == 100 && lat_offset == 0 && lon_offset == 0;
     for n in nodes {
-        if !visitor.want_node(n.id) {
-            if n.keys.len() != n.vals.len() {
-                return Err(MapCreatorError::Pbf(
-                    "mismatched node keys/vals length".into(),
-                ));
-            }
-            visitor.on_skipped_node();
-            continue;
-        }
         decode_kv_tags(strings, &n.keys, &n.vals, "node", tag_buf)?;
         let coord = if fast_100 {
             RawCoord::new(scale_lon_fast_100(n.lon)?, scale_lat_fast_100(n.lat)?)
@@ -1145,7 +1136,11 @@ fn visit_nodes<'a>(
             let lon_deg = scale_coord(lon_offset, granularity, n.lon)?;
             RawCoord::from_lon_lat(lon_deg, lat_deg)
         };
-        visitor.on_node(n.id, coord, tag_buf)?;
+        if visitor.want_node(n.id) {
+            visitor.on_node(n.id, coord, tag_buf)?;
+        } else {
+            visitor.on_skipped_node();
+        }
     }
     Ok(())
 }
@@ -1186,6 +1181,13 @@ fn visit_dense_nodes<'a>(
             .checked_add(dense.lon[i])
             .ok_or_else(|| MapCreatorError::Pbf("dense node lon overflow".into()))?;
 
+        let coord = if fast_100 {
+            RawCoord::new(scale_lon_fast_100(cur_lon)?, scale_lat_fast_100(cur_lat)?)
+        } else {
+            let lat_deg = scale_coord(lat_offset, granularity, cur_lat)?;
+            let lon_deg = scale_coord(lon_offset, granularity, cur_lon)?;
+            RawCoord::from_lon_lat(lon_deg, lat_deg)
+        };
         if !visitor.want_node(cur_id) {
             while kv_idx < kv_len {
                 let k = kv[kv_idx];
@@ -1240,13 +1242,6 @@ fn visit_dense_nodes<'a>(
             tag_buf.push((ks, vs));
         }
 
-        let coord = if fast_100 {
-            RawCoord::new(scale_lon_fast_100(cur_lon)?, scale_lat_fast_100(cur_lat)?)
-        } else {
-            let lat_deg = scale_coord(lat_offset, granularity, cur_lat)?;
-            let lon_deg = scale_coord(lon_offset, granularity, cur_lon)?;
-            RawCoord::from_lon_lat(lon_deg, lat_deg)
-        };
         visitor.on_node(cur_id, coord, tag_buf)?;
     }
     Ok(())
@@ -1817,6 +1812,23 @@ mod tests {
                 Ok(())
             }
         }
+
+        // The second pass must reject invalid input even when filtering the node.
+        let mut filtered = Pass2Rec(Snapshot::default());
+        let bad_tag = PbfNode {
+            id: 1,
+            keys: vec![1],
+            vals: vec![1],
+            ..Default::default()
+        };
+        assert!(visit_nodes(&[bad_tag], &[], 100, 0, 0, &mut Vec::new(), &mut filtered).is_err());
+        let overflow = DenseNodes {
+            id: vec![1],
+            lat: vec![i64::MAX],
+            lon: vec![0],
+            ..Default::default()
+        };
+        assert!(visit_dense_nodes(&overflow, &[], 100, 0, 0, &mut Vec::new(), &mut filtered).is_err());
 
         let mut single = SinglePass(Snapshot::default());
         parse_pbf_reader(&mut Cursor::new(&pbf_bytes), &mut single).unwrap();

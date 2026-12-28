@@ -600,6 +600,10 @@ impl<'a> WorkerElevationLookup<'a> {
         .map(Arc::new);
         {
             let mut guard = self.shared.lock().unwrap();
+            // Another worker may have filled the same slot during our read.
+            if let Some(hit) = guard.get_cached(key) {
+                return hit;
+            }
             guard.insert_cached(key, loaded.clone());
         }
         loaded
@@ -977,7 +981,15 @@ pub(crate) fn build_segments_with_threads(
         type TilePosResult = (u8, Vec<(i32, i32, i16)>);
         let tile_results: Vec<Mutex<Option<TilePosResult>>> =
             (0..tile_slices.len()).map(|_| Mutex::new(None)).collect();
-        let pos_workers = workers.min(tile_slices.len());
+        // Each DEM worker can pin an evicted 5° raster and its input buffer.
+        // Keep at most two such working sets, independent of host CPU count.
+        // PBF decoding and segment encoding still use the full worker pool.
+        let pos_workers = if shared_elev.lock().unwrap().has_dirs() {
+            workers.min(2)
+        } else {
+            workers
+        }
+        .min(tile_slices.len());
 
         std::thread::scope(|s| {
             let nodes_ref = &nodes;

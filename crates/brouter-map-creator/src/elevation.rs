@@ -27,7 +27,6 @@ pub struct ElevationRaster {
     pub xllcorner: f64,
     pub yllcorner: f64,
     pub cellsize: f64,
-    inv_cellsize: f64,
     pub no_data_value: i16,
     pub eval_array: Vec<i16>,
 }
@@ -245,7 +244,6 @@ impl ElevationRaster {
             xllcorner,
             yllcorner,
             cellsize,
-            inv_cellsize: 1.0 / cellsize,
             no_data_value,
             eval_array,
         })
@@ -280,7 +278,6 @@ impl ElevationRaster {
             xllcorner: f64::from(lon_deg) - cellsize * 0.5,
             yllcorner: f64::from(lat_deg) - cellsize * 0.5,
             cellsize,
-            inv_cellsize,
             no_data_value: i16::MIN,
             eval_array,
         })
@@ -298,8 +295,8 @@ impl ElevationRaster {
         let lon = f64::from(ilon) / 1_000_000.0 - 180.0;
         let lat = f64::from(ilat) / 1_000_000.0 - 90.0;
 
-        let dcol = (lon - self.xllcorner) * self.inv_cellsize - 0.5;
-        let drow = (lat - self.yllcorner) * self.inv_cellsize - 0.5;
+        let dcol = (lon - self.xllcorner) / self.cellsize - 0.5;
+        let drow = (lat - self.yllcorner) / self.cellsize - 0.5;
         let mut row = drow.floor() as i32;
         let mut col = dcol.floor() as i32;
         if col < 0 {
@@ -775,6 +772,15 @@ mod tests {
         bytes.extend_from_slice(&cellsize.to_be_bytes());
         bytes.extend_from_slice(&i16::MIN.to_be_bytes());
         bytes
+    }
+
+    #[test]
+    fn grid_boundary_preserves_missing_west_sample() {
+        let mut raster = ElevationRaster::decode_hgt(&vec![0; 2_884_802], 0, 0).unwrap();
+        // Division rounds the column just below 75. A reciprocal multiply would
+        // select the next cell and silently bypass the missing sample at 74.
+        raster.eval_array[1200 * 1201 + 74] = i16::MIN;
+        assert_eq!(raster.get_elevation(180_062_500, 90_000_000), i16::MIN);
     }
 
     #[test]
