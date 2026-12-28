@@ -1870,7 +1870,7 @@ impl RoutingEngine {
                     }
 
                     // Check domination against existing paths on `next_d_idx`
-                    let mut head = link_heads.get(next_d_idx);
+                    let head = link_heads.get(next_d_idx);
                     let mut dominated = false;
                     let mut dom_idx = head;
                     while dom_idx != NO_HOLDER {
@@ -1885,27 +1885,8 @@ impl RoutingEngine {
                         continue;
                     }
 
-                    // Evict existing strictly-dominated (or stale) holders from `next_d_idx`'s chain.
-                    // Slots are marked stale (`airdistance = -1`) and NOT recycled here so their
-                    // queued `OpenEntry` recycles them safely on pop (preventing ABA slot reuse).
-                    let mut prev = NO_HOLDER;
-                    let mut cur = head;
-                    while cur != NO_HOLDER {
-                        let next = next_holder[cur as usize];
-                        let dp = &open_slab[cur as usize];
-                        if dp.airdistance == -1 || dp.definitely_worse_than(&best) {
-                            open_slab[cur as usize].airdistance = -1;
-                            if prev == NO_HOLDER {
-                                head = next;
-                            } else {
-                                next_holder[prev as usize] = next;
-                            }
-                        } else {
-                            prev = cur;
-                        }
-                        cur = next;
-                    }
-
+                    // Keep earlier holders as in the original search. Lower cost alone
+                    // does not imply identical kinetic or destination state.
                     let f_cost = best
                         .cost
                         .saturating_add((f64::from(best.airdistance) * air_distance_cost_factor) as i32);

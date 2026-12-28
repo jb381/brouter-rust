@@ -54,6 +54,7 @@ struct BreakingSpeedCache {
     keys: [Cell<u64>; BREAKING_SPEED_CACHE_SLOTS],
     vals: [Cell<f64>; BREAKING_SPEED_CACHE_SLOTS],
     valid: Cell<u16>,
+    physics: Cell<[u64; 4]>,
 }
 
 impl Default for BreakingSpeedCache {
@@ -62,14 +63,14 @@ impl Default for BreakingSpeedCache {
             keys: std::array::from_fn(|_| Cell::new(0)),
             vals: std::array::from_fn(|_| Cell::new(0.0)),
             valid: Cell::new(0),
+            physics: Cell::default(),
         }
     }
 }
 
 /// Physics parameters for `KinematicModel` / `KinematicNoCostModel`.
 ///
-/// Physics fields are initialized once via [`Self::from_profile`] and treated as immutable
-/// afterwards because [`Self::breaking_speed`] memoizes results against them.
+/// [`Self::breaking_speed`] invalidates its per-speed cache when its physics inputs change.
 #[derive(Debug, Clone)]
 pub struct KinematicParams {
     pub turn_angle_decay_time: f64,
@@ -131,6 +132,18 @@ impl KinematicParams {
 
     #[inline]
     pub fn breaking_speed(&self, vl: f64) -> f64 {
+        // The parameters are public and can change between calls, including on a clone
+        // with a populated cache. Compare the exact inputs used by compute_breaking_speed.
+        let physics = [
+            (self.pw + self.p_standby).to_bits(),
+            self.recup_efficiency.to_bits(),
+            self.f_air.to_bits(),
+            self.f_roll.to_bits(),
+        ];
+        if self.breaking_speed_cache.physics.get() != physics {
+            self.breaking_speed_cache.valid.set(0);
+            self.breaking_speed_cache.physics.set(physics);
+        }
         let key = vl.to_bits();
         let slot = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 60) as usize;
         let bit = 1u16 << slot;
@@ -2015,6 +2028,15 @@ mod tests {
             cost0,
             breaking_speed_cache: BreakingSpeedCache::default(),
         };
+
+        let speed = 10.0;
+        let original = km.breaking_speed(speed);
+        let mut changed = km.clone();
+        changed.f_roll *= 2.0;
+        let expected = changed.compute_breaking_speed(speed);
+        assert_ne!(original.to_bits(), expected.to_bits());
+        assert_eq!(changed.breaking_speed(speed).to_bits(), expected.to_bits());
+        assert_eq!(km.breaking_speed(speed).to_bits(), original.to_bits());
 
         // 24 distinct speeds (> 16 slots to force evictions) plus repeated lookups & edge values
         let mut speeds: Vec<f64> = (1..=24).map(|k| f64::from(k * 5) / 3.6).collect();
