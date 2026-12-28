@@ -2,7 +2,9 @@
 
 use leptos::prelude::*;
 
-use crate::components::icons::{IconFit, IconGrid, IconLock, IconRefresh, IconUpload};
+use crate::components::icons::{
+    IconExternalLink, IconFit, IconGrid, IconLock, IconRefresh, IconUpload,
+};
 use crate::components::sidebar::format_thousands;
 use crate::map_bridge;
 use crate::squadrats::{
@@ -12,9 +14,15 @@ use crate::squadrats::{
 use crate::state::{ExploreSection, SidebarTab, UiState};
 
 #[component]
-fn Notices(state: UiState) -> impl IntoView {
+fn Notices(state: UiState, #[prop(optional)] show_totals: bool) -> impl IntoView {
+    // Explore already shows successful sync totals in the trophy cards.
+    let status = move || {
+        state.squadrats_status.get().filter(|_| {
+            show_totals || state.squadrats_loading.get() || state.squadrats_error.read().is_some()
+        })
+    };
     view! {
-        {move || state.squadrats_status.get().map(|message| view! {
+        {move || status().map(|message| view! {
             <p class="explore-notice" role="status">{message}</p>
         })}
         {move || state.squadrats_error.get().map(|message| view! {
@@ -24,8 +32,23 @@ fn Notices(state: UiState) -> impl IntoView {
 }
 
 #[component]
-fn SyncForm(state: UiState) -> impl IntoView {
+fn SyncForm(state: UiState, #[prop(optional)] popover: bool) -> impl IntoView {
     let input = NodeRef::<leptos::html::Input>::new();
+    // Inline errors can push the field below the edge of a short mobile panel.
+    Effect::new(move |_| {
+        if state.squadrats_error.read().is_some()
+            && let Some(field) = input.get()
+        {
+            let options = web_sys::ScrollIntoViewOptions::new();
+            options.set_block(web_sys::ScrollLogicalPosition::Nearest);
+            field.scroll_into_view_with_scroll_into_view_options(&options);
+        }
+    });
+    let (field_id, hint_id) = if popover {
+        ("sq-map-link", "sq-map-help")
+    } else {
+        ("sq-link", "sq-help")
+    };
     view! {
         <form class="sq-sync" on:submit=move |ev| {
             ev.prevent_default();
@@ -33,9 +56,21 @@ fn SyncForm(state: UiState) -> impl IntoView {
                 sync_squadrats_uid(state, &field.value(), false);
             }
         }>
-            <input node_ref=input type="text" required autocomplete="off" spellcheck="false"
-                aria-label="Squadrats UID or URL" placeholder="Squadrats UID or URL" />
-            <button type="submit" class="primary" disabled=move || state.squadrats_loading.get()>"Sync"</button>
+            <div class="sq-guide" id=hint_id>
+                <ol>
+                    <li>"Sign in at "<a href="https://squadrats.com/" target="_blank" rel="noopener noreferrer">"squadrats.com"<IconExternalLink /></a>"."</li>
+                    <li>"In your profile, select "<b>"My achievements"</b>"."</li>
+                    <li>"Copy the full link from the address bar."</li>
+                </ol>
+                <p>"Your UID is the code after "<code>"/u/"</code>" or "<code>"/map/"</code>"."</p>
+            </div>
+            <Notices state=state />
+            <label class="field-title" for=field_id>"Squadrats link or UID"</label>
+            <div class="sq-entry">
+                <input id=field_id node_ref=input type="text" required autocomplete="off" spellcheck="false"
+                    autocapitalize="none" aria-describedby=hint_id placeholder="Paste link or UID" />
+                <button type="submit" class="primary" disabled=move || state.squadrats_loading.get()>"Sync"</button>
+            </div>
         </form>
     }
 }
@@ -76,7 +111,7 @@ fn SourceButton(state: UiState, #[prop(optional)] refresh: bool) -> impl IntoVie
                 }
             }>
             {move || if !refresh {
-                view! { <IconUpload />"Import .geojson / .kml" }.into_any()
+                view! { <IconUpload />"Import GeoJSON or KML" }.into_any()
             } else if active_uid().is_some() {
                 view! { <IconRefresh />"Refresh" }.into_any()
             } else {
@@ -91,7 +126,7 @@ fn Setup(state: UiState) -> impl IntoView {
     view! {
         <div class="subcard sq-setup">
             <SyncForm state=state />
-            <p class="hint-sub">"Copy your Squadrats map link or the UID after /map/ in its address."</p>
+            <div class="sq-or">"or"</div>
             <SourceButton state=state />
         </div>
     }
@@ -272,24 +307,23 @@ pub fn SquadratsPanel(state: UiState) -> impl IntoView {
                 let Some(ds) = dataset else {
                     return view! {
                         <div class="subcard">
-                            <h2 class="subcard-title">"Explore new tiles"</h2>
-                            <p class="hint-sub">"See where you’ve ridden and how your next route could grow your Yard and Übersquadrat."</p>
+                            <h2 class="subcard-title">"Connect Squadrats"</h2>
+                            <p class="hint-sub">"See which tiles you’ve visited and which ones your next route will add."</p>
                             <Setup state=state />
-                            <Notices state=state />
                         </div>
                     }.into_any();
                 };
+                let switching = RwSignal::new(false);
                 view! {
                     <div class="subcard">
-                        <div class="subcard-header">
+                        <div class="subcard-header sq-account">
                             <h2 class="subcard-title">{ds.source.label()}</h2>
-                            <Visibility state=state />
+                            <div class="btn-row">
+                                <SourceButton state=state refresh=true />
+                                <button class="btn-compact danger" on:click=move |_| disconnect_squadrats(state)>"Disconnect"</button>
+                            </div>
                         </div>
-                        <div class="btn-row">
-                            <SourceButton state=state refresh=true />
-                            <button class="btn-compact danger" on:click=move |_| disconnect_squadrats(state)>"Disconnect"</button>
-                        </div>
-                        <Notices state=state />
+                        {move || (!switching.get()).then(|| view! { <Notices state=state /> })}
                     </div>
                     <RouteImpact state=state />
                     <div class="subcard">
@@ -301,12 +335,15 @@ pub fn SquadratsPanel(state: UiState) -> impl IntoView {
                         <p class="hint-sub">"Select a square to see your Übersquadrat on the map."</p>
                     </div>
                     <div class="subcard">
-                        <h3 class="subcard-title">"Map layers"</h3>
+                        <div class="subcard-header">
+                            <h3 class="subcard-title">"Map layers"</h3>
+                            <Visibility state=state />
+                        </div>
                         <DisplayControls state=state />
                     </div>
-                    <details>
-                        <summary>"Switch account / Import file"</summary>
-                        <Setup state=state />
+                    <details on:toggle=move |ev| switching.set(event_target::<web_sys::Element>(&ev).has_attribute("open"))>
+                        <summary>"Switch account or import a file"</summary>
+                        {move || switching.get().then(|| view! { <Setup state=state /> })}
                     </details>
                 }.into_any()
             })}
@@ -339,14 +376,13 @@ pub fn SquadratsPopover(state: UiState) -> impl IntoView {
                 view! {
                     <Visibility state=state />
                     <DisplayControls state=state compact=true />
+                    <Notices state=state show_totals=true />
                 }.into_any()
             } else {
                 view! {
-                    <p class="hint-sub">"Sync your visited tiles to see what this route adds."</p>
-                    <SyncForm state=state />
+                    <SyncForm state=state popover=true />
                 }.into_any()
             }}
-            <Notices state=state />
             <div class="sq-links">
                 {move || loaded().then(|| view! { <SourceButton state=state refresh=true /> })}
                 <button on:click=explore>{move || if loaded() { "Trophies & stats →" } else { "Open in Explore" }}</button>

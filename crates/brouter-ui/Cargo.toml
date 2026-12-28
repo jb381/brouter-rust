@@ -34,6 +34,8 @@ web-sys = { version = "0.3", features = [
     "BlobPropertyBag",
     "Url",
     "DomRect",
+    "ScrollIntoViewOptions",
+    "ScrollLogicalPosition",
     "AbortController",
     "AbortSignal",
     "History",

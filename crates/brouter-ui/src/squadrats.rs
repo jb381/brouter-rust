@@ -79,7 +79,7 @@ pub enum SquadratsSource {
 impl SquadratsSource {
     pub fn label(&self) -> String {
         match self {
-            Self::AnonymousUid(_) => "Squadrats sync".to_owned(),
+            Self::AnonymousUid(_) => "Connected".to_owned(),
             Self::ImportedFile(name) => format!("Imported · {name}"),
         }
     }
@@ -1349,8 +1349,9 @@ pub fn is_squadrats_filename(name: &str) -> bool {
 /// 3. Fetches fresh data from `GET /anonymous/squadrants/{uid}` and updates IndexedDB + UI if newer.
 pub fn sync_squadrats_uid(state: UiState, raw_input: &str, force_refresh: bool) {
     let Some(uid) = extract_squadrats_uid(raw_input) else {
+        state.squadrats_status.set(None);
         state.squadrats_error.set(Some(
-            "Enter a valid Squadrats UID or paste your Squadrats profile / map link.".to_owned(),
+            "Paste the full link from My achievements or enter your Squadrats UID.".to_owned(),
         ));
         return;
     };

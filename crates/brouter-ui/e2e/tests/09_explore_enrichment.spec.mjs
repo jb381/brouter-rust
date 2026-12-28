@@ -424,7 +424,8 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather & Overlays)", () => {
     await page.getByRole("button", { name: "Tools", exact: true }).click();
     await page.getByRole("button", { name: "Squadrats overlay" }).click();
     const popover = page.locator(".squadrats-popover");
-    const field = popover.getByLabel("Squadrats UID or URL");
+    const field = popover.getByLabel("Squadrats link or UID");
+    await expect(field).toHaveAccessibleDescription(/My achievements.*UID.*\/u\/.*\/map\//);
     await field.fill(`https://squadrats.com/map/${uid}`);
     await field.press("Enter");
     const toggle = popover.getByRole("switch", { name: "Show on map" });
@@ -461,15 +462,29 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather & Overlays)", () => {
       route.fulfill({ headers: { "access-control-allow-origin": "*" }, json: { raw: {} } })
     );
     await page.locator(".sq-panel details summary").click();
-    const switchField = page.locator(".sq-panel details").getByLabel("Squadrats UID or URL");
+    const switchField = page.locator(".sq-panel details").getByLabel("Squadrats link or UID");
+    await expect(switchField).toHaveAccessibleDescription(/My achievements/);
     await switchField.fill("missing-rider");
     await switchField.press("Enter");
-    await expect(page.locator(".sq-panel .explore-notice-err")).toContainText("No visited tiles");
+    const switchError = page.locator(".sq-panel details").getByRole("alert");
+    await expect(switchError).toContainText("No visited tiles");
+    await expect(switchError).toBeInViewport({ ratio: 1 });
+    await expect(switchField).toBeInViewport({ ratio: 1 });
     expect(await page.evaluate(() => JSON.parse(localStorage.getItem("brouter_squadrats_prefs_v1")).uid)).toBe(uid);
 
     await page.getByRole("button", { name: "Disconnect" }).click();
     await expect(badge).toHaveCount(0);
     await expect.poll(() => page.evaluate(id => window.__brouterMap.loadSquadratsCache(id), uid)).toBeNull();
+
+    // Reconnect from Explore with the whole My achievements link, no manual UID extraction.
+    const panel = page.locator(".sq-panel");
+    await expect(panel.getByRole("link", { name: "squadrats.com" })).toHaveAttribute("href", "https://squadrats.com/");
+    const link = panel.getByLabel("Squadrats link or UID");
+    await expect(link).toHaveAccessibleDescription(/My achievements/);
+    await link.fill(`https://squadrats.com/u/${uid}`);
+    await panel.getByRole("button", { name: "Sync", exact: true }).click();
+    await expect(panel.getByRole("switch", { name: "Show on map" })).toBeChecked();
+    await expect(panel.locator(".sq-trophies")).toBeVisible();
     tracker.assertNoErrors();
   });
 });
