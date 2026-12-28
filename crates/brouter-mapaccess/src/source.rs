@@ -716,10 +716,29 @@ mod native {
                 len: actual_meta.len(),
             });
             let pf = Arc::new(PhysicalFile::open(reader, expected_lookup_version)?);
-            guard.physical.insert(
+            let previous = guard.physical.insert(
                 base_name.to_owned(),
                 (actual_stamp.clone(), Arc::clone(&pf)),
             );
+            if let Some((previous_stamp, _)) = previous
+                && previous_stamp != actual_stamp
+                && let Some((lon, lat)) = parse_segment_name(base_name)
+                && (-180..180).contains(&lon)
+                && (-90..90).contains(&lat)
+            {
+                // Every degree square in the segment shares this file stamp.
+                for ilon in (lon + 180)..(lon + 185) {
+                    for ilat in (lat + 90)..(lat + 95) {
+                        let key = (ilon, ilat);
+                        if let Some(cached) = guard.osm.get(&key)
+                            && cached.stamp == previous_stamp
+                        {
+                            cached.file.tile_cache_owner.store(0, Ordering::Release);
+                            guard.osm.remove(&key);
+                        }
+                    }
+                }
+            }
             Ok((actual_stamp, pf))
         }
     }
@@ -935,7 +954,8 @@ mod tests {
             for (i, slot) in subs.iter_mut().enumerate().take(16) {
                 *slot = Some(vec![byte.wrapping_add(i as u8); payload_len]);
             }
-            tiles[0] = Some(subs);
+            tiles[0] = Some(subs.clone());
+            tiles[1] = Some(subs);
             write_rd5_container_with_minor(version, 0, 1_700_000_000, 3, &tiles)
         };
 
@@ -945,6 +965,7 @@ mod tests {
         // Small budget forces CLOCK eviction without rejecting 128B payloads (+64B overhead = 192B)
         let src = FileSegmentSource::new(&dir).with_tile_cache_bytes(1024);
         let old_osmf = src.open_osm_file(180, 90, None).unwrap().unwrap();
+        let old_neighbor = src.open_osm_file(180, 91, None).unwrap().unwrap();
 
         // Empty sub-tile must return None without inserting any cache entry
         assert!(
@@ -994,6 +1015,11 @@ mod tests {
                 for sub in 0..16 {
                     let old_p = src.read_verified_sub_tile(&old_osmf, sub).unwrap().unwrap();
                     assert_eq!(old_p.as_slice(), &[0x10u8 + sub as u8; 128]);
+                    let neighbor = src
+                        .read_verified_sub_tile(&old_neighbor, sub)
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(neighbor.as_slice(), old_p.as_slice());
                 }
             });
         });
