@@ -366,50 +366,6 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather & Overlays)", () => {
     tracker.assertNoErrors();
   });
 
-  test("rejects stale forecasts and warns for departures before sunrise", async ({ page }) => {
-    const tracker = await setupPage(page);
-    await page.clock.setFixedTime(new Date("2026-12-17T01:00:00Z"));
-    await page.setViewportSize({ width: 320, height: 640 });
-    await openExploreOnTestRoute(page);
-    await page.getByRole("group", { name: "Explore" }).getByRole("button", { name: "Weather" }).click();
-    const departure = page.getByLabel("Departure time");
-    const button = page.getByRole("button", { name: "Check forecast" });
-    const setTime = async (value) => {
-      await departure.fill(value);
-      await departure.blur();
-    };
-    expect((await departure.boundingBox()).width).toBeGreaterThan(210);
-    const start = await page.evaluate(() => new Date("2026-12-17T03:00").getTime() / 1000);
-    let releaseWeather;
-    let requests = 0;
-    const weatherGate = new Promise((resolve) => { releaseWeather = resolve; });
-    await page.route("https://api.open-meteo.com/**", async (route) => {
-      requests += 1;
-      if (requests === 2) await weatherGate;
-      const hourly = buildHourly([start], 2, 0, 0, 10, 45);
-      await route.fulfill({ json: [{ hourly }, { hourly }] });
-    });
-    await setTime("2026-12-17T03:00");
-    await expect(page.locator(".daylight-warn")).toContainText("before sunrise");
-    await button.click();
-    await expect(page.locator(".weather-report-wrap")).toBeVisible();
-    await setTime("2026-12-17T03:15");
-    await expect(page.locator(".weather-report-wrap")).toHaveCount(0);
-    const request = page.waitForRequest("https://api.open-meteo.com/**");
-    await button.click();
-    await request;
-    await setTime("2027-01-17T12:00");
-    await expect(button).toBeEnabled();
-    const finished = page.waitForResponse("https://api.open-meteo.com/**");
-    releaseWeather();
-    await (await finished).finished();
-    await button.click();
-    await expect(page.locator(".explore-notice-err")).toContainText("7-day forecast");
-    expect(requests).toBe(2);
-    await expect(page.locator(".weather-report-wrap, .brouter-weather-icon")).toHaveCount(0);
-    tracker.assertNoErrors();
-  });
-
   test("prefers complete local POI index without third-party requests and blends partial coverage", async ({
     page,
   }) => {
@@ -482,6 +438,50 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather & Overlays)", () => {
     await expect(page.locator(".poi-results-list")).toContainText("Live Border Bakery");
     await expect(page.locator(".poi-provenance")).toContainText("Local + live OSM");
     expect(postpassHits).toBe(1);
+    tracker.assertNoErrors();
+  });
+
+  test("rejects stale forecasts and warns for departures before sunrise", async ({ page }) => {
+    const tracker = await setupPage(page);
+    await page.clock.setFixedTime(new Date("2026-12-17T01:00:00Z"));
+    await page.setViewportSize({ width: 320, height: 640 });
+    await openExploreOnTestRoute(page);
+    await page.getByRole("group", { name: "Explore" }).getByRole("button", { name: "Weather" }).click();
+    const departure = page.getByLabel("Departure time");
+    const button = page.getByRole("button", { name: "Check forecast" });
+    const setTime = async (value) => {
+      await departure.fill(value);
+      await departure.blur();
+    };
+    expect((await departure.boundingBox()).width).toBeGreaterThan(210);
+    const start = await page.evaluate(() => new Date("2026-12-17T03:00").getTime() / 1000);
+    let releaseWeather;
+    let requests = 0;
+    const weatherGate = new Promise((resolve) => { releaseWeather = resolve; });
+    await page.route("https://api.open-meteo.com/**", async (route) => {
+      requests += 1;
+      if (requests === 2) await weatherGate;
+      const hourly = buildHourly([start], 2, 0, 0, 10, 45);
+      await route.fulfill({ json: [{ hourly }, { hourly }] });
+    });
+    await setTime("2026-12-17T03:00");
+    await expect(page.locator(".daylight-warn")).toContainText("before sunrise");
+    await button.click();
+    await expect(page.locator(".weather-report-wrap")).toBeVisible();
+    await setTime("2026-12-17T03:15");
+    await expect(page.locator(".weather-report-wrap")).toHaveCount(0);
+    const request = page.waitForRequest("https://api.open-meteo.com/**");
+    await button.click();
+    await request;
+    await setTime("2027-01-17T12:00");
+    await expect(button).toBeEnabled();
+    const finished = page.waitForResponse("https://api.open-meteo.com/**");
+    releaseWeather();
+    await (await finished).finished();
+    await button.click();
+    await expect(page.locator(".explore-notice-err")).toContainText("7-day forecast");
+    expect(requests).toBe(2);
+    await expect(page.locator(".weather-report-wrap, .brouter-weather-icon")).toHaveCount(0);
     tracker.assertNoErrors();
   });
 });
