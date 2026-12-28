@@ -9,8 +9,9 @@ pub use repository::{
     ProfileChoiceOption, ProfileInfo, ProfileParamInfo, ProfileRepoError, ProfileRepository,
 };
 pub use server::{
-    BrouterMcpServer, CancelOnDrop, LocalSessionManager, McpConfig, StreamableHttpServerConfig,
-    StreamableHttpService, TempFileGuard, serve_stdio, streamable_http_service,
+    BrouterMcpServer, CancelOnDrop, LocalSessionManager, McpConfig, SemaphorePermitYielder,
+    StreamableHttpServerConfig, StreamableHttpService, TempFileGuard, serve_stdio,
+    streamable_http_service,
 };
 pub use types::{
     BoundingBox, Coordinate, ExportRouteGpxRequest, ExportRouteGpxResponse, GeocodeHit,

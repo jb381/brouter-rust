@@ -11,11 +11,13 @@ use brouter_core::{OutputFormat, RoutingEngine, RoutingRequest, TurnInstructionM
 use brouter_expressions::{CompiledProfile, LookupMetadata};
 use brouter_map_creator::{MapCreatorConfig, build_segments};
 use brouter_mapaccess::rd5_diff::{apply_rd5_diff, diff_rd5};
-use brouter_mapaccess::source::MemorySegmentReader;
-use brouter_mapaccess::{FileSegmentSource, PhysicalFile, SegmentReader, SegmentSource};
+use brouter_mapaccess::{
+    FileSegmentReader, FileSegmentSource, PhysicalFile, SegmentReader, SegmentSource,
+};
 use brouter_mcp::{BrouterMcpServer, McpConfig, ProfileRepository, serve_stdio};
 use clap::{Args, Parser, Subcommand};
 use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
@@ -168,6 +170,9 @@ pub enum Commands {
         /// Re-download tiles even if they already exist in `--output`
         #[arg(long, default_value_t = false)]
         force: bool,
+        /// Maximum concurrent tile downloads (clamped to 1..=16)
+        #[arg(short = 'j', long, default_value_t = 6)]
+        jobs: usize,
         /// Explicit 5°×5° tile names (e.g. `E5_N50`, `E10_N45`, `W5_S10.rd5`)
         tiles: Vec<String>,
     },
@@ -234,11 +239,8 @@ pub enum Commands {
     },
 }
 
-fn read_segment_file(path: &Path) -> std::io::Result<Arc<dyn SegmentReader>> {
-    Ok(Arc::new(MemorySegmentReader::new(
-        path.display().to_string(),
-        fs::read(path)?,
-    )))
+fn read_segment_file(path: &Path) -> brouter_mapaccess::Result<Arc<dyn SegmentReader>> {
+    Ok(Arc::new(FileSegmentReader::open(path)?))
 }
 
 struct RuntimeResources {
@@ -481,6 +483,7 @@ pub async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             base_url,
             bbox,
             force,
+            jobs,
             tiles,
         } => {
             let mut requested = BTreeSet::new();
@@ -499,18 +502,55 @@ pub async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
             let client = build_download_client()?;
+            let max_jobs = jobs.clamp(1, 16);
+            let base_url = Arc::new(base_url);
+            let output = Arc::new(output);
+            let mut join_set = JoinSet::new();
+            let mut pending = requested.into_iter();
+            let mut active = 0usize;
+
             let mut downloaded = 0usize;
             let mut skipped = 0usize;
-            for tile in requested {
-                match download_tile(&client, &base_url, &output, &tile, force).await? {
-                    DownloadOutcome::Downloaded { path, bytes } => {
+            loop {
+                while active < max_jobs {
+                    let Some(tile) = pending.next() else {
+                        break;
+                    };
+                    let client = client.clone();
+                    let base_url = Arc::clone(&base_url);
+                    let output = Arc::clone(&output);
+                    join_set.spawn(async move {
+                        download_tile(&client, &base_url, &output, &tile, force).await
+                    });
+                    active += 1;
+                }
+                if active == 0 {
+                    break;
+                }
+                match join_set.join_next().await {
+                    Some(Ok(Ok(DownloadOutcome::Downloaded { path, bytes }))) => {
+                        active -= 1;
                         downloaded += 1;
                         println!("DOWNLOADED: {} ({} bytes, CRC32 OK)", path.display(), bytes);
                     }
-                    DownloadOutcome::AlreadyExists(path) => {
+                    Some(Ok(Ok(DownloadOutcome::AlreadyExists(path)))) => {
+                        active -= 1;
                         skipped += 1;
                         println!("EXISTS: {} (use --force to re-download)", path.display());
                     }
+                    Some(Ok(Err(e))) => {
+                        join_set.abort_all();
+                        // Drain aborted workers so their temp-file cleanup guards run
+                        // before the CLI returns an error.
+                        while join_set.join_next().await.is_some() {}
+                        return Err(e.into());
+                    }
+                    Some(Err(e)) => {
+                        join_set.abort_all();
+                        while join_set.join_next().await.is_some() {}
+                        return Err(format!("download worker failed: {e}").into());
+                    }
+                    None => break,
                 }
             }
             println!("Done: {downloaded} downloaded, {skipped} already present.");
@@ -678,6 +718,187 @@ mod tests {
             format_ui_base_url("[2001:db8::1]:8080".parse().unwrap()),
             "http://[2001:db8::1]:8080"
         );
+    }
+
+    #[tokio::test]
+    async fn cli_download_runs_concurrently_and_check_diff_patch_stream() {
+        use axum::Router;
+        use axum::routing::get;
+        use brouter_mapaccess::rd5_diff::write_rd5_container;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("brouter_cli_test_{nonce}"));
+        let out_dir = tmp.join("downloaded");
+        fs::create_dir_all(&tmp).unwrap();
+
+        let empty_tiles: [Option<Vec<Option<Vec<u8>>>>; 25] = std::array::from_fn(|_| None);
+        let rd5_bytes = Arc::new(write_rd5_container(10, 1_700_000_000, 3, &empty_tiles));
+
+        // Mock mirror with 120ms delay per tile; 4 tiles sequentially would take >=480ms,
+        // concurrently with jobs=4 should finish well under 400ms.
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let bytes_srv = Arc::clone(&rd5_bytes);
+        let active_srv = Arc::clone(&active);
+        let max_srv = Arc::clone(&max_active);
+        let mirror = Router::new().route(
+            "/{tile}",
+            get(move || {
+                let bytes = Arc::clone(&bytes_srv);
+                let act = Arc::clone(&active_srv);
+                let mx = Arc::clone(&max_srv);
+                async move {
+                    let cur = act.fetch_add(1, Ordering::SeqCst) + 1;
+                    mx.fetch_max(cur, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    act.fetch_sub(1, Ordering::SeqCst);
+                    (*bytes).clone()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mirror).await;
+        });
+
+        run_cli(Cli {
+            command: Commands::Download {
+                output: out_dir.clone(),
+                base_url: format!("http://{addr}"),
+                bbox: None,
+                force: false,
+                jobs: 4,
+                tiles: vec![
+                    "E0_N50".into(),
+                    "E5_N50".into(),
+                    "E10_N50".into(),
+                    "E15_N50".into(),
+                ],
+            },
+        })
+        .await
+        .expect("concurrent download must succeed");
+        let observed_max = max_active.load(Ordering::SeqCst);
+        assert!(
+            (2..=4).contains(&observed_max),
+            "expected bounded concurrent downloads (jobs=4), observed max_active={observed_max}"
+        );
+
+        // Streaming check, diff, and patch using FileSegmentReader
+        run_cli(Cli {
+            command: Commands::Check {
+                path: out_dir.clone(),
+            },
+        })
+        .await
+        .expect("streaming check must succeed");
+
+        let df5_path = tmp.join("delta.df5");
+        let patched_path = tmp.join("patched.rd5");
+        run_cli(Cli {
+            command: Commands::Diff {
+                old_rd5: out_dir.join("E0_N50.rd5"),
+                new_rd5: out_dir.join("E5_N50.rd5"),
+                out_df5: df5_path.clone(),
+            },
+        })
+        .await
+        .expect("streaming diff must succeed");
+
+        run_cli(Cli {
+            command: Commands::Patch {
+                base_rd5: out_dir.join("E0_N50.rd5"),
+                patch_df5: df5_path,
+                out_rd5: patched_path.clone(),
+            },
+        })
+        .await
+        .expect("streaming patch must succeed");
+        assert!(patched_path.is_file());
+
+        // Failing tile must abort sibling workers mid-download and remove their temp files.
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let fail_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fail_addr = fail_listener.local_addr().unwrap();
+        let partial_bytes = Arc::clone(&rd5_bytes);
+        let fail_srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = fail_listener.accept().await {
+                let bytes = Arc::clone(&partial_bytes);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.contains("E20_N50.rd5") {
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    } else if req.contains("E25_N50.rd5") {
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            bytes.len()
+                        );
+                        let _ = sock.write_all(header.as_bytes()).await;
+                        let _ = sock.write_all(&bytes[..bytes.len().min(64)]).await;
+                        let _ = sock.flush().await;
+                        // Keep the response open so the sibling worker holds an active
+                        // temp file until the failing tile aborts the JoinSet.
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    } else {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    }
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        let fail_dir = tmp.join("failed_download");
+        let fail_t0 = Instant::now();
+        let fail_res = run_cli(Cli {
+            command: Commands::Download {
+                output: fail_dir.clone(),
+                base_url: format!("http://{fail_addr}"),
+                bbox: None,
+                force: false,
+                jobs: 2,
+                tiles: vec!["E20_N50".into(), "E25_N50".into()],
+            },
+        })
+        .await;
+        assert!(
+            fail_res.is_err(),
+            "HTTP 500 tile must fail the download command"
+        );
+        assert!(
+            fail_t0.elapsed() < Duration::from_secs(2),
+            "failing download must abort slow siblings promptly, took {:?}",
+            fail_t0.elapsed()
+        );
+        if fail_dir.is_dir() {
+            for entry in fs::read_dir(&fail_dir).unwrap() {
+                let name = entry.unwrap().file_name();
+                let name = name.to_string_lossy();
+                assert!(
+                    !name.ends_with(".tmp"),
+                    "aborted download left a temp file behind: {name}"
+                );
+            }
+        }
+        fail_srv.abort();
+        srv.abort();
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[tokio::test]

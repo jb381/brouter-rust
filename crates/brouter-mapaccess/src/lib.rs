@@ -4,6 +4,8 @@
 pub mod error;
 pub mod geometry;
 pub mod graph;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod io_context;
 pub mod osm_file;
 pub mod physical_file;
 pub mod rd5_diff;
@@ -16,11 +18,13 @@ pub use geometry::{TransferNode, decode_geometry};
 pub use graph::{GraphArena, GraphMemoryStats, LinkId, NodeId, NodesCache, OsmLink, OsmNode};
 pub use osm_file::OsmFile;
 pub use physical_file::PhysicalFile;
+#[cfg(not(target_arch = "wasm32"))]
+pub use source::{FileSegmentReader, FileSegmentSource};
 pub use source::{
     MemorySegmentSource, SegmentBounds, SegmentReader, SegmentSource, SubTileBytes,
     parse_segment_name, segment_base_name,
 };
-#[cfg(not(target_arch = "wasm32"))]
-pub use source::{FileSegmentReader, FileSegmentSource};
 pub use turn_restriction::{TurnRestriction, is_turn_forbidden};
-pub use waypoint::{MatchedWaypoint, NodePairSet, WaypointCandidate, WaypointMatcherImpl, WaypointType};
+pub use waypoint::{
+    MatchedWaypoint, NodePairSet, WaypointCandidate, WaypointMatcherImpl, WaypointType,
+};
