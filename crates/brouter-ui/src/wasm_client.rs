@@ -118,7 +118,7 @@ fn oneshot<T>() -> (OneShotSender<T>, OneShotReceiver<T>) {
 struct WorkerHandle {
     worker: web_sys::Worker,
     _onmessage: wasm_bindgen::closure::Closure<dyn FnMut(web_sys::MessageEvent)>,
-    _onerror: wasm_bindgen::closure::Closure<dyn FnMut(web_sys::ErrorEvent)>,
+    _onerror: wasm_bindgen::closure::Closure<dyn FnMut(web_sys::Event)>,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -313,18 +313,20 @@ impl WasmRouterClient {
                         );
 
                         let weak_err = Rc::downgrade(&self.inner);
-                        let onerror = Closure::<dyn FnMut(web_sys::ErrorEvent)>::new(
-                            move |ev: web_sys::ErrorEvent| {
+                        let onerror = Closure::<dyn FnMut(web_sys::Event)>::new(
+                            move |ev: web_sys::Event| {
                                 ev.prevent_default();
                                 let Some(rc) = weak_err.upgrade() else {
                                     return;
                                 };
-                                let msg = ev.message();
-                                let detail = if msg.is_empty() {
-                                    "Web Worker error".to_owned()
-                                } else {
-                                    msg
-                                };
+                                // Script-load failures fire a plain Event without `.message`,
+                                // while runtime errors fire an ErrorEvent. Handle both safely.
+                                let detail = ev
+                                    .dyn_into::<web_sys::ErrorEvent>()
+                                    .ok()
+                                    .map(|err| err.message())
+                                    .filter(|msg| !msg.is_empty())
+                                    .unwrap_or_else(|| "Web Worker error".to_owned());
                                 handle_worker_failure(&rc, &detail);
                             },
                         );
@@ -334,6 +336,7 @@ impl WasmRouterClient {
 
                         let (tx, rx) = oneshot();
                         inner.session_id = inner.session_id.wrapping_add(1).max(1);
+                        let session = inner.session_id;
                         inner.backend = BackendState::Starting {
                             handle: WorkerHandle {
                                 worker,
@@ -342,6 +345,21 @@ impl WasmRouterClient {
                             },
                             waiters: vec![tx],
                         };
+                        // Guard against a worker that neither posts Ready nor fires an error.
+                        let weak_timeout = Rc::downgrade(&self.inner);
+                        spawn_local(async move {
+                            sleep_ms(10_000).await;
+                            if let Some(rc) = weak_timeout.upgrade() {
+                                let still_starting = {
+                                    let inner = rc.borrow();
+                                    inner.session_id == session
+                                        && matches!(&inner.backend, BackendState::Starting { .. })
+                                };
+                                if still_starting {
+                                    handle_worker_failure(&rc, "Web Worker startup timed out");
+                                }
+                            }
+                        });
                         Some(rx)
                     }
                     Err(_) => {
@@ -857,18 +875,24 @@ fn handle_worker_failure(rc: &Rc<RefCell<ClientInner>>, detail: &str) {
     }
 }
 
-/// Yields to the browser event loop (macrotask via `setTimeout(0)`) so DOM updates like the
-/// loading spinner can paint before inline fallback work runs.
+/// Resolves after `ms` milliseconds via a browser macrotask timer.
 #[cfg(target_arch = "wasm32")]
-async fn yield_to_paint() {
+async fn sleep_ms(ms: i32) {
     let promise = js_sys::Promise::new(&mut |resolve, _reject| {
         if let Some(win) = web_sys::window() {
-            let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, 0);
+            let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms);
         } else {
             let _ = resolve.call0(&wasm_bindgen::JsValue::UNDEFINED);
         }
     });
     let _ = JsFuture::from(promise).await;
+}
+
+/// Yields to the browser event loop (macrotask via `setTimeout(0)`) so DOM updates like the
+/// loading spinner can paint before inline fallback work runs.
+#[cfg(target_arch = "wasm32")]
+async fn yield_to_paint() {
+    sleep_ms(0).await;
 }
 
 /// Converts a browser `FileList` into a `Vec<web_sys::File>`.
