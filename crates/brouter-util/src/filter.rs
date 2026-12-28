@@ -22,7 +22,12 @@ impl Hasher for FastHasher {
 
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
+        let (chunks, remainder) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            let v = u64::from_ne_bytes(*chunk);
+            self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        for &b in remainder {
             self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
         }
     }
@@ -33,12 +38,27 @@ impl Hasher for FastHasher {
     }
 
     #[inline]
+    fn write_i32(&mut self, i: i32) {
+        self.write_u32(i as u32);
+    }
+
+    #[inline]
     fn write_u64(&mut self, i: u64) {
         self.0 = (self.0 ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
     }
 
     #[inline]
+    fn write_i64(&mut self, i: i64) {
+        self.write_u64(i as u64);
+    }
+
+    #[inline]
     fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+
+    #[inline]
+    fn write_isize(&mut self, i: isize) {
         self.write_u64(i as u64);
     }
 }
@@ -55,7 +75,7 @@ impl BuildHasher for FastBuildHasher {
 /// Interning deduplicator for immutable byte slices (port of `ByteArrayUnifier`).
 #[derive(Debug, Default)]
 pub struct ByteArrayUnifier {
-    interned: HashSet<Arc<[u8]>>,
+    interned: HashSet<Arc<[u8]>, FastBuildHasher>,
 }
 
 impl ByteArrayUnifier {

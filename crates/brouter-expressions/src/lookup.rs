@@ -144,10 +144,8 @@ impl LookupTable {
                 let n = self.values.len();
                 self.name_to_idx.insert(name.to_owned(), n);
                 self.names.push(name.to_owned());
-                self.values.push(vec![
-                    LookupValue::new(""),
-                    LookupValue::new("unknown"),
-                ]);
+                self.values
+                    .push(vec![LookupValue::new(""), LookupValue::new("unknown")]);
                 n
             }
         };
@@ -190,19 +188,41 @@ impl LookupTable {
 
     /// Sets a lookup slot directly by numeric index (used for pseudo-tags / relations).
     pub fn set_value_index(&self, name: &str, value_index: i32, ld: &mut [i32]) {
-        let Some(num) = self.name_to_idx.get(name).copied() else {
-            return;
-        };
-        if value_index >= 0 && (value_index as usize) < self.values[num].len() {
+        if let Some(num) = self.name_to_idx.get(name).copied() {
+            self.set_value_index_by_idx(num, value_index, ld);
+        }
+    }
+
+    /// Sets a lookup slot directly by pre-resolved name index and value index.
+    #[inline]
+    pub fn set_value_index_by_idx(&self, num: usize, value_index: i32, ld: &mut [i32]) {
+        if num < self.values.len()
+            && num < ld.len()
+            && value_index >= 0
+            && (value_index as usize) < self.values[num].len()
+        {
             ld[num] = value_index;
         }
     }
 
     /// Special relation helper matching `BExpressionContext.addSmallestLookupValue`.
-    pub fn add_smallest_value_index(&self, name: &str, mut value_index: i32, ld: &mut [i32]) {
-        let Some(num) = self.name_to_idx.get(name).copied() else {
+    pub fn add_smallest_value_index(&self, name: &str, value_index: i32, ld: &mut [i32]) {
+        if let Some(num) = self.name_to_idx.get(name).copied() {
+            self.add_smallest_value_index_by_idx(num, value_index, ld);
+        }
+    }
+
+    /// Special relation helper by pre-resolved name index matching `addSmallestLookupValue`.
+    #[inline]
+    pub fn add_smallest_value_index_by_idx(
+        &self,
+        num: usize,
+        mut value_index: i32,
+        ld: &mut [i32],
+    ) {
+        if num >= self.values.len() || num >= ld.len() {
             return;
-        };
+        }
         let nvalues = self.values[num].len() as i32;
         let old = ld[num];
         if old > 1 && old < value_index {
@@ -519,9 +539,10 @@ impl LookupMetadata {
                 continue;
             }
             if let Some(v) = line.strip_prefix(MINOR_VERSION_TAG) {
-                lookup_minor_version = v.trim().parse().map_err(|_| {
-                    ExprError::InvalidLookups(format!("invalid minorversion: {v}"))
-                })?;
+                lookup_minor_version = v
+                    .trim()
+                    .parse()
+                    .map_err(|_| ExprError::InvalidLookups(format!("invalid minorversion: {v}")))?;
                 continue;
             }
             if let Some(v) = line.strip_prefix(MIN_APP_VERSION_TAG) {
@@ -594,7 +615,10 @@ mod tests {
     #[test]
     fn wildcard_unit_conversions() {
         assert_eq!(parse_numeric_wildcard("3.5 m"), Some(1350));
-        assert_eq!(parse_numeric_wildcard("30 mph"), Some(1000 + (48.3f32 * 100.0) as i32));
+        assert_eq!(
+            parse_numeric_wildcard("30 mph"),
+            Some(1000 + (48.3f32 * 100.0) as i32)
+        );
         assert_eq!(parse_numeric_wildcard("150 cm"), Some(1150));
         assert_eq!(parse_numeric_wildcard("3500 kg"), Some(1350));
         // Edge cases: non-matching units and fractional inches
@@ -646,7 +670,10 @@ barrier\tgate
         let hw_idx = meta.way.name_idx("highway").unwrap();
         let mut ld = meta.way.new_lookup_data();
         meta.way.add_tag_to_data("highway", "bikeway", &mut ld);
-        assert_eq!(ld[hw_idx], meta.way.value_idx(hw_idx, "cycleway").unwrap() as i32);
+        assert_eq!(
+            ld[hw_idx],
+            meta.way.value_idx(hw_idx, "cycleway").unwrap() as i32
+        );
 
         // Values in 900..1000 are NOT decoded as negative offset numbers
         ld[hw_idx] = 950;
