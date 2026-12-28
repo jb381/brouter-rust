@@ -1085,10 +1085,8 @@ impl NogoSpatialIndex {
 pub struct SearchContext {
     pub profile: Arc<CompiledProfile>,
     pub config: RoutingConfig,
-    /// Immutable-after-construction nogo list. The spatial index caches bounds and
-    /// metadata from this list at construction; mutate it only by building a new
-    /// `SearchContext` (active legs use `clean_nogo_list`/`restore_nogo_list`).
-    pub all_nogos: Vec<NogoArea>,
+    // Bounds, indices and geometry must always describe the same list.
+    all_nogos: Vec<NogoArea>,
     pub(crate) nogo_index: NogoSpatialIndex,
     pub inverse_direction: bool,
     pub start_direction: Option<i32>,
@@ -1122,6 +1120,18 @@ impl SearchContext {
             start_matched: false,
             start_match_radius: f64::INFINITY,
         }
+    }
+
+    /// All nogos, including those disabled for the current leg.
+    pub fn all_nogos(&self) -> &[NogoArea] {
+        &self.all_nogos
+    }
+
+    /// Replace the restrictions between legs and reset the active set.
+    /// Call `clean_nogo_list` to apply the next leg's waypoint exclusions.
+    pub fn replace_nogos(&mut self, nogos: Vec<NogoArea>) {
+        self.nogo_index = NogoSpatialIndex::new(&nogos);
+        self.all_nogos = nogos;
     }
 
     /// Returns the number of currently active nogos for this leg.

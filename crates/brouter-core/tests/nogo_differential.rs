@@ -813,6 +813,22 @@ fn assert_eval_eq(label: &str, case_idx: usize, got: SegmentEval, expected: Segm
 }
 
 #[test]
+fn replacing_nogos_rebuilds_index_and_active_set() {
+    let center = RawCoord::new(188_500_000, 140_000_000);
+    let area = NogoArea::circle("test".to_owned(), center, 100.0, None);
+    let (mut ctx, _) = make_pair(&load_profile(), vec![area.clone()]);
+    ctx.replace_nogos(vec![]);
+    ctx.restore_nogo_list();
+    assert!(ctx.all_nogos().is_empty());
+    assert_eq!(ctx.active_nogo_count(), 0);
+    ctx.replace_nogos(vec![area]);
+    assert!(ctx.is_nogo_active(0));
+    ctx.clean_nogo_list(&[center]);
+    assert!(!ctx.is_nogo_active(0));
+    assert_eq!(ctx.all_nogos().len(), 1);
+}
+
+#[test]
 fn diff_circles_counts_radii_and_extreme_locations() {
     let profile = load_profile();
     let mut rng = Rng::new(0xD1FF_0001);
