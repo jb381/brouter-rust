@@ -6,12 +6,13 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::api::upload_custom_profile;
 use crate::state::{EngineBackend, UiState};
-use crate::wasm_engine::{WasmRouterStore, validate_profile_locally};
+use crate::wasm_client::WasmRouterClient;
+use crate::wasm_engine::validate_profile_locally;
 
 #[component]
 pub fn ProfileEditorModal(
     state: UiState,
-    wasm_store: StoredValue<WasmRouterStore, LocalStorage>,
+    wasm_client: StoredValue<WasmRouterClient, LocalStorage>,
 ) -> impl IntoView {
     let uploading = RwSignal::new(false);
     let close_editor = move || {
@@ -30,8 +31,8 @@ pub fn ProfileEditorModal(
             match validate_profile_locally(&src) {
                 Ok(()) => {
                     let local_id = format!("custom_local_{seq}");
-                    wasm_store
-                        .update_value(|s| s.cache_profile_source(local_id.clone(), src.clone()));
+                    wasm_client
+                        .with_value(|c| c.cache_profile_source(local_id.clone(), src.clone()));
                     state.custom_profile_id.set(Some(local_id.clone()));
                     state
                         .editor_status
@@ -52,8 +53,8 @@ pub fn ProfileEditorModal(
             match upload_custom_profile(&src).await {
                 Ok(id) => {
                     if state.editor_seq.get_untracked() == seq && state.editor_open.get_untracked() {
-                        wasm_store
-                            .update_value(|s| s.cache_profile_source(id.clone(), src.clone()));
+                        wasm_client
+                            .with_value(|c| c.cache_profile_source(id.clone(), src.clone()));
                         state.custom_profile_id.set(Some(id.clone()));
                         state
                             .editor_status

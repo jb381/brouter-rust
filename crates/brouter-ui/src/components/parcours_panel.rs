@@ -23,7 +23,7 @@ use crate::parcours::{
     export_free_leg_gpx, export_stitched_race_gpx, natural_filename_cmp, parse_gpx_track,
 };
 use crate::state::{EngineBackend, SidebarTab, UiState};
-use crate::wasm_engine::{WasmRouterStore, file_list_to_vec, resolve_or_fetch_profile_source};
+use crate::wasm_client::{LocalRouteArgs, WasmRouterClient, file_list_to_vec};
 
 /// Imports one or more `.gpx` files in deterministic natural-filename order as mandatory parcours segments.
 pub fn import_gpx_files(mut gpx_files: Vec<web_sys::File>, state: UiState, open_tab_when_multi: bool) {
@@ -84,7 +84,7 @@ pub fn import_gpx_files(mut gpx_files: Vec<web_sys::File>, state: UiState, open_
 #[component]
 pub fn ParcoursPanel(
     state: UiState,
-    wasm_store: StoredValue<WasmRouterStore, LocalStorage>,
+    wasm_client: StoredValue<WasmRouterClient, LocalStorage>,
 ) -> impl IntoView {
     let gpx_add_ref = NodeRef::<leptos::html::Input>::new();
     let batch_status = state.batch_status;
@@ -174,22 +174,22 @@ pub fn ParcoursPanel(
                         res
                     }
                     EngineBackend::LocalWasm => {
-                        resolve_or_fetch_profile_source(wasm_store, &prof)
-                            .await
-                            .and_then(|src| {
-                                wasm_store.with_value(|s| {
-                                    s.route_local(
-                                        &wpts,
-                                        &nogos,
-                                        &polys,
-                                        &src,
-                                        &leg.param_overrides,
-                                        leg.alternative_idx,
-                                        None,
-                                    )
-                                    .map(|b| (b.route, Some(b.exports)))
+                        let client = wasm_client.with_value(Clone::clone);
+                        match client.resolve_or_fetch_profile_source(&prof).await {
+                            Ok(src) => client
+                                .route_batch(LocalRouteArgs {
+                                    waypoints: wpts,
+                                    nogos: nogos.clone(),
+                                    nogo_polygons: polys.clone(),
+                                    profile_source: src,
+                                    overrides: leg.param_overrides.clone(),
+                                    alternative_idx: leg.alternative_idx,
+                                    roundtrip: None,
                                 })
-                            })
+                                .await
+                                .map(|b| (b.route, Some(b.exports))),
+                            Err(e) => Err(e),
+                        }
                     }
                 };
 

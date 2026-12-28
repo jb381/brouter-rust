@@ -129,15 +129,15 @@ pub trait SegmentSource: Send + Sync + std::fmt::Debug {
     }
 }
 
-/// In-memory `.rd5` segment reader (zero I/O, works on native & `wasm32`).
+/// In-memory `.rd5` segment reader (zero I/O, zero-copy `Arc<Vec<u8>>` backing, works on native & `wasm32`).
 #[derive(Debug, Clone)]
 pub struct MemorySegmentReader {
     name: String,
-    data: Arc<[u8]>,
+    data: Arc<Vec<u8>>,
 }
 
 impl MemorySegmentReader {
-    pub fn new(name: impl Into<String>, data: impl Into<Arc<[u8]>>) -> Self {
+    pub fn new(name: impl Into<String>, data: impl Into<Arc<Vec<u8>>>) -> Self {
         Self {
             name: name.into(),
             data: data.into(),
@@ -179,9 +179,12 @@ impl SegmentReader for MemorySegmentReader {
 }
 
 /// In-memory map of `.rd5` segments keyed by base name (`"E5_N50"`).
+///
+/// Stores each tile as `Arc<Vec<u8>>` so transferring an owned `Vec<u8>` into the source performs
+/// zero byte copies (crucial on 32-bit `wasm32` where linear memory never shrinks).
 #[derive(Debug, Default, Clone)]
 pub struct MemorySegmentSource {
-    segments: HashMap<String, Arc<[u8]>>,
+    segments: HashMap<String, Arc<Vec<u8>>>,
 }
 
 impl MemorySegmentSource {
@@ -189,15 +192,42 @@ impl MemorySegmentSource {
         Self::default()
     }
 
-    pub fn insert(&mut self, name: impl AsRef<str>, data: impl Into<Arc<[u8]>>) {
-        let base = name
-            .as_ref()
-            .strip_suffix(".rd5")
-            .unwrap_or(name.as_ref())
-            .to_owned();
+    fn normalize_base_name(name: &str) -> &str {
+        if name.len() > 4 && name.as_bytes()[name.len() - 4..].eq_ignore_ascii_case(b".rd5") {
+            &name[..name.len() - 4]
+        } else {
+            name
+        }
+    }
+
+    /// Inserts or replaces a segment tile, explicitly dropping any previous buffer for the same
+    /// canonical key before inserting the new one.
+    pub fn insert(&mut self, name: impl AsRef<str>, data: impl Into<Arc<Vec<u8>>>) {
+        let base = Self::normalize_base_name(name.as_ref()).to_owned();
         if !base.is_empty() {
+            // Explicitly drop any previous allocation for this tile before inserting.
+            drop(self.segments.remove(&base));
             self.segments.insert(base, data.into());
         }
+    }
+
+    /// Removes a segment tile by name (with or without `.rd5` suffix), returning its buffer if present.
+    pub fn remove(&mut self, name: &str) -> Option<Arc<Vec<u8>>> {
+        let base = Self::normalize_base_name(name);
+        self.segments.remove(base)
+    }
+
+    /// Returns the byte length of a currently loaded tile, if present.
+    pub fn segment_size(&self, name: &str) -> Option<u64> {
+        let base = Self::normalize_base_name(name);
+        self.segments.get(base).map(|d| d.len() as u64)
+    }
+
+    /// Returns the total bytes currently retained across all loaded tiles.
+    pub fn total_bytes(&self) -> u64 {
+        self.segments
+            .values()
+            .fold(0u64, |acc, d| acc.saturating_add(d.len() as u64))
     }
 }
 
@@ -639,6 +669,34 @@ mod tests {
         assert_eq!(segment_base_name(179, 89), "W5_S5");
         assert_eq!(parse_segment_name("E5_N50.rd5"), Some((5, 50)));
         assert_eq!(parse_segment_name("W10_S5.rd5"), Some((-10, -5)));
+    }
+
+    #[test]
+    fn memory_segment_source_is_zero_copy_and_tracks_size() {
+        let mut src = MemorySegmentSource::new();
+        assert_eq!(src.total_bytes(), 0);
+
+        let buf = vec![42u8; 1024];
+        let orig_ptr = buf.as_ptr();
+        let shared = Arc::new(buf);
+        assert_eq!(shared.as_ptr(), orig_ptr, "Arc<Vec<u8>> must not copy bytes");
+
+        src.insert("E5_N50.rd5", Arc::clone(&shared));
+        assert_eq!(src.total_bytes(), 1024);
+        assert_eq!(src.segment_size("E5_N50"), Some(1024));
+        assert_eq!(src.segment_size("E5_N50.RD5"), Some(1024));
+
+        // Replacing drops old tile and updates byte count
+        let replacement = vec![7u8; 2048];
+        let repl_ptr = replacement.as_ptr();
+        src.insert("E5_N50.rd5", replacement);
+        assert_eq!(src.total_bytes(), 2048);
+        assert_eq!(Arc::strong_count(&shared), 1, "old tile must be dropped on replace");
+
+        let removed = src.remove("E5_N50.rd5").expect("tile removed");
+        assert_eq!(removed.as_ptr(), repl_ptr, "insert from Vec<u8> must be zero-copy");
+        assert_eq!(src.total_bytes(), 0);
+        assert!(src.segment_size("E5_N50").is_none());
     }
 
     #[cfg(not(target_arch = "wasm32"))]

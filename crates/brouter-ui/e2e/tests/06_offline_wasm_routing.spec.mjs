@@ -29,6 +29,21 @@ test.describe("06 · Offline In-Browser WASM Routing Mode", () => {
     const tracker = await setupPage(page);
     // Exercise the embedded profile catalog and its controls without server metadata.
     await page.route("**/api/profiles", (route) => route.fulfill({ json: [] }));
+    await page.addInitScript(() => {
+      window.routingWorkers = [];
+      window.workerStarts = 0;
+      window.Worker = class extends Worker {
+        constructor(...args) {
+          super(...args);
+          if (String(args[0]).endsWith("/worker-loader.js")) window.workerStarts++;
+          this.addEventListener("message", ({ data }) => {
+            if (typeof data === "string" && JSON.parse(data).type === "Ready") {
+              window.routingWorkers.push(this);
+            }
+          });
+        }
+      };
+    });
     await openApp(page);
     await openPlanner(page);
 
@@ -49,7 +64,8 @@ test.describe("06 · Offline In-Browser WASM Routing Mode", () => {
 
     // Hard-block all backend /brouter HTTP endpoints to prove 100% offline WASM execution
     let serverRouteCalls = 0;
-    await page.route("**/brouter*", (route) => {
+    // Keep the worker's /brouter-worker.js and .wasm reloadable after a crash.
+    await page.route((url) => /^\/brouter(\/|$)/.test(url.pathname), (route) => {
       serverRouteCalls += 1;
       route.abort("blockedbyclient");
     });
@@ -123,6 +139,24 @@ test.describe("06 · Offline In-Browser WASM Routing Mode", () => {
     await expect(page.locator(".custom-badge-row")).toContainText("custom_local_");
     expect(serverRouteCalls).toBe(0);
 
+    // A worker loss must invalidate pending replies, tiles and export handles.
+    await waitForRouteSummary(page);
+    await page.evaluate(() => {
+      window.routingWorkers[0].dispatchEvent(
+        new ErrorEvent("error", { message: "simulated crash", cancelable: true })
+      );
+    });
+    await expect(page.locator("body")).toContainText("Reload tiles to continue offline routing.");
+    await nav.getByRole("button", { name: "More" }).click();
+    await page.getByRole("button", { name: "Offline maps & data" }).click();
+    await expect(page.locator(".sidebar")).toContainText("Local WASM worker stopped");
+    await expect(page.getByRole("button", { name: "Clear tiles" })).toHaveCount(0);
+    expect(await page.evaluate(() => window.workerStarts)).toBe(1);
+    await rd5Input.setInputFiles([tileN50, tileN45]);
+    await expect(page.locator(".sidebar")).toContainText("Loaded 2 .rd5 tile(s)");
+    expect(await page.evaluate(() => window.routingWorkers.length)).toBe(2);
+    await waitForRouteSummary(page);
+    expect(serverRouteCalls).toBe(0);
     tracker.assertNoErrors();
   });
 });

@@ -18,7 +18,7 @@ use crate::parcours::{
 use crate::squadrats::{
     SquadratsDataset, SquadratsPrefs, SquadratsRouteImpact, load_prefs as load_squadrats_prefs,
 };
-use crate::wasm_engine::LocalExports;
+use crate::wasm_client::LocalExportHandle;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrawMode {
@@ -76,7 +76,7 @@ pub struct NormalPlannerSnapshot {
     pub nogos: Vec<NogoCircle>,
     pub nogo_polygons: Vec<NogoPolygon>,
     pub route: Option<Arc<ComputedRoute>>,
-    pub local_exports: Option<LocalExports>,
+    pub local_exports: Option<LocalExportHandle>,
 }
 
 #[derive(Clone, Copy)]
@@ -85,8 +85,9 @@ pub struct UiState {
     pub segments: RwSignal<Vec<SegmentInfo>>,
     pub local_segments: RwSignal<Vec<SegmentInfo>>,
     pub engine_backend: RwSignal<EngineBackend>,
-    pub local_exports: RwSignal<Option<LocalExports>>,
+    pub local_exports: RwSignal<Option<LocalExportHandle>>,
     pub wasm_upload_gen: RwSignal<u64>,
+    pub wasm_status: RwSignal<Option<String>>,
     pub backend_user_gen: RwSignal<u64>,
     pub skip_next_route_calc: RwSignal<bool>,
     pub selected_profile: RwSignal<String>,
@@ -183,6 +184,7 @@ impl UiState {
             engine_backend: RwSignal::new(EngineBackend::Server),
             local_exports: RwSignal::new(None),
             wasm_upload_gen: RwSignal::new(0),
+            wasm_status: RwSignal::new(None),
             backend_user_gen: RwSignal::new(0),
             skip_next_route_calc: RwSignal::new(false),
             selected_profile: RwSignal::new("tretvieh".to_owned()),

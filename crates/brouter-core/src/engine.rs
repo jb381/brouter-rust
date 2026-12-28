@@ -339,7 +339,24 @@ impl RoutingEngine {
         }
     }
 
-    fn do_roundtrip(&self, req: &RoutingRequest) -> Result<RouteOutput> {
+    /// Executes a routing or roundtrip request and returns the computed `OsmTrack` directly
+    /// without eagerly formatting it to GPX/GeoJSON/KML/CSV.
+    pub fn route_track(&self, req: &RoutingRequest) -> Result<OsmTrack> {
+        match req.engine_mode {
+            EngineMode::Routing | EngineMode::Seed => {
+                self.do_routing_track(req).map(|(track, _, _)| track)
+            }
+            EngineMode::Roundtrip => {
+                let rt_req = self.expand_roundtrip_request(req)?;
+                self.do_routing_track(&rt_req).map(|(track, _, _)| track)
+            }
+            EngineMode::GetElev | EngineMode::GetInfo => Err(RoutingError::InvalidRequest(
+                "route_track only supports routing and roundtrip modes".into(),
+            )),
+        }
+    }
+
+    fn expand_roundtrip_request(&self, req: &RoutingRequest) -> Result<RoutingRequest> {
         if req.waypoints.is_empty() {
             return Err(RoutingError::InvalidRequest(
                 "roundtrip requires at least one start waypoint".into(),
@@ -378,6 +395,11 @@ impl RoutingEngine {
             rt_req.waypoints.push(crate::config::WaypointInput::from_coord("rt_end", start));
         }
 
+        Ok(rt_req)
+    }
+
+    fn do_roundtrip(&self, req: &RoutingRequest) -> Result<RouteOutput> {
+        let rt_req = self.expand_roundtrip_request(req)?;
         self.do_routing(&rt_req)
     }
 
@@ -629,6 +651,37 @@ impl RoutingEngine {
     }
 
     fn do_routing(&self, req: &RoutingRequest) -> Result<RouteOutput> {
+        let (track, turn_instruction_mode, alt_target) = self.do_routing_track(req)?;
+        let formatted = if req.skip_format {
+            String::new()
+        } else {
+            format_track(&track, req.format)
+        };
+        let file_name = if let Some(name) = &req.track_name {
+            format!("{name}.{}", req.format.extension())
+        } else {
+            let turns =
+                req.format == crate::OutputFormat::Gpx && turn_instruction_mode.writes_gpx_waypoints();
+            export_filename(
+                &self.profile.name,
+                track.distance,
+                alt_target as u8,
+                req.format,
+                turns.then_some("turns"),
+            )
+        };
+        Ok(RouteOutput {
+            track: Some(track),
+            formatted,
+            mime_type: req.format.mime_type(false),
+            file_name,
+        })
+    }
+
+    fn do_routing_track(
+        &self,
+        req: &RoutingRequest,
+    ) -> Result<(OsmTrack, crate::config::TurnInstructionMode, usize)> {
         if req.waypoints.len() < 2 {
             return Err(RoutingError::InvalidRequest(
                 "at least 2 waypoints are required".into(),
@@ -843,30 +896,7 @@ impl RoutingEngine {
         }
 
         let track = final_track.ok_or_else(|| RoutingError::NoTrackFound("empty result".into()))?;
-        let formatted = if req.skip_format {
-            String::new()
-        } else {
-            format_track(&track, req.format)
-        };
-        let file_name = if let Some(name) = &req.track_name {
-            format!("{name}.{}", req.format.extension())
-        } else {
-            let turns = req.format == crate::OutputFormat::Gpx
-                && cfg.turn_instruction_mode.writes_gpx_waypoints();
-            export_filename(
-                &self.profile.name,
-                track.distance,
-                alt_target as u8,
-                req.format,
-                turns.then_some("turns"),
-            )
-        };
-        Ok(RouteOutput {
-            track: Some(track),
-            formatted,
-            mime_type: req.format.mime_type(false),
-            file_name,
-        })
+        Ok((track, cfg.turn_instruction_mode, alt_target))
     }
 
     fn match_all_waypoints(

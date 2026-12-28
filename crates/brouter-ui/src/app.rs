@@ -32,10 +32,11 @@ use crate::squadrats::{
     sync_squadrats_uid,
 };
 use crate::state::{DrawMode, EngineBackend, RouteColorMode, SidebarTab, UiState};
-use crate::wasm_engine::{
-    EMBEDDED_PROFILES, LocalExports, WasmRouterStore, file_list_to_vec, load_rd5_files_into_wasm,
-    offline_fallback_profiles, resolve_or_fetch_profile_source,
+use crate::wasm_client::{
+    LocalExportHandle, LocalRouteArgs, RouteCallOutcome, WasmRouterClient, file_list_to_vec,
+    load_rd5_files_into_wasm,
 };
+use crate::wasm_engine::{EMBEDDED_PROFILES, offline_fallback_profiles};
 
 // The initial map and a round trip without a start point share the same center.
 const DEFAULT_VIEW: (u8, f64, f64) = (13, 50.109, 8.682);
@@ -113,7 +114,7 @@ enum ParcoursPillState {
 fn commit_route_result(
     state: UiState,
     active_leg_key: Option<FreeLegKey>,
-    res: Result<(ComputedRoute, Option<LocalExports>), String>,
+    res: Result<(ComputedRoute, Option<LocalExportHandle>), String>,
 ) {
     state.loading.set(false);
     match res {
@@ -151,7 +152,7 @@ fn commit_route_result(
 
 struct RoundtripResult {
     route: ComputedRoute,
-    exports: Option<LocalExports>,
+    exports: Option<LocalExportHandle>,
     loop_waypoints: Option<Vec<WaypointPt>>,
 }
 
@@ -184,7 +185,31 @@ fn commit_roundtrip_result(state: UiState, res: Result<RoundtripResult, String>)
 pub fn App() -> impl IntoView {
     let state = UiState::new();
     let tools_open = RwSignal::new(false);
-    let wasm_store = StoredValue::new_local(WasmRouterStore::new());
+    let wasm_client = StoredValue::new_local(WasmRouterClient::new());
+    wasm_client.with_value(|client| {
+        client.set_failure_callback(move |detail| {
+            state.wasm_upload_gen.update(|g| *g += 1);
+            let message = format!(
+                "Local WASM worker stopped ({detail}). Loaded tiles were cleared. Reload tiles to continue offline routing."
+            );
+            if state.engine_backend.get_untracked() == EngineBackend::LocalWasm {
+                // Ignore pending replies and suppress the route triggered by clearing
+                // the segment list. The next user action may start a fresh worker.
+                state.cancel_active_route();
+                state.cancel_batch_routing();
+                state.skip_next_route_calc.set(true);
+                state.route.set(None);
+                state.loading.set(false);
+                state.wasm_status.set(None);
+                state.error.set(Some(message));
+            } else {
+                // A background tile upload must not cancel an active server route.
+                state.wasm_status.set(Some(message));
+            }
+            state.local_exports.set(None);
+            state.local_segments.set(Vec::new());
+        });
+    });
 
     // Restore initial state from URL hash permalink if present
     let initial_permalink = web_sys::window()
@@ -269,7 +294,7 @@ pub fn App() -> impl IntoView {
     });
     on_cleanup(move || keydown_handle.remove());
 
-    // Fetch profiles & installed .rd5 segments on startup (falls back to embedded profiles offline)
+    // Fetch profiles & installed .rd5 segments concurrently on startup (falls back to embedded profiles offline)
     Effect::new(move |_| {
         let preferred = permalink_profile.clone();
         let initial_selected = state.selected_profile.get_untracked();
@@ -304,6 +329,8 @@ pub fn App() -> impl IntoView {
                     state.profiles.set(offline_fallback_profiles());
                 }
             }
+        });
+        spawn_local(async move {
             if let Ok(segs) = fetch_segments().await {
                 state.segments.set(segs);
             }
@@ -652,6 +679,7 @@ pub fn App() -> impl IntoView {
         }
 
         if wpts.len() < 2 {
+            wasm_client.with_value(|c| c.cancel_queued_route());
             state.loading.set(false);
             state.route.set(None);
             state.local_exports.set(None);
@@ -661,6 +689,7 @@ pub fn App() -> impl IntoView {
 
         match backend {
             EngineBackend::Server => {
+                wasm_client.with_value(|c| c.cancel_queued_route());
                 state.local_exports.set(None);
                 let url = build_route_url(&wpts, &nogos, &polys, &prof, &ov, alt, "geojson", 0);
                 let controller = web_sys::AbortController::new().ok();
@@ -679,17 +708,43 @@ pub fn App() -> impl IntoView {
             }
             EngineBackend::LocalWasm => {
                 state.loading.set(true);
+                let client = wasm_client.with_value(Clone::clone);
                 spawn_local(async move {
-                    let source_res = resolve_or_fetch_profile_source(wasm_store, &prof).await;
+                    let source_res = client.resolve_or_fetch_profile_source(&prof).await;
                     if state.route_request_seq.get_untracked() != seq {
                         return;
                     }
-                    let res = source_res.and_then(|src| {
-                        wasm_store
-                            .with_value(|s| s.route_local(&wpts, &nogos, &polys, &src, &ov, alt, None))
-                            .map(|b| (b.route, Some(b.exports)))
-                    });
-                    commit_route_result(state, active_leg_key, res);
+                    match source_res {
+                        Ok(src) => {
+                            let outcome = client
+                                .route_interactive(LocalRouteArgs {
+                                    waypoints: wpts,
+                                    nogos,
+                                    nogo_polygons: polys,
+                                    profile_source: src,
+                                    overrides: ov,
+                                    alternative_idx: alt,
+                                    roundtrip: None,
+                                })
+                                .await;
+                            if state.route_request_seq.get_untracked() != seq {
+                                return;
+                            }
+                            match outcome {
+                                RouteCallOutcome::Completed(res) => {
+                                    commit_route_result(
+                                        state,
+                                        active_leg_key,
+                                        res.map(|b| (b.route, Some(b.exports))),
+                                    );
+                                }
+                                RouteCallOutcome::Cancelled => {}
+                            }
+                        }
+                        Err(e) => {
+                            commit_route_result(state, active_leg_key, Err(e));
+                        }
+                    }
                 });
             }
         }
@@ -709,7 +764,12 @@ pub fn App() -> impl IntoView {
                 gpx_files.push(f);
             }
         }
-        load_rd5_files_into_wasm(rd5_files, state, wasm_store, None);
+        load_rd5_files_into_wasm(
+            rd5_files,
+            state,
+            wasm_client.with_value(Clone::clone),
+            None,
+        );
         if let Some(sq_file) = squadrats_files.into_iter().last() {
             import_squadrats_file(state, sq_file, true);
         }
@@ -776,31 +836,46 @@ pub fn App() -> impl IntoView {
                 });
             }
             EngineBackend::LocalWasm => {
+                let client = wasm_client.with_value(Clone::clone);
                 spawn_local(async move {
-                    let source_res = resolve_or_fetch_profile_source(wasm_store, &prof).await;
+                    let source_res = client.resolve_or_fetch_profile_source(&prof).await;
                     if state.route_request_seq.get_untracked() != seq {
                         return;
                     }
-                    let res = source_res.and_then(|src| {
-                        wasm_store
-                            .with_value(|s| {
-                                s.route_local(
-                                    std::slice::from_ref(&start),
-                                    &nogos,
-                                    &polys,
-                                    &src,
-                                    &ov,
-                                    alt,
-                                    Some((radius_km, dir_deg, loop_pts)),
-                                )
-                            })
-                            .map(|b| RoundtripResult {
-                                route: b.route,
-                                exports: Some(b.exports),
-                                loop_waypoints: b.loop_waypoints,
-                            })
-                    });
-                    commit_roundtrip_result(state, res);
+                    match source_res {
+                        Ok(src) => {
+                            let outcome = client
+                                .route_interactive(LocalRouteArgs {
+                                    waypoints: vec![start],
+                                    nogos,
+                                    nogo_polygons: polys,
+                                    profile_source: src,
+                                    overrides: ov,
+                                    alternative_idx: alt,
+                                    roundtrip: Some((radius_km, dir_deg, loop_pts)),
+                                })
+                                .await;
+                            if state.route_request_seq.get_untracked() != seq {
+                                return;
+                            }
+                            match outcome {
+                                RouteCallOutcome::Completed(res) => {
+                                    commit_roundtrip_result(
+                                        state,
+                                        res.map(|b| RoundtripResult {
+                                            route: b.route,
+                                            exports: Some(b.exports),
+                                            loop_waypoints: b.loop_waypoints,
+                                        }),
+                                    );
+                                }
+                                RouteCallOutcome::Cancelled => {}
+                            }
+                        }
+                        Err(e) => {
+                            commit_roundtrip_result(state, Err(e));
+                        }
+                    }
                 });
             }
         }
@@ -898,7 +973,7 @@ pub fn App() -> impl IntoView {
         <div class="app-shell">
             // Main workspace: full-bleed map + bottom elevation drawer + collapsible planner
             <div class="workspace" inert=move || state.editor_open.get()>
-                <Sidebar state=state wasm_store=wasm_store close_ref=planner_close>
+                <Sidebar state=state wasm_client=wasm_client close_ref=planner_close>
                     <button class="nav-import" aria-label="Import" title="Import GPX parcours files, .rd5 routing tiles, or Squadrats .geojson / .kml"
                         on:click=move |_| {
                             if let Some(input) = gpx_input_ref.get() {
@@ -1285,7 +1360,7 @@ pub fn App() -> impl IntoView {
                 })}
             </div>
 
-            <ProfileEditorModal state=state wasm_store=wasm_store />
+            <ProfileEditorModal state=state wasm_client=wasm_client />
         </div>
     }
 }
