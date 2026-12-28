@@ -496,7 +496,8 @@ impl SearchContext {
         }
 
         // 2. Check nogo areas against the (possibly truncated) segment
-        if seg.d > 0.0 {
+        let seg_d = seg.d();
+        if seg.d2 > 0.0 {
             for nogo in &self.active_nogos {
                 if seg.project_point(nogo.center, nogo.radius, false).is_none() {
                     continue;
@@ -508,8 +509,7 @@ impl SearchContext {
                         Some(w) => {
                             if nogo_cost >= 0.0 {
                                 nogo_cost +=
-                                    nogo.distance_within_circle(lon1, lat1, lon2, lat2, seg.d)
-                                        * w;
+                                    nogo.distance_within_circle(lon1, lat1, lon2, lat2, seg_d) * w;
                             }
                         }
                     },
@@ -540,7 +540,7 @@ impl SearchContext {
         }
 
         SegmentEval {
-            dist_m: seg.d.round().max(1.0) as i32,
+            dist_m: seg_d.round().max(1.0) as i32,
             nogo_cost,
             shortest_match,
             way_fraction,

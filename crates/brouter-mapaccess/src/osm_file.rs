@@ -1,17 +1,26 @@
 //! 1°×1° sub-file reader inside a 5°×5° `.rd5` container (port of `btools.mapaccess.OsmFile`).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use brouter_codec::{MicroCache, TagValueValidator, WaypointMatcher};
 use brouter_util::{ByteReader, crc32};
 
 use crate::error::{MapAccessError, Result};
 use crate::physical_file::PhysicalFile;
-use crate::source::SegmentReader;
+use crate::source::{SegmentReader, SubTileBytes};
+
+static NEXT_OSMFILE_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_instance_id() -> u64 {
+    NEXT_OSMFILE_INSTANCE_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Represents one 1°×1° degree square within a 5°×5° `.rd5` file.
 #[derive(Debug)]
 pub struct OsmFile {
+    instance_id: u64,
     reader: Option<Arc<dyn SegmentReader>>,
     file_offset: u64,
     pos_idx: Vec<u32>,
@@ -24,6 +33,12 @@ pub struct OsmFile {
 }
 
 impl OsmFile {
+    /// Monotonically increasing process-unique identity for this `OsmFile` instance.
+    #[inline]
+    pub fn instance_id(&self) -> u64 {
+        self.instance_id
+    }
+
     /// Returns the starting byte offset of the micro-tile payload block and its end-offset table.
     pub fn sub_tile_layout(&self) -> (u64, &[u32]) {
         (self.file_offset, &self.pos_idx)
@@ -32,6 +47,7 @@ impl OsmFile {
     /// Creates an empty placeholder `OsmFile` (missing `.rd5` segment).
     pub fn empty(lon_degree: i32, lat_degree: i32) -> Self {
         Self {
+            instance_id: next_instance_id(),
             reader: None,
             file_offset: 0,
             pos_idx: Vec::new(),
@@ -63,6 +79,7 @@ impl OsmFile {
         let tile_end = pf.file_index[tile_index];
         if file_offset == tile_end {
             return Ok(Self {
+                instance_id: next_instance_id(),
                 reader: None,
                 file_offset,
                 pos_idx: Vec::new(),
@@ -111,6 +128,7 @@ impl OsmFile {
         }
 
         Ok(Self {
+            instance_id: next_instance_id(),
             reader: Some(Arc::clone(&pf.reader)),
             file_offset,
             pos_idx,
@@ -134,12 +152,14 @@ impl OsmFile {
             + (lon_idx - self.divisor * self.lon_degree)) as usize
     }
 
-    /// Reads the raw encoded bytes (payload + 4-byte CRC trailer) for `sub_idx`.
-    pub fn read_raw_sub_tile(&self, sub_idx: usize) -> Result<Option<Vec<u8>>> {
-        let Some(reader) = &self.reader else {
+    /// Returns the absolute file offset and raw byte length (payload + 4-byte CRC trailer)
+    /// for `sub_idx`, or `Ok(None)` if this `OsmFile` or sub-tile is empty.
+    #[inline]
+    pub fn sub_tile_range(&self, sub_idx: usize) -> Result<Option<(u64, usize)>> {
+        if self.reader.is_none() {
             return Ok(None);
-        };
-        if sub_idx >= self.pos_idx.len() {
+        }
+        let Some(&end_pos) = self.pos_idx.get(sub_idx) else {
             return Err(MapAccessError::CorruptFile {
                 file: self.filename.clone().unwrap_or_default(),
                 detail: format!(
@@ -147,21 +167,123 @@ impl OsmFile {
                     self.pos_idx.len()
                 ),
             });
-        }
+        };
         let index_size = (self.pos_idx.len() * 4) as u32;
         let start_pos = if sub_idx == 0 {
             index_size
         } else {
             self.pos_idx[sub_idx - 1]
         };
-        let end_pos = self.pos_idx[sub_idx];
         if end_pos <= start_pos {
             return Ok(None);
         }
-        let size = (end_pos - start_pos) as usize;
+        Ok(Some((
+            self.file_offset + u64::from(start_pos),
+            (end_pos - start_pos) as usize,
+        )))
+    }
+
+    /// Returns whether `sub_idx` has a non-empty encoded micro-tile block without doing I/O.
+    #[inline]
+    pub fn has_sub_tile(&self, sub_idx: usize) -> Result<bool> {
+        Ok(self.sub_tile_range(sub_idx)?.is_some())
+    }
+
+    /// Reads the raw encoded bytes (payload + 4-byte CRC trailer) for `sub_idx`.
+    pub fn read_raw_sub_tile(&self, sub_idx: usize) -> Result<Option<Vec<u8>>> {
+        let Some((offset, size)) = self.sub_tile_range(sub_idx)? else {
+            return Ok(None);
+        };
+        let Some(reader) = &self.reader else {
+            return Ok(None);
+        };
         let mut buf = vec![0u8; size];
-        reader.read_exact_at(self.file_offset + u64::from(start_pos), &mut buf)?;
+        reader.read_exact_at(offset, &mut buf)?;
         Ok(Some(buf))
+    }
+
+    /// Reads, CRC32-verifies, and returns a zero-copy `SubTileBytes` payload (truncating the
+    /// 4-byte CRC trailer in place without reallocating or copying).
+    pub fn read_verified_sub_tile_bytes(&self, sub_idx: usize) -> Result<Option<SubTileBytes>> {
+        let Some(mut raw) = self.read_raw_sub_tile(sub_idx)? else {
+            return Ok(None);
+        };
+        let payload_len = self.verify_sub_tile_crc(&raw)?.len();
+        raw.truncate(payload_len);
+        Ok(Some(SubTileBytes::new(raw)))
+    }
+
+    /// Reads the entire payload block (`[index_size .. pos_idx.last()]`) for this 1°×1° tile
+    /// in a single contiguous `read_exact_at` call.
+    pub fn read_tile_payload_block(&self) -> Result<Option<Vec<u8>>> {
+        let Some(reader) = &self.reader else {
+            return Ok(None);
+        };
+        if self.pos_idx.is_empty() {
+            return Ok(None);
+        }
+        let index_size = (self.pos_idx.len() * 4) as u64;
+        let end_pos = u64::from(*self.pos_idx.last().unwrap());
+        if end_pos < index_size {
+            return Err(MapAccessError::CorruptFile {
+                file: self.filename.clone().unwrap_or_default(),
+                detail: format!("payload end {end_pos} before sub-index end {index_size}"),
+            });
+        }
+        let payload_len = (end_pos - index_size) as usize;
+        if payload_len == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        let mut block = vec![0u8; payload_len];
+        reader.read_exact_at(self.file_offset + index_size, &mut block)?;
+        Ok(Some(block))
+    }
+
+    /// Slices the raw sub-tile bytes (payload + 4-byte CRC trailer) for `sub_idx` from a block
+    /// returned by [`Self::read_tile_payload_block`].
+    pub fn raw_sub_tile_from_block<'a>(
+        &self,
+        block: &'a [u8],
+        sub_idx: usize,
+    ) -> Result<Option<&'a [u8]>> {
+        if self.reader.is_none() {
+            return Ok(None);
+        }
+        let Some(&end_pos) = self.pos_idx.get(sub_idx) else {
+            return Err(MapAccessError::CorruptFile {
+                file: self.filename.clone().unwrap_or_default(),
+                detail: format!(
+                    "sub-tile index {sub_idx} out of bounds (len={})",
+                    self.pos_idx.len()
+                ),
+            });
+        };
+        let index_size = (self.pos_idx.len() * 4) as u32;
+        let start_pos = if sub_idx == 0 {
+            index_size
+        } else {
+            self.pos_idx[sub_idx - 1]
+        };
+        if end_pos <= start_pos {
+            return Ok(None);
+        }
+        let start = start_pos
+            .checked_sub(index_size)
+            .ok_or_else(|| MapAccessError::CorruptFile {
+                file: self.filename.clone().unwrap_or_default(),
+                detail: format!("sub-tile start {start_pos} before sub-index end {index_size}"),
+            })? as usize;
+        let end = (end_pos - index_size) as usize;
+        if start > end || end > block.len() {
+            return Err(MapAccessError::CorruptFile {
+                file: self.filename.clone().unwrap_or_default(),
+                detail: format!(
+                    "sub-tile slice [{start}..{end}] out of block bounds {}",
+                    block.len()
+                ),
+            });
+        }
+        Ok(Some(&block[start..end]))
     }
 
     /// Validates the 4-byte trailer CRC of a raw sub-tile block and returns the payload slice.
