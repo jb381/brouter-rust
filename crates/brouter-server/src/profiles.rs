@@ -400,6 +400,7 @@ impl<K: Eq + Hash + Clone, V> FastLru<K, V> {
 
 #[derive(Debug, Clone)]
 struct CachedProfileList {
+    scanned_at: std::time::Instant,
     dir_stamp: Option<DirStamp>,
     epoch: u64,
     summaries: Arc<Vec<ProfileSummary>>,
@@ -1093,7 +1094,12 @@ impl ProfileStore {
         let cached_hit = self.list_cache.read().ok().and_then(|guard| {
             guard
                 .as_ref()
-                .filter(|cached| cached.epoch == epoch && cached.dir_stamp == dir_stamp)
+                // Directory stamps alone can miss additions on mounted filesystems.
+                .filter(|cached| {
+                    cached.epoch == epoch
+                        && cached.scanned_at.elapsed().as_secs() < 30
+                        && cached.dir_stamp == dir_stamp
+                })
                 .cloned()
         });
         if let Some(cached) = cached_hit
@@ -1129,6 +1135,7 @@ impl ProfileStore {
         }
         let json_vec = serde_json::to_vec(&summaries).map_err(std::io::Error::other)?;
         let snapshot = CachedProfileList {
+            scanned_at: std::time::Instant::now(),
             dir_stamp: dir_stamp.clone(),
             epoch,
             summaries: Arc::new(summaries),
@@ -1158,6 +1165,7 @@ impl ProfileStore {
             guard.as_ref()?.clone()
         };
         if cached.epoch == epoch
+            && cached.scanned_at.elapsed().as_secs() < 30
             && cached.dir_stamp == dir_stamp
             && self.cached_profile_files_match(&cached.files)
         {
@@ -1490,9 +1498,15 @@ mod tests {
             serde_json::from_slice(&store.list_profiles_json().unwrap()).unwrap();
         assert_eq!(json[0]["valid_for_bikes"], false);
 
-        // Adding a new profile entry invalidates via directory stamp.
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        // Simulate an addition on a mount with a stale directory stamp.
         fs::write(profiles_dir.join("beta.brf"), bikes_on).unwrap();
+        {
+            let mut guard = store.list_cache.write().unwrap();
+            let entry = guard.as_mut().unwrap();
+            entry.dir_stamp = DirStamp::from_path(&profiles_dir);
+            entry.scanned_at -= std::time::Duration::from_secs(31);
+        }
+        assert!(store.try_cached_profiles_json().is_none());
         let third = store.list_profiles().unwrap();
         assert_eq!(third.len(), 2);
         assert!(third.iter().any(|p| p.name == "beta"));

@@ -310,6 +310,7 @@ mod native {
 
     #[derive(Debug, Clone)]
     struct CachedSegmentsList {
+        scanned_at: std::time::Instant,
         dir_stamp: Option<DirStamp>,
         epoch: u64,
         revision: u64,
@@ -516,7 +517,8 @@ mod native {
             let entry = {
                 let guard = self.segments_list_cache.read().ok()?;
                 let entry = guard.as_ref()?;
-                if entry.epoch != epoch {
+                // Some mounted filesystems do not change the directory stamp on add.
+                if entry.epoch != epoch || entry.scanned_at.elapsed().as_secs() >= 30 {
                     return None;
                 }
                 entry.clone()
@@ -527,11 +529,10 @@ mod native {
             }
             for (name, expected) in entry.files.iter() {
                 let path = self.primary_dir.join(name);
-                let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                let Ok(meta) = std::fs::metadata(&path) else {
                     return None;
                 };
-                if meta.file_type().is_symlink()
-                    || !meta.file_type().is_file()
+                if !meta.is_file()
                     || SegFileStamp::from_meta(&meta) != *expected
                 {
                     return None;
@@ -562,8 +563,8 @@ mod native {
                     continue;
                 };
                 if let Some((lon_min, lat_min)) = parse_segment_name(name) {
-                    let meta = match std::fs::symlink_metadata(&path) {
-                        Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => meta,
+                    let meta = match std::fs::metadata(&path) {
+                        Ok(meta) if meta.is_file() => meta,
                         _ => continue,
                     };
                     let size_bytes = meta.len();
@@ -788,17 +789,18 @@ mod native {
                 // never be overwritten by a stale scan, and allocate the revision while
                 // holding the lock so revisions are monotonic with cache install order.
                 if self.segments_list_epoch.load(Ordering::Acquire) == epoch {
-                    if let Some(existing) = guard.as_ref()
+                    if let Some(existing) = guard.as_mut()
                         && existing.epoch == epoch
                         && existing.dir_stamp == dir_stamp
                         && existing.files.as_slice() == files.as_slice()
                     {
-                        // Another concurrent scan installed the same snapshot first;
-                        // reuse its revision instead of churning the revision counter.
+                        // Keep the revision stable on identical periodic or concurrent scans.
+                        existing.scanned_at = std::time::Instant::now();
                         return (Arc::clone(&existing.list), Some(existing.revision));
                     }
                     let revision = self.segments_list_revision.fetch_add(1, Ordering::AcqRel) + 1;
                     *guard = Some(CachedSegmentsList {
+                        scanned_at: std::time::Instant::now(),
                         dir_stamp,
                         epoch,
                         revision,
@@ -810,6 +812,33 @@ mod native {
             }
             (scanned, None)
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_refresh_finds_new_symlinks_even_with_unchanged_directory_stamp() {
+        let dir = std::env::temp_dir().join(format!("segment-refresh-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let source = FileSegmentSource::new(&dir);
+        let (initial, rev) = source.list_segments_cached();
+        assert!(initial.is_empty());
+        std::fs::write(dir.join("tile"), b"rd5").unwrap();
+        std::os::unix::fs::symlink("tile", dir.join("E5_N50.rd5")).unwrap();
+        let expire = || {
+            let mut guard = source.segments_list_cache.write().unwrap();
+            let entry = guard.as_mut().unwrap();
+            entry.dir_stamp = DirStamp::from_path(&dir);
+            entry.scanned_at -= std::time::Duration::from_secs(31);
+        };
+        expire();
+        assert!(source.try_cached_segments_list().is_none());
+        let (files, next_rev) = source.list_segments_cached();
+        assert_ne!(rev, next_rev);
+        assert_eq!(files[0].size_bytes, 3);
+        expire();
+        assert_eq!(source.list_segments_cached().1, next_rev);
+        assert!(source.try_cached_segments_list().is_some());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
 
