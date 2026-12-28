@@ -147,12 +147,25 @@ pub fn App() -> impl IntoView {
     wasm_client.with_value(|client| {
         client.set_failure_callback(move |detail| {
             state.wasm_upload_gen.update(|g| *g += 1);
-            state.local_segments.set(Vec::new());
+            let message = format!(
+                "Local WASM worker stopped ({detail}). Loaded tiles were cleared. Reload tiles to continue offline routing."
+            );
+            if state.engine_backend.get_untracked() == EngineBackend::LocalWasm {
+                // Ignore pending replies and suppress the route triggered by clearing
+                // the segment list. The next user action may start a fresh worker.
+                state.cancel_active_route();
+                state.cancel_batch_routing();
+                state.skip_next_route_calc.set(true);
+                state.route.set(None);
+                state.loading.set(false);
+                state.wasm_status.set(None);
+                state.error.set(Some(message));
+            } else {
+                // A background tile upload must not cancel an active server route.
+                state.wasm_status.set(Some(message));
+            }
             state.local_exports.set(None);
-            state.loading.set(false);
-            state.error.set(Some(format!(
-                "Local WASM worker stopped ({detail}); loaded tiles were cleared. Reload tiles to continue offline routing."
-            )));
+            state.local_segments.set(Vec::new());
         });
     });
 

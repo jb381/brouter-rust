@@ -89,7 +89,7 @@ pub fn DataTab(
     wasm_client: StoredValue<WasmRouterClient, LocalStorage>,
 ) -> impl IntoView {
     let visible_rows = RwSignal::new(PAGE_SIZE);
-    let wasm_status = RwSignal::new(None::<String>);
+    let wasm_status = state.wasm_status;
     let rd5_input_ref = NodeRef::<leptos::html::Input>::new();
 
     Effect::new(move |_| {

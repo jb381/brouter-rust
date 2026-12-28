@@ -914,6 +914,7 @@ pub fn load_rd5_files_into_wasm(
     }
     #[cfg(not(target_arch = "wasm32"))]
     let _ = &wasm_client;
+    state.wasm_status.set(None);
     let upload_gen = state.wasm_upload_gen.get_untracked();
     let backend_gen = state.backend_user_gen.get_untracked();
     if let Some(sig) = status_out {
@@ -930,11 +931,12 @@ pub fn load_rd5_files_into_wasm(
 
         for file in rd5_files {
             let name = file.name();
-            match JsFuture::from(file.array_buffer()).await {
+            let buffer = JsFuture::from(file.array_buffer()).await;
+            if state.wasm_upload_gen.get_untracked() != upload_gen {
+                return;
+            }
+            match buffer {
                 Ok(buf_val) => {
-                    if state.wasm_upload_gen.get_untracked() != upload_gen {
-                        return;
-                    }
                     #[cfg(target_arch = "wasm32")]
                     let res = {
                         use wasm_bindgen::JsCast;
