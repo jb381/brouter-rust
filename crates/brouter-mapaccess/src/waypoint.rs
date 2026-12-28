@@ -4,7 +4,9 @@
 use std::collections::HashSet;
 
 use brouter_codec::WaypointMatcher;
-use brouter_util::{RawCoord, SegmentGeo, direction, direction_diff, lon_lat_to_meter_scales};
+use brouter_util::{
+    FastBuildHasher, RawCoord, SegmentGeo, direction, direction_diff, lon_lat_to_meter_scales,
+};
 
 const MAX_CANDIDATES: usize = 5;
 
@@ -22,8 +24,8 @@ pub enum WaypointType {
 /// (matching `OsmNodePairSet` with temp pairs and freeze cycles).
 #[derive(Debug, Default, Clone)]
 pub struct NodePairSet {
-    pairs: HashSet<(u64, u64)>,
-    temp_pairs: HashSet<(u64, u64)>,
+    pairs: HashSet<(u64, u64), FastBuildHasher>,
+    temp_pairs: HashSet<(u64, u64), FastBuildHasher>,
     freeze_count: usize,
 }
 

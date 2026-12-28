@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use brouter_mapaccess::MatchedWaypoint;
-use brouter_util::{RawCoord, distance};
+use brouter_util::{FastBuildHasher, RawCoord, distance};
 
 use crate::config::Poi;
 use crate::voice_hints::VoiceHintList;
@@ -323,9 +323,9 @@ pub struct OsmTrack {
     pub pois: Vec<Poi>,
     pub voice_hints: Option<VoiceHintList>,
     /// Detour branches indexed by junction packed node ID (for voice hint generation).
-    pub detour_map: HashMap<u64, Vec<MessageData>>,
+    pub detour_map: HashMap<u64, Vec<MessageData>, FastBuildHasher>,
     /// Fast lookup of node IDs present in this track (for alternative-route penalization).
-    pub node_set: HashSet<u64>,
+    pub node_set: HashSet<u64, FastBuildHasher>,
 }
 
 impl OsmTrack {
