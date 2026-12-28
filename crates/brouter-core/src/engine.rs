@@ -1104,12 +1104,14 @@ impl RoutingEngine {
                         way_eval,
                         node_eval,
                     )? {
-                        return Ok(collect_guide_ref_nodes(
+                        return collect_guide_ref_nodes(
+                            self,
+                            ctx.config.timeout_ms,
                             start_wp,
                             end_wp,
                             &guide.steps,
                             &cache.arena,
-                        ));
+                        );
                     }
                 }
                 Err(RoutingError::NoTrackFound(_)) => {}
@@ -1130,12 +1132,14 @@ impl RoutingEngine {
             node_eval,
             island_pairs,
         )?;
-        Ok(collect_guide_ref_nodes(
+        collect_guide_ref_nodes(
+            self,
+            ctx.config.timeout_ms,
             start_wp,
             end_wp,
             &guide.steps,
             &cache.arena,
-        ))
+        )
     }
 
     /// Validates a reversed inverse `SearchGuide` in forward direction on the existing
@@ -2234,15 +2238,20 @@ fn build_start_path(
 }
 
 fn collect_guide_ref_nodes(
+    engine: &RoutingEngine,
+    timeout_ms: Option<u64>,
     start_wp: &MatchedWaypoint,
     end_wp: &MatchedWaypoint,
     steps: &[SearchStep],
     arena: &GraphArena,
-) -> Vec<u64> {
+) -> Result<Vec<u64>> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let pass_start = Instant::now();
+    let clock_start_ms = engine.now_ms.as_ref().map(|f| f());
     let n_steps = steps.len();
     let mut out = Vec::with_capacity(n_steps * 2);
     if n_steps == 0 {
-        return out;
+        return Ok(out);
     }
 
     let start_cp = start_wp.crosspoint.unwrap_or(start_wp.waypoint);
@@ -2250,6 +2259,14 @@ fn collect_guide_ref_nodes(
     let mut transfer_buf: Vec<TransferNode> = Vec::with_capacity(32);
 
     for (step_idx, step) in steps.iter().enumerate() {
+        if (step_idx & 255) == 0 {
+            engine.check_cancel_and_timeout(
+                timeout_ms,
+                #[cfg(not(target_arch = "wasm32"))]
+                pass_start,
+                clock_start_ms,
+            )?;
+        }
         let is_first = step_idx == 0;
         let is_last = step_idx + 1 == n_steps;
         let source_node = arena.node(step.from);
@@ -2270,7 +2287,7 @@ fn collect_guide_ref_nodes(
             )
             .is_err()
         {
-            transfer_buf.clear();
+            return Err(RoutingError::NoTrackFound("re-tracking failed".into()));
         }
 
         if !is_first && !is_last {
@@ -2296,6 +2313,7 @@ fn collect_guide_ref_nodes(
         let mut lon1 = source_node.coord.ilon;
         let mut lat1 = source_node.coord.ilat;
         let n_sections = transfer_buf.len() + 1;
+        let mut start_matched = false;
         let mut stopped = false;
 
         for nsection in 0..n_sections {
@@ -2327,6 +2345,7 @@ fn collect_guide_ref_nodes(
                     stop_at_endpoint = true;
                     end_coord = shortest_coord;
                 } else {
+                    start_matched = true;
                     link_ids.clear();
                     if proj.way_fraction > 0.0 {
                         link_ids.push(shortest_coord.pack_id());
@@ -2367,13 +2386,16 @@ fn collect_guide_ref_nodes(
             lat1 = lat2;
         }
 
+        if (is_first && !start_matched) || (is_last && !stopped) {
+            return Err(RoutingError::NoTrackFound("re-tracking failed".into()));
+        }
         if !stopped {
             link_ids.push(target_node.coord.pack_id());
         }
         out.extend(link_ids);
     }
 
-    out
+    Ok(out)
 }
 
 fn build_beeline_segment(start_wp: &MatchedWaypoint, end_wp: &MatchedWaypoint, seg_num: usize) -> OsmTrack {
