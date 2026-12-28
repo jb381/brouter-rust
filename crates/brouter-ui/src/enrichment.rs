@@ -3,7 +3,9 @@
 //! - Route weather & headwind/tailwind analysis via Open-Meteo Forecast API
 //! - Pure-Rust offline NOAA solar sunrise/sunset calculator for daylight warnings
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
 
 use gloo_net::http::Request;
 use serde::{Deserialize, Serialize};
@@ -321,11 +323,244 @@ pub const fn wmo_weather_label(code: u16) -> &'static str {
 }
 
 /// Closest position on the course, including distances along and away from it.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RouteProjection {
     pub lon: f64,
     pub lat: f64,
     pub cum_dist_m: f64,
     pub off_route_m: f64,
+}
+
+const METERS_PER_DEG: f64 = 111_320.0;
+const ROUTE_INDEX_CHUNK_SEGS: usize = 64;
+const ROUTE_INDEX_MIN_POINTS: usize = 129;
+
+#[inline]
+fn wrap_lon_delta(degrees: f64) -> f64 {
+    if degrees > 180.0 {
+        degrees - 360.0
+    } else if degrees < -180.0 {
+        degrees + 360.0
+    } else {
+        degrees
+    }
+}
+
+#[inline]
+fn rem_euclid_signed_180(degrees: f64) -> f64 {
+    (degrees + 180.0).rem_euclid(360.0) - 180.0
+}
+
+#[inline]
+fn project_segment(
+    a: &RoutePoint,
+    b: &RoutePoint,
+    lon: f64,
+    lat: f64,
+    m_per_lon: f64,
+) -> (f64, f64, f64, f64) {
+    // Unwrap each segment locally so a date-line crossing stays a short segment.
+    let delta_lon = wrap_lon_delta(b.lon - a.lon);
+    let ax = wrap_lon_delta(a.lon - lon) * m_per_lon;
+    let ay = (a.lat - lat) * METERS_PER_DEG;
+    let dx = delta_lon * m_per_lon;
+    let dy = (b.lat - a.lat) * METERS_PER_DEG;
+    let len_sq = dx * dx + dy * dy;
+    let t = if len_sq > 1e-6 {
+        (-(ax * dx + ay * dy) / len_sq).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let px = ax + t * dx;
+    let py = ay + t * dy;
+    let d_sq = px * px + py * py;
+    (d_sq, delta_lon, t, len_sq)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RouteChunk {
+    start_seg: usize,
+    end_seg: usize,
+    min_lat: f64,
+    max_lat: f64,
+    lon_center: f64,
+    lon_half: f64,
+}
+
+impl RouteChunk {
+    #[inline]
+    fn min_dist_sq(&self, lon: f64, lat: f64, m_per_lon: f64) -> f64 {
+        // 10 µm slack exceeds worst-case floating-point rounding across Earth-scale coordinates
+        // while keeping chunk pruning effectively exact.
+        const SLACK_M: f64 = 1e-5;
+        let dlat = if lat < self.min_lat {
+            self.min_lat - lat
+        } else if lat > self.max_lat {
+            lat - self.max_lat
+        } else {
+            0.0
+        };
+        let dlon = if self.lon_half.is_infinite() {
+            0.0
+        } else {
+            (rem_euclid_signed_180(self.lon_center - lon).abs() - self.lon_half).max(0.0)
+        };
+        let dx = (dlon * m_per_lon - SLACK_M).max(0.0);
+        let dy = (dlat * METERS_PER_DEG - SLACK_M).max(0.0);
+        dx * dx + dy * dy
+    }
+}
+
+/// Chunked bounding-box spatial index (~64 segments/chunk) for batch route projections.
+/// Guarantees bit-exact parity with [`project_onto_route`], including antimeridian wrap and ties.
+#[derive(Debug)]
+pub struct RouteProjectionIndex<'a> {
+    points: &'a [RoutePoint],
+    chunks: Vec<RouteChunk>,
+}
+
+impl<'a> RouteProjectionIndex<'a> {
+    pub fn new(points: &'a [RoutePoint]) -> Self {
+        if points.len() < ROUTE_INDEX_MIN_POINTS {
+            return Self {
+                points,
+                chunks: Vec::new(),
+            };
+        }
+        let seg_count = points.len() - 1;
+        let mut chunks = Vec::with_capacity(seg_count.div_ceil(ROUTE_INDEX_CHUNK_SEGS));
+        let mut start_seg = 0usize;
+        while start_seg < seg_count {
+            let end_seg = (start_seg + ROUTE_INDEX_CHUNK_SEGS).min(seg_count);
+            let p0 = &points[start_seg];
+            let mut non_finite = !p0.lon.is_finite() || !p0.lat.is_finite();
+            let mut min_lat = p0.lat;
+            let mut max_lat = p0.lat;
+            let mut u = if non_finite {
+                0.0
+            } else {
+                rem_euclid_signed_180(p0.lon)
+            };
+            let mut u_min = u;
+            let mut u_max = u;
+
+            for seg in start_seg..end_seg {
+                let a = &points[seg];
+                let b = &points[seg + 1];
+                if !b.lon.is_finite() || !b.lat.is_finite() {
+                    non_finite = true;
+                    break;
+                }
+                min_lat = min_lat.min(b.lat);
+                max_lat = max_lat.max(b.lat);
+                u += wrap_lon_delta(b.lon - a.lon);
+                u_min = u_min.min(u);
+                u_max = u_max.max(u);
+            }
+
+            let chunk = if non_finite {
+                RouteChunk {
+                    start_seg,
+                    end_seg,
+                    min_lat: f64::NEG_INFINITY,
+                    max_lat: f64::INFINITY,
+                    lon_center: 0.0,
+                    lon_half: f64::INFINITY,
+                }
+            } else if u_max - u_min >= 360.0 {
+                RouteChunk {
+                    start_seg,
+                    end_seg,
+                    min_lat,
+                    max_lat,
+                    lon_center: 0.0,
+                    lon_half: f64::INFINITY,
+                }
+            } else {
+                RouteChunk {
+                    start_seg,
+                    end_seg,
+                    min_lat,
+                    max_lat,
+                    lon_center: 0.5 * (u_min + u_max),
+                    lon_half: 0.5 * (u_max - u_min),
+                }
+            };
+            chunks.push(chunk);
+            start_seg = end_seg;
+        }
+        Self { points, chunks }
+    }
+
+    pub fn project(&self, lon: f64, lat: f64) -> Option<RouteProjection> {
+        if self.chunks.is_empty() || !lon.is_finite() || !lat.is_finite() {
+            return project_onto_route(self.points, lon, lat);
+        }
+        let first = self.points.first()?;
+        let m_per_lon = METERS_PER_DEG * lat.to_radians().cos().abs().max(0.01);
+
+        let mut best = RouteProjection {
+            lon: first.lon,
+            lat: first.lat,
+            cum_dist_m: first.cum_dist_m,
+            off_route_m: 0.0,
+        };
+        let mut best_d_sq = f64::INFINITY;
+        let mut best_seg_idx = usize::MAX;
+
+        // Pass 1: find the chunk with minimum bbox distance and evaluate it first to tighten the bound.
+        let mut seed_idx = 0usize;
+        let mut seed_bound = f64::INFINITY;
+        for (i, chunk) in self.chunks.iter().enumerate() {
+            let b = chunk.min_dist_sq(lon, lat, m_per_lon);
+            if b < seed_bound {
+                seed_bound = b;
+                seed_idx = i;
+                if b == 0.0 {
+                    break;
+                }
+            }
+        }
+
+        let eval_chunk = |chunk: &RouteChunk,
+                          best: &mut RouteProjection,
+                          best_d_sq: &mut f64,
+                          best_seg_idx: &mut usize| {
+            for seg_idx in chunk.start_seg..chunk.end_seg {
+                let a = &self.points[seg_idx];
+                let b = &self.points[seg_idx + 1];
+                let (d_sq, delta_lon, t, _) = project_segment(a, b, lon, lat, m_per_lon);
+                if d_sq < *best_d_sq || (d_sq == *best_d_sq && seg_idx < *best_seg_idx) {
+                    *best_d_sq = d_sq;
+                    *best_seg_idx = seg_idx;
+                    best.lon = wrap_lon_delta(a.lon + t * delta_lon);
+                    best.lat = a.lat + t * (b.lat - a.lat);
+                    best.cum_dist_m = a.cum_dist_m + t * (b.cum_dist_m - a.cum_dist_m);
+                }
+            }
+        };
+
+        eval_chunk(
+            &self.chunks[seed_idx],
+            &mut best,
+            &mut best_d_sq,
+            &mut best_seg_idx,
+        );
+
+        // Pass 2: branch-and-bound scan over remaining chunks (strict `>` preserves exact ties).
+        for (i, chunk) in self.chunks.iter().enumerate() {
+            if i == seed_idx {
+                continue;
+            }
+            if chunk.min_dist_sq(lon, lat, m_per_lon) > best_d_sq {
+                continue;
+            }
+            eval_chunk(chunk, &mut best, &mut best_d_sq, &mut best_seg_idx);
+        }
+
+        best.off_route_m = best_d_sq.sqrt();
+        Some(best)
+    }
 }
 
 pub fn project_onto_route(points: &[RoutePoint], lon: f64, lat: f64) -> Option<RouteProjection> {
@@ -339,39 +574,15 @@ pub fn project_onto_route(points: &[RoutePoint], lon: f64, lat: f64) -> Option<R
     if points.len() == 1 {
         return Some(best);
     }
-    const METERS_PER_DEG: f64 = 111_320.0;
     let m_per_lon = METERS_PER_DEG * lat.to_radians().cos().abs().max(0.01);
-    let wrap = |degrees: f64| {
-        if degrees > 180.0 {
-            degrees - 360.0
-        } else if degrees < -180.0 {
-            degrees + 360.0
-        } else {
-            degrees
-        }
-    };
     let mut best_d_sq = f64::INFINITY;
     for pair in points.windows(2) {
         let a = &pair[0];
         let b = &pair[1];
-        // Unwrap each segment locally so a date-line crossing stays a short segment.
-        let delta_lon = wrap(b.lon - a.lon);
-        let ax = wrap(a.lon - lon) * m_per_lon;
-        let ay = (a.lat - lat) * METERS_PER_DEG;
-        let dx = delta_lon * m_per_lon;
-        let dy = (b.lat - a.lat) * METERS_PER_DEG;
-        let len_sq = dx * dx + dy * dy;
-        let t = if len_sq > 1e-6 {
-            (-(ax * dx + ay * dy) / len_sq).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let px = ax + t * dx;
-        let py = ay + t * dy;
-        let d_sq = px * px + py * py;
+        let (d_sq, delta_lon, t, _) = project_segment(a, b, lon, lat, m_per_lon);
         if d_sq < best_d_sq {
             best_d_sq = d_sq;
-            best.lon = wrap(a.lon + t * delta_lon);
+            best.lon = wrap_lon_delta(a.lon + t * delta_lon);
             best.lat = a.lat + t * (b.lat - a.lat);
             best.cum_dist_m = a.cum_dist_m + t * (b.cum_dist_m - a.cum_dist_m);
         }
@@ -673,6 +884,29 @@ pub fn build_open_meteo_url(samples: &[WeatherSampleSpec]) -> Option<String> {
     ))
 }
 
+#[derive(Deserialize)]
+struct OpenMeteoHourly {
+    time: Option<Vec<Option<i64>>>,
+    temperature_2m: Option<Vec<Option<f64>>>,
+    precipitation_probability: Option<Vec<Option<f64>>>,
+    weather_code: Option<Vec<Option<f64>>>,
+    wind_speed_10m: Option<Vec<Option<f64>>>,
+    wind_direction_10m: Option<Vec<Option<f64>>>,
+}
+
+#[derive(Deserialize)]
+struct OpenMeteoLocation {
+    reason: Option<String>,
+    hourly: Option<OpenMeteoHourly>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum OpenMeteoResponse {
+    Many(Vec<OpenMeteoLocation>),
+    One(Box<OpenMeteoLocation>),
+}
+
 /// Parses Open-Meteo's single-object or multi-location array JSON response into a [`RouteWeatherReport`].
 pub fn parse_open_meteo_response(
     raw: &str,
@@ -681,20 +915,17 @@ pub fn parse_open_meteo_response(
     if samples.is_empty() {
         return Err("no weather samples requested".to_owned());
     }
-    let val: serde_json::Value =
+    let parsed: OpenMeteoResponse =
         serde_json::from_str(raw).map_err(|e| format!("Open-Meteo JSON parse error: {e}"))?;
-    if let Some(reason) = val.get("reason").and_then(|v| v.as_str()) {
-        return Err(format!("Open-Meteo error: {reason}"));
-    }
 
     // Open-Meteo returns an object for 1 coordinate, or an array of objects for 2+ coordinates
-    let items: Vec<&serde_json::Value> = if let Some(arr) = val.as_array() {
-        arr.iter().collect()
-    } else if val.is_object() {
-        vec![&val]
-    } else {
-        return Err("unexpected Open-Meteo response structure".to_owned());
+    let items: Vec<OpenMeteoLocation> = match parsed {
+        OpenMeteoResponse::Many(v) => v,
+        OpenMeteoResponse::One(loc) => vec![*loc],
     };
+    if let Some(reason) = items.iter().find_map(|loc| loc.reason.as_deref()) {
+        return Err(format!("Open-Meteo error: {reason}"));
+    }
 
     const INCOMPLETE: &str = "Incomplete forecast for this ride. Try again later.";
     if items.len() != samples.len() {
@@ -702,36 +933,39 @@ pub fn parse_open_meteo_response(
     }
     let mut checkpoints = Vec::with_capacity(samples.len());
     for (spec, loc) in samples.iter().zip(items.iter()) {
-        let hourly = loc.get("hourly").ok_or(INCOMPLETE)?;
-        let times = hourly.get("time").and_then(|v| v.as_array()).ok_or(INCOMPLETE)?;
+        let hourly = loc.hourly.as_ref().ok_or(INCOMPLETE)?;
+        let times = hourly.time.as_deref().ok_or(INCOMPLETE)?;
         // An hourly forecast covers the final hour, but never a different day
         // or a gap in the provider's data. Check every ETA, including arrival.
         let eta = spec.eta_utc_secs;
         let (slot, hour) = times
             .iter()
             .enumerate()
-            .filter_map(|(i, v)| v.as_i64().map(|t| (i, t)))
+            .filter_map(|(i, v)| v.map(|t| (i, t)))
             .find(|&(_, t)| t <= eta && eta - t < 3600)
             .ok_or(FORECAST_RANGE_ERROR)?;
-        let next = times.get(slot + 1).and_then(|v| v.as_i64());
+        let next = times.get(slot + 1).copied().flatten();
         let best_slot = if eta - hour > 1800 && next == Some(hour + 3600) {
             slot + 1
         } else {
             slot
         };
-        let get_f64 = |key: &str| {
-            hourly
-                .get(key)
-                .and_then(|v| v.as_array())
+        let get_f64 = |series: Option<&[Option<f64>]>| {
+            series
                 .and_then(|a| a.get(best_slot))
-                .and_then(|v| v.as_f64())
+                .copied()
+                .flatten()
                 .ok_or(INCOMPLETE)
         };
-        let temp_c = get_f64("temperature_2m")?;
-        let precip_prob_pct = get_f64("precipitation_probability")?.clamp(0.0, 100.0).round() as u8;
-        let wind_speed_kmh = get_f64("wind_speed_10m")?.max(0.0);
-        let wind_from_deg = get_f64("wind_direction_10m")?.rem_euclid(360.0);
-        let weather_code = get_f64("weather_code")?.clamp(0.0, 999.0).round() as u16;
+        let temp_c = get_f64(hourly.temperature_2m.as_deref())?;
+        let precip_prob_pct = get_f64(hourly.precipitation_probability.as_deref())?
+            .clamp(0.0, 100.0)
+            .round() as u8;
+        let wind_speed_kmh = get_f64(hourly.wind_speed_10m.as_deref())?.max(0.0);
+        let wind_from_deg = get_f64(hourly.wind_direction_10m.as_deref())?.rem_euclid(360.0);
+        let weather_code = get_f64(hourly.weather_code.as_deref())?
+            .clamp(0.0, 999.0)
+            .round() as u16;
         let wind_effect = compute_wind_effect(spec.travel_bearing_deg, wind_from_deg, wind_speed_kmh);
 
         checkpoints.push(WeatherCheckpoint {
@@ -779,23 +1013,98 @@ pub fn parse_open_meteo_response(
     })
 }
 
-/// Fetches a batched route weather & wind report from Open-Meteo.
+const WEATHER_CACHE_MAX_ENTRIES: usize = 8;
+const WEATHER_CACHE_TTL_MS: f64 = 10.0 * 60.0 * 1000.0;
+
+struct WeatherCacheEntry {
+    url: String,
+    utc_day: i64,
+    departure_bucket: i64,
+    stored_at_ms: f64,
+    raw_json: Rc<str>,
+}
+
+#[derive(Default)]
+struct WeatherCache {
+    entries: VecDeque<WeatherCacheEntry>,
+}
+
+impl WeatherCache {
+    fn lookup(
+        &mut self,
+        url: &str,
+        utc_day: i64,
+        departure_bucket: i64,
+        now_ms: f64,
+    ) -> Option<Rc<str>> {
+        self.entries.retain(|e| {
+            let age = now_ms - e.stored_at_ms;
+            (0.0..=WEATHER_CACHE_TTL_MS).contains(&age)
+        });
+        self.entries
+            .iter()
+            .rev()
+            .find(|e| {
+                e.url == url && e.utc_day == utc_day && e.departure_bucket == departure_bucket
+            })
+            .map(|e| Rc::clone(&e.raw_json))
+    }
+
+    fn insert(
+        &mut self,
+        url: String,
+        utc_day: i64,
+        departure_bucket: i64,
+        now_ms: f64,
+        raw_json: Rc<str>,
+    ) {
+        self.entries.retain(|e| {
+            !(e.url == url && e.utc_day == utc_day && e.departure_bucket == departure_bucket)
+        });
+        if self.entries.len() >= WEATHER_CACHE_MAX_ENTRIES {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(WeatherCacheEntry {
+            url,
+            utc_day,
+            departure_bucket,
+            stored_at_ms: now_ms,
+            raw_json,
+        });
+    }
+}
+
+thread_local! {
+    static WEATHER_CACHE: RefCell<WeatherCache> = RefCell::new(WeatherCache::default());
+}
+
+/// Fetches a batched route weather & wind report from Open-Meteo for precomputed route samples,
+/// reusing a small 10-minute TTL cache keyed by URL and departure bucket.
 pub async fn fetch_route_weather(
-    route: &ComputedRoute,
-    departure_utc_secs: i64,
+    samples: &[WeatherSampleSpec],
 ) -> Result<RouteWeatherReport, String> {
-    let samples = build_weather_samples(route, departure_utc_secs, 6);
     // The request specifies UTC and forecast_days=7. Avoid sending coordinates
     // for a ride we already know is outside that window.
-    let now = (js_sys::Date::now() / 1000.0) as i64;
-    let today = now.div_euclid(86_400) * 86_400;
+    let now_ms = js_sys::Date::now();
+    let now = (now_ms / 1000.0) as i64;
+    let utc_day = now.div_euclid(86_400);
+    let today = utc_day * 86_400;
     let window = today..today + 7 * 86_400;
     if samples.iter().any(|s| !window.contains(&s.eta_utc_secs)) {
         return Err(FORECAST_RANGE_ERROR.to_owned());
     }
-    let Some(url) = build_open_meteo_url(&samples) else {
+    let Some(url) = build_open_meteo_url(samples) else {
         return Err("Plan a route with at least two waypoints first.".to_owned());
     };
+    let dep_bucket = samples
+        .first()
+        .map_or(0, |s| s.eta_utc_secs)
+        .div_euclid(600);
+    if let Some(cached) =
+        WEATHER_CACHE.with(|c| c.borrow_mut().lookup(&url, utc_day, dep_bucket, now_ms))
+    {
+        return parse_open_meteo_response(&cached, samples);
+    }
     let resp = Request::get(&url)
         .send()
         .await
@@ -807,7 +1116,14 @@ pub async fn fetch_route_weather(
         .text()
         .await
         .map_err(|e| format!("Open-Meteo read error: {e}"))?;
-    parse_open_meteo_response(&text, &samples)
+    let report = parse_open_meteo_response(&text, samples)?;
+    let stored_ms = js_sys::Date::now();
+    let stored_day = ((stored_ms / 1000.0) as i64).div_euclid(86_400);
+    WEATHER_CACHE.with(|c| {
+        c.borrow_mut()
+            .insert(url, stored_day, dep_bucket, stored_ms, Rc::from(text))
+    });
+    Ok(report)
 }
 
 /// Counts POIs per category for UI chips.
@@ -834,8 +1150,10 @@ mod tests {
             distance_m: 11_120,
             filtered_ascend_m: 40,
             total_time_s: 3600,
-            coords_json: "[]".into(),
-            slope_segments_json: "[]".into(),
+            bounds: Some((8.68, 50.00, 8.68, 50.10)),
+            slope_lat_lon: Vec::new(),
+            slope_run_colors: Vec::new(),
+            slope_run_counts: Vec::new(),
             points,
             message_rows: Vec::new(),
             highway_breakdown: Vec::new(),
@@ -1042,5 +1360,262 @@ mod tests {
         let report = parse_open_meteo_response(&raw, &samples).expect("parse without precipitation");
         assert_eq!(report.checkpoints.len(), 2);
         assert_eq!(report.max_precip_prob_pct, 20);
+    }
+
+    #[test]
+    #[ignore = "micro-benchmark: run with --release -- --ignored --nocapture"]
+    fn bench_poi_projection_30k_x_300() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // 30,000-pt ~500 km route
+        let n_pts = 30_000usize;
+        let mut points = Vec::with_capacity(n_pts);
+        let mut cum = 0.0f64;
+        for i in 0..n_pts {
+            let frac = i as f64 / (n_pts - 1) as f64;
+            let lon = 7.0 + frac * 4.0 + (i as f64 * 0.02).sin() * 0.004;
+            let lat = 49.0 + frac * 2.5 + (i as f64 * 0.017).cos() * 0.004;
+            if i > 0 {
+                let prev: &RoutePoint = &points[i - 1];
+                cum += haversine_m(prev.lon, prev.lat, lon, lat);
+            }
+            points.push(RoutePoint {
+                lon,
+                lat,
+                ele: Some(200.0),
+                cum_dist_m: cum,
+                grade_pct: 0.0,
+            });
+        }
+        // 300 POIs scattered within ~1.5 km of the route
+        let mut seed: u64 = 0x1234_5678_9abc_def0;
+        let mut next_f64 = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((seed >> 11) as f64) / ((1u64 << 53) as f64)
+        };
+        let pois: Vec<(f64, f64)> = (0..300)
+            .map(|i| {
+                let pt = &points[(i * 99) % n_pts];
+                let dlon = (next_f64() - 0.5) * 0.02;
+                let dlat = (next_f64() - 0.5) * 0.02;
+                (pt.lon + dlon, pt.lat + dlat)
+            })
+            .collect();
+
+        let mut linear_times = Vec::new();
+        let mut linear_sum = 0.0f64;
+        for _ in 0..5 {
+            let t = Instant::now();
+            let mut sum = 0.0f64;
+            for &(lon, lat) in &pois {
+                if let Some(p) = project_onto_route(black_box(&points), lon, lat) {
+                    sum += p.off_route_m + p.cum_dist_m * 1e-6;
+                }
+            }
+            linear_sum = black_box(sum);
+            linear_times.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        linear_times.sort_by(f64::total_cmp);
+
+        let mut indexed_times = Vec::new();
+        let mut indexed_sum = 0.0f64;
+        for _ in 0..5 {
+            let t = Instant::now();
+            let index = RouteProjectionIndex::new(black_box(&points));
+            let mut sum = 0.0f64;
+            for &(lon, lat) in &pois {
+                if let Some(p) = index.project(lon, lat) {
+                    sum += p.off_route_m + p.cum_dist_m * 1e-6;
+                }
+            }
+            indexed_sum = black_box(sum);
+            indexed_times.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        indexed_times.sort_by(f64::total_cmp);
+        assert_eq!(linear_sum.to_bits(), indexed_sum.to_bits());
+        println!(
+            "POI_PROJ_BENCH linear_30k_x_300_med_ms={:.2} indexed_30k_x_300_med_ms={:.2} speedup={:.1}x checksum={:.4}",
+            linear_times[linear_times.len() / 2],
+            indexed_times[indexed_times.len() / 2],
+            linear_times[linear_times.len() / 2] / indexed_times[indexed_times.len() / 2],
+            indexed_sum,
+        );
+    }
+
+    #[test]
+    fn route_projection_index_matches_linear_bitwise_on_random_ties_and_antimeridian() {
+        let mut seed: u64 = 0xdead_beef_cafe_babe;
+        let mut next_f64 = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 11) as f64) / ((1u64 << 53) as f64)
+        };
+
+        let assert_same = |label: &str, pts: &[RoutePoint], lon: f64, lat: f64| {
+            let lin = project_onto_route(pts, lon, lat);
+            let idx = RouteProjectionIndex::new(pts).project(lon, lat);
+            match (lin, idx) {
+                (None, None) => {}
+                (Some(a), Some(b)) => {
+                    assert_eq!(a.lon.to_bits(), b.lon.to_bits(), "{label}: lon mismatch");
+                    assert_eq!(a.lat.to_bits(), b.lat.to_bits(), "{label}: lat mismatch");
+                    assert_eq!(
+                        a.cum_dist_m.to_bits(),
+                        b.cum_dist_m.to_bits(),
+                        "{label}: cum_dist_m mismatch"
+                    );
+                    assert_eq!(
+                        a.off_route_m.to_bits(),
+                        b.off_route_m.to_bits(),
+                        "{label}: off_route_m mismatch"
+                    );
+                }
+                _ => panic!("{label}: Some/None mismatch"),
+            }
+        };
+
+        let mk_pt = |lon, lat, cum_dist_m| RoutePoint {
+            lon,
+            lat,
+            ele: None,
+            cum_dist_m,
+            grade_pct: 0.0,
+        };
+
+        // Empty, single-point, coincident, and chunk-boundary lengths
+        assert_same("empty", &[], 8.0, 50.0);
+        assert_same("single", &[mk_pt(8.68, 50.11, 0.0)], 8.69, 50.12);
+        assert_same(
+            "coincident",
+            &[mk_pt(8.68, 50.11, 0.0), mk_pt(8.68, 50.11, 0.0)],
+            8.69,
+            50.12,
+        );
+
+        // Out-and-back doubled track across 200 segments: forces exact ties across distant chunks!
+        let mut doubled = Vec::with_capacity(260);
+        for i in 0..130 {
+            doubled.push(mk_pt(8.0 + i as f64 * 0.01, 50.0 + (i as f64 * 0.1).sin() * 0.02, i as f64 * 100.0));
+        }
+        for i in (0..130).rev() {
+            doubled.push(mk_pt(8.0 + i as f64 * 0.01, 50.0 + (i as f64 * 0.1).sin() * 0.02, (260 - i) as f64 * 100.0));
+        }
+        let d_index = RouteProjectionIndex::new(&doubled);
+        for &idx_pt in &[0, 63, 64, 65, 128, 129] {
+            let p = &doubled[idx_pt];
+            let a = project_onto_route(&doubled, p.lon, p.lat).unwrap();
+            let b = d_index.project(p.lon, p.lat).unwrap();
+            assert_eq!(a.cum_dist_m.to_bits(), b.cum_dist_m.to_bits(), "tie at {idx_pt}");
+            assert_eq!(a.off_route_m.to_bits(), b.off_route_m.to_bits());
+        }
+
+        // Antimeridian crossing track (200 points oscillating across +/-180 deg) + queries near seam & antipode
+        let mut dateline = Vec::with_capacity(200);
+        for i in 0..200 {
+            let raw_lon = 179.5 + i as f64 * 0.008;
+            let lon = if raw_lon > 180.0 { raw_lon - 360.0 } else { raw_lon };
+            dateline.push(mk_pt(lon, 20.0 + (i as f64 * 0.05).sin() * 0.5, i as f64 * 500.0));
+        }
+        let dl_index = RouteProjectionIndex::new(&dateline);
+        for &(qlon, qlat) in &[
+            (179.995, 20.0),
+            (-179.995, 20.1),
+            (180.0, 20.2),
+            (-180.0, 20.2),
+            (0.0, 20.0),
+            (179.6, 89.95),
+        ] {
+            let a = project_onto_route(&dateline, qlon, qlat).unwrap();
+            let b = dl_index.project(qlon, qlat).unwrap();
+            assert_eq!(a.lon.to_bits(), b.lon.to_bits(), "dateline ({qlon},{qlat})");
+            assert_eq!(a.lat.to_bits(), b.lat.to_bits(), "dateline ({qlon},{qlat})");
+            assert_eq!(a.cum_dist_m.to_bits(), b.cum_dist_m.to_bits());
+            assert_eq!(a.off_route_m.to_bits(), b.off_route_m.to_bits());
+        }
+
+        // 50 randomized multi-chunk routes x 40 queries (2,000 bitwise checks)
+        for trial in 0..50 {
+            let n = 130 + (trial * 7) % 300;
+            let mut pts = Vec::with_capacity(n);
+            let mut lon = if trial % 5 == 0 {
+                179.0
+            } else {
+                -150.0 + next_f64() * 300.0
+            };
+            let mut lat = if trial % 7 == 0 {
+                85.0 + next_f64() * 4.5
+            } else {
+                -60.0 + next_f64() * 120.0
+            };
+            let mut cum = 0.0;
+            for _ in 0..n {
+                lon += (next_f64() - 0.45) * 0.08;
+                if lon > 180.0 {
+                    lon -= 360.0;
+                } else if lon < -180.0 {
+                    lon += 360.0;
+                }
+                lat = (lat + (next_f64() - 0.5) * 0.06).clamp(-89.9, 89.9);
+                cum += 50.0 + next_f64() * 200.0;
+                pts.push(mk_pt(lon, lat, cum));
+            }
+            let index = RouteProjectionIndex::new(&pts);
+            for q in 0..40 {
+                let anchor = &pts[(q * 13) % n];
+                let scale = if q % 4 == 0 { 0.005 } else if q % 4 == 1 { 0.2 } else { 5.0 };
+                let mut qlon = anchor.lon + (next_f64() - 0.5) * scale;
+                if qlon > 180.0 {
+                    qlon -= 360.0;
+                } else if qlon < -180.0 {
+                    qlon += 360.0;
+                }
+                let qlat = (anchor.lat + (next_f64() - 0.5) * scale).clamp(-89.9, 89.9);
+                let a = project_onto_route(&pts, qlon, qlat).unwrap();
+                let b = index.project(qlon, qlat).unwrap();
+                assert_eq!(a.lon.to_bits(), b.lon.to_bits(), "trial {trial} q {q}");
+                assert_eq!(a.lat.to_bits(), b.lat.to_bits(), "trial {trial} q {q}");
+                assert_eq!(a.cum_dist_m.to_bits(), b.cum_dist_m.to_bits());
+                assert_eq!(a.off_route_m.to_bits(), b.off_route_m.to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn weather_cache_reuses_entries_and_respects_ttl_day_rollover_and_capacity() {
+        let mut cache = WeatherCache::default();
+        cache.insert("url1".into(), 20_000, 100, 1_000.0, Rc::from("payload1"));
+        assert_eq!(
+            cache.lookup("url1", 20_000, 100, 2_000.0).as_deref(),
+            Some("payload1")
+        );
+        // Different UTC day or departure bucket misses cache
+        assert!(cache.lookup("url1", 20_001, 100, 2_000.0).is_none());
+        assert!(cache.lookup("url1", 20_000, 101, 2_000.0).is_none());
+        // Clock stepping backwards or TTL expiry invalidates entry
+        assert!(cache.lookup("url1", 20_000, 100, 500.0).is_none());
+        cache.insert("url1".into(), 20_000, 100, 1_000.0, Rc::from("payload1"));
+        assert!(
+            cache
+                .lookup("url1", 20_000, 100, 1_000.0 + WEATHER_CACHE_TTL_MS + 1.0)
+                .is_none()
+        );
+
+        for i in 0..=WEATHER_CACHE_MAX_ENTRIES {
+            cache.insert(
+                format!("u{i}"),
+                20_000,
+                100,
+                10_000.0,
+                Rc::from(format!("p{i}")),
+            );
+        }
+        assert!(cache.lookup("u0", 20_000, 100, 10_000.0).is_none());
+        assert!(
+            cache
+                .lookup(&format!("u{WEATHER_CACHE_MAX_ENTRIES}"), 20_000, 100, 10_000.0)
+                .is_some()
+        );
     }
 }

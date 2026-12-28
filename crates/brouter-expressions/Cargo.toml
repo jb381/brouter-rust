@@ -13,9 +13,17 @@ workspace = true
 [dependencies]
 brouter-util.workspace = true
 brouter-codec.workspace = true
+hashbrown = { version = "0.17", default-features = false }
 thiserror.workspace = true
 serde = { workspace = true, optional = true }
 
 [features]
 default = ["serde"]
 serde = ["dep:serde"]
+
+[dev-dependencies]
+criterion = "0.5"
+
+[[bench]]
+name = "expr_bench"
+harness = false

@@ -1,6 +1,7 @@
 //! Strongly typed MCP tool request/response schemas and route summarization helpers.
 
 use std::collections::HashMap;
+use std::fmt;
 
 use brouter_core::{OsmTrack, OutputFormat, RouteOutput, format_track};
 use brouter_mapaccess::SegmentBounds;
@@ -35,8 +36,26 @@ pub fn is_valid_lon_lat(lon: f64, lat: f64) -> bool {
         && (-90.0..=90.0).contains(&lat)
 }
 
+/// Zero-allocation display helper for indexed request fields (e.g. `waypoints[0]`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct IndexedField<'a>(pub(crate) &'a str, pub(crate) usize);
+
+impl fmt::Display for IndexedField<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}[{}]", self.0, self.1)
+    }
+}
+
+struct SubIndexedField<'a, D>(&'a D, &'a str, usize);
+
+impl<D: fmt::Display> fmt::Display for SubIndexedField<'_, D> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}[{}]", self.0, self.1, self.2)
+    }
+}
+
 impl Coordinate {
-    pub fn validate(&self, field: &str) -> Result<(), String> {
+    pub fn validate(&self, field: impl fmt::Display) -> Result<(), String> {
         if !is_valid_lon_lat(self.lon, self.lat) {
             return Err(format!(
                 "invalid {field} coordinate ({}, {}): lon must be in [-180, 180] and lat in [-90, 90]",
@@ -98,7 +117,7 @@ pub struct NogoShapeInput {
 }
 
 impl NogoShapeInput {
-    pub fn validate(&self, closed: bool, field: &str) -> Result<(), String> {
+    pub fn validate(&self, closed: bool, field: impl fmt::Display) -> Result<(), String> {
         let min_pts = if closed { 3 } else { 2 };
         if self.points.len() < min_pts || self.points.len() > 200 {
             return Err(format!(
@@ -106,7 +125,7 @@ impl NogoShapeInput {
             ));
         }
         for (i, pt) in self.points.iter().enumerate() {
-            pt.validate(&format!("{field}.points[{i}]"))?;
+            pt.validate(SubIndexedField(&field, "points", i))?;
         }
         if let Some(w) = self.weight
             && (!w.is_finite() || w < 0.0)
@@ -644,15 +663,71 @@ fn percent_encode(s: &str) -> String {
     out
 }
 
-/// Aggregates distance by a specific `key=value` tag across track segment messages,
-/// using `track.distance` as the consistent denominator and placing uncovered distance
-/// into `"unspecified"`.
-fn aggregate_tag_breakdown(track: &OsmTrack, key: &str, limit: usize) -> Vec<TagDistanceShare> {
-    let mut totals: HashMap<String, i32> = HashMap::new();
+/// Finalizes a borrowed-key tag distance map into top-`limit` percentage shares,
+/// using `track_distance.max(covered_dist)` as the consistent denominator and placing
+/// uncovered distance into `"unspecified"`.
+fn finish_tag_breakdown(
+    mut totals: HashMap<&str, i32>,
+    covered_dist: i32,
+    track_distance: i32,
+    limit: usize,
+) -> Vec<TagDistanceShare> {
+    let denom = track_distance.max(covered_dist);
+    if denom <= 0 {
+        return Vec::new();
+    }
+    let uncovered = denom.saturating_sub(covered_dist);
+    if uncovered > 0 {
+        let entry = totals.entry("unspecified").or_insert(0);
+        *entry = entry.saturating_add(uncovered);
+    }
+
+    let mut items: Vec<(&str, i32)> = totals.into_iter().collect();
+    items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    items
+        .into_iter()
+        .take(limit)
+        .map(|(value, distance_m)| TagDistanceShare {
+            value: value.to_owned(),
+            distance_m,
+            percent: ((f64::from(distance_m) / f64::from(denom)) * 1000.0).round() / 10.0,
+        })
+        .collect()
+}
+
+struct TrackSummaryStats {
+    bbox: Option<BoundingBox>,
+    elevation_min_m: Option<f64>,
+    elevation_max_m: Option<f64>,
+    highway_breakdown: Vec<TagDistanceShare>,
+    surface_breakdown: Vec<TagDistanceShare>,
+}
+
+/// Computes bounding box, elevation min/max, and `highway`/`surface` breakdowns in a single
+/// pass over `track.nodes` without per-node heap allocations.
+fn track_summary_stats(track: &OsmTrack, breakdown_limit: usize) -> TrackSummaryStats {
+    let mut min_lon = f64::INFINITY;
+    let mut min_lat = f64::INFINITY;
+    let mut max_lon = f64::NEG_INFINITY;
+    let mut max_lat = f64::NEG_INFINITY;
+    let mut ele_min = f64::INFINITY;
+    let mut ele_max = f64::NEG_INFINITY;
+    let mut highway_totals: HashMap<&str, i32> = HashMap::new();
+    let mut surface_totals: HashMap<&str, i32> = HashMap::new();
     let mut covered_dist = 0i32;
-    let prefix = format!("{key}=");
 
     for node in &track.nodes {
+        let ll = node.coord.to_lon_lat();
+        min_lon = min_lon.min(ll.lon);
+        min_lat = min_lat.min(ll.lat);
+        max_lon = max_lon.max(ll.lon);
+        max_lat = max_lat.max(ll.lat);
+        if node.selev != i16::MIN {
+            let e = f64::from(node.selev) / 4.0;
+            ele_min = ele_min.min(e);
+            ele_max = ele_max.max(e);
+        }
+
         let Some(msg) = &node.message else {
             continue;
         };
@@ -660,39 +735,57 @@ fn aggregate_tag_breakdown(track: &OsmTrack, key: &str, limit: usize) -> Vec<Tag
             continue;
         }
         covered_dist = covered_dist.saturating_add(msg.linkdist);
-        let val = msg
-            .way_key_values
-            .as_deref()
-            .and_then(|tags| {
-                tags.split_whitespace()
-                    .find_map(|tok| tok.strip_prefix(&prefix))
-            })
-            .unwrap_or("unspecified");
-        let entry = totals.entry(val.to_owned()).or_insert(0);
-        *entry = entry.saturating_add(msg.linkdist);
+        let mut highway: Option<&str> = None;
+        let mut surface: Option<&str> = None;
+        if let Some(tags) = msg.way_key_values.as_deref() {
+            for tok in tags.split_whitespace() {
+                if highway.is_none()
+                    && let Some(val) = tok.strip_prefix("highway=")
+                {
+                    highway = Some(val);
+                    if surface.is_some() {
+                        break;
+                    }
+                } else if surface.is_none()
+                    && let Some(val) = tok.strip_prefix("surface=")
+                {
+                    surface = Some(val);
+                    if highway.is_some() {
+                        break;
+                    }
+                }
+            }
+        }
+        let hw_entry = highway_totals
+            .entry(highway.unwrap_or("unspecified"))
+            .or_insert(0);
+        *hw_entry = hw_entry.saturating_add(msg.linkdist);
+        let surf_entry = surface_totals
+            .entry(surface.unwrap_or("unspecified"))
+            .or_insert(0);
+        *surf_entry = surf_entry.saturating_add(msg.linkdist);
     }
 
-    let denom = track.distance.max(covered_dist);
-    if denom <= 0 {
-        return Vec::new();
-    }
-    let uncovered = denom.saturating_sub(covered_dist);
-    if uncovered > 0 {
-        let entry = totals.entry("unspecified".to_owned()).or_insert(0);
-        *entry = entry.saturating_add(uncovered);
-    }
+    let bbox = (!track.nodes.is_empty()).then_some(BoundingBox {
+        min_lon,
+        min_lat,
+        max_lon,
+        max_lat,
+    });
+    let elevation_min_m = ele_min.is_finite().then_some((ele_min * 10.0).round() / 10.0);
+    let elevation_max_m = ele_max.is_finite().then_some((ele_max * 10.0).round() / 10.0);
+    let highway_breakdown =
+        finish_tag_breakdown(highway_totals, covered_dist, track.distance, breakdown_limit);
+    let surface_breakdown =
+        finish_tag_breakdown(surface_totals, covered_dist, track.distance, breakdown_limit);
 
-    let mut items: Vec<(String, i32)> = totals.into_iter().collect();
-    items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    items
-        .into_iter()
-        .take(limit)
-        .map(|(value, distance_m)| TagDistanceShare {
-            value,
-            distance_m,
-            percent: ((f64::from(distance_m) / f64::from(denom)) * 1000.0).round() / 10.0,
-        })
-        .collect()
+    TrackSummaryStats {
+        bbox,
+        elevation_min_m,
+        elevation_max_m,
+        highway_breakdown,
+        surface_breakdown,
+    }
 }
 
 /// Computes the WGS84 bounding box and optional `(min_ele_m, max_ele_m)` over a track in one pass.
@@ -737,11 +830,11 @@ pub fn round_distance_km(distance_m: i32) -> f64 {
     (f64::from(distance_m) / 10.0).round() / 100.0
 }
 
-/// Converts a computed `RouteOutput` (whose `formatted` field is already GeoJSON) into a
-/// concise, structured `RouteSummaryResponse`.
+/// Converts a computed `RouteOutput` into a concise, structured `RouteSummaryResponse`,
+/// moving `output.formatted` without cloning when its format matches a requested payload.
 #[allow(clippy::too_many_arguments)]
 pub fn summarize_route(
-    output: &RouteOutput,
+    output: RouteOutput,
     profile: &str,
     alternative_idx: u8,
     waypoints: &[Coordinate],
@@ -755,18 +848,28 @@ pub fn summarize_route(
     include_geojson: bool,
     ui_base_url: Option<&str>,
 ) -> Result<RouteSummaryResponse, String> {
-    let track = output
-        .track
-        .as_ref()
-        .ok_or_else(|| "routing engine returned no track".to_owned())?;
+    let RouteOutput {
+        track,
+        formatted,
+        mime_type,
+        ..
+    } = output;
+    let track = track.ok_or_else(|| "routing engine returned no track".to_owned())?;
 
-    let (bbox, elevation_min_m, elevation_max_m) = track_bbox_and_elevation(track);
+    let TrackSummaryStats {
+        bbox,
+        elevation_min_m,
+        elevation_max_m,
+        highway_breakdown,
+        surface_breakdown,
+    } = track_summary_stats(&track, 8);
 
     let mut turns = Vec::new();
     let total_turns = track.voice_hints.as_ref().map_or(0, |vh| vh.list.len());
     if max_turns > 0
         && let Some(vh_list) = &track.voice_hints
     {
+        turns.reserve(max_turns.min(vh_list.list.len()));
         for vh in vh_list.list.iter().take(max_turns) {
             let pos = vh.coord.to_lon_lat();
             turns.push(TurnInstruction {
@@ -779,54 +882,68 @@ pub fn summarize_route(
         }
     }
 
+    let mut preformatted = (!formatted.is_empty()).then_some(formatted);
     let gpx = if include_gpx {
-        Some(format_track(track, OutputFormat::Gpx))
+        let reused = if mime_type == OutputFormat::Gpx.mime_type(false) {
+            preformatted.take()
+        } else {
+            None
+        };
+        Some(reused.unwrap_or_else(|| format_track(&track, OutputFormat::Gpx)))
     } else {
         None
     };
-    // Reuse already-formatted GeoJSON from RoutingEngine instead of formatting twice
     let geojson = if include_geojson {
-        Some(output.formatted.clone())
+        let reused = if mime_type == OutputFormat::GeoJson.mime_type(false) {
+            preformatted.take()
+        } else {
+            None
+        };
+        Some(reused.unwrap_or_else(|| format_track(&track, OutputFormat::GeoJson)))
     } else {
         None
     };
 
     // For roundtrips where only 1 input start waypoint was provided, reconstruct the loop
     // waypoints from `track.matched_waypoints` so the UI permalink reopens the actual loop.
-    let reconstructed_wpts: Vec<Coordinate>;
-    let permalink_wpts: &[Coordinate] = if waypoints.len() >= 2 {
-        waypoints
-    } else if track.matched_waypoints.len() >= 2 {
-        reconstructed_wpts = track
-            .matched_waypoints
-            .iter()
-            .map(|m| {
-                let ll = m.waypoint.to_lon_lat();
-                Coordinate {
-                    lon: ll.lon,
-                    lat: ll.lat,
-                    name: Some(m.name.clone()),
-                    direct: false,
-                }
-            })
-            .collect();
-        &reconstructed_wpts
-    } else {
-        waypoints
-    };
+    let ui_permalink = if ui_base_url.is_some() {
+        let reconstructed_wpts: Vec<Coordinate>;
+        let permalink_wpts: &[Coordinate] = if waypoints.len() >= 2 {
+            waypoints
+        } else if track.matched_waypoints.len() >= 2 {
+            reconstructed_wpts = track
+                .matched_waypoints
+                .iter()
+                .map(|m| {
+                    let ll = m.waypoint.to_lon_lat();
+                    Coordinate {
+                        lon: ll.lon,
+                        lat: ll.lat,
+                        name: Some(m.name.clone()),
+                        direct: false,
+                    }
+                })
+                .collect();
+            &reconstructed_wpts
+        } else {
+            waypoints
+        };
 
-    let ui_permalink = build_ui_permalink(
-        ui_base_url,
-        permalink_wpts,
-        nogos,
-        nogo_polygons,
-        profile,
-        profile_overrides,
-        alternative_idx,
-        has_heading,
-        has_polylines,
-        bbox.as_ref(),
-    );
+        build_ui_permalink(
+            ui_base_url,
+            permalink_wpts,
+            nogos,
+            nogo_polygons,
+            profile,
+            profile_overrides,
+            alternative_idx,
+            has_heading,
+            has_polylines,
+            bbox.as_ref(),
+        )
+    } else {
+        None
+    };
 
     Ok(RouteSummaryResponse {
         profile: profile.to_owned(),
@@ -842,8 +959,8 @@ pub fn summarize_route(
         elevation_min_m,
         elevation_max_m,
         bbox,
-        highway_breakdown: aggregate_tag_breakdown(track, "highway", 8),
-        surface_breakdown: aggregate_tag_breakdown(track, "surface", 8),
+        highway_breakdown,
+        surface_breakdown,
         total_turns,
         turns,
         ui_permalink,
@@ -1065,5 +1182,269 @@ mod tests {
                 "ExportRouteGpxRequest schema missing `{key}`"
             );
         }
+    }
+
+    #[test]
+    fn summarize_route_format_matrix_and_zero_clone_reuse() {
+        use brouter_core::{MessageData, PathElement};
+
+        let mut track = OsmTrack::new("matrix");
+        let msg1 = MessageData {
+            linkdist: 60,
+            way_key_values: Some("highway=cycleway surface=asphalt".into()),
+            ..Default::default()
+        };
+        track.nodes.push(PathElement::new(
+            RawCoord::from_lon_lat(8.68, 50.11),
+            400,
+            100,
+            Some(msg1),
+        ));
+        let msg2 = MessageData {
+            linkdist: 40,
+            way_key_values: Some("highway=track surface=gravel".into()),
+            ..Default::default()
+        };
+        track.nodes.push(PathElement::new(
+            RawCoord::from_lon_lat(8.69, 50.12),
+            440,
+            200,
+            Some(msg2),
+        ));
+        track.distance = 100;
+
+        let wpts = vec![
+            Coordinate { lon: 8.68, lat: 50.11, name: None, direct: false },
+            Coordinate { lon: 8.69, lat: 50.12, name: None, direct: false },
+        ];
+        let overrides = HashMap::new();
+
+        // (false, false) with skip_format (empty formatted) -> neither payload produced
+        let s = summarize_route(
+            RouteOutput {
+                track: Some(track.clone()),
+                formatted: String::new(),
+                mime_type: OutputFormat::GeoJson.mime_type(false),
+                file_name: "r.geojson".into(),
+            },
+            "trekking",
+            0,
+            &wpts,
+            &[],
+            &[],
+            &overrides,
+            false,
+            false,
+            10,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(s.gpx.is_none());
+        assert!(s.geojson.is_none());
+
+        // (true, false) with preformatted GPX -> reuses moved GPX buffer verbatim
+        let sentinel_gpx = "<?xml version=\"1.0\"?><gpx><!--reused--></gpx>".to_owned();
+        let s = summarize_route(
+            RouteOutput {
+                track: Some(track.clone()),
+                formatted: sentinel_gpx.clone(),
+                mime_type: OutputFormat::Gpx.mime_type(false),
+                file_name: "r.gpx".into(),
+            },
+            "trekking",
+            0,
+            &wpts,
+            &[],
+            &[],
+            &overrides,
+            false,
+            false,
+            10,
+            true,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(s.gpx.as_deref(), Some(sentinel_gpx.as_str()));
+        assert!(s.geojson.is_none());
+
+        // (false, true) with preformatted GeoJSON -> reuses moved GeoJSON buffer verbatim
+        let sentinel_gj = "{\"type\":\"FeatureCollection\",\"features\":[]}".to_owned();
+        let s = summarize_route(
+            RouteOutput {
+                track: Some(track.clone()),
+                formatted: sentinel_gj.clone(),
+                mime_type: OutputFormat::GeoJson.mime_type(false),
+                file_name: "r.geojson".into(),
+            },
+            "trekking",
+            0,
+            &wpts,
+            &[],
+            &[],
+            &overrides,
+            false,
+            false,
+            10,
+            false,
+            true,
+            None,
+        )
+        .unwrap();
+        assert!(s.gpx.is_none());
+        assert_eq!(s.geojson.as_deref(), Some(sentinel_gj.as_str()));
+
+        // (true, true) with empty formatted (skip_format=true) -> formats both cleanly
+        let s = summarize_route(
+            RouteOutput {
+                track: Some(track),
+                formatted: String::new(),
+                mime_type: OutputFormat::GeoJson.mime_type(false),
+                file_name: "r.geojson".into(),
+            },
+            "trekking",
+            0,
+            &wpts,
+            &[],
+            &[],
+            &overrides,
+            false,
+            false,
+            10,
+            true,
+            true,
+            None,
+        )
+        .unwrap();
+        assert!(s.gpx.as_deref().is_some_and(|g| g.contains("<gpx")));
+        let parsed: serde_json::Value =
+            serde_json::from_str(s.geojson.as_deref().unwrap()).unwrap();
+        assert_eq!(parsed["type"], "FeatureCollection");
+    }
+
+    #[test]
+    fn track_summary_stats_single_pass_edge_cases() {
+        use brouter_core::{MessageData, PathElement};
+
+        // 1. Empty nodes with positive distance -> None bbox/ele, 100% unspecified breakdown
+        let mut empty_track = OsmTrack::new("empty");
+        empty_track.distance = 250;
+        let TrackSummaryStats {
+            bbox,
+            elevation_min_m: emin,
+            elevation_max_m: emax,
+            highway_breakdown: hw,
+            surface_breakdown: surf,
+        } = track_summary_stats(&empty_track, 8);
+        assert!(bbox.is_none());
+        assert!(emin.is_none());
+        assert!(emax.is_none());
+        assert_eq!(hw.len(), 1);
+        assert_eq!(hw[0].value, "unspecified");
+        assert_eq!(hw[0].distance_m, 250);
+        assert_eq!(hw[0].percent, 100.0);
+        assert_eq!(surf[0].value, "unspecified");
+
+        // 2. Mixed messages: missing message contributes to bbox/ele; repeated tag first-wins;
+        //    empty tag value yields ""; explicit "unspecified" merges with uncovered; tie sort asc.
+        let mut track = OsmTrack::new("mixed");
+        // Node without message still expands bbox & min elevation (100.25m -> 100.3m)
+        track.nodes.push(PathElement::new(
+            RawCoord::from_lon_lat(8.50, 50.00),
+            401,
+            0,
+            None,
+        ));
+        // Sentinel elevation node with linkdist=0 still expands bbox
+        let zero_msg = MessageData::default();
+        track.nodes.push(PathElement::new(
+            RawCoord::from_lon_lat(8.90, 50.50),
+            i16::MIN,
+            0,
+            Some(zero_msg),
+        ));
+        // Repeated highway tags -> first ("track") wins; explicit surface=unspecified
+        let m1 = MessageData {
+            linkdist: 100,
+            way_key_values: Some("highway=track highway=path surface=unspecified".into()),
+            ..Default::default()
+        };
+        track.nodes.push(PathElement::new(
+            RawCoord::from_lon_lat(8.60, 50.10),
+            801, // 200.25m -> 200.3m
+            100,
+            Some(m1),
+        ));
+        // Tie distance (100m) with "cycleway" (< "track" lexicographically), empty "surface="
+        let m2 = MessageData {
+            linkdist: 100,
+            way_key_values: Some("highway=cycleway surface=".into()),
+            ..Default::default()
+        };
+        track.nodes.push(PathElement::new(
+            RawCoord::from_lon_lat(8.70, 50.20),
+            600,
+            200,
+            Some(m2),
+        ));
+        track.distance = 250; // 50m uncovered -> merges into "unspecified"
+
+        let TrackSummaryStats {
+            bbox,
+            elevation_min_m: emin,
+            elevation_max_m: emax,
+            highway_breakdown: hw,
+            surface_breakdown: surf,
+        } = track_summary_stats(&track, 8);
+        let bb = bbox.unwrap();
+        assert!((bb.min_lon - 8.50).abs() < 1e-5);
+        assert!((bb.max_lon - 8.90).abs() < 1e-5);
+        assert!((bb.min_lat - 50.00).abs() < 1e-5);
+        assert!((bb.max_lat - 50.50).abs() < 1e-5);
+        assert_eq!(emin, Some(100.3));
+        assert_eq!(emax, Some(200.3));
+
+        // Highway: cycleway (100), track (100), unspecified (50) — tie sorted alphabetically
+        assert_eq!(hw.len(), 3);
+        assert_eq!(hw[0].value, "cycleway");
+        assert_eq!(hw[0].distance_m, 100);
+        assert_eq!(hw[1].value, "track");
+        assert_eq!(hw[1].distance_m, 100);
+        assert_eq!(hw[2].value, "unspecified");
+        assert_eq!(hw[2].distance_m, 50);
+
+        // Surface: unspecified (100 explicit + 50 uncovered = 150), "" (100)
+        assert_eq!(surf.len(), 2);
+        assert_eq!(surf[0].value, "unspecified");
+        assert_eq!(surf[0].distance_m, 150);
+        assert_eq!(surf[1].value, "");
+        assert_eq!(surf[1].distance_m, 100);
+    }
+
+    #[test]
+    fn lazy_indexed_field_validation_formats_expected_paths() {
+        let bad = Coordinate {
+            lon: 200.0,
+            lat: 50.0,
+            name: None,
+            direct: false,
+        };
+        let err = bad.validate(IndexedField("waypoints", 3)).unwrap_err();
+        assert!(err.contains("waypoints[3]"), "got: {err}");
+
+        let shape = NogoShapeInput {
+            points: vec![
+                Coordinate { lon: 8.6, lat: 50.1, name: None, direct: false },
+                bad,
+                Coordinate { lon: 8.7, lat: 50.2, name: None, direct: false },
+            ],
+            weight: None,
+        };
+        let err = shape
+            .validate(true, IndexedField("nogo_polygons", 1))
+            .unwrap_err();
+        assert!(err.contains("nogo_polygons[1].points[1]"), "got: {err}");
     }
 }

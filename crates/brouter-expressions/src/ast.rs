@@ -72,7 +72,8 @@ pub enum Expr {
     },
     Lookup {
         name_idx: usize,
-        value_indices: Vec<i32>,
+        mask: u64,
+        overflow: Option<Box<[i32]>>,
     },
     Number(f32),
     Variable(usize),
@@ -147,13 +148,19 @@ impl Expr {
             }
             Expr::Lookup {
                 name_idx,
-                value_indices,
+                mask,
+                overflow,
             } => {
-                if value_indices.contains(&lookup_data[*name_idx]) {
-                    1.0
+                let v = lookup_data[*name_idx];
+                let u = v as u32;
+                let hit = if u < 64 {
+                    ((mask >> u) & 1) != 0
+                } else if let Some(extra) = overflow {
+                    extra.contains(&v)
                 } else {
-                    0.0
-                }
+                    false
+                };
+                if hit { 1.0 } else { 0.0 }
             }
             Expr::Number(n) => *n,
             Expr::Variable(idx) => vars[*idx],
@@ -268,6 +275,49 @@ impl Expr {
                     + else_br.mark_lookups_used(used)
             }
             Expr::Number(_) | Expr::Variable(_) | Expr::ForeignVariable(_) => 1,
+        }
+    }
+
+    /// Collects all `Expr::ForeignVariable(idx)` indices still referenced in this (post-optimization) AST.
+    pub(crate) fn collect_foreign_vars(&self, out: &mut Vec<usize>) {
+        match self {
+            Expr::ForeignVariable(idx) => out.push(*idx),
+            Expr::Not(a) | Expr::Assign { value: a, .. } => a.collect_foreign_vars(out),
+            Expr::Binary(_, a, b) => {
+                a.collect_foreign_vars(out);
+                b.collect_foreign_vars(out);
+            }
+            Expr::Switch {
+                cond,
+                then_br,
+                else_br,
+            } => {
+                cond.collect_foreign_vars(out);
+                then_br.collect_foreign_vars(out);
+                else_br.collect_foreign_vars(out);
+            }
+            Expr::Lookup { .. } | Expr::Number(_) | Expr::Variable(_) | Expr::VariableGet(_) => {}
+        }
+    }
+
+    pub(crate) fn reads_variable(&self, index: usize) -> bool {
+        match self {
+            Expr::Variable(i) => *i == index,
+            Expr::Not(a) | Expr::Assign { value: a, .. } => a.reads_variable(index),
+            Expr::Binary(_, a, b) => a.reads_variable(index) || b.reads_variable(index),
+            Expr::Switch {
+                cond,
+                then_br,
+                else_br,
+            } => {
+                cond.reads_variable(index)
+                    || then_br.reads_variable(index)
+                    || else_br.reads_variable(index)
+            }
+            Expr::Lookup { .. }
+            | Expr::Number(_)
+            | Expr::ForeignVariable(_)
+            | Expr::VariableGet(_) => false,
         }
     }
 }

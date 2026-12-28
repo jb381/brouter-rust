@@ -1,6 +1,8 @@
 //! Path cost models (`StdModel`, `KinematicModel`, `KinematicNoCostModel`) and
 //! `advance_link` matching `OsmPath`, `StdPath`, and `KinematicPath`.
 
+use std::sync::Arc;
+
 use brouter_expressions::{CompiledProfile, NodeEvaluator, WayEvaluator};
 use brouter_mapaccess::{GraphArena, LinkId, NodeId, TransferNode, decode_geometry, is_turn_forbidden};
 use brouter_util::{RawCoord, calc_angle, lon_lat_to_meter_scales};
@@ -788,11 +790,13 @@ pub fn advance_link<M: SearchModel>(
     let mut nogo_cost = 0.0f64;
 
     let n_sections = transfer_buf.len() + 1;
-    let way_desc_str = record_detail.then(|| {
-        ctx.profile
-            .lookups
-            .way
-            .key_value_description(ctx.inverse_direction ^ is_reverse, desc)
+    let way_desc_str: Option<Arc<str>> = record_detail.then(|| {
+        Arc::from(
+            ctx.profile
+                .lookups
+                .way
+                .key_value_description(ctx.inverse_direction ^ is_reverse, desc),
+        )
     });
 
     for nsection in 0..n_sections {
@@ -939,7 +943,11 @@ pub fn advance_link<M: SearchModel>(
             &ctx.config,
             &ctx.profile,
             ctx.inverse_direction,
-            arena.node_description(source_node),
+            if nsection == 0 && ctx.config.bike_mode && ctx.config.consider_crossing {
+                arena.node_description(source_node)
+            } else {
+                None
+            },
             wb,
             dist,
             delta_h,
@@ -1051,7 +1059,13 @@ pub fn advance_link<M: SearchModel>(
     // Target node cost evaluation
     if let Some(node_desc) = arena.node_description(target_node) {
         let node_access_granted = !model.is_kinematic() && wb.node_access_granted != 0.0;
-        let nb = node_eval.evaluate(node_access_granted, node_desc, Some(way_eval.current_outputs()));
+        let nb = node_eval.evaluate_by_id(
+            node_access_granted,
+            arena.generation(),
+            target_node.desc_id(),
+            node_desc,
+            Some(way_eval.current_outputs()),
+        );
         if nb.initial_cost >= 1_000_000.0 {
             return None;
         }
@@ -1061,12 +1075,12 @@ pub fn advance_link<M: SearchModel>(
         model.apply_target_node(&mut path.model_state, nb.max_speed, section_msg.as_mut());
         if let Some(m) = section_msg.as_mut() {
             m.linknodecost += nb.initial_cost as i32;
-            m.node_key_values = Some(
+            m.node_key_values = Some(Arc::from(
                 ctx.profile
                     .lookups
                     .node
                     .key_value_description(node_access_granted, node_desc),
-            );
+            ));
         }
         path.cost += nb.initial_cost as i32;
     }
@@ -1156,22 +1170,16 @@ fn process_std_section(
         && nsection == 0
         && old_prio >= cfg.crossing_prio_h
         && new_prio <= cfg.crossing_prio_l
-        && let Some(ndesc) = source_node_desc {
-            let nag = wb.node_access_granted != 0.0;
-            let node_tags = profile.lookups.node.key_value_description(nag, ndesc);
-            if let Some(pos) = node_tags.find("estimated_crossing_class=")
-                && let Some(ch) = node_tags[pos + 25..].chars().next()
-                    && let Some(class_idx) = ch.to_digit(10).and_then(|d| d.checked_sub(1)) {
-                        let ci = class_idx as usize;
-                        if ci < 6 {
-                            if angle < 0.0 {
-                                turncost += cfg.cost_to_left_from_h[ci];
-                            } else if angle > 0.0 {
-                                turncost += cfg.cost_to_right_from_h[ci];
-                            }
-                        }
-                    }
+        && let Some(ndesc) = source_node_desc
+        && let Some(crossing_lookup) = profile.crossing_class_lookup.as_ref()
+        && let Some(ci) = crossing_lookup.class_index(&profile.lookups.node, ndesc)
+    {
+        if angle < 0.0 {
+            turncost += cfg.cost_to_left_from_h[ci];
+        } else if angle > 0.0 {
+            turncost += cfg.cost_to_right_from_h[ci];
         }
+    }
 
     if let Some(m) = message.as_deref_mut() {
         m.linkturncost += turncost;

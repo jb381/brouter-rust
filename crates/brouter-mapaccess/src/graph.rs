@@ -155,6 +155,12 @@ impl OsmNode {
     pub fn elev_meters(&self) -> f64 {
         f64::from(self.selev) / 4.0
     }
+
+    /// Returns the dense interned description ID for O(1) evaluator cache lookup, if interned.
+    #[inline]
+    pub fn desc_id(&self) -> Option<u32> {
+        self.desc.interned_id()
+    }
 }
 
 /// Shared undirected/bidirectional link connecting `n1` (forward source) to `n2` (forward target).
