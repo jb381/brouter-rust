@@ -233,6 +233,41 @@ impl<'a> BitReader<'a> {
         value
     }
 
+    /// Peeks up to 24 LSB-first bits without advancing `bit_position()`.
+    /// Past EOF, unread bits are zero-padded.
+    #[inline]
+    pub fn peek_bits(&mut self, count: u32) -> u32 {
+        debug_assert!(count <= 24);
+        if count == 0 {
+            return 0;
+        }
+        let count = count.min(24);
+        self.fill_buffer();
+        let mask = u32::MAX >> (32 - count);
+        self.b & mask
+    }
+
+    /// Advances the reader by `count` bits (fast path when `count <= self.bits`, e.g. after [`Self::peek_bits`]).
+    #[inline]
+    pub fn consume_bits(&mut self, count: u32) {
+        if count == 0 {
+            return;
+        }
+        if count <= self.bits {
+            self.b >>= count;
+            self.bits -= count;
+        } else {
+            let mut rem = count - self.bits;
+            self.b = 0;
+            self.bits = 0;
+            while rem > 0 {
+                let step = rem.min(32);
+                let _ = self.decode_bits(step);
+                rem -= step;
+            }
+        }
+    }
+
     /// Decodes `count` bits in reversed bit order (matching `BitCoderContext.decodeBitsReverse`).
     #[inline]
     pub fn decode_bits_reverse(&mut self, mut count: u32) -> u32 {
@@ -281,6 +316,14 @@ impl BitWriter {
     #[inline]
     pub fn bit_position(&self) -> usize {
         (self.buf.len() << 3) + self.bits as usize
+    }
+
+    /// Resets the writer to an empty bit stream while retaining allocated buffer capacity.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.buf.clear();
+        self.bits = 0;
+        self.b = 0;
     }
 
     #[inline]
@@ -345,12 +388,66 @@ impl BitWriter {
         }
     }
 
+    /// Encodes the lowest `count` bits of `value` LSB-first (`count <= 64`).
+    #[inline]
+    pub fn encode_bits_lsb(&mut self, mut count: u32, mut value: u64) {
+        count = count.min(64);
+        if count == 0 {
+            return;
+        }
+        if self.bits + count > 64 {
+            self.flush_bytes();
+        }
+        if count <= 56 {
+            let mask = (1u64 << count) - 1;
+            self.b |= (value & mask) << self.bits;
+            self.bits += count;
+            if self.bits >= 32 {
+                self.flush_bytes();
+            }
+            return;
+        }
+        // 57..=64 bits: flush first (self.bits <= 7), emit 32 bits, flush, emit remaining.
+        self.flush_bytes();
+        self.b |= (value & 0xffff_ffff) << self.bits;
+        self.bits += 32;
+        self.flush_bytes();
+        value >>= 32;
+        count -= 32;
+        let mask = if count == 32 {
+            0xffff_ffff
+        } else {
+            (1u64 << count) - 1
+        };
+        self.b |= (value & mask) << self.bits;
+        self.bits += count;
+        if self.bits >= 32 {
+            self.flush_bytes();
+        }
+    }
+
     /// Encodes `count` bits of `value` MSB-first (inverse of `decode_bits_reverse`).
     #[inline]
     pub fn encode_bits_reverse(&mut self, count: u32, value: u32) {
-        for i in (0..count).rev() {
-            self.encode_bit(((value >> i) & 1) != 0);
+        let count = count.min(32);
+        if count == 0 {
+            return;
         }
+        let reversed = value.reverse_bits() >> (32 - count);
+        self.encode_bits_lsb(count, u64::from(reversed));
+    }
+
+    /// Flushes remaining buffered bits (padding with zero bits) and returns the encoded byte slice
+    /// without releasing the underlying buffer. Call [`Self::clear`] before reusing.
+    #[inline]
+    pub fn finish_slice(&mut self) -> &[u8] {
+        self.flush_bytes();
+        if self.bits > 0 {
+            self.buf.push((self.b & 0xff) as u8);
+            self.b = 0;
+            self.bits = 0;
+        }
+        &self.buf
     }
 
     /// Flushes remaining buffered bits (padding with zero bits) and returns the encoded bytes.
@@ -432,5 +529,59 @@ mod tests {
         assert_eq!(r2.decode_bits_reverse(32), u32::MAX);
         assert_eq!(r2.decode_bits_reverse(64), u32::MAX);
         assert_eq!(r2.decode_bits_reverse(u32::MAX), u32::MAX);
+    }
+
+    #[test]
+    fn peek_consume_and_encode_bits_lsb_round_trip() {
+        let mut w = BitWriter::with_capacity(32);
+        let samples: &[(u32, u64)] = &[
+            (1, 1),
+            (5, 0b10110),
+            (8, 0xa5),
+            (17, 0x1_5a5a),
+            (32, 0xdead_beef),
+            (56, 0x00ab_cdef_1234_5678),
+            (57, 0x01ab_cdef_1234_5678),
+            (64, 0xfedc_ba98_7654_3210),
+        ];
+        for &(len, val) in samples {
+            w.encode_bits_lsb(len, val);
+        }
+        // Verify bit-for-bit parity against bit-by-bit encode_bit
+        let mut w_ref = BitWriter::new();
+        for &(len, val) in samples {
+            for i in 0..len {
+                w_ref.encode_bit(((val >> i) & 1) != 0);
+            }
+        }
+        let fast = w.finish_slice().to_vec();
+        let expected = w_ref.finish();
+        assert_eq!(fast, expected);
+
+        // Verify clear() + reuse produces identical output
+        w.clear();
+        assert_eq!(w.bit_position(), 0);
+        w.encode_bits_reverse(32, 0x89ab_cdef);
+        w.encode_bits_reverse(13, 0x1a5b);
+        let reused = w.finish_slice().to_vec();
+        let mut r_reused = BitReader::new(&reused);
+        assert_eq!(r_reused.decode_bits_reverse(32), 0x89ab_cdef);
+        assert_eq!(r_reused.decode_bits_reverse(13), 0x1a5b);
+
+        // Verify peek_bits/consume_bits invariance past EOF
+        let short = [0b1011_0101u8];
+        let mut r = BitReader::new(&short);
+        assert_eq!(r.bit_position(), 0);
+        let p = r.peek_bits(8);
+        assert_eq!(p, 0b1011_0101);
+        assert_eq!(r.bit_position(), 0);
+        r.consume_bits(3);
+        assert_eq!(r.bit_position(), 3);
+        assert_eq!(r.peek_bits(8), 0b0001_0110);
+        assert_eq!(r.bit_position(), 3);
+        r.consume_bits(5);
+        assert_eq!(r.bit_position(), 8);
+        assert_eq!(r.peek_bits(8), 0);
+        assert_eq!(r.bit_position(), 8);
     }
 }
