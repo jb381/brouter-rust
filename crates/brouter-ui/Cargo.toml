@@ -57,3 +57,11 @@ unsafe_code = "forbid"
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+# Leave stripping to `wasm-opt -Oz` (via index.html) so Cargo preserves the WASM
+# `target_features` custom section required by Binaryen's validator.

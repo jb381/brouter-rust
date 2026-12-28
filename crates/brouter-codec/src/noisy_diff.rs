@@ -43,11 +43,16 @@ impl NoisyDiffEncoder {
         self.pass += 1;
         if self.pass == 3 {
             let mut nb = 0u32;
-            while nb < 14 && self.tot > 0 {
-                if self.freqs[nb as usize] < (self.tot >> 1) {
-                    break;
+            if self.tot > 0 {
+                let half = self.tot >> 1;
+                let mut suffix = 0u32;
+                for i in (0..14).rev() {
+                    suffix += self.freqs[i];
+                    if suffix >= half {
+                        nb = (i + 1) as u32;
+                        break;
+                    }
                 }
-                nb += 1;
             }
             self.noisy_bits = nb;
             writer.encode_var_bits(nb);
@@ -63,15 +68,75 @@ impl NoisyDiffEncoder {
         }
     }
 
+    #[inline]
     fn count(&mut self, value: u32) {
-        let mut bm = 1u32;
-        for f in &mut self.freqs {
-            if value < bm {
-                break;
-            }
-            *f += 1;
-            bm <<= 1;
+        if value != 0 {
+            let bucket = (31 - value.leading_zeros()).min(13) as usize;
+            self.freqs[bucket] += 1;
         }
         self.tot += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reference_noisy_bits(values: &[i32]) -> u32 {
+        let mut freqs = [0u32; 14];
+        let mut tot = 0u32;
+        for &v in values {
+            let av = v.unsigned_abs();
+            let mut bm = 1u32;
+            for f in &mut freqs {
+                if av < bm {
+                    break;
+                }
+                *f += 1;
+                bm <<= 1;
+            }
+            tot += 1;
+        }
+        let mut nb = 0u32;
+        while nb < 14 && tot > 0 {
+            if freqs[nb as usize] < (tot >> 1) {
+                break;
+            }
+            nb += 1;
+        }
+        nb
+    }
+
+    #[test]
+    fn suffix_sum_matches_reference_across_edge_cases() {
+        let cases: &[&[i32]] = &[
+            &[],
+            &[0],
+            &[1],
+            &[i32::MIN],
+            &[0, 0],
+            &[0, 1],
+            &[0, 5],
+            &[0, 8191],
+            &[0, 8192],
+            &[0, 0, 0, 100],
+            &[0, 0, 2, 100],
+            &[-1, -2, -4, -8, -16, -32, -64, -128],
+            &[0, 1, 2, 3, 4, 5, 7, 8, 15, 16, 4096, 8192, 100_000, i32::MAX, i32::MIN],
+        ];
+        for &vals in cases {
+            let mut enc = NoisyDiffEncoder::new();
+            let mut w = StatBitWriter::new();
+            for pass in 1..=3 {
+                w.clear();
+                enc.begin_pass(&mut w);
+                for &v in vals {
+                    enc.encode_signed(v, &mut w);
+                }
+                if pass == 3 {
+                    assert_eq!(enc.noisy_bits, reference_noisy_bits(vals), "vals={vals:?}");
+                }
+            }
+        }
     }
 }

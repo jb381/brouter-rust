@@ -4,31 +4,9 @@ use std::ops::{Deref, DerefMut};
 
 use brouter_util::{BitReader, BitWriter};
 
-const NOISY_BITS_TABLE: [u8; 1024] = {
-    let mut table = [0u8; 1024];
-    let mut i = 0usize;
-    while i < 1024 {
-        let mut p = i;
-        let mut nb = 0u8;
-        while p > 2 {
-            nb += 1;
-            p >>= 1;
-        }
-        table[i] = nb;
-        i += 1;
-    }
-    table
-};
-
 #[inline]
 fn predictor_noisy_bits(predictor: i32) -> u32 {
-    let mut p = predictor.unsigned_abs();
-    let mut nb = 0u32;
-    while p > 1023 {
-        nb += 1;
-        p >>= 1;
-    }
-    nb + u32::from(NOISY_BITS_TABLE[p as usize])
+    32 - (predictor.unsigned_abs() / 3).leading_zeros()
 }
 
 /// Bit reader extended with BRouter's noisy-number, noisy-diff, predicted-value,
@@ -216,14 +194,14 @@ impl StatBitWriter {
         if values.is_empty() {
             return;
         }
-        self.encode_sorted_array_rec(values, next_bit, 0);
+        self.encode_sorted_array_rec(values, next_bit);
     }
 
-    fn encode_sorted_array_rec(&mut self, slice: &[u32], mut next_bit: u32, mut mask: u32) {
+    fn encode_sorted_array_rec(&mut self, slice: &[u32], next_bit: u32) {
         if slice.len() == 1 {
-            while next_bit != 0 {
-                self.inner.encode_bit((slice[0] & next_bit) != 0);
-                next_bit >>= 1;
+            if next_bit != 0 {
+                let count = 32 - next_bit.leading_zeros();
+                self.inner.encode_bits_reverse(count, slice[0]);
             }
             return;
         }
@@ -231,18 +209,16 @@ impl StatBitWriter {
             return;
         }
 
-        let data = mask & slice[0];
-        mask |= next_bit;
-
-        let size1 = slice.iter().take_while(|&&v| (v & mask) == data).count();
+        let size1 = slice.partition_point(|&v| (v & next_bit) == 0);
         let (left, right) = slice.split_at(size1);
 
         self.inner.encode_bounded(slice.len() as u32, size1 as u32);
+        let next = next_bit >> 1;
         if !left.is_empty() {
-            self.encode_sorted_array_rec(left, next_bit >> 1, mask);
+            self.encode_sorted_array_rec(left, next);
         }
         if !right.is_empty() {
-            self.encode_sorted_array_rec(right, next_bit >> 1, mask);
+            self.encode_sorted_array_rec(right, next);
         }
     }
 
@@ -326,5 +302,24 @@ mod tests {
         assert_eq!(r.decode_noisy_number(64), 456);
         assert_eq!(r.decode_noisy_diff(32), -123);
         assert_eq!(r.decode_noisy_diff(64), 456);
+    }
+
+    #[test]
+    fn predictor_noisy_bits_matches_shift_reference() {
+        let ref_fn = |predictor: i32| -> u32 {
+            let mut p = predictor.unsigned_abs();
+            let mut nb = 0u32;
+            while p > 2 {
+                nb += 1;
+                p >>= 1;
+            }
+            nb
+        };
+        for p in -4096..=4096i32 {
+            assert_eq!(predictor_noisy_bits(p), ref_fn(p), "p={p}");
+        }
+        for &p in &[i32::MIN, i32::MIN + 1, -1_000_000, 1_000_000, i32::MAX - 1, i32::MAX] {
+            assert_eq!(predictor_noisy_bits(p), ref_fn(p), "p={p}");
+        }
     }
 }

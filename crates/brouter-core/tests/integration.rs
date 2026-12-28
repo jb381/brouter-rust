@@ -169,4 +169,39 @@ fn route_diamond_with_nogo_and_formats() {
         "alternativeidx=1 should route via south"
     );
     assert!(out_alt.formatted.contains("<kml"));
+
+    // 4. skip_format=true omits formatted payload while preserving track, mime_type, and file_name
+    let mut skip_req = RoutingRequest::new(vec![
+        WaypointInput::from_coord("from", coords[0]),
+        WaypointInput::from_coord("to", coords[5]),
+    ]);
+    skip_req.format = OutputFormat::GeoJson;
+    skip_req.turn_instruction_mode = Some(TurnInstructionMode::OsmAndStyle);
+    skip_req.skip_format = true;
+
+    let out_skip = engine.route(&skip_req).expect("skip_format route should succeed");
+    assert!(out_skip.formatted.is_empty());
+    assert_eq!(out_skip.mime_type, out.mime_type);
+    assert_eq!(out_skip.file_name, out.file_name);
+    let skip_track = out_skip.track.as_ref().unwrap();
+    assert_eq!(skip_track.distance, track.distance);
+    assert_eq!(skip_track.cost, track.cost);
+
+    // 5. Roundtrip propagates skip_format=true through do_roundtrip -> do_routing
+    let mut rt_req = RoutingRequest::new(vec![WaypointInput::from_coord("start", coords[0])]);
+    rt_req.engine_mode = brouter_core::EngineMode::Roundtrip;
+    rt_req.format = OutputFormat::GeoJson;
+    rt_req.roundtrip_distance_m = Some(300.0);
+    rt_req.roundtrip_points = Some(3);
+    rt_req.skip_format = true;
+    let out_rt = engine.route(&rt_req).expect("skip_format roundtrip should succeed");
+    assert!(out_rt.formatted.is_empty());
+    assert!(out_rt.track.as_ref().is_some_and(|t| t.distance > 0));
+
+    // 6. points_info_with_cancel works with an empty RoutingRequest::new(Vec::new())
+    let empty_req = RoutingRequest::new(Vec::new());
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let info_batch = engine.points_info_with_cancel(&[coords[0], coords[2]], &empty_req, cancel);
+    assert_eq!(info_batch.len(), 2);
+    assert!(info_batch.iter().all(Result::is_ok));
 }

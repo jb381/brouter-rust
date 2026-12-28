@@ -2,9 +2,10 @@
 //! matching `BExpressionMetaData`, `BExpressionLookupValue`, and `BExpressionContext`.
 
 use std::collections::HashMap;
+use std::fmt::{self, Write as _};
 use std::path::Path;
 
-use brouter_util::{BitReader, BitWriter};
+use brouter_util::{BitReader, BitWriter, FastBuildHasher};
 
 use crate::error::{ExprError, Result};
 
@@ -15,17 +16,29 @@ const MIN_APP_VERSION_TAG: &str = "---minappversion:";
 const VARLENGTH_TAG: &str = "---readvarlength";
 
 /// A single lookup value with optional aliases (matching `BExpressionLookupValue`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct LookupValue {
     pub primary: String,
     pub aliases: Vec<String>,
+    pub numeric_value: f32,
 }
+
+impl PartialEq for LookupValue {
+    fn eq(&self, other: &Self) -> bool {
+        self.primary == other.primary && self.aliases == other.aliases
+    }
+}
+
+impl Eq for LookupValue {}
 
 impl LookupValue {
     pub fn new(primary: impl Into<String>) -> Self {
+        let primary = primary.into();
+        let numeric_value = primary.parse::<f32>().unwrap_or(0.0);
         Self {
-            primary: primary.into(),
+            primary,
             aliases: Vec::new(),
+            numeric_value,
         }
     }
 
@@ -50,9 +63,13 @@ impl LookupValue {
 #[derive(Debug, Clone)]
 pub struct LookupTable {
     pub context: String,
-    name_to_idx: HashMap<String, usize>,
+    name_to_idx: HashMap<String, usize, FastBuildHasher>,
     names: Vec<String>,
     values: Vec<Vec<LookupValue>>,
+    /// Per-key O(1) map from primary/alias string to first matching value index.
+    value_maps: Vec<HashMap<String, i32, FastBuildHasher>>,
+    /// Per-key precomputed flag indicating whether primary value `"*"` is present.
+    has_asterisk: Vec<bool>,
     fixed_tags_written: bool,
     parsed_lines: usize,
 }
@@ -61,9 +78,11 @@ impl LookupTable {
     pub fn new(context: impl Into<String>) -> Self {
         Self {
             context: context.into(),
-            name_to_idx: HashMap::new(),
+            name_to_idx: HashMap::with_hasher(FastBuildHasher),
             names: Vec::new(),
             values: Vec::new(),
+            value_maps: Vec::new(),
+            has_asterisk: Vec::new(),
             fixed_tags_written: false,
             parsed_lines: 0,
         }
@@ -95,10 +114,11 @@ impl LookupTable {
     }
 
     /// Finds the exact primary value index for `.brf` compilation (`getLookupValueIdx`).
+    #[inline]
     pub fn value_idx(&self, name_idx: usize, value: &str) -> Option<usize> {
-        self.values[name_idx]
-            .iter()
-            .position(|v| v.equals_primary(value))
+        let &idx = self.value_maps[name_idx].get(value)?;
+        let u = idx as usize;
+        self.values[name_idx][u].equals_primary(value).then_some(u)
     }
 
     /// Creates a zero-initialized lookup-data vector sized for this table.
@@ -132,6 +152,9 @@ impl LookupTable {
         if let Some((n_idx, v_idx)) = self.add_meta_value(name, value) {
             for alias in parts {
                 self.values[n_idx][v_idx].add_alias(alias);
+                self.value_maps[n_idx]
+                    .entry(alias.to_owned())
+                    .or_insert(v_idx as i32);
             }
         }
         Ok(())
@@ -148,61 +171,89 @@ impl LookupTable {
                     LookupValue::new(""),
                     LookupValue::new("unknown"),
                 ]);
+                let mut vm = HashMap::with_capacity_and_hasher(8, FastBuildHasher);
+                vm.insert(String::new(), 0);
+                vm.insert("unknown".to_owned(), 1);
+                self.value_maps.push(vm);
+                self.has_asterisk.push(false);
                 n
             }
         };
 
-        let vals = &mut self.values[num];
-        if vals.iter().any(|v| v.matches(value)) {
+        if self.value_maps[num].contains_key(value) {
             return None;
         }
+        let vals = &mut self.values[num];
         if vals.len() >= 500 {
             return None;
         }
         let v_idx = vals.len();
+        if value == "*" {
+            self.has_asterisk[num] = true;
+        }
+        self.value_maps[num]
+            .entry(value.to_owned())
+            .or_insert(v_idx as i32);
         vals.push(LookupValue::new(value));
         Some((num, v_idx))
     }
 
     /// Populates `ld` for an OSM `(name, value)` tag pair (matching `addLookupValue(name, value, ld)`).
+    #[inline]
     pub fn add_tag_to_data(&self, name: &str, value: &str, ld: &mut [i32]) {
-        let Some(num) = self.name_to_idx.get(name).copied() else {
+        let Some(&num) = self.name_to_idx.get(name) else {
             return;
         };
-        let vals = &self.values[num];
-        let mut found_asterisk = false;
-        for (i, v) in vals.iter().enumerate() {
-            if v.primary == "*" {
-                found_asterisk = true;
-            }
-            if v.matches(value) {
-                ld[num] = i as i32;
-                return;
-            }
+        if let Some(&idx) = self.value_maps[num].get(value) {
+            ld[num] = idx;
+            return;
         }
 
         // Not directly matched -> mark as unknown (1), or parse numeric value if wildcard "*" present.
-        ld[num] = 1;
-        if found_asterisk {
-            ld[num] = parse_numeric_wildcard(value).unwrap_or(0);
-        }
+        ld[num] = if self.has_asterisk[num] {
+            parse_numeric_wildcard(value).unwrap_or(0)
+        } else {
+            1
+        };
     }
 
     /// Sets a lookup slot directly by numeric index (used for pseudo-tags / relations).
     pub fn set_value_index(&self, name: &str, value_index: i32, ld: &mut [i32]) {
-        let Some(num) = self.name_to_idx.get(name).copied() else {
-            return;
-        };
-        if value_index >= 0 && (value_index as usize) < self.values[num].len() {
+        if let Some(&num) = self.name_to_idx.get(name) {
+            self.set_value_index_by_idx(num, value_index, ld);
+        }
+    }
+
+    /// Sets a lookup slot directly by pre-resolved name index and value index.
+    #[inline]
+    pub fn set_value_index_by_idx(&self, num: usize, value_index: i32, ld: &mut [i32]) {
+        if num < self.values.len()
+            && num < ld.len()
+            && value_index >= 0
+            && (value_index as usize) < self.values[num].len()
+        {
             ld[num] = value_index;
         }
     }
 
     /// Special relation helper matching `BExpressionContext.addSmallestLookupValue`.
-    pub fn add_smallest_value_index(&self, name: &str, mut value_index: i32, ld: &mut [i32]) {
-        let Some(num) = self.name_to_idx.get(name).copied() else {
+    pub fn add_smallest_value_index(&self, name: &str, value_index: i32, ld: &mut [i32]) {
+        if let Some(&num) = self.name_to_idx.get(name) {
+            self.add_smallest_value_index_by_idx(num, value_index, ld);
+        }
+    }
+
+    /// Special relation helper by pre-resolved name index matching `addSmallestLookupValue`.
+    #[inline]
+    pub fn add_smallest_value_index_by_idx(
+        &self,
+        num: usize,
+        mut value_index: i32,
+        ld: &mut [i32],
+    ) {
+        if num >= self.values.len() || num >= ld.len() {
             return;
-        };
+        }
         let nvalues = self.values[num].len() as i32;
         let old = ld[num];
         if old > 1 && old < value_index {
@@ -253,6 +304,7 @@ impl LookupTable {
 
     /// Decodes a bit-packed `.rd5` tag byte vector into `ld`
     /// (exact port of `BExpressionContext.decode(int[] ld, boolean inverseDirection, byte[] ab)`).
+    #[inline]
     pub fn decode(&self, ld: &mut [i32], inverse_direction: bool, ab: &[u8]) {
         if ld.is_empty() {
             return;
@@ -261,17 +313,19 @@ impl LookupTable {
 
         let mut r = BitReader::new(ab);
         let mut inum = 1usize;
+        let ld_len = ld.len();
         loop {
             let delta = r.decode_var_bits() as usize;
             if delta == 0 {
                 break;
             }
-            if delta > ld.len().saturating_sub(inum) {
-                break; // higher minor version is allowed
+            if delta > ld_len.saturating_sub(inum) {
+                break; // higher minor version is allowed (or caller requested prefix decode)
             }
-            for _ in 1..delta {
-                ld[inum] = 0;
-                inum += 1;
+            let skip = delta - 1;
+            if skip > 0 {
+                ld[inum..inum + skip].fill(0);
+                inum += skip;
             }
             let dd = r.decode_var_bits();
             let mut d = if dd == 7 || dd >= i32::MAX as u32 {
@@ -287,13 +341,77 @@ impl LookupTable {
             ld[inum] = d;
             inum += 1;
         }
-        while inum < ld.len() {
-            ld[inum] = 0;
-            inum += 1;
+        if inum < ld_len {
+            ld[inum..].fill(0);
         }
     }
 
+    /// Decodes a single lookup key index (`>= 1`) directly from bit-packed tag bytes `ab`
+    /// with zero heap allocation, exiting early as soon as the varbits stream reaches or
+    /// passes `key_idx`.
+    ///
+    /// Returns `0` when the key is unset, out of range, or `key_idx == 0`.
+    #[inline]
+    pub fn decode_single_value(&self, key_idx: usize, ab: &[u8]) -> i32 {
+        let table_len = self.values.len();
+        if key_idx == 0 || key_idx >= table_len {
+            return 0;
+        }
+        let mut r = BitReader::new(ab);
+        let mut inum = 1usize;
+        loop {
+            let delta = r.decode_var_bits() as usize;
+            if delta == 0 || delta > table_len.saturating_sub(inum) {
+                return 0;
+            }
+            let tag_idx = inum + delta - 1;
+            if tag_idx > key_idx {
+                return 0;
+            }
+            let dd = r.decode_var_bits();
+            if tag_idx == key_idx {
+                let mut d = if dd == 7 || dd >= i32::MAX as u32 {
+                    1i32
+                } else if dd < 7 {
+                    (dd + 2) as i32
+                } else {
+                    (dd + 1) as i32
+                };
+                if d >= self.values[key_idx].len() as i32 && d < 1000 {
+                    d = 1;
+                }
+                return d;
+            }
+            inum = tag_idx + 1;
+        }
+    }
+
+    /// Pre-resolves `"estimated_crossing_class"` key index and value-to-class table (`"1"`..`"6"` -> `0..6`)
+    /// for zero-allocation bike crossing checks during A* search.
+    pub fn resolve_crossing_class_lookup(&self) -> Option<CrossingClassLookup> {
+        let key_idx = self
+            .name_idx("estimated_crossing_class")
+            .filter(|&idx| idx > 0)?;
+        let value_to_class = self.values[key_idx]
+            .iter()
+            .map(|v| {
+                v.primary
+                    .chars()
+                    .next()
+                    .and_then(|ch| ch.to_digit(10))
+                    .and_then(|d| d.checked_sub(1))
+                    .filter(|&ci| ci < 6)
+                    .map(|ci| ci as u8)
+            })
+            .collect();
+        Some(CrossingClassLookup {
+            key_idx,
+            value_to_class,
+        })
+    }
+
     /// Evaluates numeric lookup value for `v:<name>` expressions (`getLookupValue`).
+    #[inline]
     pub fn lookup_numeric_value(&self, ld: &[i32], key: usize) -> f32 {
         let val = ld[key];
         if val == 0 {
@@ -302,8 +420,7 @@ impl LookupTable {
         if val < 1000 {
             self.values[key]
                 .get(val as usize)
-                .and_then(|v| v.primary.parse::<f32>().ok())
-                .unwrap_or(0.0)
+                .map_or(0.0, |v| v.numeric_value)
         } else {
             (val - 1000) as f32 / 100.0
         }
@@ -311,85 +428,176 @@ impl LookupTable {
 
     /// Formats a space-separated `k=v` description string matching `getKeyValueDescription`.
     pub fn key_value_description(&self, inverse_direction: bool, ab: &[u8]) -> String {
-        let mut ld = self.new_lookup_data();
-        self.decode(&mut ld, inverse_direction, ab);
+        let mut stack_ld = [0i32; 256];
+        let mut heap_ld;
+        let ld: &mut [i32] = if self.values.len() <= stack_ld.len() {
+            &mut stack_ld[..self.values.len()]
+        } else {
+            heap_ld = self.new_lookup_data();
+            heap_ld.as_mut_slice()
+        };
+        self.decode(ld, inverse_direction, ab);
+
         let mut out = String::with_capacity(128);
-        for (inum, &val) in ld.iter().enumerate().take(self.values.len()) {
-            let s = if val >= 1000 {
-                format_java_float((val - 1000) as f32 / 100.0)
-            } else {
-                self.values[inum]
-                    .get(val as usize)
-                    .map(|v| v.primary.clone())
-                    .unwrap_or_default()
-            };
-            if !s.is_empty() {
+        for (inum, &val) in ld.iter().enumerate() {
+            if val >= 1000 {
                 if !out.is_empty() {
                     out.push(' ');
                 }
                 out.push_str(&self.names[inum]);
                 out.push('=');
-                out.push_str(&s);
+                write_java_float(&mut out, (val - 1000) as f32 / 100.0);
+            } else if let Some(s) = self.values[inum]
+                .get(val as usize)
+                .map(|v| v.primary.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(&self.names[inum]);
+                out.push('=');
+                out.push_str(s);
             }
         }
         out
     }
 }
 
-fn format_java_float(v: f32) -> String {
-    let s = format!("{v}");
-    if !s.contains('.') && !s.contains('e') && !s.contains('E') {
-        format!("{s}.0")
-    } else {
-        s
+/// Pre-resolved `"estimated_crossing_class"` lookup metadata for zero-allocation A* queries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CrossingClassLookup {
+    /// Lookup key index (`>= 1`) for `"estimated_crossing_class"` in the node `LookupTable`.
+    key_idx: usize,
+    /// Maps decoded lookup value index `d` (`0..values.len()`) directly to crossing class `0..6`
+    /// (`"1"`..`"6"`).
+    value_to_class: Vec<Option<u8>>,
+}
+
+impl CrossingClassLookup {
+    /// Extracts the crossing class index (`0..6` for `"1"`..`"6"`) directly from bit-packed
+    /// node tag bytes `ndesc` without allocating.
+    #[inline]
+    pub fn class_index(&self, node_lookups: &LookupTable, ndesc: &[u8]) -> Option<usize> {
+        let d = node_lookups.decode_single_value(self.key_idx, ndesc);
+        if d <= 0 {
+            return None;
+        }
+        if d >= 1000 {
+            return numeric_crossing_class(d);
+        }
+        self.value_to_class
+            .get(d as usize)
+            .and_then(|&c| c)
+            .map(usize::from)
     }
 }
 
-/// Formats a float to 1 decimal place using Java's HALF_UP rounding (matching `String.format("%3.1f", v)`).
-fn format_half_up_1(v: f32) -> String {
-    let scaled = (f64::from(v) * 10.0).round() / 10.0;
-    format!("{scaled:.1}")
+#[cold]
+fn numeric_crossing_class(value: i32) -> Option<usize> {
+    // Keep the first digit of the same float representation as the legacy description.
+    struct FirstByte(Option<u8>);
+
+    impl fmt::Write for FirstByte {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            self.0 = self.0.or_else(|| s.as_bytes().first().copied());
+            Ok(())
+        }
+    }
+
+    let mut first = FirstByte(None);
+    write!(first, "{}", (value - 1000) as f32 / 100.0).ok()?;
+    let digit = first.0?.checked_sub(b'1')?;
+    (digit < 6).then_some(usize::from(digit))
+}
+
+#[inline]
+fn write_java_float(out: &mut String, v: f32) {
+    let start = out.len();
+    let _ = write!(out, "{v}");
+    if !out[start..].contains(['.', 'e', 'E']) {
+        out.push_str(".0");
+    }
+}
+
+/// Rounds a float to 1 decimal place using Java's HALF_UP rounding (matching `String.format("%3.1f", v)`).
+#[inline]
+fn round_half_up_1(v: f32) -> f32 {
+    ((f64::from(v) * 10.0).round() / 10.0) as f32
+}
+
+#[inline]
+fn scale_numeric(parsed: f32) -> Option<i32> {
+    if !parsed.is_finite() {
+        return None;
+    }
+    let scaled_f32 = parsed.abs() * 100.0f32;
+    if f64::from(scaled_f32) >= (i32::MAX - 1000) as f64 {
+        return None;
+    }
+    Some(1000 + scaled_f32 as i32)
 }
 
 /// Port of BRouter's unit-converting wildcard numeric tag parser (`addLookupValue` lines 576-692).
 fn parse_numeric_wildcard(raw: &str) -> Option<i32> {
-    let mut value = raw
-        .replace(',', ".")
-        .replace(['>', '_', ' ', '~'], "")
-        .replace('\u{2019}', "'")
-        .replace('\u{201d}', "\"");
-
-    if let Some(stripped) = value.strip_prefix('-') {
-        value = stripped.to_owned();
+    // Fast path: plain ASCII numeric string (optional leading `-`, digits and `.` only) — zero allocations.
+    let bytes = raw.as_bytes();
+    if !bytes.is_empty() {
+        let num_bytes = bytes.strip_prefix(b"-").unwrap_or(bytes);
+        if !num_bytes.is_empty()
+            && num_bytes.iter().all(|&b| b.is_ascii_digit() || b == b'.')
+        {
+            let s = raw.strip_prefix('-').unwrap_or(raw);
+            let parsed: f32 = s.parse().ok()?;
+            return scale_numeric(parsed);
+        }
     }
-    if let Some(dash) = value.find('-') {
-        let unit: String = value[dash + 1..]
-            .chars()
-            .filter(|c| !matches!(c, '0'..='9' | '.' | ',' | '-'))
-            .collect();
-        let prefix = &value[..dash];
+
+    // Single-pass normalization replacing `,`->`.`, stripping `> _   ~`, normalizing curly quotes, and lowercasing ASCII.
+    let mut value = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        match c {
+            ',' => value.push('.'),
+            '>' | '_' | ' ' | '~' => {}
+            '\u{2019}' => value.push('\''),
+            '\u{201d}' => value.push('"'),
+            _ => value.push(c.to_ascii_lowercase()),
+        }
+    }
+
+    let mut slice: &str = value.strip_prefix('-').unwrap_or(&value);
+    let owned_range: String;
+    if let Some(dash) = slice.find('-') {
+        let prefix = &slice[..dash];
         let is_plain_num = !prefix.is_empty()
             && prefix.as_bytes()[0].is_ascii_digit()
             && prefix.as_bytes()[prefix.len() - 1].is_ascii_digit()
-            && prefix.chars().all(|c| c.is_ascii_digit() || c == '.')
-            && prefix.matches('.').count() <= 1;
-        value = if is_plain_num {
-            format!("{prefix}{unit}")
+            && prefix.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            && prefix.bytes().filter(|&b| b == b'.').count() <= 1;
+        if is_plain_num {
+            let mut combined = String::with_capacity(slice.len());
+            combined.push_str(prefix);
+            for c in slice[dash + 1..].chars() {
+                if !matches!(c, '0'..='9' | '.' | ',' | '-') {
+                    combined.push(c);
+                }
+            }
+            owned_range = combined;
+            slice = &owned_range;
         } else {
-            prefix.to_owned()
-        };
+            slice = prefix;
+        }
     }
-    value = value.to_ascii_lowercase();
 
-    let converted = if let Some((ft_s, rest)) = value.split_once("ft") {
+    let parsed: f32 = if let Some((ft_s, rest)) = slice.split_once("ft") {
         let mut feet: f32 = ft_s.parse().ok()?;
         if !rest.is_empty() {
             let in_s = rest.split("in").next().unwrap_or(rest);
             let inch: f32 = in_s.parse().ok()?;
             feet += inch / 12.0;
         }
-        format_half_up_1(feet * 0.3048)
-    } else if let Some((ft_s, rest)) = value.split_once('\'') {
+        round_half_up_1(feet * 0.3048)
+    } else if let Some((ft_s, rest)) = slice.split_once('\'') {
         let mut feet: f32 = ft_s.parse().ok()?;
         if !rest.is_empty() {
             let in_s = rest
@@ -402,71 +610,63 @@ fn parse_numeric_wildcard(raw: &str) -> Option<i32> {
             let inch: f32 = in_s.parse().ok()?;
             feet += inch / 12.0;
         }
-        format_half_up_1(feet * 0.3048)
-    } else if let Some((s, _)) = value
+        round_half_up_1(feet * 0.3048)
+    } else if let Some((s, _)) = slice
         .split_once("in")
         .filter(|(p, rest)| {
             !p.ends_with(|c: char| c.is_ascii_alphabetic())
                 && (matches!(*rest, "" | "ch" | "ches" | ".")
                     || !rest.starts_with(|c: char| c.is_ascii_alphabetic()))
         })
-        .or_else(|| value.split_once('"'))
+        .or_else(|| slice.split_once('"'))
     {
         let inch: f32 = s.split('"').next().unwrap_or(s).parse().ok()?;
-        format_half_up_1(inch * 0.0254)
-    } else if value.contains("feet") || value.contains("foot") {
-        let idx = value.find('f')?;
-        let feet: f32 = value[..idx].parse().ok()?;
-        format_half_up_1(feet * 0.3048)
-    } else if value.contains("fathom") || value.contains("fm") {
-        let idx = value.find('f')?;
-        let fathom: f32 = value[..idx].parse().ok()?;
-        format_half_up_1(fathom * 1.8288)
-    } else if let Some((cm_s, _)) = value.split_once("cm") {
+        round_half_up_1(inch * 0.0254)
+    } else if slice.contains("feet") || slice.contains("foot") {
+        let idx = slice.find('f')?;
+        let feet: f32 = slice[..idx].parse().ok()?;
+        round_half_up_1(feet * 0.3048)
+    } else if slice.contains("fathom") || slice.contains("fm") {
+        let idx = slice.find('f')?;
+        let fathom: f32 = slice[..idx].parse().ok()?;
+        round_half_up_1(fathom * 1.8288)
+    } else if let Some((cm_s, _)) = slice.split_once("cm") {
         let cm: f32 = cm_s.parse().ok()?;
-        format_half_up_1(cm / 100.0)
-    } else if value.contains("metre") || value.contains("meter") {
-        let idx = value.find('m')?;
-        value[..idx].to_owned()
-    } else if let Some((mph_s, _)) = value.split_once("mph") {
+        round_half_up_1(cm / 100.0)
+    } else if slice.contains("metre") || slice.contains("meter") {
+        let idx = slice.find('m')?;
+        slice[..idx].trim().parse().ok()?
+    } else if let Some((mph_s, _)) = slice.split_once("mph") {
         let mph: f32 = mph_s.parse().ok()?;
-        format_half_up_1(mph * 1.609_344)
-    } else if let Some((kn_s, _)) = value.split_once("knot") {
+        round_half_up_1(mph * 1.609_344)
+    } else if let Some((kn_s, _)) = slice.split_once("knot") {
         let nm: f32 = kn_s.parse().ok()?;
-        format_half_up_1(nm * 1.852)
-    } else if value.contains("kmh") || value.contains("km/h") || value.contains("kph") {
-        let idx = value.find('k')?;
-        value[..idx].to_owned()
-    } else if let Some((num, rest)) = value.split_once('m')
+        round_half_up_1(nm * 1.852)
+    } else if slice.contains("kmh") || slice.contains("km/h") || slice.contains("kph") {
+        let idx = slice.find('k')?;
+        slice[..idx].trim().parse().ok()?
+    } else if let Some((num, rest)) = slice.split_once('m')
         && !rest.starts_with(|c: char| c.is_ascii_alphabetic())
     {
-        num.to_owned()
-    } else if let Some(idx) = value.find('(') {
-        value[..idx].to_owned()
-    } else if let Some((st_s, _)) = value.split_once("st") {
+        num.trim().parse().ok()?
+    } else if let Some(idx) = slice.find('(') {
+        slice[..idx].trim().parse().ok()?
+    } else if let Some((st_s, _)) = slice.split_once("st") {
         let st: f32 = st_s.parse().ok()?;
-        format_half_up_1(st * 0.907)
-    } else if let Some((kg_s, _)) = value.split_once("kg") {
+        round_half_up_1(st * 0.907)
+    } else if let Some((kg_s, _)) = slice.split_once("kg") {
         let kg: f32 = kg_s.parse().ok()?;
-        format_half_up_1(kg / 1000.0)
-    } else if let Some((lbs_s, _)) = value.split_once("lbs") {
+        round_half_up_1(kg / 1000.0)
+    } else if let Some((lbs_s, _)) = slice.split_once("lbs") {
         let lbs: f32 = lbs_s.parse().ok()?;
-        format_half_up_1(lbs / 2204.0)
-    } else if let Some((t_s, _)) = value.split_once('t') {
-        t_s.to_owned()
+        round_half_up_1(lbs / 2204.0)
+    } else if let Some((t_s, _)) = slice.split_once('t') {
+        t_s.trim().parse().ok()?
     } else {
-        value
+        slice.trim().parse().ok()?
     };
 
-    let parsed: f32 = converted.trim().parse().ok()?;
-    if !parsed.is_finite() {
-        return None;
-    }
-    let scaled_f32 = parsed.abs() * 100.0f32;
-    if f64::from(scaled_f32) >= (i32::MAX - 1000) as f64 {
-        return None;
-    }
-    Some(1000 + scaled_f32 as i32)
+    scale_numeric(parsed)
 }
 
 /// Complete parsed `lookups.dat` metadata (versions + `way` and `node` lookup tables).
@@ -653,5 +853,115 @@ barrier\tgate
         assert_eq!(meta.way.lookup_numeric_value(&ld, hw_idx), 0.0);
         ld[hw_idx] = 1250;
         assert_eq!(meta.way.lookup_numeric_value(&ld, hw_idx), 2.5);
+    }
+
+    #[test]
+    fn decode_single_value_and_crossing_class_parity() {
+        let meta = LookupMetadata::from_file("../../fixtures/profiles2/lookups.dat").unwrap();
+        let crossing_lookup = meta
+            .node
+            .resolve_crossing_class_lookup()
+            .expect("lookups.dat must contain estimated_crossing_class");
+
+        // Helper reproducing legacy key_value_description string parsing from model.rs
+        let legacy_class = |nag: bool, ab: &[u8]| -> Option<usize> {
+            let node_tags = meta.node.key_value_description(nag, ab);
+            let pos = node_tags.find("estimated_crossing_class=")?;
+            let ch = node_tags[pos + 25..].chars().next()?;
+            let ci = ch.to_digit(10)?.checked_sub(1)? as usize;
+            (ci < 6).then_some(ci)
+        };
+
+        let cases: Vec<Vec<(&str, &str)>> = vec![
+            vec![],
+            vec![("highway", "traffic_signals")],
+            vec![("barrier", "gate")],
+            vec![("estimated_crossing_class", "0")],
+            vec![("estimated_crossing_class", "1")],
+            vec![("estimated_crossing_class", "2")],
+            vec![("estimated_crossing_class", "3")],
+            vec![("estimated_crossing_class", "4")],
+            vec![("estimated_crossing_class", "5")],
+            vec![("estimated_crossing_class", "6")],
+            vec![("estimated_crossing_class", "unknown_val")],
+            vec![
+                ("highway", "crossing"),
+                ("estimated_crossing_class", "3"),
+                ("barrier", "bollard"),
+            ],
+            vec![
+                ("highway", "traffic_signals"),
+                ("estimated_crossing_class", "6"),
+                ("bicycle", "yes"),
+            ],
+            vec![
+                ("highway", "crossing"),
+                ("estimated_crossing_class", "0"),
+                ("barrier", "cycle_barrier"),
+            ],
+        ];
+
+        for tags in &cases {
+            let mut ld = meta.node.new_lookup_data();
+            for &(k, v) in tags {
+                meta.node.add_tag_to_data(k, v, &mut ld);
+            }
+            let ab = meta.node.encode(&ld).unwrap_or_default();
+
+            // Check decode_single_value matches full decode() for every key index >= 1
+            let mut full = meta.node.new_lookup_data();
+            meta.node.decode(&mut full, false, &ab);
+            assert_eq!(meta.node.decode_single_value(0, &ab), 0);
+            assert_eq!(meta.node.decode_single_value(meta.node.len(), &ab), 0);
+            for (k, &expected) in full.iter().enumerate().take(meta.node.len()).skip(1) {
+                assert_eq!(
+                    meta.node.decode_single_value(k, &ab),
+                    expected,
+                    "single-value mismatch at key {k} ({}) for tags {tags:?}",
+                    meta.node.name(k)
+                );
+            }
+
+            // Check CrossingClassLookup matches legacy string parsing for both nag=false and nag=true
+            for nag in [false, true] {
+                assert_eq!(
+                    crossing_lookup.class_index(&meta.node, &ab),
+                    legacy_class(nag, &ab),
+                    "crossing class mismatch (nag={nag}) for tags {tags:?}"
+                );
+            }
+        }
+
+        for value in [1000, 1099, 1100, 1650, 1700, 2000, 11_000, i32::MAX] {
+            let mut writer = BitWriter::new();
+            writer.encode_var_bits(crossing_lookup.key_idx as u32);
+            writer.encode_var_bits(value as u32 - 1);
+            writer.encode_var_bits(0);
+            let ab = writer.finish();
+            assert_eq!(
+                meta.node.decode_single_value(crossing_lookup.key_idx, &ab),
+                value
+            );
+            assert_eq!(
+                crossing_lookup.class_index(&meta.node, &ab),
+                legacy_class(false, &ab)
+            );
+        }
+
+        // Degenerate / corrupted varbits must match full decode() and never panic
+        for raw in [
+            vec![],
+            vec![0x00],
+            vec![0xff, 0xff, 0xff, 0xff],
+            vec![0x7f, 0x80, 0x01],
+        ] {
+            let mut full = meta.node.new_lookup_data();
+            meta.node.decode(&mut full, false, &raw);
+            assert_eq!(
+                meta.node.decode_single_value(crossing_lookup.key_idx, &raw),
+                full[crossing_lookup.key_idx]
+            );
+            let _ = crossing_lookup.class_index(&meta.node, &raw);
+        }
     }
 }

@@ -24,6 +24,10 @@ const MAX_DYNAMIC_CATCHES: i32 = 20;
 
 /// Sentinel for absent `LinkId` stored in compact `u32` slots.
 pub const NO_LINK: u32 = u32::MAX;
+/// Sentinel for empty slots in `GraphArena::by_pos` open-addressed hash table.
+const EMPTY_NODE_SLOT: u32 = u32::MAX;
+/// Initial power-of-two capacity for `GraphArena::by_pos` on first insert.
+const BY_POS_INITIAL_CAP: usize = 64;
 /// Sentinel for absent byte-blob handle.
 const NO_BLOB: u32 = u32::MAX;
 /// High-bit tag in `BlobRef`: handle encodes a dense interned description index into `interned_descs`.
@@ -151,6 +155,12 @@ impl OsmNode {
     pub fn elev_meters(&self) -> f64 {
         f64::from(self.selev) / 4.0
     }
+
+    /// Returns the dense interned description ID for O(1) evaluator cache lookup, if interned.
+    #[inline]
+    pub fn desc_id(&self) -> Option<u32> {
+        self.desc.interned_id()
+    }
 }
 
 /// Shared undirected/bidirectional link connecting `n1` (forward source) to `n2` (forward target).
@@ -213,6 +223,35 @@ fn desc_probe_index(h: u64, mask: usize) -> usize {
     ((h ^ (h >> 33)).wrapping_mul(0xff51_afd7_ed55_8ccd) >> 32) as usize & mask
 }
 
+/// Full 64-bit SplitMix64 avalanche for packed `(ilon, ilat)` coordinates, eliminating
+/// linear-probing clustering across spatially adjacent OSM nodes.
+#[inline]
+fn hash_coord_key(key: u64) -> u64 {
+    let mut z = key.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// Approximate heap bytes backing a `std::collections::HashMap` (hashbrown power-of-two
+/// bucket table storing `(K, V)` + 1 control byte per bucket).
+#[inline]
+fn hashmap_approx_bytes<K, V, S>(map: &HashMap<K, V, S>) -> usize {
+    let cap = map.capacity();
+    if cap == 0 {
+        return 0;
+    }
+    let buckets = if cap < 4 {
+        4
+    } else {
+        let min_buckets = (cap / 7)
+            .saturating_mul(8)
+            .saturating_add(((cap % 7) * 8) / 7);
+        min_buckets.checked_next_power_of_two().unwrap_or(usize::MAX)
+    };
+    buckets.saturating_mul(std::mem::size_of::<(K, V)>() + 1)
+}
+
 /// Snapshot of heap memory held by a [`GraphArena`], useful for diagnostics and regression tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct GraphMemoryStats {
@@ -221,12 +260,18 @@ pub struct GraphMemoryStats {
     pub blobs_bytes: usize,
     pub by_pos_bytes: usize,
     pub intern_bytes: usize,
+    pub restrictions_bytes: usize,
 }
 
 impl GraphMemoryStats {
     #[inline]
     pub const fn total_bytes(&self) -> usize {
-        self.nodes_bytes + self.links_bytes + self.blobs_bytes + self.by_pos_bytes + self.intern_bytes
+        self.nodes_bytes
+            + self.links_bytes
+            + self.blobs_bytes
+            + self.by_pos_bytes
+            + self.intern_bytes
+            + self.restrictions_bytes
     }
 }
 
@@ -241,7 +286,10 @@ pub struct GraphArena {
     interned_descs: Vec<BlobRef>,
     interned_hashes: Vec<u64>,
     desc_slots: Vec<u32>,
-    by_pos: HashMap<u64, NodeId, FastBuildHasher>,
+    /// Append-only open-addressed linear-probing table of `NodeId` indices (`EMPTY_NODE_SLOT` = empty).
+    /// Always empty or power-of-two length, bounded to `<= 0.5` load factor (`nodes.len()` entries).
+    /// Avoids duplicating the 8-byte `RawCoord` key already stored in `nodes[slot].coord` (4 B/slot).
+    by_pos: Vec<u32>,
     restrictions: HashMap<NodeId, Vec<TurnRestriction>, FastBuildHasher>,
 }
 
@@ -262,7 +310,7 @@ impl GraphArena {
             interned_descs: Vec::new(),
             interned_hashes: Vec::new(),
             desc_slots: Vec::new(),
-            by_pos: HashMap::default(),
+            by_pos: Vec::new(),
             restrictions: HashMap::default(),
         }
     }
@@ -283,23 +331,30 @@ impl GraphArena {
         self.interned_descs.clear();
         self.interned_hashes.clear();
         self.desc_slots.fill(0);
-        self.by_pos.clear();
+        self.by_pos.fill(EMPTY_NODE_SLOT);
         self.restrictions.clear();
     }
 
-    /// Returns approximate allocated heap bytes across the arena's primary buffers.
+    /// Returns approximate allocated heap bytes across all arena buffers.
     pub fn memory_stats(&self) -> GraphMemoryStats {
-        let overflow_bytes: usize = self.overflow_blobs.iter().map(|b| b.len()).sum();
+        let overflow_bytes: usize = self.overflow_blobs.capacity() * std::mem::size_of::<Box<[u8]>>()
+            + self.overflow_blobs.iter().map(|b| b.len()).sum::<usize>();
+        let restrictions_bytes = hashmap_approx_bytes(&self.restrictions)
+            + self
+                .restrictions
+                .values()
+                .map(|v| v.capacity() * std::mem::size_of::<TurnRestriction>())
+                .sum::<usize>();
         GraphMemoryStats {
             nodes_bytes: self.nodes.capacity() * std::mem::size_of::<OsmNode>(),
             links_bytes: self.links.capacity() * std::mem::size_of::<OsmLink>(),
             blobs_bytes: self.blobs.capacity()
                 + overflow_bytes
                 + self.interned_descs.capacity() * std::mem::size_of::<BlobRef>(),
-            by_pos_bytes: self.by_pos.capacity()
-                * (std::mem::size_of::<u64>() + std::mem::size_of::<NodeId>() + 1),
+            by_pos_bytes: self.by_pos.capacity() * std::mem::size_of::<u32>(),
             intern_bytes: self.desc_slots.capacity() * std::mem::size_of::<u32>()
                 + self.interned_hashes.capacity() * std::mem::size_of::<u64>(),
+            restrictions_bytes,
         }
     }
 
@@ -486,21 +541,89 @@ impl GraphArena {
         self.restrictions.get(&id).map_or(&[], Vec::as_slice)
     }
 
+    #[inline]
+    fn push_hollow_node(&mut self, coord: RawCoord) -> NodeId {
+        assert!(
+            self.nodes.len() < EMPTY_NODE_SLOT as usize,
+            "GraphArena node count overflowed u32::MAX"
+        );
+        let id = NodeId(self.nodes.len() as u32);
+        self.nodes.push(OsmNode::new_hollow(coord));
+        id
+    }
+
+    fn rehash_by_pos(&mut self, new_cap: usize) {
+        debug_assert!(new_cap.is_power_of_two());
+        let mut table = vec![EMPTY_NODE_SLOT; new_cap];
+        let mask = new_cap - 1;
+        for (node_idx, node) in self.nodes.iter().enumerate() {
+            let mut idx = (hash_coord_key(node.coord.pack_id()) as usize) & mask;
+            while table[idx] != EMPTY_NODE_SLOT {
+                idx = (idx + 1) & mask;
+            }
+            table[idx] = node_idx as u32;
+        }
+        self.by_pos = table;
+    }
+
     /// Looks up an existing `NodeId` by coordinate without inserting a hollow proxy.
     #[inline]
     pub fn node_id(&self, coord: RawCoord) -> Option<NodeId> {
-        self.by_pos.get(&coord.pack_id()).copied()
+        let len = self.by_pos.len();
+        if len == 0 {
+            return None;
+        }
+        let mask = len - 1;
+        let mut idx = (hash_coord_key(coord.pack_id()) as usize) & mask;
+        loop {
+            let slot = self.by_pos[idx];
+            if slot == EMPTY_NODE_SLOT {
+                return None;
+            }
+            if self.nodes[slot as usize].coord == coord {
+                return Some(NodeId(slot));
+            }
+            idx = (idx + 1) & mask;
+        }
     }
 
     /// Returns an existing `NodeId` for `coord`, or inserts a new hollow proxy node.
+    #[inline]
     pub fn get_or_create_hollow(&mut self, coord: RawCoord) -> NodeId {
-        let key = coord.pack_id();
-        if let Some(&id) = self.by_pos.get(&key) {
-            return id;
+        let hash = hash_coord_key(coord.pack_id());
+        let len = self.by_pos.len();
+        if len != 0 {
+            let mask = len - 1;
+            let mut idx = (hash as usize) & mask;
+            loop {
+                let slot = self.by_pos[idx];
+                if slot == EMPTY_NODE_SLOT {
+                    if self.nodes.len() < (len >> 1) {
+                        let id = self.push_hollow_node(coord);
+                        self.by_pos[idx] = id.0;
+                        return id;
+                    }
+                    break;
+                }
+                if self.nodes[slot as usize].coord == coord {
+                    return NodeId(slot);
+                }
+                idx = (idx + 1) & mask;
+            }
         }
-        let id = NodeId(self.nodes.len() as u32);
-        self.nodes.push(OsmNode::new_hollow(coord));
-        self.by_pos.insert(key, id);
+        let new_cap = if len == 0 {
+            BY_POS_INITIAL_CAP
+        } else {
+            len.checked_mul(2).expect("GraphArena::by_pos capacity overflow")
+        };
+        self.rehash_by_pos(new_cap);
+        let id = self.push_hollow_node(coord);
+        let mask = new_cap - 1;
+        let mut idx = (hash as usize) & mask;
+        while self.by_pos[idx] != EMPTY_NODE_SLOT {
+            idx = (idx + 1) & mask;
+        }
+        self.by_pos[idx] = id.0;
         id
     }
 
@@ -1626,5 +1749,74 @@ mod tests {
         b80.insert(6399);
         assert!(b80.contains(6399));
         assert!(!b80.contains(6398));
+    }
+
+    #[test]
+    fn compact_by_pos_rehash_clear_and_memory_stats() {
+        let mut arena = GraphArena::new();
+        assert_eq!(arena.memory_stats().total_bytes(), 0);
+        assert_eq!(arena.node_id(RawCoord::new(188_000_000, 140_000_000)), None);
+
+        // Insert 5,000 spatially adjacent nodes (crossing multiple power-of-two doublings).
+        let mut expected = Vec::with_capacity(5_000);
+        for i in 0..5_000i32 {
+            let c = RawCoord::new(188_000_000 + (i % 100), 140_000_000 + (i / 100));
+            let id = arena.get_or_create_hollow(c);
+            assert_eq!(id, NodeId(i as u32));
+            // Duplicate insert must return the exact same NodeId without growing `nodes`.
+            assert_eq!(arena.get_or_create_hollow(c), id);
+            expected.push((c, id));
+        }
+        assert_eq!(arena.node_count(), 5_000);
+        assert!(arena.by_pos.len().is_power_of_two());
+        assert!(arena.nodes.len() * 2 <= arena.by_pos.len());
+        // 5,000 nodes at <= 0.5 load -> 16,384 slots * 4 B = 65,536 B (~13.1 B/node).
+        assert_eq!(arena.by_pos.len(), 16_384);
+
+        for &(c, id) in &expected {
+            assert_eq!(arena.node_id(c), Some(id));
+        }
+        assert_eq!(arena.node_id(RawCoord::new(189_000_000, 141_000_000)), None);
+
+        // Verify memory_stats accounts for by_pos, overflow_blobs, desc_intern, and restrictions.
+        let _ = arena.push_interned_blob(b"highway=residential");
+        let big = vec![0x42u8; 20_000];
+        let _ = arena.push_blob(&big);
+        arena.add_restriction(
+            NodeId(0),
+            TurnRestriction {
+                is_positive: false,
+                exceptions: 0,
+                from_lon: 188_000_000,
+                from_lat: 140_000_000,
+                to_lon: 188_000_001,
+                to_lat: 140_000_000,
+            },
+        );
+        let stats = arena.memory_stats();
+        assert_eq!(stats.by_pos_bytes, 16_384 * std::mem::size_of::<u32>());
+        assert!(stats.blobs_bytes >= 20_000 + std::mem::size_of::<Box<[u8]>>());
+        assert!(stats.intern_bytes > 0);
+        assert!(stats.restrictions_bytes >= std::mem::size_of::<TurnRestriction>());
+        assert_eq!(
+            stats.total_bytes(),
+            stats.nodes_bytes
+                + stats.links_bytes
+                + stats.blobs_bytes
+                + stats.by_pos_bytes
+                + stats.intern_bytes
+                + stats.restrictions_bytes
+        );
+
+        // Clear keeps table capacity, wipes all slots to EMPTY_NODE_SLOT, and allows clean reuse.
+        let cap_before = arena.by_pos.len();
+        arena.clear();
+        assert_eq!(arena.node_count(), 0);
+        assert_eq!(arena.by_pos.len(), cap_before);
+        assert_eq!(arena.node_id(expected[0].0), None);
+        let reused = arena.get_or_create_hollow(expected[42].0);
+        assert_eq!(reused, NodeId(0));
+        assert_eq!(arena.node_id(expected[42].0), Some(NodeId(0)));
+        assert_eq!(arena.node_id(expected[0].0), None);
     }
 }

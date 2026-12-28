@@ -1,15 +1,19 @@
 //! Safe zero-`unsafe` JS bridge to `window.__brouterMap` (Leaflet) using `js_sys::Reflect`.
 
+use std::any::Any;
+use std::cell::RefCell;
 use std::collections::HashMap;
 
-use js_sys::{Array, Function, Promise, Reflect, Uint32Array};
+use js_sys::{Array, Float64Array, Function, Promise, Reflect, Uint8Array, Uint32Array};
 use serde::Serialize;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen_futures::JsFuture;
 
-use crate::api::{NogoCircle, NogoPolygon, SegmentInfo, WaypointPt, downsample_lon_lat};
+use crate::api::{
+    ComputedRoute, NogoCircle, NogoPolygon, SegmentInfo, WaypointPt, downsample_flat_lat_lon,
+};
 use crate::enrichment::{
     MapBounds, OsmPoi, PinnedPoi, RouteWeatherReport, format_hhmm_local,
     wmo_weather_label,
@@ -49,11 +53,29 @@ fn send_json<T: Serialize + ?Sized>(method: &str, value: &T) {
     }
 }
 
+#[derive(Default)]
+struct RegisteredCallbacks {
+    init: Vec<Box<dyn Any>>,
+    enrichment: Vec<Box<dyn Any>>,
+    squadrats: Vec<Box<dyn Any>>,
+}
+
+thread_local! {
+    static MAP_CALLBACKS: RefCell<RegisteredCallbacks> = RefCell::new(RegisteredCallbacks::default());
+}
+
+/// Drops all registered JS bridge closures after detaching JS references cleanly.
+pub fn cleanup_map() {
+    call_bridge("destroy", &Array::new());
+    let old = MAP_CALLBACKS.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
+    drop(old);
+}
+
 macro_rules! push_cb {
-    ($args:expr, $ty:ty, $cb:expr) => {{
+    ($args:expr, $store:expr, $ty:ty, $cb:expr) => {{
         let closure = Closure::<$ty>::new($cb);
         $args.push(closure.as_ref());
-        closure.forget();
+        $store.push(Box::new(closure));
     }};
 }
 
@@ -82,19 +104,20 @@ pub fn init_map<F1, F2, F3, F4, F5, F6, F7, F8>(
     F8: Fn(u8, f64, f64, bool) + 'static,
 {
     let args = Array::new();
+    let mut stored: Vec<Box<dyn Any>> = Vec::with_capacity(8);
     args.push(&JsValue::from_str(container_id));
-    push_cb!(args, dyn Fn(f64, f64), on_click);
-    push_cb!(args, dyn Fn(u32, f64, f64), move |idx, lon, lat| on_drag(idx as usize, lon, lat));
-    push_cb!(args, dyn Fn(u32), move |idx| on_right_click(idx as usize));
-    push_cb!(args, dyn Fn(u32), move |idx| on_nogo_right_click(idx as usize));
-    push_cb!(args, dyn Fn(u32), move |idx| on_nogo_polygon_right_click(idx as usize));
-    push_cb!(args, dyn Fn(f64, f64), on_route_click);
-    push_cb!(args, dyn Fn(f64, f64), move |from_id, to_id| {
+    push_cb!(args, stored, dyn Fn(f64, f64), on_click);
+    push_cb!(args, stored, dyn Fn(u32, f64, f64), move |idx, lon, lat| on_drag(idx as usize, lon, lat));
+    push_cb!(args, stored, dyn Fn(u32), move |idx| on_right_click(idx as usize));
+    push_cb!(args, stored, dyn Fn(u32), move |idx| on_nogo_right_click(idx as usize));
+    push_cb!(args, stored, dyn Fn(u32), move |idx| on_nogo_polygon_right_click(idx as usize));
+    push_cb!(args, stored, dyn Fn(f64, f64), on_route_click);
+    push_cb!(args, stored, dyn Fn(f64, f64), move |from_id, to_id| {
         if from_id >= 0.0 && to_id >= 0.0 {
             on_saved_leg_click(from_id as u64, to_id as u64);
         }
     });
-    push_cb!(args, dyn Fn(f64, f64, f64, bool), move |zoom: f64, lat: f64, lon: f64, private: bool| {
+    push_cb!(args, stored, dyn Fn(f64, f64, f64, bool), move |zoom: f64, lat: f64, lon: f64, private: bool| {
         on_view_change(zoom.round().clamp(1.0, 20.0) as u8, lat, lon, private);
     });
     let (lat, lon, zoom) = initial_view;
@@ -102,6 +125,10 @@ pub fn init_map<F1, F2, F3, F4, F5, F6, F7, F8>(
     args.push(&JsValue::from_f64(lon));
     args.push(&JsValue::from_f64(f64::from(zoom)));
     call_bridge("init", &args);
+    // Replace previous init closures only after JS has overwritten its callback references,
+    // dropping old closures outside the RefCell borrow.
+    let old = MAP_CALLBACKS.with(|slot| std::mem::replace(&mut slot.borrow_mut().init, stored));
+    drop(old);
 }
 
 pub fn invalidate_size() {
@@ -134,49 +161,77 @@ pub fn sync_draft_polygon(points: &[(f64, f64)]) {
     send_json("setDraftPolygon", points);
 }
 
-pub fn sync_route_styled(
-    coords_json: Option<&str>,
-    slope_segments_json: Option<&str>,
-    use_slope: bool,
-) {
-    let args = Array::of3(
-        &JsValue::from_str(coords_json.unwrap_or("[]")),
-        &JsValue::from_str(slope_segments_json.unwrap_or("[]")),
-        &JsValue::from_bool(use_slope),
-    );
-    call_bridge("setRoute", &args);
+/// Transfers route polyline & slope runs to Leaflet via `Float64Array`/`Uint8Array`/`Uint32Array`
+/// (zero JSON serialization or parsing).
+pub fn sync_route(route: Option<&ComputedRoute>, use_slope: bool) {
+    let args = Array::new();
+    match route {
+        Some(r) if r.points.len() >= 2 => {
+            let mut flat = Vec::with_capacity(r.points.len() * 2);
+            for p in &r.points {
+                flat.push(p.lat);
+                flat.push(p.lon);
+            }
+            args.push(&Float64Array::from(flat.as_slice()));
+            args.push(&Float64Array::from(r.slope_lat_lon.as_slice()));
+            args.push(&Uint8Array::from(r.slope_run_colors.as_slice()));
+            args.push(&Uint32Array::from(r.slope_run_counts.as_slice()));
+            args.push(&JsValue::from_bool(use_slope));
+        }
+        _ => {
+            let empty_f64 = Float64Array::new_with_length(0);
+            args.push(&empty_f64);
+            args.push(&empty_f64);
+            args.push(&Uint8Array::new_with_length(0));
+            args.push(&Uint32Array::new_with_length(0));
+            args.push(&JsValue::from_bool(use_slope));
+        }
+    }
+    call_bridge("setRouteBinary", &args);
+}
+
+/// Swaps the active route's cached Classic/Slope layers in place without transferring coordinates.
+pub fn set_route_color_mode(use_slope: bool) {
+    call_bridge("setRouteColorMode", &Array::of1(&JsValue::from_bool(use_slope)));
 }
 
 #[derive(Serialize)]
-struct JsParcoursSegment<'a> {
+struct JsParcoursSegmentMeta<'a> {
     index: usize,
     name: &'a str,
     color: &'a str,
     visible: bool,
     distance_m: i32,
     ascent_m: i32,
-    coords: Vec<[f64; 2]>,
 }
 
 pub fn sync_parcours_segments(segments: &[ParcoursSegment]) {
-    let payload: Vec<JsParcoursSegment<'_>> = segments
-        .iter()
-        .enumerate()
-        .map(|(idx, seg)| JsParcoursSegment {
+    let mut meta = Vec::with_capacity(segments.len());
+    let coords_arr = Array::new();
+    for (idx, seg) in segments.iter().enumerate() {
+        meta.push(JsParcoursSegmentMeta {
             index: idx,
             name: &seg.name,
             color: seg.color,
             visible: seg.visible,
             distance_m: seg.distance_m,
             ascent_m: seg.ascent_m,
-            coords: downsample_lon_lat(&seg.points, 2500, |p| [p.lon, p.lat]),
-        })
-        .collect();
-    send_json("setParcoursSegments", &payload);
+        });
+        let flat = if seg.visible {
+            downsample_flat_lat_lon(&seg.points, 2500, |p| (p.lat, p.lon))
+        } else {
+            Vec::new()
+        };
+        coords_arr.push(&Float64Array::from(flat.as_slice()));
+    }
+    if let Ok(json) = serde_json::to_string(&meta) {
+        let args = Array::of2(&JsValue::from_str(&json), &coords_arr);
+        call_bridge("setParcoursSegments", &args);
+    }
 }
 
 #[derive(Serialize)]
-struct JsSavedFreeLeg<'a> {
+struct JsSavedFreeLegMeta<'a> {
     from_id: u64,
     to_id: u64,
     index: usize,
@@ -186,7 +241,6 @@ struct JsSavedFreeLeg<'a> {
     distance_m: i32,
     ascent_m: i32,
     profile: &'a str,
-    coords: Vec<[f64; 2]>,
 }
 
 /// Syncs all consecutive inter-parcours free legs (except the currently active leg, which is
@@ -196,7 +250,8 @@ pub fn sync_saved_free_legs(
     free_legs: &HashMap<FreeLegKey, SavedFreeLeg>,
     active_leg: Option<FreeLegKey>,
 ) {
-    let mut payload = Vec::new();
+    let mut meta = Vec::new();
+    let coords_arr = Array::new();
     for (idx, pair) in segments.windows(2).enumerate() {
         let from = &pair[0];
         let to = &pair[1];
@@ -208,7 +263,7 @@ pub fn sync_saved_free_legs(
             && let Some(ref route) = leg.route
             && route.points.len() >= 2
         {
-            payload.push(JsSavedFreeLeg {
+            meta.push(JsSavedFreeLegMeta {
                 from_id: from.id,
                 to_id: to.id,
                 index: idx,
@@ -218,10 +273,11 @@ pub fn sync_saved_free_legs(
                 distance_m: route.distance_m,
                 ascent_m: route.filtered_ascend_m,
                 profile: leg.effective_profile(),
-                coords: downsample_lon_lat(&route.points, 1800, |p| [p.lon, p.lat]),
             });
+            let flat = downsample_flat_lat_lon(&route.points, 1800, |p| (p.lat, p.lon));
+            coords_arr.push(&Float64Array::from(flat.as_slice()));
         } else if let (Some(start), Some(end)) = (from.end_coord(), to.start_coord()) {
-            payload.push(JsSavedFreeLeg {
+            meta.push(JsSavedFreeLegMeta {
                 from_id: from.id,
                 to_id: to.id,
                 index: idx,
@@ -231,11 +287,15 @@ pub fn sync_saved_free_legs(
                 distance_m: 0,
                 ascent_m: 0,
                 profile: "",
-                coords: vec![[start.0, start.1], [end.0, end.1]],
             });
+            let flat = [start.1, start.0, end.1, end.0];
+            coords_arr.push(&Float64Array::from(flat.as_slice()));
         }
     }
-    send_json("setSavedFreeLegs", &payload);
+    if let Ok(json) = serde_json::to_string(&meta) {
+        let args = Array::of2(&JsValue::from_str(&json), &coords_arr);
+        call_bridge("setSavedFreeLegs", &args);
+    }
 }
 
 pub fn sync_segments(segments: &[SegmentInfo]) {
@@ -268,11 +328,6 @@ pub fn set_hover_marker(pos: Option<(f64, f64)>) {
     call_bridge("setHoverMarker", &args);
 }
 
-pub fn fit_route(coords_json: &str) {
-    let args = Array::of1(&JsValue::from_str(coords_json));
-    call_bridge("fitRoute", &args);
-}
-
 pub fn pan_to(lon: f64, lat: f64) {
     let args = Array::of2(&JsValue::from_f64(lon), &JsValue::from_f64(lat));
     call_bridge("panTo", &args);
@@ -296,9 +351,13 @@ pub fn register_enrichment_callbacks<F1, F2>(
     F2: Fn(String) + 'static,
 {
     let args = Array::new();
-    push_cb!(args, dyn Fn(f64, f64), on_poi_add_via);
-    push_cb!(args, dyn Fn(String), on_poi_toggle_pin);
+    let mut stored: Vec<Box<dyn Any>> = Vec::with_capacity(2);
+    push_cb!(args, stored, dyn Fn(f64, f64), on_poi_add_via);
+    push_cb!(args, stored, dyn Fn(String), on_poi_toggle_pin);
     call_bridge("setEnrichmentCallbacks", &args);
+    let old =
+        MAP_CALLBACKS.with(|slot| std::mem::replace(&mut slot.borrow_mut().enrichment, stored));
+    drop(old);
 }
 
 /// Queries the current Leaflet map viewport bounds (`south, west, north, east, zoom`).
@@ -431,8 +490,12 @@ where
     F: Fn(bool) + 'static,
 {
     let args = Array::new();
-    push_cb!(args, dyn Fn(bool), on_visible_change);
+    let mut stored: Vec<Box<dyn Any>> = Vec::with_capacity(1);
+    push_cb!(args, stored, dyn Fn(bool), on_visible_change);
     call_bridge("setSquadratsCallbacks", &args);
+    let old =
+        MAP_CALLBACKS.with(|slot| std::mem::replace(&mut slot.borrow_mut().squadrats, stored));
+    drop(old);
 }
 
 #[derive(Serialize)]
@@ -462,8 +525,8 @@ pub fn sync_squadrats_data(dataset: Option<&SquadratsDataset>) {
         return;
     };
 
-    let z14 = pack_tile_pairs(&ds.z14_tiles);
-    let z17 = pack_tile_pairs(&ds.z17_tiles);
+    let z14 = pack_tile_pairs(&ds.z14.sorted_tiles);
+    let z17 = pack_tile_pairs(&ds.z17.sorted_tiles);
     let z14_yard = pack_tile_pairs(&ds.z14.yard_tiles);
     let z17_yard = pack_tile_pairs(&ds.z17.yard_tiles);
     let z14_targets = pack_tile_pairs(&ds.z14.yard_targets);
@@ -534,8 +597,8 @@ pub fn sync_squadrats_options(prefs: &SquadratsPrefs) {
 /// Cached Squadrats snapshot loaded from IndexedDB via `map.js`.
 pub struct CachedSquadratsPayload {
     pub timestamp_ms: Option<u64>,
-    pub z14_tiles: std::collections::HashSet<crate::squadrats::TileCoord>,
-    pub z17_tiles: std::collections::HashSet<crate::squadrats::TileCoord>,
+    pub z14_tiles: crate::squadrats::TileSet,
+    pub z17_tiles: crate::squadrats::TileSet,
     pub z17_locked: bool,
 }
 
@@ -591,8 +654,8 @@ pub async fn save_squadrats_cache(uid: &str, ds: &SquadratsDataset) {
     let Some(func) = func_val.dyn_ref::<Function>() else {
         return;
     };
-    let z14 = pack_tile_pairs(&ds.z14_tiles);
-    let z17 = pack_tile_pairs(&ds.z17_tiles);
+    let z14 = pack_tile_pairs(&ds.z14.sorted_tiles);
+    let z17 = pack_tile_pairs(&ds.z17.sorted_tiles);
     let args = Array::new();
     args.push(&JsValue::from_str(uid));
     args.push(&match ds.timestamp_ms {

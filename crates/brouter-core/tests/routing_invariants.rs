@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use brouter_codec::MicroCacheBuilder;
 use brouter_core::{
@@ -10,7 +11,10 @@ use brouter_core::{
     RoutingRequest, TurnInstructionMode, WaypointInput,
 };
 use brouter_expressions::{CompiledProfile, LookupMetadata};
-use brouter_mapaccess::{GraphArena, MemorySegmentSource, NodesCache, rd5_diff::write_rd5_container};
+use brouter_mapaccess::{
+    GraphArena, MemorySegmentSource, NodesCache, OsmFile, PhysicalFile, Result as MapResult,
+    SegmentBounds, SegmentReader, SegmentSource, SubTileBytes, rd5_diff::write_rd5_container,
+};
 use brouter_util::{RawCoord, destination};
 
 struct Rng(u64);
@@ -283,7 +287,7 @@ fn post_elevation_check_handles_incline_tags_and_endpoints() {
     let mut track = OsmTrack::new("incline");
     let make_elem = |ilon: i32, selev: i16, tags: Option<&str>| {
         let msg = tags.map(|t| MessageData {
-            way_key_values: Some(t.to_owned()),
+            way_key_values: Some(t.into()),
             ele: selev,
             ..Default::default()
         });
@@ -532,6 +536,7 @@ fn build_synthetic_rd5(
     elevs: &[i16],
     edges: &[SyntheticEdge<'_>],
     restrictions: &[(usize, bool, i16, RawCoord, RawCoord)],
+    node_tags: &[(usize, &[u8])],
 ) -> MemorySegmentSource {
     let divisor = 32;
     let lon_deg = 188;
@@ -566,7 +571,12 @@ fn build_synthetic_rd5(
             }
             w.write_bool(false);
             w.write_i16(elevs[orig]);
-            w.write_var_bytes(None);
+            w.write_var_bytes(
+                node_tags
+                    .iter()
+                    .find(|&&(idx, _)| idx == orig)
+                    .map(|&(_, tags)| tags),
+            );
 
             for &(u, v, tags, transfers) in edges {
                 if u == orig {
@@ -665,7 +675,7 @@ fn same_segment_oneway_loop_and_coincident_snap_and_endpoint_message_coords() {
         (2, 3, &bi_tags, &[]),
         (3, 0, &bi_tags, &[]),
     ];
-    let mem = build_synthetic_rd5(&lookups, &coords, &elevs, edges, &[]);
+    let mem = build_synthetic_rd5(&lookups, &coords, &elevs, edges, &[], &[]);
     let engine = RoutingEngine::new(Arc::new(mem), strict_oneway_profile(&lookups));
 
     // Start downstream (75%) and end upstream (25%) on the oneway edge 0 -> 1:
@@ -692,7 +702,7 @@ fn same_segment_oneway_loop_and_coincident_snap_and_endpoint_message_coords() {
     let iso_coords = [coords[0], coords[1]];
     let iso_elevs = [400i16, 420];
     let iso_edges: &[SyntheticEdge<'_>] = &[(0, 1, &ow_tags, &[])];
-    let iso_mem = build_synthetic_rd5(&lookups, &iso_coords, &iso_elevs, iso_edges, &[]);
+    let iso_mem = build_synthetic_rd5(&lookups, &iso_coords, &iso_elevs, iso_edges, &[], &[]);
     let iso_engine = RoutingEngine::new(Arc::new(iso_mem), strict_oneway_profile(&lookups));
     let req_zero = RoutingRequest::new(vec![
         WaypointInput::from_coord("from", iso_coords[1]),
@@ -736,7 +746,7 @@ fn parallel_start_edges_prefer_same_segment_arrival_on_radius_tie() {
         (0, 1, &tags, &[(north_mid, 400)]),
         (0, 1, &tags, &[(south_mid, 400)]),
     ];
-    let mem = build_synthetic_rd5(&lookups, &coords, &elevs, edges, &[]);
+    let mem = build_synthetic_rd5(&lookups, &coords, &elevs, edges, &[], &[]);
     let engine = RoutingEngine::new(Arc::new(mem), strict_oneway_profile(&lookups));
 
     // Start at coords[0] (matches BOTH parallel edges at radius 0), end at north_mid or south_mid.
@@ -933,7 +943,7 @@ fn detail_replay_enforces_turn_restriction_on_start_triangle() {
     ];
     // Forbid turning from 1 through 0 onto 2
     let restrictions = [(0usize, false, 0i16, coords[1], coords[2])];
-    let mem = build_synthetic_rd5(&lookups, &coords, &elevs, edges, &restrictions);
+    let mem = build_synthetic_rd5(&lookups, &coords, &elevs, edges, &restrictions, &[]);
     let engine = RoutingEngine::new(Arc::new(mem), strict_oneway_profile(&lookups));
 
     let start = RawCoord::new(base_lon + 2_400, base_lat + 2_000);
@@ -972,7 +982,7 @@ fn nogo_snapped_cleanup_and_same_segment_nogo_accuracy() {
     lookups.way.add_tag_to_data("highway", "cycleway", &mut ld);
     let tags = lookups.way.encode(&ld).unwrap();
     let edges: &[SyntheticEdge<'_>] = &[(0, 1, &tags, &[]), (1, 2, &tags, &[])];
-    let mem = build_synthetic_rd5(&lookups, &coords, &elevs, edges, &[]);
+    let mem = build_synthetic_rd5(&lookups, &coords, &elevs, edges, &[], &[]);
     let engine = RoutingEngine::new(Arc::new(mem), strict_oneway_profile(&lookups));
 
     // (a) Start click is OUTSIDE a hard nogo circle (south of the road) while its snapped
@@ -1052,7 +1062,7 @@ fn point_info_interpolates_curved_transfer_node_elevation() {
     let tags = lookups.way.encode(&ld).unwrap();
 
     let edges: &[SyntheticEdge<'_>] = &[(0, 1, &tags, &[(hill_peak, 800)])];
-    let mem = build_synthetic_rd5(&lookups, &coords, &elevs, edges, &[]);
+    let mem = build_synthetic_rd5(&lookups, &coords, &elevs, edges, &[], &[]);
     let engine = RoutingEngine::new(Arc::new(mem), strict_oneway_profile(&lookups));
 
     let info = engine.point_info(hill_peak, 250.0).expect("point_info");
@@ -1086,4 +1096,539 @@ fn direct_only_route_requires_no_map_tiles_and_autochoose_override() {
     let track = out.track.expect("track");
     assert_eq!(track.nodes.len(), 2);
     assert!(track.distance > 1000);
+}
+
+#[derive(Debug)]
+struct CountingSegmentSource<S> {
+    inner: S,
+    sub_tile_reads: AtomicUsize,
+}
+
+impl<S: SegmentSource> CountingSegmentSource<S> {
+    fn new(inner: S) -> Self {
+        Self {
+            inner,
+            sub_tile_reads: AtomicUsize::new(0),
+        }
+    }
+
+    fn take_reads(&self) -> usize {
+        self.sub_tile_reads.swap(0, Ordering::SeqCst)
+    }
+}
+
+impl<S: SegmentSource> SegmentSource for CountingSegmentSource<S> {
+    fn open_segment(&self, base_name: &str) -> MapResult<Option<Arc<dyn SegmentReader>>> {
+        self.inner.open_segment(base_name)
+    }
+
+    fn list_segments(&self) -> Vec<SegmentBounds> {
+        self.inner.list_segments()
+    }
+
+    fn open_physical_file(
+        &self,
+        base_name: &str,
+        expected_lookup_version: Option<i16>,
+    ) -> MapResult<Option<Arc<PhysicalFile>>> {
+        self.inner
+            .open_physical_file(base_name, expected_lookup_version)
+    }
+
+    fn open_osm_file(
+        &self,
+        lon_degree: i32,
+        lat_degree: i32,
+        expected_lookup_version: Option<i16>,
+    ) -> MapResult<Option<Arc<OsmFile>>> {
+        self.inner
+            .open_osm_file(lon_degree, lat_degree, expected_lookup_version)
+    }
+
+    fn read_verified_sub_tile(
+        &self,
+        osmf: &Arc<OsmFile>,
+        sub_idx: usize,
+    ) -> MapResult<Option<Arc<SubTileBytes>>> {
+        self.sub_tile_reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.read_verified_sub_tile(osmf, sub_idx)
+    }
+}
+
+#[test]
+fn alternatives_skip_intermediate_replay_and_avoid_tile_reloads() {
+    let lookups = Arc::new(
+        LookupMetadata::from_file("../../fixtures/profiles2/lookups.dat").expect("lookups"),
+    );
+    let cell = 1_000_000 / 32;
+    let base_lon = (188 * 32 + 23) * cell;
+    let base_lat = (140 * 32) * cell;
+
+    // 4 parallel corridors between hub 1 (west) and hub 6 (east), with start stub 0->1 and
+    // end stub 6->7 so every corridor consists of interior edges subject to ref_track penalties:
+    //   0 -> 1 -> 2 -> 6 -> 7 (corridor 0: shortest, cycleway)
+    //   0 -> 1 -> 3 -> 6 -> 7 (corridor 1: second, with curved transfer node)
+    //   0 -> 1 -> 4 -> 6 -> 7 (corridor 2: third)
+    //   0 -> 1 -> 5 -> 6 -> 7 (corridor 3: fourth)
+    let coords = [
+        RawCoord::new(base_lon + 1_000, base_lat + 10_000), // 0: start
+        RawCoord::new(base_lon + 3_000, base_lat + 10_000), // 1: west hub
+        RawCoord::new(base_lon + 10_000, base_lat + 10_200), // 2: corridor 0
+        RawCoord::new(base_lon + 10_000, base_lat + 11_500), // 3: corridor 1
+        RawCoord::new(base_lon + 10_000, base_lat + 8_000),  // 4: corridor 2
+        RawCoord::new(base_lon + 10_000, base_lat + 12_800), // 5: corridor 3
+        RawCoord::new(base_lon + 17_000, base_lat + 10_000), // 6: east hub
+        RawCoord::new(base_lon + 19_000, base_lat + 10_000), // 7: end
+    ];
+    let elevs = [400i16; 8];
+    let curve_pt = (RawCoord::new(base_lon + 6_500, base_lat + 11_300), 400i16);
+
+    let mut ld = lookups.way.new_lookup_data();
+    lookups.way.add_tag_to_data("highway", "cycleway", &mut ld);
+    let cw = lookups.way.encode(&ld).unwrap();
+
+    let edges: &[SyntheticEdge<'_>] = &[
+        (0, 1, &cw, &[]),
+        (1, 2, &cw, &[]),
+        (2, 6, &cw, &[]),
+        (1, 3, &cw, &[curve_pt]),
+        (3, 6, &cw, &[]),
+        (1, 4, &cw, &[]),
+        (4, 6, &cw, &[]),
+        (1, 5, &cw, &[]),
+        (5, 6, &cw, &[]),
+        (6, 7, &cw, &[]),
+    ];
+    let mem = build_synthetic_rd5(&lookups, &coords, &elevs, edges, &[], &[]);
+    let counting = Arc::new(CountingSegmentSource::new(mem));
+    let source: Arc<dyn SegmentSource> = counting.clone();
+
+    let empty = HashMap::new();
+    let mut inv_ov = HashMap::new();
+    inv_ov.insert("inverseRouting".to_owned(), "1".to_owned());
+
+    let fwd_profile = Arc::new(
+        CompiledProfile::from_file(
+            "../../fixtures/profiles2/trekking.brf",
+            Arc::clone(&lookups),
+            &empty,
+        )
+        .expect("trekking"),
+    );
+    let inv_profile = Arc::new(
+        CompiledProfile::from_file(
+            "../../fixtures/profiles2/trekking.brf",
+            Arc::clone(&lookups),
+            &inv_ov,
+        )
+        .expect("trekking inverse"),
+    );
+
+    let mut fwd_corridors = Vec::new();
+    let mut inv_corridors = Vec::new();
+
+    for (profile, out_corridors) in [
+        (&fwd_profile, &mut fwd_corridors),
+        (&inv_profile, &mut inv_corridors),
+    ] {
+        let mut alt0_reads = 0usize;
+        for alt_idx in 0u8..=3 {
+            let mut req = RoutingRequest::new(vec![
+                WaypointInput::from_coord("from", coords[0]),
+                WaypointInput::from_coord("to", coords[7]),
+            ]);
+            req.alternative_idx = alt_idx;
+            req.format = OutputFormat::GeoJson;
+
+            let _ = counting.take_reads();
+            let engine = RoutingEngine::new(Arc::clone(&source), Arc::clone(profile));
+            let track = engine.route(&req).expect("alt route").track.unwrap();
+            let reads = counting.take_reads();
+
+            if alt_idx == 0 {
+                assert!(reads > 0, "expected at least one sub-tile read for alt_idx=0");
+                alt0_reads = reads;
+            } else {
+                assert_eq!(
+                    reads, alt0_reads,
+                    "alt_idx={alt_idx} must reuse woven graph without extra tile reloads"
+                );
+            }
+
+            let mid_idx = (2..=5)
+                .find(|&idx| track.nodes.iter().any(|n| n.coord == coords[idx]))
+                .expect("route must traverse one of the 4 corridors");
+            out_corridors.push(mid_idx);
+        }
+    }
+
+    // All 4 distinct corridors must be discovered in ascending cost order in both directions
+    assert_eq!(fwd_corridors, vec![2, 3, 4, 5]);
+    assert_eq!(inv_corridors, vec![2, 3, 4, 5]);
+
+    // Multi-waypoint with a Direct beeline leg must also avoid extra tile reloads across alts
+    let mut wp_direct = WaypointInput::from_coord("direct_via", coords[7]);
+    wp_direct.is_direct = true;
+    let mut base_reads = 0usize;
+    let mut direct_corridors = Vec::new();
+    for alt_idx in 0u8..=2 {
+        let mut req = RoutingRequest::new(vec![
+            WaypointInput::from_coord("from", coords[0]),
+            wp_direct.clone(),
+            WaypointInput::from_coord(
+                "beeline_end",
+                RawCoord::new(base_lon + 22_000, base_lat + 10_000),
+            ),
+        ]);
+        req.alternative_idx = alt_idx;
+        let _ = counting.take_reads();
+        let engine = RoutingEngine::new(Arc::clone(&source), Arc::clone(&fwd_profile));
+        let track = engine.route(&req).expect("multi-wp direct alt").track.unwrap();
+        let reads = counting.take_reads();
+        assert_eq!(
+            track.nodes.last().unwrap().coord,
+            RawCoord::new(base_lon + 22_000, base_lat + 10_000)
+        );
+        let mid_idx = (2..=5)
+            .find(|&idx| track.nodes.iter().any(|n| n.coord == coords[idx]))
+            .expect("multi-wp leg 0 must traverse one of the 4 corridors");
+        direct_corridors.push(mid_idx);
+        if alt_idx == 0 {
+            assert!(reads > 0, "expected at least one sub-tile read for multi-wp alt_idx=0");
+            base_reads = reads;
+        } else {
+            assert_eq!(reads, base_reads);
+        }
+    }
+    assert_eq!(direct_corridors, vec![2, 3, 4]);
+}
+
+#[test]
+fn intermediate_inverse_alternative_falls_back_on_asymmetric_node_access() {
+    let lookups = Arc::new(
+        LookupMetadata::from_file("../../fixtures/profiles2/lookups.dat").expect("lookups"),
+    );
+    let cell = 1_000_000 / 32;
+    let base_lon = (188 * 32 + 23) * cell;
+    let base_lat = (140 * 32) * cell;
+
+    // Start stub 0 -> 1, end stub 5 -> 6, and 3 parallel corridors between hubs 1 and 5:
+    //   Corridor A (cheapest, straight): 1 --(residential, granted=0)--> 2 (barrier=gate) --(cycleway, granted=1)--> 5
+    //     Inverse search (5 -> 2 -> 1) approaches gate 2 from cycleway (granted=1 -> ALLOWED),
+    //     but forward replay (1 -> 2 -> 5) approaches gate 2 from residential (granted=0 -> BLOCKED)!
+    //   Corridor B (medium): 1 --(cycleway)--> 3 --(cycleway)--> 5
+    //   Corridor C (longest): 1 --(cycleway)--> 4 --(cycleway)--> 5
+    // For alternative_idx = 1 with inverseRouting = true:
+    //   alt_idx = 0 must reject inverse Corridor A during lightweight forward validation, fall back
+    //   to forward search (Corridor B), and record Corridor B in ref_tracks[0].
+    //   alt_idx = 1 then penalizes Corridor B and returns Corridor C.
+    let coords = [
+        RawCoord::new(base_lon + 1_000, base_lat + 10_000), // 0: start
+        RawCoord::new(base_lon + 3_000, base_lat + 10_000), // 1: west hub
+        RawCoord::new(base_lon + 9_000, base_lat + 10_000), // 2: gate on corridor A
+        RawCoord::new(base_lon + 9_000, base_lat + 11_500), // 3: corridor B
+        RawCoord::new(base_lon + 9_000, base_lat + 13_000), // 4: corridor C
+        RawCoord::new(base_lon + 15_000, base_lat + 10_000), // 5: east hub
+        RawCoord::new(base_lon + 17_000, base_lat + 10_000), // 6: end
+    ];
+    let elevs = [400i16; 7];
+
+    let mut ld_cw = lookups.way.new_lookup_data();
+    lookups.way.add_tag_to_data("highway", "cycleway", &mut ld_cw);
+    let cw_tags = lookups.way.encode(&ld_cw).unwrap();
+
+    let mut ld_res = lookups.way.new_lookup_data();
+    lookups.way.add_tag_to_data("highway", "residential", &mut ld_res);
+    let res_tags = lookups.way.encode(&ld_res).unwrap();
+
+    let mut ld_gate = lookups.node.new_lookup_data();
+    lookups.node.add_tag_to_data("barrier", "gate", &mut ld_gate);
+    let gate_tags = lookups.node.encode(&ld_gate).unwrap();
+
+    let divisor = 32;
+    let lon_idx = 188 * divisor + 23;
+    let lat_idx = 140 * divisor;
+    let mut builder = MicroCacheBuilder::new(lon_idx, lat_idx, divisor);
+    let mut order: Vec<(u32, usize)> = coords
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (builder.shrink_id(c.pack_id()), i))
+        .collect();
+    order.sort_by_key(|&(id, _)| id);
+
+    let edges: &[(usize, usize, &[u8])] = &[
+        (0, 1, &cw_tags),
+        (1, 2, &res_tags),
+        (2, 5, &cw_tags),
+        (1, 3, &cw_tags),
+        (3, 5, &cw_tags),
+        (1, 4, &cw_tags),
+        (4, 5, &cw_tags),
+        (5, 6, &cw_tags),
+    ];
+    for &(_, orig) in &order {
+        let c = coords[orig];
+        {
+            let w = builder.writer_mut();
+            w.write_bool(false);
+            w.write_i16(elevs[orig]);
+            w.write_var_bytes(if orig == 2 { Some(&gate_tags) } else { None });
+            for &(u, v, tags) in edges {
+                if u == orig {
+                    let tc = coords[v];
+                    let ph = w.write_size_placeholder();
+                    w.write_var_i32(tc.ilon - c.ilon);
+                    w.write_var_i32(tc.ilat - c.ilat);
+                    w.write_mode_and_desc(false, Some(tags));
+                    w.inject_size(ph);
+                } else if v == orig {
+                    let tc = coords[u];
+                    let ph = w.write_size_placeholder();
+                    w.write_var_i32(tc.ilon - c.ilon);
+                    w.write_var_i32(tc.ilat - c.ilat);
+                    w.write_mode_and_desc(true, Some(tags));
+                    w.inject_size(ph);
+                }
+            }
+        }
+        builder.finish_node(c.pack_id());
+    }
+    let encoded = builder.finish().encode().unwrap();
+    let tile_idx = 15usize;
+    let mut tiles: [Option<Vec<Option<Vec<u8>>>>; 25] = std::array::from_fn(|_| None);
+    let mut subs = vec![None; 1024];
+    subs[23] = Some(encoded);
+    tiles[tile_idx] = Some(subs);
+    let rd5_bytes = write_rd5_container(lookups.lookup_version, 1_700_000_000, 3, &tiles);
+    let mut mem = MemorySegmentSource::new();
+    mem.insert("E5_N50.rd5", rd5_bytes);
+
+    let src = "\
+---context:global
+assign validForBikes = true
+assign inverseRouting = true
+---context:way
+assign costfactor = if highway=cycleway|residential then 1.0 else 10000
+assign nodeaccessgranted = highway=cycleway
+---context:node
+assign initialcost = if and barrier=gate not nodeaccessgranted=yes then 1000000 else 0
+";
+    let profile = Arc::new(
+        CompiledProfile::compile("inv_asym_alt", src, Arc::clone(&lookups), &HashMap::new(), false)
+            .expect("compile inv_asym_alt"),
+    );
+    let engine = RoutingEngine::new(Arc::new(mem), profile);
+
+    let mut req0 = RoutingRequest::new(vec![
+        WaypointInput::from_coord("from", coords[0]),
+        WaypointInput::from_coord("to", coords[6]),
+    ]);
+    req0.alternative_idx = 0;
+    let track0 = engine.route(&req0).expect("alt 0").track.unwrap();
+    assert!(
+        track0.nodes.iter().any(|n| n.coord == coords[3]),
+        "alt 0 must fall back to Corridor B (node 3)"
+    );
+
+    let mut req1 = req0;
+    req1.alternative_idx = 1;
+    let track1 = engine.route(&req1).expect("alt 1").track.unwrap();
+    assert!(
+        track1.nodes.iter().any(|n| n.coord == coords[4]),
+        "alt 1 must penalize Corridor B (recorded via fallback on alt 0) and choose Corridor C (node 4)"
+    );
+}
+
+#[test]
+fn alternatives_snapped_endpoint_excludes_unreached_terminal_graph_node() {
+    let lookups = Arc::new(
+        LookupMetadata::from_file("../../fixtures/profiles2/lookups.dat").expect("lookups"),
+    );
+    let cell = 1_000_000 / 32;
+    let base_lon = (188 * 32 + 23) * cell;
+    let base_lat = (140 * 32) * cell;
+
+    // Start stub 0 -> 1, then two ways to reach end_snap (midway on edge 2..3):
+    //   Corridor A: 0 -> 1 -> 2 -> (snap end_snap on 2..3)  [stops before node 3]
+    //   Corridor B: 0 -> 1 -> 3 -> (snap end_snap on 3..2)  [traverses edge 1 -> 3]
+    // On alt 0, Corridor A wins; node 1 is in ref_tracks[0].node_set, node 2 is in node_set,
+    // and node 3 is NOT reached so node 3 MUST NOT be in node_set.
+    // On alt 1, interior edge (1 -> 2) is penalized so Corridor B (via edge 1 -> 3) wins.
+    // Because node 1 IS in node_set while node 3 is NOT, edge (1 -> 3) must receive ZERO
+    // ref_track penalty — proving `collect_guide_ref_nodes` did not falsely include `step.to` (3)!
+    let coords = [
+        RawCoord::new(base_lon + 1_000, base_lat + 10_000),  // 0: start
+        RawCoord::new(base_lon + 3_000, base_lat + 10_000),  // 1: hub (visited on alt 0)
+        RawCoord::new(base_lon + 11_000, base_lat + 10_000), // 2: west end of target edge
+        RawCoord::new(base_lon + 13_000, base_lat + 10_000), // 3: east end of target edge (unreached on alt 0)
+    ];
+    let elevs = [400i16; 4];
+    let end_snap = RawCoord::new(base_lon + 12_000, base_lat + 10_000);
+    let detour_curve = (RawCoord::new(base_lon + 8_000, base_lat + 11_500), 400i16);
+
+    let mut ld = lookups.way.new_lookup_data();
+    lookups.way.add_tag_to_data("highway", "cycleway", &mut ld);
+    let cw = lookups.way.encode(&ld).unwrap();
+
+    let edges: &[SyntheticEdge<'_>] = &[
+        (0, 1, &cw, &[]),
+        (1, 2, &cw, &[]),
+        (2, 3, &cw, &[]),
+        (1, 3, &cw, &[detour_curve]),
+    ];
+    let mem = build_synthetic_rd5(&lookups, &coords, &elevs, edges, &[], &[]);
+    let engine = RoutingEngine::new(Arc::new(mem), strict_oneway_profile(&lookups));
+
+    let mut req0 = RoutingRequest::new(vec![
+        WaypointInput::from_coord("from", coords[0]),
+        WaypointInput::from_coord("to", end_snap),
+    ]);
+    req0.alternative_idx = 0;
+    let track0 = engine.route(&req0).expect("alt 0").track.unwrap();
+    assert!(track0.nodes.iter().any(|n| n.coord == coords[2]));
+    assert!(!track0.nodes.iter().any(|n| n.coord == coords[3]));
+
+    let mut req1 = req0;
+    req1.alternative_idx = 1;
+    let track1 = engine.route(&req1).expect("alt 1").track.unwrap();
+    assert!(
+        track1.nodes.iter().any(|n| n.coord == coords[3]),
+        "alt 1 must take detour via node 3"
+    );
+
+    // Compare cost against blocking node 2 with a hard nogo (so edge 1 -> 3 runs unpenalized)
+    let mut req_ref = RoutingRequest::new(vec![
+        WaypointInput::from_coord("from", coords[0]),
+        WaypointInput::from_coord("to", end_snap),
+    ]);
+    req_ref
+        .nogos
+        .push(NogoArea::circle("block_2", coords[2], 30.0, None));
+    let track_ref = engine.route(&req_ref).expect("nogo ref").track.unwrap();
+    assert_eq!(
+        track1.cost, track_ref.cost,
+        "edge (1 -> 3) on alt 1 must not receive a false ref_track penalty for unreached node 3"
+    );
+}
+
+#[test]
+fn bike_crossing_class_penalties_steer_astar_left_vs_right() {
+    let lookups = Arc::new(
+        LookupMetadata::from_file("../../fixtures/profiles2/lookups.dat").expect("lookups"),
+    );
+    let cell = 1_000_000 / 32;
+    let base_lon = (188 * 32 + 23) * cell;
+    let base_lat = (140 * 32) * cell;
+
+    // Diamond graph:
+    //   0 (south) --[primary, prio=28]--> 1 (junction with estimated_crossing_class=4)
+    //   1 --[turn LEFT (west), residential prio=10]--> 2 --[residential]--> 4 (north)
+    //   1 --[turn RIGHT (east), residential prio=10]--> 3 --[residential]--> 4 (north)
+    // Both left (0->1->2->4) and right (0->1->3->4) branches are geometrically symmetric.
+    let coords = [
+        RawCoord::new(base_lon + 10_000, base_lat + 2_000), // 0: start
+        RawCoord::new(base_lon + 10_000, base_lat + 6_000), // 1: crossing junction
+        RawCoord::new(base_lon + 6_000, base_lat + 6_000),  // 2: west (left turn)
+        RawCoord::new(base_lon + 14_000, base_lat + 6_000), // 3: east (right turn)
+        RawCoord::new(base_lon + 10_000, base_lat + 10_000), // 4: destination
+    ];
+    let elevs = [400i16; 5];
+
+    let mut ld_prim = lookups.way.new_lookup_data();
+    lookups
+        .way
+        .add_tag_to_data("highway", "primary", &mut ld_prim);
+    let prim_tags = lookups.way.encode(&ld_prim).unwrap();
+
+    let mut ld_res = lookups.way.new_lookup_data();
+    lookups
+        .way
+        .add_tag_to_data("highway", "residential", &mut ld_res);
+    let res_tags = lookups.way.encode(&ld_res).unwrap();
+
+    let mut ld_cross = lookups.node.new_lookup_data();
+    lookups
+        .node
+        .add_tag_to_data("highway", "crossing", &mut ld_cross);
+    lookups
+        .node
+        .add_tag_to_data("estimated_crossing_class", "4", &mut ld_cross);
+    let cross_tags = lookups.node.encode(&ld_cross).unwrap();
+
+    let edges: &[SyntheticEdge<'_>] = &[
+        (0, 1, &prim_tags, &[]),
+        (1, 2, &res_tags, &[]),
+        (1, 3, &res_tags, &[]),
+        (2, 4, &res_tags, &[]),
+        (3, 4, &res_tags, &[]),
+    ];
+    let mem = build_synthetic_rd5(&lookups, &coords, &elevs, edges, &[], &[(1, &cross_tags)]);
+    let source: Arc<dyn brouter_mapaccess::SegmentSource> = Arc::new(mem);
+
+    let make_profile = |left_cost: i32, right_cost: i32| {
+        let src = format!(
+            "\
+---context:global
+assign validForBikes = true
+assign consider_crossing = true
+assign crossing_Prio_H = 20
+assign crossing_Prio_L = 15
+assign cost_ToLeft_from_H_class4 = {left_cost}
+assign cost_ToRight_from_H_class4 = {right_cost}
+---context:way
+assign costfactor = 1.0
+assign turncost = 0
+assign priorityclassifier = if highway=primary then 28 else 10
+---context:node
+assign initialcost = 0
+"
+        );
+        Arc::new(
+            CompiledProfile::compile(
+                "crossing_test",
+                &src,
+                Arc::clone(&lookups),
+                &HashMap::new(),
+                false,
+            )
+            .expect("compile crossing profile"),
+        )
+    };
+
+    let req = RoutingRequest::new(vec![
+        WaypointInput::from_coord("from", coords[0]),
+        WaypointInput::from_coord("to", coords[4]),
+    ]);
+
+    // Penalize left turn heavily -> route must take right (east) branch through coords[3]
+    let prof_right = make_profile(5000, 100);
+    let track_right = RoutingEngine::new(Arc::clone(&source), prof_right)
+        .route(&req)
+        .expect("route right")
+        .track
+        .unwrap();
+    assert!(
+        track_right.nodes.iter().any(|n| n.coord == coords[3]),
+        "heavy left crossing penalty must route via east branch (coords[3])"
+    );
+    assert!(
+        !track_right.nodes.iter().any(|n| n.coord == coords[2]),
+        "heavy left crossing penalty must avoid west branch (coords[2])"
+    );
+
+    // Penalize right turn heavily -> route must take left (west) branch through coords[2]
+    let prof_left = make_profile(100, 5000);
+    let track_left = RoutingEngine::new(Arc::clone(&source), prof_left)
+        .route(&req)
+        .expect("route left")
+        .track
+        .unwrap();
+    assert!(
+        track_left.nodes.iter().any(|n| n.coord == coords[2]),
+        "heavy right crossing penalty must route via west branch (coords[2])"
+    );
+    assert!(
+        !track_left.nodes.iter().any(|n| n.coord == coords[3]),
+        "heavy right crossing penalty must avoid east branch (coords[3])"
+    );
 }

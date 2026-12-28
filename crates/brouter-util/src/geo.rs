@@ -34,7 +34,8 @@ fn calc_kx_ky_from_ilat(ilat: i32) -> [f64; 2] {
 /// Returns `[lon_to_meters, lat_to_meters]` multipliers for a given integer `ilat`.
 #[inline]
 pub fn lon_lat_to_meter_scales(ilat: i32) -> [f64; 2] {
-    let idx = (ilat / SCALE_CACHE_INCREMENT).clamp(0, (SCALE_CACHE_LENGTH - 1) as i32) as usize;
+    let idx = (ilat.max(0) as u32 / SCALE_CACHE_INCREMENT as u32)
+        .min((SCALE_CACHE_LENGTH - 1) as u32) as usize;
     SCALE_CACHE[idx]
 }
 
@@ -99,13 +100,14 @@ pub fn calc_angle(
     let dx21 = f64::from(lon2 - lon1) * lon2m;
     let dy21 = f64::from(lat2 - lat1) * lat2m;
 
-    let dd = ((dx10 * dx10 + dy10 * dy10) * (dx21 * dx21 + dy21 * dy21)).sqrt();
-    if dd == 0.0 {
+    let dd2 = (dx10 * dx10 + dy10 * dy10) * (dx21 * dx21 + dy21 * dy21);
+    if dd2 == 0.0 {
         return AngleResult {
             angle_deg: 0.0,
             cos_angle: 1.0,
         };
     }
+    let dd = dd2.sqrt();
 
     let mut sinp = (dy10 * dx21 - dx10 * dy21) / dd;
     let cosp = (dy10 * dy21 + dx10 * dx21) / dd;
@@ -185,6 +187,31 @@ pub struct SegmentProjection {
     pub point: crate::coord::RawCoord,
 }
 
+const FAST_REJECT_EPS: f64 = 1.0 + 1e-12;
+
+#[inline(always)]
+fn reject_perp_fast(num: f64, max_radius: f64, d: f64) -> bool {
+    let threshold = max_radius * d;
+    max_radius >= f64::MIN_POSITIVE
+        && (f64::MIN_POSITIVE..f64::INFINITY).contains(&threshold)
+        && num > threshold * FAST_REJECT_EPS
+}
+
+#[inline(always)]
+fn reject_radius2_fast(r2: f64, max_radius: f64, inclusive: bool) -> bool {
+    if max_radius >= f64::MIN_POSITIVE {
+        let sq = max_radius * max_radius;
+        return (f64::MIN_POSITIVE..f64::INFINITY).contains(&sq) && r2 > sq * FAST_REJECT_EPS;
+    }
+    if max_radius < 0.0 {
+        return r2 >= 0.0;
+    }
+    if max_radius == 0.0 {
+        return if inclusive { r2 > 0.0 } else { r2 >= 0.0 };
+    }
+    false
+}
+
 impl SegmentGeo {
     #[inline]
     pub fn new(
@@ -235,11 +262,8 @@ impl SegmentGeo {
         let finite_max = max_radius.is_finite();
 
         if self.d2 == 0.0 {
-            if finite_max && max_radius >= 0.0 {
-                let lim = max_r2 * SQ_REJECT_GUARD;
-                if lim.is_finite() && r12 > lim {
-                    return None;
-                }
+            if reject_radius2_fast(r12, max_radius, inclusive_perp) {
+                return None;
             }
             let radius = r12.sqrt();
             if if inclusive_perp {
@@ -255,7 +279,6 @@ impl SegmentGeo {
                 point: self.p1,
             });
         }
-
         let cross = if r12 < r22 {
             (y1 * self.dx - x1 * self.dy).abs()
         } else {
@@ -289,6 +312,9 @@ impl SegmentGeo {
 
         // Exact legacy perpendicular & endpoint distance checks for bit-identical parity.
         let d = self.d2.sqrt();
+        if reject_perp_fast(cross, max_radius, d) {
+            return None;
+        }
         let mut radius = cross / d;
         if if inclusive_perp {
             radius > max_radius
@@ -298,7 +324,11 @@ impl SegmentGeo {
             return None;
         }
         if s2 > 0.0 {
-            radius = (if s1 < s2 { r12 } else { r22 }).sqrt();
+            let r2 = if s1 < s2 { r12 } else { r22 };
+            if reject_radius2_fast(r2, max_radius, true) {
+                return None;
+            }
+            radius = r2.sqrt();
             if radius > max_radius {
                 return None;
             }
@@ -415,5 +445,40 @@ mod tests {
         // Point outside radius returns None
         assert!(seg.project_point(near, proj.radius, false).is_none());
         assert!(seg.project_point(near, proj.radius, true).is_some());
+    }
+
+    #[test]
+    fn lon_lat_to_meter_scales_edge_clamping() {
+        for &ilat in &[i32::MIN, -1_000_000, -100_000, -1, 0, 99_999] {
+            assert_eq!(lon_lat_to_meter_scales(ilat), SCALE_CACHE[0], "ilat={ilat}");
+        }
+        assert_eq!(lon_lat_to_meter_scales(100_000), SCALE_CACHE[1]);
+        assert_eq!(lon_lat_to_meter_scales(179_899_999), SCALE_CACHE[1798]);
+        for &ilat in &[179_900_000, 180_000_000, i32::MAX] {
+            assert_eq!(
+                lon_lat_to_meter_scales(ilat),
+                SCALE_CACHE[SCALE_CACHE_LENGTH - 1],
+                "ilat={ilat}"
+            );
+        }
+    }
+
+    #[test]
+    fn project_point_special_radii() {
+        let p1 = RawCoord::from_lon_lat(8.7, 50.0);
+        let p2 = RawCoord::new(p1.ilon + 10_000, p1.ilat);
+        let [kx, ky] = lon_lat_to_meter_scales(p1.ilat);
+        let seg = SegmentGeo::new(p1, p2, kx, ky);
+        let off = RawCoord::new(p1.ilon + 5_000, p1.ilat + 500);
+
+        assert!(seg.project_point(off, -10.0, true).is_none());
+        assert!(seg.project_point(off, -10.0, false).is_none());
+        assert!(seg.project_point(off, 0.0, true).is_none());
+        assert!(seg.project_point(off, 1e200, false).is_some());
+        assert!(seg.project_point(off, f64::INFINITY, false).is_some());
+        // Exact on-segment hit at radius 0
+        let on_seg = RawCoord::new(p1.ilon + 5_000, p1.ilat);
+        assert!(seg.project_point(on_seg, 0.0, true).is_some());
+        assert!(seg.project_point(on_seg, 0.0, false).is_none());
     }
 }

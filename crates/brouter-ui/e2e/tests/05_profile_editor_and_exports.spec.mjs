@@ -220,4 +220,33 @@ test.describe("05 · Profile Editor, Parameter Overrides, Exports & GPX Import",
 
     tracker.assertNoErrors();
   });
+
+  test("renumbers the active free leg after removing a preceding parcours", async ({ page }) => {
+    const tracker = await setupPage(page);
+    await openApp(page);
+    const coords = [TEST_ROUTE.a, TEST_ROUTE.mid, TEST_ROUTE.b];
+    const fileInput = page.locator('input[type="file"][accept*=".rd5"][accept*=".gpx"]');
+    await fileInput.setInputFiles(coords.map(({ lat, lon }, i) => ({
+      name: `stage-${i + 1}.gpx`,
+      mimeType: "application/gpx+xml",
+      buffer: Buffer.from(`<gpx><trk><name>Stage ${i + 1}</name><trkseg>
+        <trkpt lat="${lat}" lon="${lon}"/>
+        <trkpt lat="${lat}" lon="${lon + 0.0001}"/>
+      </trkseg></trk></gpx>`),
+    })));
+    await expect(page.locator(".parcours-card")).toHaveCount(3);
+
+    const leg = page.locator(".free-leg-card").nth(1);
+    await leg.getByRole("button", { name: "Plan", exact: true }).click();
+    const anchors = page.locator(".active-leg-editor .leg-anchor-pill");
+    await expect(anchors).toHaveText(["P2 End", "P3 Start"]);
+    const editor = await page.locator(".active-leg-editor").elementHandle();
+    await page.locator(".parcours-card").first()
+      .getByRole("button", { name: "Remove parcours segment" }).click();
+
+    await expect(page.locator(".parcours-card")).toHaveCount(2);
+    await expect(anchors).toHaveText(["P1 End", "P2 Start"]);
+    expect(await editor.evaluate((element) => element.isConnected)).toBe(true);
+    tracker.assertNoErrors();
+  });
 });

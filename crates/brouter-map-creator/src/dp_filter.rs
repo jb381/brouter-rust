@@ -13,6 +13,12 @@ pub struct DpPoint {
 /// Marks surviving intermediate points in `points` using BRouter's 0.4 m perpendicular
 /// distance threshold (exact port of `btools.mapcreator.DPFilter.doDPFilter`).
 pub fn dp_filter(points: &mut [DpPoint]) {
+    let mut stack = Vec::with_capacity(16);
+    dp_filter_with_stack(points, &mut stack);
+}
+
+/// Same as [`dp_filter`], reusing a caller-supplied DFS stack buffer to avoid per-call allocations.
+pub fn dp_filter_with_stack(points: &mut [DpPoint], stack: &mut Vec<(usize, usize)>) {
     if points.len() <= 2 {
         return;
     }
@@ -25,12 +31,18 @@ pub fn dp_filter(points: &mut [DpPoint]) {
         last -= 1;
     }
     if last - first > 1 {
-        dp_iterative(points, first, last);
+        dp_iterative(points, first, last, stack);
     }
 }
 
-fn dp_iterative(points: &mut [DpPoint], first: usize, last: usize) {
-    let mut stack = vec![(first, last)];
+fn dp_iterative(
+    points: &mut [DpPoint],
+    first: usize,
+    last: usize,
+    stack: &mut Vec<(usize, usize)>,
+) {
+    stack.clear();
+    stack.push((first, last));
     while let Some((lo, hi)) = stack.pop() {
         let mut max_sq_dist = -1.0f64;
         let mut index: Option<usize> = None;
@@ -39,8 +51,12 @@ fn dp_iterative(points: &mut [DpPoint], first: usize, last: usize) {
         let p2 = points[hi];
 
         let [dlon2m, dlat2m] = lon_lat_to_meter_scales((p1.ilat + p2.ilat) >> 1);
-        let dx = f64::from(p2.ilon - p1.ilon) * dlon2m;
-        let dy = f64::from(p2.ilat - p1.ilat) * dlat2m;
+        let p1_ilon_f = f64::from(p1.ilon);
+        let p1_ilat_f = f64::from(p1.ilat);
+        let d_ilon = f64::from(p2.ilon - p1.ilon);
+        let d_ilat = f64::from(p2.ilat - p1.ilat);
+        let dx = d_ilon * dlon2m;
+        let dy = d_ilat * dlat2m;
         let d2 = dx * dx + dy * dy;
 
         for (i, p) in points.iter().enumerate().take(hi).skip(lo + 1) {
@@ -52,12 +68,8 @@ fn dp_iterative(points: &mut [DpPoint], first: usize, last: usize) {
             } else {
                 0.0
             };
-            let dx2 = (f64::from(p.ilon)
-                - (f64::from(p1.ilon) + t * f64::from(p2.ilon - p1.ilon)))
-                * dlon2m;
-            let dy2 = (f64::from(p.ilat)
-                - (f64::from(p1.ilat) + t * f64::from(p2.ilat - p1.ilat)))
-                * dlat2m;
+            let dx2 = (f64::from(p.ilon) - (p1_ilon_f + t * d_ilon)) * dlon2m;
+            let dy2 = (f64::from(p.ilat) - (p1_ilat_f + t * d_ilat)) * dlat2m;
             let sq_dist = dx2 * dx2 + dy2 * dy2;
             if sq_dist > max_sq_dist {
                 index = Some(i);
@@ -86,10 +98,26 @@ mod tests {
     #[test]
     fn dp_filter_removes_collinear_and_keeps_bend() {
         let mut pts = vec![
-            DpPoint { ilon: 188_700_000, ilat: 140_000_000, survivor: false },
-            DpPoint { ilon: 188_700_500, ilat: 140_000_250, survivor: false }, // collinear on 0->2
-            DpPoint { ilon: 188_701_000, ilat: 140_000_500, survivor: false }, // ~55m bend
-            DpPoint { ilon: 188_702_000, ilat: 140_000_000, survivor: false },
+            DpPoint {
+                ilon: 188_700_000,
+                ilat: 140_000_000,
+                survivor: false,
+            },
+            DpPoint {
+                ilon: 188_700_500,
+                ilat: 140_000_250,
+                survivor: false,
+            }, // collinear on 0->2
+            DpPoint {
+                ilon: 188_701_000,
+                ilat: 140_000_500,
+                survivor: false,
+            }, // ~55m bend
+            DpPoint {
+                ilon: 188_702_000,
+                ilat: 140_000_000,
+                survivor: false,
+            },
         ];
         dp_filter(&mut pts);
         assert!(!pts[1].survivor);
