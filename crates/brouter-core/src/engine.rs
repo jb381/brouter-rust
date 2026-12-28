@@ -797,7 +797,11 @@ impl RoutingEngine {
         }
 
         let track = final_track.ok_or_else(|| RoutingError::NoTrackFound("empty result".into()))?;
-        let formatted = format_track(&track, req.format);
+        let formatted = if req.skip_format {
+            String::new()
+        } else {
+            format_track(&track, req.format)
+        };
         let file_name = if let Some(name) = &req.track_name {
             format!("{name}.{}", req.format.extension())
         } else {
