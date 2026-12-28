@@ -454,6 +454,19 @@ impl SearchContext {
         accumulated_nogo_cost: f64,
     ) -> SegmentEval {
         let [dlon2m, dlat2m] = lon_lat_to_meter_scales((lat1 + lat2) >> 1);
+        if self.active_target.is_none() && self.active_nogos.is_empty() {
+            let dx = f64::from(lon2 - lon1) * dlon2m;
+            let dy = f64::from(lat2 - lat1) * dlat2m;
+            let d = (dy * dy + dx * dx).sqrt();
+            return SegmentEval {
+                dist_m: d.round().max(1.0) as i32,
+                nogo_cost: accumulated_nogo_cost,
+                shortest_match: false,
+                way_fraction: 0.0,
+                shortest_coord: RawCoord::new(lon1, lat1),
+            };
+        }
+
         let mut seg = SegmentGeo::new(
             RawCoord::new(lon1, lat1),
             RawCoord::new(lon2, lat2),
