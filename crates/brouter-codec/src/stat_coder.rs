@@ -4,31 +4,9 @@ use std::ops::{Deref, DerefMut};
 
 use brouter_util::{BitReader, BitWriter};
 
-const NOISY_BITS_TABLE: [u8; 1024] = {
-    let mut table = [0u8; 1024];
-    let mut i = 0usize;
-    while i < 1024 {
-        let mut p = i;
-        let mut nb = 0u8;
-        while p > 2 {
-            nb += 1;
-            p >>= 1;
-        }
-        table[i] = nb;
-        i += 1;
-    }
-    table
-};
-
 #[inline]
 fn predictor_noisy_bits(predictor: i32) -> u32 {
-    let mut p = predictor.unsigned_abs();
-    let mut nb = 0u32;
-    while p > 1023 {
-        nb += 1;
-        p >>= 1;
-    }
-    nb + u32::from(NOISY_BITS_TABLE[p as usize])
+    32 - (predictor.unsigned_abs() / 3).leading_zeros()
 }
 
 /// Bit reader extended with BRouter's noisy-number, noisy-diff, predicted-value,
@@ -326,5 +304,24 @@ mod tests {
         assert_eq!(r.decode_noisy_number(64), 456);
         assert_eq!(r.decode_noisy_diff(32), -123);
         assert_eq!(r.decode_noisy_diff(64), 456);
+    }
+
+    #[test]
+    fn predictor_noisy_bits_matches_shift_reference() {
+        let ref_fn = |predictor: i32| -> u32 {
+            let mut p = predictor.unsigned_abs();
+            let mut nb = 0u32;
+            while p > 2 {
+                nb += 1;
+                p >>= 1;
+            }
+            nb
+        };
+        for p in -4096..=4096i32 {
+            assert_eq!(predictor_noisy_bits(p), ref_fn(p), "p={p}");
+        }
+        for &p in &[i32::MIN, i32::MIN + 1, -1_000_000, 1_000_000, i32::MAX - 1, i32::MAX] {
+            assert_eq!(predictor_noisy_bits(p), ref_fn(p), "p={p}");
+        }
     }
 }
