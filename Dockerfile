@@ -89,7 +89,7 @@ LABEL org.opencontainers.image.source="https://github.com/jb381/brouter-rust" \
       org.opencontainers.image.revision="${BROUTER_GIT_SHA}"
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --create-home --shell /usr/sbin/nologin brouter \
     && mkdir -p /app/profiles /app/ui /data/segments /data/custom-profiles /data/exports \
@@ -105,7 +105,7 @@ WORKDIR /data
 EXPOSE 17777
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
-    CMD curl -fsS http://127.0.0.1:17777/api/version >/dev/null || exit 1
+    CMD ["/usr/local/bin/brouter", "healthcheck"]
 
 ENTRYPOINT ["/usr/local/bin/brouter"]
 CMD [ \
@@ -124,8 +124,23 @@ FROM rust:1-bookworm AS ui-builder
 
 WORKDIR /src
 
+ARG TARGETARCH
+ARG TRUNK_VERSION=0.22.3
+ARG TRUNK_SHA256_AMD64=8c2ace46d7aac385096fee7e6905047a6b449b7917031f2b91e9a1caf437b827
+ARG TRUNK_SHA256_ARM64=019e6cf750622bdf6c3e56da1d0913ac63cf0a303a532aa46ad9d61c1b9252a0
+
 RUN rustup target add wasm32-unknown-unknown \
-    && cargo install --locked trunk
+    && ARCH="${TARGETARCH:-$(dpkg --print-architecture)}" \
+    && case "${ARCH}" in \
+        amd64) TRUNK_TARGET="x86_64-unknown-linux-musl"; TRUNK_SHA256="${TRUNK_SHA256_AMD64}" ;; \
+        arm64) TRUNK_TARGET="aarch64-unknown-linux-musl"; TRUNK_SHA256="${TRUNK_SHA256_ARM64}" ;; \
+        *) echo "Unsupported architecture: ${ARCH}" >&2; exit 1 ;; \
+       esac \
+    && curl -fsSL "https://github.com/trunk-rs/trunk/releases/download/v${TRUNK_VERSION}/trunk-${TRUNK_TARGET}.tar.gz" -o /tmp/trunk.tar.gz \
+    && echo "${TRUNK_SHA256}  /tmp/trunk.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/trunk.tar.gz -C /usr/local/bin trunk \
+    && rm -f /tmp/trunk.tar.gz \
+    && trunk --version
 
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates

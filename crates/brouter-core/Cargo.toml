@@ -24,3 +24,7 @@ serde = ["dep:serde", "brouter-util/serde", "brouter-expressions/serde", "broute
 [dev-dependencies]
 brouter-codec.workspace = true
 serde_json.workspace = true
+
+[[bench]]
+name = "nogo_bench"
+harness = false

@@ -39,7 +39,7 @@ test.describe("02 · Routing, Profiles, Alternatives, Direct Legs & Undo/Redo", 
     // Compact route stats & route summary breakdowns rendered
     await expect(page.locator(".nav-stats")).toBeVisible();
     await expect(page.locator(".breakdown-block")).toHaveCount(2);
-    await expect(page.locator(".leaflet-overlay-pane svg path").first()).toBeVisible();
+    await expect(page.locator(".leaflet-overlay-pane canvas").first()).toBeVisible();
 
     tracker.assertNoErrors();
   });

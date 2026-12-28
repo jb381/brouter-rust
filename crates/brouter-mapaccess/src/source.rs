@@ -2,6 +2,7 @@
 //! native filesystem and WASM-compatible in-memory implementations.
 
 use std::collections::HashMap;
+use std::ops::Deref;
 use std::sync::Arc;
 
 #[cfg(feature = "serde")]
@@ -10,6 +11,58 @@ use serde::{Deserialize, Serialize};
 use crate::error::{MapAccessError, Result};
 use crate::osm_file::OsmFile;
 use crate::physical_file::PhysicalFile;
+
+/// Zero-copy owned wrapper around a CRC32-verified micro-tile payload buffer.
+///
+/// Reuses the single `Vec<u8>` read from disk (with the 4-byte CRC trailer truncated
+/// in place) instead of allocating and copying into a second `Arc<[u8]>`.
+pub struct SubTileBytes(Vec<u8>);
+
+impl SubTileBytes {
+    #[inline]
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl Deref for SubTileBytes {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl AsRef<[u8]> for SubTileBytes {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for SubTileBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SubTileBytes")
+            .field("len", &self.0.len())
+            .finish()
+    }
+}
 
 /// Geographic bounds of an installed 5°×5° `.rd5` segment file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,24 +186,20 @@ pub trait SegmentSource: Send + Sync + std::fmt::Debug {
         &self,
         osmf: &Arc<OsmFile>,
         sub_idx: usize,
-    ) -> Result<Option<Arc<[u8]>>> {
-        let Some(raw) = osmf.read_raw_sub_tile(sub_idx)? else {
-            return Ok(None);
-        };
-        let payload = osmf.verify_sub_tile_crc(&raw)?;
-        Ok(Some(Arc::from(payload)))
+    ) -> Result<Option<Arc<SubTileBytes>>> {
+        Ok(osmf.read_verified_sub_tile_bytes(sub_idx)?.map(Arc::new))
     }
 }
 
-/// In-memory `.rd5` segment reader (zero I/O, works on native & `wasm32`).
+/// In-memory `.rd5` segment reader (zero I/O, zero-copy `Arc<Vec<u8>>` backing, works on native & `wasm32`).
 #[derive(Debug, Clone)]
 pub struct MemorySegmentReader {
     name: String,
-    data: Arc<[u8]>,
+    data: Arc<Vec<u8>>,
 }
 
 impl MemorySegmentReader {
-    pub fn new(name: impl Into<String>, data: impl Into<Arc<[u8]>>) -> Self {
+    pub fn new(name: impl Into<String>, data: impl Into<Arc<Vec<u8>>>) -> Self {
         Self {
             name: name.into(),
             data: data.into(),
@@ -194,9 +243,12 @@ impl SegmentReader for MemorySegmentReader {
 }
 
 /// In-memory map of `.rd5` segments keyed by base name (`"E5_N50"`).
+///
+/// Stores each tile as `Arc<Vec<u8>>` so transferring an owned `Vec<u8>` into the source performs
+/// zero byte copies (crucial on 32-bit `wasm32` where linear memory never shrinks).
 #[derive(Debug, Default, Clone)]
 pub struct MemorySegmentSource {
-    segments: HashMap<String, Arc<[u8]>>,
+    segments: HashMap<String, Arc<Vec<u8>>>,
 }
 
 impl MemorySegmentSource {
@@ -204,15 +256,42 @@ impl MemorySegmentSource {
         Self::default()
     }
 
-    pub fn insert(&mut self, name: impl AsRef<str>, data: impl Into<Arc<[u8]>>) {
-        let base = name
-            .as_ref()
-            .strip_suffix(".rd5")
-            .unwrap_or(name.as_ref())
-            .to_owned();
+    fn normalize_base_name(name: &str) -> &str {
+        if name.len() > 4 && name.as_bytes()[name.len() - 4..].eq_ignore_ascii_case(b".rd5") {
+            &name[..name.len() - 4]
+        } else {
+            name
+        }
+    }
+
+    /// Inserts or replaces a segment tile, explicitly dropping any previous buffer for the same
+    /// canonical key before inserting the new one.
+    pub fn insert(&mut self, name: impl AsRef<str>, data: impl Into<Arc<Vec<u8>>>) {
+        let base = Self::normalize_base_name(name.as_ref()).to_owned();
         if !base.is_empty() {
+            // Explicitly drop any previous allocation for this tile before inserting.
+            drop(self.segments.remove(&base));
             self.segments.insert(base, data.into());
         }
+    }
+
+    /// Removes a segment tile by name (with or without `.rd5` suffix), returning its buffer if present.
+    pub fn remove(&mut self, name: &str) -> Option<Arc<Vec<u8>>> {
+        let base = Self::normalize_base_name(name);
+        self.segments.remove(base)
+    }
+
+    /// Returns the byte length of a currently loaded tile, if present.
+    pub fn segment_size(&self, name: &str) -> Option<u64> {
+        let base = Self::normalize_base_name(name);
+        self.segments.get(base).map(|d| d.len() as u64)
+    }
+
+    /// Returns the total bytes currently retained across all loaded tiles.
+    pub fn total_bytes(&self) -> u64 {
+        self.segments
+            .values()
+            .fold(0u64, |acc, d| acc.saturating_add(d.len() as u64))
     }
 }
 
@@ -248,7 +327,6 @@ impl SegmentSource for MemorySegmentSource {
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
     use super::*;
-    use std::collections::VecDeque;
     use std::fs::File;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -258,8 +336,44 @@ mod native {
     #[cfg(unix)]
     use std::os::unix::fs::{FileExt, MetadataExt};
 
+    use brouter_util::FastBuildHasher;
+
+    use crate::osm_file::next_instance_id;
+
     /// Default bounded memory budget (64 MiB) for cross-request verified 1/32° micro-tile payloads.
     const DEFAULT_TILE_CACHE_BYTES: usize = 64 * 1024 * 1024;
+    /// Maximum number of independent CLOCK shards (power of two).
+    const DEFAULT_SHARDS: usize = 32;
+    /// Minimum per-shard budget so dense micro-tiles still fit when small cache sizes are configured.
+    const MIN_SHARD_BUDGET_BYTES: usize = 256 * 1024;
+    /// Fixed per-slot accounting overhead matching previous LRU budgeting.
+    const TILE_SLOT_OVERHEAD: usize = 64;
+
+    /// Packed 30-bit tile key: `[lon_degree: 9 bits (0..360) | lat_degree: 8 bits (0..180) | sub_idx: 13 bits (0..6400)]`.
+    type PackedTileKey = u32;
+    const SUB_IDX_MAX: u32 = 6400; // supports both divisor=32 (1024) and divisor=80 (6400)
+    const LAT_SHIFT: u32 = 13;
+    const LON_SHIFT: u32 = 21;
+
+    #[inline]
+    fn pack_tile_key(lon_degree: i32, lat_degree: i32, sub_idx: usize) -> Option<PackedTileKey> {
+        if !(0..360).contains(&lon_degree) || !(0..180).contains(&lat_degree) {
+            return None;
+        }
+        let sub = u32::try_from(sub_idx).ok()?;
+        if sub >= SUB_IDX_MAX {
+            return None;
+        }
+        Some(((lon_degree as u32) << LON_SHIFT) | ((lat_degree as u32) << LAT_SHIFT) | sub)
+    }
+
+    #[inline]
+    fn tile_key_hash(key: PackedTileKey) -> u64 {
+        let mut z = u64::from(key).wrapping_mul(0x517c_c1b7_2722_0a95);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct DirStamp {
@@ -334,101 +448,222 @@ mod native {
     #[derive(Debug, Default)]
     struct HeaderCache {
         physical: HashMap<String, (FileStamp, Arc<PhysicalFile>)>,
-        osm: HashMap<(i32, i32), (FileStamp, Arc<OsmFile>)>,
+        osm: HashMap<(i32, i32), CachedOsmHeader, FastBuildHasher>,
     }
 
-    type TileKey = (i32, i32, usize);
+    #[derive(Debug)]
+    struct CachedOsmHeader {
+        stamp: FileStamp,
+        file: Arc<OsmFile>,
+        lookup_version: i16,
+    }
+
+    impl CachedOsmHeader {
+        fn open(&self, expected: Option<i16>) -> Result<Arc<OsmFile>> {
+            FileSegmentSource::validate_lookup_version(
+                self.file.filename.as_deref().unwrap_or_default(),
+                self.lookup_version,
+                expected,
+            )?;
+            Ok(Arc::clone(&self.file))
+        }
+    }
 
     #[derive(Debug)]
-    struct CachedTile {
-        owner: Arc<OsmFile>,
-        payload: Option<Arc<[u8]>>,
+    struct TileSlot {
+        key: PackedTileKey,
+        owner_id: u64,
+        payload: Arc<SubTileBytes>,
         bytes: usize,
-        access_gen: u64,
+        referenced: bool,
     }
 
     #[derive(Debug)]
-    struct MicroTileLru {
+    struct TileShard {
         max_bytes: usize,
         used_bytes: usize,
-        next_gen: u64,
-        entries: HashMap<TileKey, CachedTile>,
-        order: VecDeque<(TileKey, u64)>,
+        slots: Vec<Option<TileSlot>>,
+        index: HashMap<PackedTileKey, usize, FastBuildHasher>,
+        free: Vec<usize>,
+        hand: usize,
     }
 
-    impl MicroTileLru {
+    impl TileShard {
         fn new(max_bytes: usize) -> Self {
             Self {
                 max_bytes,
                 used_bytes: 0,
-                next_gen: 1,
-                entries: HashMap::new(),
-                order: VecDeque::new(),
+                slots: Vec::new(),
+                index: HashMap::with_hasher(FastBuildHasher),
+                free: Vec::new(),
+                hand: 0,
             }
         }
 
-        fn get(&mut self, key: TileKey, owner: &Arc<OsmFile>) -> Option<Option<Arc<[u8]>>> {
-            let payload = {
-                let entry = self.entries.get_mut(&key)?;
-                if !Arc::ptr_eq(&entry.owner, owner) {
-                    return None;
-                }
-                let g = self.next_gen;
-                self.next_gen = self.next_gen.wrapping_add(1);
-                entry.access_gen = g;
-                self.order.push_back((key, g));
-                entry.payload.clone()
-            };
-            if self.order.len() > self.entries.len().saturating_mul(4).max(1024) {
-                self.compact_order();
+        #[inline]
+        fn get(&mut self, key: PackedTileKey, owner_id: u64) -> Option<Arc<SubTileBytes>> {
+            let &idx = self.index.get(&key)?;
+            let slot = self.slots[idx].as_mut()?;
+            if slot.owner_id != owner_id {
+                return None;
             }
-            Some(payload)
+            slot.referenced = true;
+            Some(Arc::clone(&slot.payload))
         }
 
-        fn insert(&mut self, key: TileKey, owner: Arc<OsmFile>, payload: Option<Arc<[u8]>>) {
-            if self.max_bytes == 0 {
-                return;
+        fn evict_one(&mut self) -> bool {
+            let len = self.slots.len();
+            if len == 0 {
+                return false;
             }
-            let bytes = payload.as_ref().map_or(64, |p| p.len().saturating_add(64));
-            if bytes > self.max_bytes {
-                return;
-            }
-            if let Some(old) = self.entries.remove(&key) {
-                self.used_bytes = self.used_bytes.saturating_sub(old.bytes);
-            }
-            while self.used_bytes.saturating_add(bytes) > self.max_bytes {
-                let Some((evict_key, evict_gen)) = self.order.pop_front() else {
-                    break;
-                };
-                if let Some(cur) = self.entries.get(&evict_key)
-                    && cur.access_gen == evict_gen
-                    && let Some(removed) = self.entries.remove(&evict_key)
-                {
-                    self.used_bytes = self.used_bytes.saturating_sub(removed.bytes);
+            for _ in 0..len.saturating_mul(2) {
+                if self.hand >= len {
+                    self.hand = 0;
+                }
+                let idx = self.hand;
+                self.hand += 1;
+                if self.hand == len {
+                    self.hand = 0;
+                }
+                match self.slots[idx].as_mut() {
+                    None => continue,
+                    Some(slot) if slot.referenced => {
+                        slot.referenced = false;
+                    }
+                    Some(_) => {
+                        let removed = self.slots[idx].take().unwrap();
+                        self.index.remove(&removed.key);
+                        self.used_bytes = self.used_bytes.saturating_sub(removed.bytes);
+                        self.free.push(idx);
+                        return true;
+                    }
                 }
             }
-            let g = self.next_gen;
-            self.next_gen = self.next_gen.wrapping_add(1);
-            self.used_bytes = self.used_bytes.saturating_add(bytes);
-            self.entries.insert(
+            false
+        }
+
+        fn insert(&mut self, key: PackedTileKey, owner_id: u64, payload: Arc<SubTileBytes>) {
+            let bytes = payload.len().saturating_add(TILE_SLOT_OVERHEAD);
+            if self.max_bytes == 0 || bytes > self.max_bytes {
+                return;
+            }
+            if let Some(&existing_idx) = self.index.get(&key) {
+                if let Some(existing) = self.slots[existing_idx].as_ref() {
+                    // Never allow an older OsmFile snapshot to overwrite a newer snapshot's entry.
+                    if existing.owner_id > owner_id {
+                        return;
+                    }
+                }
+                if let Some(old) = self.slots[existing_idx].take() {
+                    self.used_bytes = self.used_bytes.saturating_sub(old.bytes);
+                }
+                self.index.remove(&key);
+                self.free.push(existing_idx);
+            }
+            while bytes > self.max_bytes.saturating_sub(self.used_bytes) {
+                if !self.evict_one() {
+                    return;
+                }
+            }
+            if bytes > self.max_bytes.saturating_sub(self.used_bytes) {
+                return;
+            }
+            let slot = TileSlot {
                 key,
-                CachedTile {
-                    owner,
-                    payload,
-                    bytes,
-                    access_gen: g,
-                },
-            );
-            self.order.push_back((key, g));
-            if self.order.len() > self.entries.len().saturating_mul(4).max(1024) {
-                self.compact_order();
+                owner_id,
+                payload,
+                bytes,
+                referenced: true,
+            };
+            let idx = if let Some(free_idx) = self.free.pop() {
+                self.slots[free_idx] = Some(slot);
+                free_idx
+            } else {
+                let new_idx = self.slots.len();
+                self.slots.push(Some(slot));
+                new_idx
+            };
+            self.index.insert(key, idx);
+            self.used_bytes = self.used_bytes.saturating_add(bytes);
+        }
+    }
+
+    #[repr(align(64))]
+    #[derive(Debug)]
+    struct PaddedShard(Mutex<TileShard>);
+
+    #[derive(Debug)]
+    struct ShardedTileClock {
+        shards: Box<[PaddedShard]>,
+        shard_mask: usize,
+    }
+
+    impl ShardedTileClock {
+        fn shard_count_for(max_bytes: usize) -> usize {
+            let mut shards = 1usize;
+            while shards < DEFAULT_SHARDS && max_bytes / (shards * 2) >= MIN_SHARD_BUDGET_BYTES {
+                shards *= 2;
+            }
+            shards
+        }
+
+        fn new(max_bytes: usize) -> Self {
+            let count = Self::shard_count_for(max_bytes);
+            let base = max_bytes / count;
+            let rem = max_bytes % count;
+            let shards = (0..count)
+                .map(|i| PaddedShard(Mutex::new(TileShard::new(base + usize::from(i < rem)))))
+                .collect::<Vec<_>>()
+                .into_boxed_slice();
+            Self {
+                shards,
+                shard_mask: count - 1,
             }
         }
 
-        fn compact_order(&mut self) {
-            let entries = &self.entries;
-            self.order
-                .retain(|(k, g)| entries.get(k).is_some_and(|e| e.access_gen == *g));
+        #[inline]
+        fn shard_for(&self, key: PackedTileKey) -> &Mutex<TileShard> {
+            let idx = (tile_key_hash(key) as usize) & self.shard_mask;
+            &self.shards[idx].0
+        }
+
+        #[inline]
+        fn get(&self, key: PackedTileKey, owner_id: u64) -> Option<Arc<SubTileBytes>> {
+            let mut shard = self.shard_for(key).lock().ok()?;
+            shard.get(key, owner_id)
+        }
+
+        #[inline]
+        fn insert(
+            &self,
+            key: PackedTileKey,
+            file: &OsmFile,
+            cache_id: u64,
+            payload: Arc<SubTileBytes>,
+        ) {
+            // Check under the shard lock so a miss from a retired header cannot evict
+            // entries inserted by its replacement while that miss was reading from disk.
+            if let Ok(mut shard) = self.shard_for(key).lock()
+                && file.tile_cache_owner.load(Ordering::Acquire) == cache_id
+            {
+                shard.insert(key, file.instance_id(), payload);
+            }
+        }
+
+        #[cfg(test)]
+        fn total_entries(&self) -> usize {
+            self.shards
+                .iter()
+                .map(|s| s.0.lock().map(|g| g.index.len()).unwrap_or(0))
+                .sum()
+        }
+
+        #[cfg(test)]
+        fn total_used_bytes(&self) -> usize {
+            self.shards
+                .iter()
+                .map(|s| s.0.lock().map(|g| g.used_bytes).unwrap_or(0))
+                .sum()
         }
     }
 
@@ -477,14 +712,15 @@ mod native {
         }
     }
 
-    /// Native filesystem `.rd5` segment source supporting primary + optional secondary directory
-    /// with metadata-validated cross-request caching of parsed `.rd5` headers, 1°×1° sub-indices,
-    /// and a bounded LRU cache of CRC32-verified 1/32° micro-tile payloads.
+    /// Native filesystem `.rd5` segment source supporting metadata-validated cross-request
+    /// caching of parsed `.rd5` headers, 1°×1° sub-indices, and a sharded CLOCK cache of
+    /// CRC32-verified 1/32° micro-tile payloads.
     #[derive(Debug, Clone)]
     pub struct FileSegmentSource {
         primary_dir: PathBuf,
+        cache_id: u64,
         cache: Arc<RwLock<HeaderCache>>,
-        tile_cache: Option<Arc<Mutex<MicroTileLru>>>,
+        tile_cache: Option<Arc<ShardedTileClock>>,
         segments_list_cache: Arc<RwLock<Option<CachedSegmentsList>>>,
         segments_list_epoch: Arc<AtomicU64>,
         segments_list_revision: Arc<AtomicU64>,
@@ -494,10 +730,9 @@ mod native {
         pub fn new(primary_dir: impl Into<PathBuf>) -> Self {
             Self {
                 primary_dir: primary_dir.into(),
+                cache_id: next_instance_id(),
                 cache: Arc::new(RwLock::new(HeaderCache::default())),
-                tile_cache: Some(Arc::new(Mutex::new(MicroTileLru::new(
-                    DEFAULT_TILE_CACHE_BYTES,
-                )))),
+                tile_cache: Some(Arc::new(ShardedTileClock::new(DEFAULT_TILE_CACHE_BYTES))),
                 segments_list_cache: Arc::new(RwLock::new(None)),
                 segments_list_epoch: Arc::new(AtomicU64::new(0)),
                 segments_list_revision: Arc::new(AtomicU64::new(1)),
@@ -532,9 +767,7 @@ mod native {
                 let Ok(meta) = std::fs::metadata(&path) else {
                     return None;
                 };
-                if !meta.is_file()
-                    || SegFileStamp::from_meta(&meta) != *expected
-                {
+                if !meta.is_file() || SegFileStamp::from_meta(&meta) != *expected {
                     return None;
                 }
             }
@@ -584,16 +817,22 @@ mod native {
             Some((out, files))
         }
 
-        /// Configures the maximum byte budget for the cross-request 1/32° micro-tile LRU cache.
+        /// Configures the maximum byte budget for the cross-request 1/32° micro-tile CLOCK cache.
         /// Passing `0` disables micro-tile caching with zero lock overhead.
         pub fn with_tile_cache_bytes(mut self, max_bytes: usize) -> Self {
-            self.tile_cache =
-                (max_bytes > 0).then(|| Arc::new(Mutex::new(MicroTileLru::new(max_bytes))));
+            self.tile_cache = (max_bytes > 0).then(|| Arc::new(ShardedTileClock::new(max_bytes)));
             self
         }
 
         pub fn primary_dir(&self) -> &Path {
             &self.primary_dir
+        }
+
+        #[cfg(test)]
+        pub(super) fn tile_cache_stats(&self) -> (usize, usize) {
+            self.tile_cache
+                .as_ref()
+                .map_or((0, 0), |c| (c.total_entries(), c.total_used_bytes()))
         }
 
         fn stamp_from_meta(path: PathBuf, meta: &std::fs::Metadata) -> FileStamp {
@@ -614,27 +853,39 @@ mod native {
             meta.is_file().then(|| Self::stamp_from_meta(path, &meta))
         }
 
-        fn load_physical_cached(
-            &self,
+        fn validate_lookup_version(
+            file: &str,
+            found: i16,
+            expected_lookup_version: Option<i16>,
+        ) -> Result<()> {
+            if let Some(expected) = expected_lookup_version
+                && expected != -1
+                && found != expected
+            {
+                return Err(MapAccessError::LookupVersionMismatch {
+                    file: file.to_owned(),
+                    expected,
+                    found,
+                });
+            }
+            Ok(())
+        }
+
+        fn load_physical_locked(
+            guard: &mut HeaderCache,
             base_name: &str,
             stamp: &FileStamp,
             expected_lookup_version: Option<i16>,
-        ) -> Result<Arc<PhysicalFile>> {
-            if let Ok(guard) = self.cache.read()
-                && let Some((cached_stamp, pf)) = guard.physical.get(base_name)
+        ) -> Result<(FileStamp, Arc<PhysicalFile>)> {
+            if let Some((cached_stamp, pf)) = guard.physical.get(base_name)
                 && cached_stamp == stamp
             {
-                if let Some(expected) = expected_lookup_version
-                    && expected != -1
-                    && pf.lookup_version != expected
-                {
-                    return Err(MapAccessError::LookupVersionMismatch {
-                        file: pf.reader.name().to_owned(),
-                        expected,
-                        found: pf.lookup_version,
-                    });
-                }
-                return Ok(Arc::clone(pf));
+                Self::validate_lookup_version(
+                    pf.reader.name(),
+                    pf.lookup_version,
+                    expected_lookup_version,
+                )?;
+                return Ok((cached_stamp.clone(), Arc::clone(pf)));
             }
             let file = File::open(&stamp.path)?;
             let actual_meta = file.metadata()?;
@@ -651,12 +902,30 @@ mod native {
                 len: actual_meta.len(),
             });
             let pf = Arc::new(PhysicalFile::open(reader, expected_lookup_version)?);
-            if let Ok(mut guard) = self.cache.write() {
-                guard
-                    .physical
-                    .insert(base_name.to_owned(), (actual_stamp, Arc::clone(&pf)));
+            let previous = guard.physical.insert(
+                base_name.to_owned(),
+                (actual_stamp.clone(), Arc::clone(&pf)),
+            );
+            if let Some((previous_stamp, _)) = previous
+                && previous_stamp != actual_stamp
+                && let Some((lon, lat)) = parse_segment_name(base_name)
+                && (-180..180).contains(&lon)
+                && (-90..90).contains(&lat)
+            {
+                // Every degree square in the segment shares this file stamp.
+                for ilon in (lon + 180)..(lon + 185) {
+                    for ilat in (lat + 90)..(lat + 95) {
+                        let key = (ilon, ilat);
+                        if let Some(cached) = guard.osm.get(&key)
+                            && cached.stamp == previous_stamp
+                        {
+                            cached.file.tile_cache_owner.store(0, Ordering::Release);
+                            guard.osm.remove(&key);
+                        }
+                    }
+                }
             }
-            Ok(pf)
+            Ok((actual_stamp, pf))
         }
     }
 
@@ -676,11 +945,27 @@ mod native {
             let Some(stamp) = self.resolve_stamp(base_name) else {
                 return Ok(None);
             };
-            Ok(Some(self.load_physical_cached(
-                base_name,
-                &stamp,
-                expected_lookup_version,
-            )?))
+            if let Ok(guard) = self.cache.read()
+                && let Some((cached_stamp, pf)) = guard.physical.get(base_name)
+                && cached_stamp == &stamp
+            {
+                Self::validate_lookup_version(
+                    pf.reader.name(),
+                    pf.lookup_version,
+                    expected_lookup_version,
+                )?;
+                return Ok(Some(Arc::clone(pf)));
+            }
+            let mut guard = self
+                .cache
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(stamp) = self.resolve_stamp(base_name) else {
+                return Ok(None);
+            };
+            let (_, pf) =
+                Self::load_physical_locked(&mut guard, base_name, &stamp, expected_lookup_version)?;
+            Ok(Some(pf))
         }
 
         fn open_osm_file(
@@ -695,27 +980,37 @@ mod native {
             };
             let key = (lon_degree, lat_degree);
             if let Ok(guard) = self.cache.read()
-                && let Some((cached_stamp, osmf)) = guard.osm.get(&key)
-                && cached_stamp == &stamp
+                && let Some(cached) = guard.osm.get(&key)
+                && cached.stamp == stamp
             {
-                // Still validate lookup_version if requested
-                if let Some(expected) = expected_lookup_version
-                    && expected != -1
-                    && let Some((_, pf)) = guard.physical.get(&base)
-                    && pf.lookup_version != expected
-                {
-                    return Err(MapAccessError::LookupVersionMismatch {
-                        file: pf.reader.name().to_owned(),
-                        expected,
-                        found: pf.lookup_version,
-                    });
-                }
-                return Ok(Some(Arc::clone(osmf)));
+                return cached.open(expected_lookup_version).map(Some);
             }
-            let pf = self.load_physical_cached(&base, &stamp, expected_lookup_version)?;
+            let mut guard = self
+                .cache
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(stamp) = self.resolve_stamp(&base) else {
+                return Ok(None);
+            };
+            if let Some(cached) = guard.osm.get(&key)
+                && cached.stamp == stamp
+            {
+                return cached.open(expected_lookup_version).map(Some);
+            }
+            let (actual_stamp, pf) =
+                Self::load_physical_locked(&mut guard, &base, &stamp, expected_lookup_version)?;
             let osmf = Arc::new(OsmFile::open(&pf, lon_degree, lat_degree)?);
-            if let Ok(mut guard) = self.cache.write() {
-                guard.osm.insert(key, (stamp, Arc::clone(&osmf)));
+            osmf.tile_cache_owner
+                .store(self.cache_id, Ordering::Release);
+            if let Some(old) = guard.osm.insert(
+                key,
+                CachedOsmHeader {
+                    stamp: actual_stamp,
+                    file: Arc::clone(&osmf),
+                    lookup_version: pf.lookup_version,
+                },
+            ) {
+                old.file.tile_cache_owner.store(0, Ordering::Release);
             }
             Ok(Some(osmf))
         }
@@ -724,38 +1019,27 @@ mod native {
             &self,
             osmf: &Arc<OsmFile>,
             sub_idx: usize,
-        ) -> Result<Option<Arc<[u8]>>> {
+        ) -> Result<Option<Arc<SubTileBytes>>> {
+            // Fast-path empty sub-tiles immediately without touching the tile cache.
+            if !osmf.has_sub_tile(sub_idx)? {
+                return Ok(None);
+            }
             let Some(tile_cache) = &self.tile_cache else {
-                return match osmf.read_raw_sub_tile(sub_idx)? {
-                    Some(raw) => Ok(Some(Arc::from(osmf.verify_sub_tile_crc(&raw)?))),
-                    None => Ok(None),
-                };
+                return Ok(osmf.read_verified_sub_tile_bytes(sub_idx)?.map(Arc::new));
             };
-            let key = (osmf.lon_degree, osmf.lat_degree, sub_idx);
-            if let Ok(mut lru) = tile_cache.lock()
-                && let Some(hit) = lru.get(key, osmf)
-            {
-                return Ok(hit);
-            }
-            let payload: Option<Arc<[u8]>> = match osmf.read_raw_sub_tile(sub_idx)? {
-                Some(raw) => Some(Arc::from(osmf.verify_sub_tile_crc(&raw)?)),
-                None => None,
+            let Some(key) = pack_tile_key(osmf.lon_degree, osmf.lat_degree, sub_idx) else {
+                return Ok(osmf.read_verified_sub_tile_bytes(sub_idx)?.map(Arc::new));
             };
-            // Only insert if `osmf` is still the current active owner for this degree square
-            let is_current = self
-                .cache
-                .read()
-                .ok()
-                .and_then(|g| {
-                    g.osm
-                        .get(&(osmf.lon_degree, osmf.lat_degree))
-                        .map(|(_, cur)| Arc::ptr_eq(cur, osmf))
-                })
-                .unwrap_or(false);
-            if is_current && let Ok(mut lru) = tile_cache.lock() {
-                lru.insert(key, Arc::clone(osmf), payload.clone());
+            let owner_id = osmf.instance_id();
+            if let Some(hit) = tile_cache.get(key, owner_id) {
+                return Ok(Some(hit));
             }
-            Ok(payload)
+            let Some(bytes) = osmf.read_verified_sub_tile_bytes(sub_idx)? else {
+                return Ok(None);
+            };
+            let payload = Arc::new(bytes);
+            tile_cache.insert(key, osmf, self.cache_id, Arc::clone(&payload));
+            Ok(Some(payload))
         }
 
         fn list_segments(&self) -> Vec<SegmentBounds> {
@@ -858,6 +1142,34 @@ mod tests {
         assert_eq!(parse_segment_name("W10_S5.rd5"), Some((-10, -5)));
     }
 
+    #[test]
+    fn memory_segment_source_is_zero_copy_and_tracks_size() {
+        let mut src = MemorySegmentSource::new();
+        assert_eq!(src.total_bytes(), 0);
+
+        let buf = vec![42u8; 1024];
+        let orig_ptr = buf.as_ptr();
+        let shared = Arc::new(buf);
+        assert_eq!(shared.as_ptr(), orig_ptr, "Arc<Vec<u8>> must not copy bytes");
+
+        src.insert("E5_N50.rd5", Arc::clone(&shared));
+        assert_eq!(src.total_bytes(), 1024);
+        assert_eq!(src.segment_size("E5_N50"), Some(1024));
+        assert_eq!(src.segment_size("E5_N50.RD5"), Some(1024));
+
+        // Replacing drops old tile and updates byte count
+        let replacement = vec![7u8; 2048];
+        let repl_ptr = replacement.as_ptr();
+        src.insert("E5_N50.rd5", replacement);
+        assert_eq!(src.total_bytes(), 2048);
+        assert_eq!(Arc::strong_count(&shared), 1, "old tile must be dropped on replace");
+
+        let removed = src.remove("E5_N50.rd5").expect("tile removed");
+        assert_eq!(removed.as_ptr(), repl_ptr, "insert from Vec<u8> must be zero-copy");
+        assert_eq!(src.total_bytes(), 0);
+        assert!(src.segment_size("E5_N50").is_none());
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn file_segment_source_caches_and_reuses_arc_handles() {
@@ -879,14 +1191,112 @@ mod tests {
             "second call should reuse cached Arc<OsmFile>"
         );
 
-        // Verify verified micro-tile LRU reuses Arc<[u8]> payload on repeat read
+        // Verify verified micro-tile CLOCK cache reuses Arc<SubTileBytes> payload on repeat read
         let t1 = src.read_verified_sub_tile(&a, 0).unwrap();
         let t2 = src.read_verified_sub_tile(&a, 0).unwrap();
         if let (Some(p1), Some(p2)) = (t1, t2) {
             assert!(
                 Arc::ptr_eq(&p1, &p2),
-                "second micro-tile read should hit LRU cache"
+                "second micro-tile read should hit CLOCK cache"
             );
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn empty_sub_tile_skips_cache_and_stamp_reload_prevents_stale_overwrite() {
+        use crate::rd5_diff::write_rd5_container_with_minor;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("brouter_source_test_{nonce}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let build_rd5 = |version, byte: u8, payload_len: usize| {
+            let mut tiles: [Option<Vec<Option<Vec<u8>>>>; 25] = std::array::from_fn(|_| None);
+            let mut subs = vec![None; 1024];
+            for (i, slot) in subs.iter_mut().enumerate().take(16) {
+                *slot = Some(vec![byte.wrapping_add(i as u8); payload_len]);
+            }
+            tiles[0] = Some(subs.clone());
+            tiles[1] = Some(subs);
+            write_rd5_container_with_minor(version, 0, 1_700_000_000, 3, &tiles)
+        };
+
+        let seg_path = dir.join("E0_N0.rd5");
+        std::fs::write(&seg_path, build_rd5(11, 0x10, 128)).unwrap();
+
+        // Small budget forces CLOCK eviction without rejecting 128B payloads (+64B overhead = 192B)
+        let src = FileSegmentSource::new(&dir).with_tile_cache_bytes(1024);
+        let old_osmf = src.open_osm_file(180, 90, None).unwrap().unwrap();
+        let old_neighbor = src.open_osm_file(180, 91, None).unwrap().unwrap();
+
+        // Empty sub-tile must return None without inserting any cache entry
+        assert!(
+            src.read_verified_sub_tile(&old_osmf, 1023)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(src.tile_cache_stats(), (0, 0));
+
+        // Out-of-bounds sub-tile must still return CorruptFile error
+        assert!(matches!(
+            src.read_verified_sub_tile(&old_osmf, 1024),
+            Err(MapAccessError::CorruptFile { .. })
+        ));
+
+        // Populate several tiles and verify budget enforcement (<= 1024 bytes)
+        for sub in 0..16 {
+            let p = src.read_verified_sub_tile(&old_osmf, sub).unwrap().unwrap();
+            assert_eq!(
+                p.as_slice(),
+                vec![0x10u8.wrapping_add(sub as u8); 128].as_slice()
+            );
+        }
+        let (entries, used) = src.tile_cache_stats();
+        assert!(entries > 0 && used <= 1024, "entries={entries} used={used}");
+
+        // Atomically replace segment file on disk with different length/content
+        let tmp_path = dir.join("E0_N0.rd5.tmp");
+        std::fs::write(&tmp_path, build_rd5(12, 0x80, 160)).unwrap();
+        std::fs::rename(&tmp_path, &seg_path).unwrap();
+
+        let new_osmf = src.open_osm_file(180, 90, None).unwrap().unwrap();
+        assert!(!Arc::ptr_eq(&old_osmf, &new_osmf));
+        assert!(new_osmf.instance_id() > old_osmf.instance_id());
+        assert!(matches!(
+            src.open_osm_file(180, 90, Some(11)),
+            Err(MapAccessError::LookupVersionMismatch { found: 12, .. })
+        ));
+
+        // New reader gets new payload and caches it under new owner_id
+        let new_p1 = src.read_verified_sub_tile(&new_osmf, 0).unwrap().unwrap();
+        assert_eq!(new_p1.as_slice(), vec![0x80u8; 160].as_slice());
+
+        // Stale reader holding old_osmf still reads coherent old data, and MUST NOT overwrite new_osmf's entry
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for sub in 0..16 {
+                    let old_p = src.read_verified_sub_tile(&old_osmf, sub).unwrap().unwrap();
+                    assert_eq!(old_p.as_slice(), &[0x10u8 + sub as u8; 128]);
+                    let neighbor = src
+                        .read_verified_sub_tile(&old_neighbor, sub)
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(neighbor.as_slice(), old_p.as_slice());
+                }
+            });
+        });
+
+        let new_p2 = src.read_verified_sub_tile(&new_osmf, 0).unwrap().unwrap();
+        assert!(
+            Arc::ptr_eq(&new_p1, &new_p2),
+            "stale OsmFile read must not evict or overwrite newer OsmFile cache entry"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

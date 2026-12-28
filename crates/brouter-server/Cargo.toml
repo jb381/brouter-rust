@@ -32,7 +32,10 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+brouter-codec.workspace = true
 criterion = "0.5"
+reqwest = { workspace = true, features = ["json"] }
+tokio = { workspace = true, features = ["process"] }
 tower.workspace = true
 rmcp = { workspace = true, features = ["client", "transport-io"] }
 

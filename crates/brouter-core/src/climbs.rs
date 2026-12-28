@@ -1,6 +1,7 @@
 //! Classified climbs from a distance/elevation profile, in riding order.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Category {
     Four,
     Three,
@@ -33,6 +34,7 @@ impl Category {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Climb {
     pub start_m: f64,
     pub end_m: f64,

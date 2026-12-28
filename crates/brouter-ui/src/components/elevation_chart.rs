@@ -1,7 +1,8 @@
 //! Interactive BRouter-web style elevation profile chart with slope coloring,
 //! crisp HTML axis/tooltip overlays (zero SVG text distortion), and map hover, click and range selection.
 
-use std::borrow::Cow;
+use std::fmt::Write as _;
+use std::ops::Index;
 
 use brouter_core::climbs::{Category, Climb};
 use leptos::ev;
@@ -19,6 +20,10 @@ use crate::map_bridge;
 use crate::state::{ExploreSection, RouteColorMode, SidebarTab, UiState};
 
 fn elevation_bounds(points: &[RoutePoint]) -> Option<(f64, f64)> {
+    elevation_bounds_iter(points.iter())
+}
+
+fn elevation_bounds_iter<'a>(points: impl Iterator<Item = &'a RoutePoint>) -> Option<(f64, f64)> {
     let mut min_e = f64::INFINITY;
     let mut max_e = f64::NEG_INFINITY;
     for p in points {
@@ -30,33 +35,87 @@ fn elevation_bounds(points: &[RoutePoint]) -> Option<(f64, f64)> {
     min_e.is_finite().then_some((min_e, max_e))
 }
 
-/// Keep the low and high point of each bucket in track order. A fixed
-/// stride can skip a whole summit between adjacent rendered vertices.
-fn profile_indices(points: &[RoutePoint]) -> Vec<usize> {
-    const LIMIT: usize = 450;
-    if points.len() <= LIMIT {
-        return (0..points.len()).collect();
+/// Borrowed view over a route elevation profile with optional interpolated start/end edges,
+/// avoiding cloning the zoomed interior slice.
+struct VisibleProfile<'a> {
+    start: Option<RoutePoint>,
+    middle: &'a [RoutePoint],
+    end: Option<RoutePoint>,
+}
+
+impl<'a> VisibleProfile<'a> {
+    fn full(points: &'a [RoutePoint]) -> Self {
+        Self {
+            start: None,
+            middle: points,
+            end: None,
+        }
     }
-    let mut indices = Vec::with_capacity(LIMIT);
-    indices.push(0);
-    let last = points.len() - 1;
-    let step = (last - 1).div_ceil((LIMIT - 2) / 2);
-    for start in (1..last).step_by(step) {
-        let (mut low, mut high) = (start, start);
-        for i in start + 1..(start + step).min(last) {
-            if points[i].ele < points[low].ele {
-                low = i;
-            } else if points[i].ele > points[high].ele {
-                high = i;
+
+    fn len(&self) -> usize {
+        usize::from(self.start.is_some()) + self.middle.len() + usize::from(self.end.is_some())
+    }
+
+    fn elevation_bounds(&self) -> Option<(f64, f64)> {
+        elevation_bounds_iter(
+            self.start
+                .iter()
+                .chain(self.middle.iter())
+                .chain(self.end.iter()),
+        )
+    }
+
+    /// Keep the low and high point of each bucket in track order. A fixed
+    /// stride can skip a whole summit between adjacent rendered vertices.
+    fn sample_indices(&self) -> Vec<usize> {
+        const LIMIT: usize = 450;
+        let len = self.len();
+        if len <= LIMIT {
+            return (0..len).collect();
+        }
+        let mut indices = Vec::with_capacity(LIMIT);
+        indices.push(0);
+        let last = len - 1;
+        let step = (last - 1).div_ceil((LIMIT - 2) / 2);
+        for start in (1..last).step_by(step) {
+            let (mut low, mut high) = (start, start);
+            for i in start + 1..(start + step).min(last) {
+                if self[i].ele < self[low].ele {
+                    low = i;
+                } else if self[i].ele > self[high].ele {
+                    high = i;
+                }
+            }
+            indices.push(low.min(high));
+            if low != high {
+                indices.push(low.max(high));
             }
         }
-        indices.push(low.min(high));
-        if low != high {
-            indices.push(low.max(high));
+        indices.push(last);
+        indices
+    }
+}
+
+impl Index<usize> for VisibleProfile<'_> {
+    type Output = RoutePoint;
+
+    fn index(&self, index: usize) -> &Self::Output {
+        if let Some(ref start) = self.start {
+            if index == 0 {
+                return start;
+            }
+            let mid_idx = index - 1;
+            if mid_idx < self.middle.len() {
+                return &self.middle[mid_idx];
+            }
+            return self.end.as_ref().expect("index within VisibleProfile len");
+        }
+        if index < self.middle.len() {
+            &self.middle[index]
+        } else {
+            self.end.as_ref().expect("index within VisibleProfile len")
         }
     }
-    indices.push(last);
-    indices
 }
 
 /// Keep the fractional part for precise selection even on sparse, straight legs.
@@ -70,9 +129,9 @@ fn track_index(points: &[RoutePoint], distance: f64) -> f64 {
     (i - 1) as f64 + (distance - prev) / (points[i].cum_dist_m - prev)
 }
 
-/// Include interpolated endpoints so a selection inside a sparse leg still
-/// fills the plot and offscreen peaks do not affect its vertical scale.
-fn visible_profile(points: &[RoutePoint], start: f64, end: f64) -> Vec<RoutePoint> {
+/// Include interpolated endpoints while borrowing the interior slice so a zoomed selection
+/// never clones the full track and offscreen peaks do not affect its vertical scale.
+fn visible_profile(points: &[RoutePoint], start: f64, end: f64) -> VisibleProfile<'_> {
     let edge = |distance| {
         let index = track_index(points, distance);
         let mut point = points[index as usize].clone();
@@ -87,11 +146,16 @@ fn visible_profile(points: &[RoutePoint], start: f64, end: f64) -> Vec<RoutePoin
     };
     let first = points.partition_point(|p| p.cum_dist_m <= start);
     let last = points.partition_point(|p| p.cum_dist_m < end);
-    let mut profile = Vec::with_capacity(last - first + 2);
-    profile.push(edge(start));
-    profile.extend_from_slice(&points[first..last]);
-    profile.push(edge(end));
-    profile
+    let middle = if first <= last {
+        &points[first..last]
+    } else {
+        &[]
+    };
+    VisibleProfile {
+        start: Some(edge(start)),
+        middle,
+        end: Some(edge(end)),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -112,11 +176,22 @@ fn plot_distance(ev: &PointerEvent, start: f64, end: f64) -> Option<(Element, f6
     Some((el, start + frac * (end - start)))
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Selection {
     start: f64,
     end: f64,
     climb: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+enum PendingPointerUpdate {
+    Hover(usize),
+    Selection {
+        start: f64,
+        end: f64,
+        start_idx: f64,
+        end_idx: f64,
+    },
 }
 
 fn category_label(category: Category) -> &'static str {
@@ -129,12 +204,13 @@ fn category_label(category: Category) -> &'static str {
     }
 }
 
-fn climb_picker(
+fn climb_picker<F: Fn() + Copy + 'static>(
     climbs: &[Climb],
     state: UiState,
     selection: RwSignal<Option<Selection>>,
     zoom: RwSignal<Option<(f64, f64)>>,
-) -> impl IntoView + use<> {
+    cancel_pointer_raf: F,
+) -> impl IntoView + use<F> {
     let count = climbs.len();
     // Dragging a custom range shouldn't update every climb card on every move.
     let active = Memo::new(move |_| selection.get().and_then(|s| s.climb));
@@ -149,6 +225,7 @@ fn climb_picker(
         let Some(climb) = route.climbs.get(index) else {
             return;
         };
+        cancel_pointer_raf();
         if zoom
             .get_untracked()
             .is_some_and(|(start, end)| climb.start_m < start || climb.end_m > end)
@@ -237,16 +314,72 @@ pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoVi
 
     let drag = StoredValue::new(None::<Drag>);
     let selection = RwSignal::new(None::<Selection>);
+    let pending_pointer = StoredValue::new_local(None::<PendingPointerUpdate>);
+    let pointer_raf = StoredValue::new_local(
+        None::<leptos::leptos_dom::helpers::AnimationFrameRequestHandle>,
+    );
+    let set_hovered = move |next: Option<usize>| {
+        if state.hovered_point_idx.try_get_untracked() != Some(next) {
+            let _ = state.hovered_point_idx.try_set(next);
+        }
+    };
+    let cancel_pointer_raf = move || {
+        let _ = pointer_raf.try_update_value(|h| {
+            if let Some(handle) = h.take() {
+                handle.cancel();
+            }
+        });
+        let _ = pending_pointer.try_set_value(None);
+    };
+    let apply_pointer_update = move |update: PendingPointerUpdate| match update {
+        PendingPointerUpdate::Hover(idx) => set_hovered(Some(idx)),
+        PendingPointerUpdate::Selection {
+            start,
+            end,
+            start_idx,
+            end_idx,
+        } => {
+            set_hovered(None);
+            let next_sel = (start < end).then_some(Selection {
+                start,
+                end,
+                climb: None,
+            });
+            if selection.try_get_untracked() != Some(next_sel) {
+                let _ = selection.try_set(next_sel);
+            }
+            map_bridge::set_route_selection(start_idx, end_idx, false);
+        }
+    };
+    let schedule_pointer_update = move |update: PendingPointerUpdate| {
+        let _ = pending_pointer.try_set_value(Some(update));
+        let has_raf = pointer_raf.try_with_value(Option::is_some).unwrap_or(false);
+        if !has_raf {
+            if let Ok(handle) = request_animation_frame_with_handle(move || {
+                let _ = pointer_raf.try_set_value(None);
+                if let Some(next) = pending_pointer.try_update_value(Option::take).flatten() {
+                    apply_pointer_update(next);
+                }
+            }) {
+                let _ = pointer_raf.try_set_value(Some(handle));
+            } else if let Some(next) = pending_pointer.try_update_value(Option::take).flatten() {
+                apply_pointer_update(next);
+            }
+        }
+    };
     let clear_selection = move || {
+        cancel_pointer_raf();
         drag.set_value(None);
-        selection.set(None);
+        if selection.try_get_untracked() != Some(None) {
+            let _ = selection.try_set(None);
+        }
         map_bridge::set_route_selection(0.0, 0.0, false);
     };
     Effect::new(move |_| {
         state.route.track();
         state.elevation_open.track();
         clear_selection();
-        state.hovered_point_idx.set(None);
+        set_hovered(None);
     });
     let escape = window_event_listener(ev::keydown, move |ev| {
         if ev.key() == "Escape"
@@ -259,7 +392,10 @@ pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoVi
             clear_selection();
         }
     });
-    on_cleanup(move || escape.remove());
+    on_cleanup(move || {
+        escape.remove();
+        cancel_pointer_raf();
+    });
 
     let open_explore = move |section| {
         tools_open.set(false);
@@ -298,15 +434,15 @@ pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoVi
                         let mut title = format!("Squadrats on this route · +{n} Squadrats");
                         let mut label = format!("+{n}");
                         if imp.crossed_z17 > 0 {
-                            title.push_str(&format!(" · +{m} Squadratinhos"));
-                            label.push_str(&format!(" · +{m}"));
+                            let _ = write!(title, " · +{m} Squadratinhos");
+                            let _ = write!(label, " · +{m}");
                         }
                         if !imp.has_any_new() {
                             label = "0 new".to_owned();
                         }
                         let chips = upgrades(imp);
                         for (zoom, gain) in &chips {
-                            title.push_str(&format!(" · {zoom} {gain}"));
+                            let _ = write!(title, " · {zoom} {gain}");
                         }
                         Some(view! {
                             <button class="ele-squadrats-badge" class:sq-quiet=!imp.has_any_new()
@@ -326,21 +462,22 @@ pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoVi
                             </span>
                         })
                     })}
-                    {move || state.weather_report.get().map(|rep| {
+                    {move || state.weather_report.with(|rep_opt| rep_opt.as_ref().map(|rep| {
                         let kind = rep.overall_wind_kind();
                         let style = format!("color:{}; border-color:{}33;", kind.color(), kind.color());
+                        let text = format!(
+                            "{:.0}–{:.0}°C · {}% rain · {}",
+                            rep.min_temp_c,
+                            rep.max_temp_c,
+                            rep.max_precip_prob_pct,
+                            kind.label(),
+                        );
                         view! {
                             <span class="ele-weather-badge" style=style title="Route weather & average wind effect">
-                                {format!(
-                                    "{:.0}–{:.0}°C · {}% rain · {}",
-                                    rep.min_temp_c,
-                                    rep.max_temp_c,
-                                    rep.max_precip_prob_pct,
-                                    kind.label(),
-                                )}
+                                {text}
                             </span>
                         }
-                    })}
+                    }))}
                 </div>
 
                 <div class="elevation-header-right">
@@ -407,7 +544,7 @@ pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoVi
 
                 let zoom = RwSignal::new(None::<(f64, f64)>);
                 let picker = (!route.climbs.is_empty())
-                    .then(|| climb_picker(&route.climbs, state, selection, zoom));
+                    .then(|| climb_picker(&route.climbs, state, selection, zoom, cancel_pointer_raf));
 
                 let chart = move || {
                     let route = state.route.read_untracked();
@@ -416,18 +553,18 @@ pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoVi
                     let (start_m, end_m) = window.unwrap_or((0.0, max_dist));
                     let width_m = end_m - start_m;
                     let fraction = move |m| (m - start_m) / width_m;
-                    let points = window.map_or(
-                        Cow::Borrowed(route.points.as_slice()),
-                        |(start, end)| Cow::Owned(visible_profile(&route.points, start, end)),
+                    let points = window.map_or_else(
+                        || VisibleProfile::full(route.points.as_slice()),
+                        |(start, end)| visible_profile(&route.points, start, end),
                     );
-                    let (min_ele, max_ele) = window.and_then(|_| elevation_bounds(&points)).unwrap_or(bounds);
+                    let (min_ele, max_ele) = window.and_then(|_| points.elevation_bounds()).unwrap_or(bounds);
                     let span = (max_ele - min_ele).max(10.0);
                     let plot_h = H - PAD_T - PAD_B;
                     let bottom_y = PAD_T + plot_h;
                     let axis_top = if window.is_some() { min_ele + span } else { max_ele };
                     let mid_ele = (min_ele + axis_top) * 0.5;
 
-                    let sample_idx = profile_indices(&points);
+                    let sample_idx = points.sample_indices();
 
                     let mut area_pts = String::with_capacity(sample_idx.len() * 14 + 32);
                     let mut colored_runs: Vec<(&'static str, String)> = Vec::new();
@@ -439,7 +576,7 @@ pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoVi
                         if si > 0 {
                             area_pts.push(' ');
                         }
-                        area_pts.push_str(&format!("{x:.1},{y:.1}"));
+                        let _ = write!(area_pts, "{x:.1},{y:.1}");
 
                         if si > 0 {
                             let prev = &points[sample_idx[si - 1]];
@@ -450,13 +587,15 @@ pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoVi
                             if let Some((last_col, path_str)) = colored_runs.last_mut()
                                 && *last_col == col
                             {
-                                path_str.push_str(&format!(" L{x:.1},{y:.1}"));
+                                let _ = write!(path_str, " L{x:.1},{y:.1}");
                             } else {
-                                colored_runs.push((col, format!("M{px:.1},{py:.1} L{x:.1},{y:.1}")));
+                                let mut path_str = String::with_capacity(64);
+                                let _ = write!(path_str, "M{px:.1},{py:.1} L{x:.1},{y:.1}");
+                                colored_runs.push((col, path_str));
                             }
                         }
                     }
-                    area_pts.push_str(&format!(" {W:.1},{bottom_y:.1} 0.0,{bottom_y:.1}"));
+                    let _ = write!(area_pts, " {W:.1},{bottom_y:.1} 0.0,{bottom_y:.1}");
 
                     let start_drag = move |ev: PointerEvent| {
                         if !ev.is_primary() || ev.button() != 0 || drag.get_value().is_some() {
@@ -485,7 +624,7 @@ pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoVi
                         let nearest = || track_index(points, distance).round() as usize;
                         let Some(mut active) = drag.get_value() else {
                             if !finished && ev.pointer_type() != "touch" {
-                                state.hovered_point_idx.set(Some(nearest()));
+                                schedule_pointer_update(PendingPointerUpdate::Hover(nearest()));
                             }
                             return;
                         };
@@ -498,13 +637,27 @@ pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoVi
                         active.moved |= ev.client_x().abs_diff(active.start_x) >= 5;
                         drag.set_value((!finished).then_some(active));
                         if active.moved {
-                            state.hovered_point_idx.set(None);
                             let start = active.start_m.min(distance);
                             let end = active.start_m.max(distance);
-                            selection.set((start < end).then_some(Selection { start, end, climb: None }));
-                            map_bridge::set_route_selection(
-                                track_index(points, start), track_index(points, end), finished,
-                            );
+                            let start_idx = track_index(points, start);
+                            let end_idx = track_index(points, end);
+                            if finished {
+                                cancel_pointer_raf();
+                                set_hovered(None);
+                                selection.set((start < end).then_some(Selection {
+                                    start,
+                                    end,
+                                    climb: None,
+                                }));
+                                map_bridge::set_route_selection(start_idx, end_idx, true);
+                            } else {
+                                schedule_pointer_update(PendingPointerUpdate::Selection {
+                                    start,
+                                    end,
+                                    start_idx,
+                                    end_idx,
+                                });
+                            }
                         } else if finished && let Some(pt) = points.get(nearest()) {
                             clear_selection();
                             map_bridge::pan_to(pt.lon, pt.lat);
@@ -514,7 +667,7 @@ pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoVi
                     let cancel_drag = move |ev: PointerEvent| {
                         if drag.get_value().is_some_and(|d| d.pointer_id == ev.pointer_id()) {
                             clear_selection();
-                            state.hovered_point_idx.set(None);
+                            set_hovered(None);
                         }
                     };
 
@@ -607,7 +760,7 @@ pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoVi
                         && (s.start > start_m || s.end < end_m);
                     let change_zoom = move |range| {
                         clear_selection();
-                        state.hovered_point_idx.set(None);
+                        set_hovered(None);
                         zoom.set(range);
                     };
                     let zoom_to_selection = move || {
@@ -632,7 +785,12 @@ pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoVi
                                     on:pointerup=move |ev| update_pointer(ev, true)
                                     on:pointercancel=cancel_drag
                                     on:lostpointercapture=cancel_drag
-                                    on:pointerleave=move |_| state.hovered_point_idx.set(None)
+                                    on:pointerleave=move |_| {
+                                        if drag.get_value().is_none() {
+                                            cancel_pointer_raf();
+                                        }
+                                        set_hovered(None);
+                                    }
                                 >
                                     <svg
                                         class="elevation-svg"
@@ -741,7 +899,7 @@ mod tests {
         ];
         points[37].ele = Some(350.0);
         points[38].ele = Some(100.0);
-        let indices = profile_indices(&points);
+        let indices = VisibleProfile::full(&points).sample_indices();
         assert!(indices.len() <= 450);
         assert_eq!(&indices[..3], &[0, 37, 38]);
         assert_eq!(indices.last(), Some(&9999));
@@ -762,7 +920,30 @@ mod tests {
         assert_eq!(profile.len(), 2);
         assert_eq!(profile[0].cum_dist_m, 250.0);
         assert_eq!(profile[1].cum_dist_m, 750.0);
-        assert_eq!(elevation_bounds(&profile), Some((150.0, 250.0)));
+        assert_eq!(profile.elevation_bounds(), Some((150.0, 250.0)));
+    }
+
+    #[test]
+    fn zoomed_visible_profile_borrows_interior_slice_and_samples_peaks() {
+        let mut points: Vec<RoutePoint> = (0..2000)
+            .map(|i| RoutePoint {
+                lon: 0.0,
+                lat: 0.0,
+                ele: Some(200.0),
+                cum_dist_m: i as f64 * 10.0,
+                grade_pct: 0.0,
+            })
+            .collect();
+        points[500].ele = Some(420.0);
+        points[501].ele = Some(120.0);
+        let profile = visible_profile(&points, 1005.0, 15005.0);
+        assert_eq!(profile.middle.len(), 1400);
+        assert_eq!(profile.len(), 1402);
+        assert_eq!(profile.elevation_bounds(), Some((120.0, 420.0)));
+        let indices = profile.sample_indices();
+        assert!(indices.len() <= 450);
+        assert!(indices.iter().any(|&i| profile[i].ele == Some(420.0)));
+        assert!(indices.iter().any(|&i| profile[i].ele == Some(120.0)));
     }
 
     #[test]

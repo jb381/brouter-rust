@@ -66,26 +66,32 @@ async fn mcp_protocol_tools_and_resources_end_to_end() {
     fs::create_dir_all(&export_dir).unwrap();
 
     // Start a tiny local mock Photon server so `geocode` is tested deterministically offline
+    let photon_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let photon_hits_srv = Arc::clone(&photon_hits);
     let mock_photon_app = axum::Router::new().route(
         "/api",
-        axum::routing::get(|| async {
-            axum::Json(json!({
-                "type": "FeatureCollection",
-                "features": [{
-                    "type": "Feature",
-                    "geometry": { "type": "Point", "coordinates": [8.720897, 50.002515] },
-                    "properties": {
-                        "name": "Dreieich-Sprendlingen",
-                        "city": "Dreieich",
-                        "state": "Hesse",
-                        "country": "Germany",
-                        "osm_type": "N",
-                        "osm_key": "place",
-                        "osm_value": "suburb",
-                        "extent": [8.70, 50.02, 8.75, 49.99]
-                    }
-                }]
-            }))
+        axum::routing::get(move || {
+            let hits = Arc::clone(&photon_hits_srv);
+            async move {
+                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                axum::Json(json!({
+                    "type": "FeatureCollection",
+                    "features": [{
+                        "type": "Feature",
+                        "geometry": { "type": "Point", "coordinates": [8.720897, 50.002515] },
+                        "properties": {
+                            "name": "Dreieich-Sprendlingen",
+                            "city": "Dreieich",
+                            "state": "Hesse",
+                            "country": "Germany",
+                            "osm_type": "N",
+                            "osm_key": "place",
+                            "osm_value": "suburb",
+                            "extent": [8.70, 50.02, 8.75, 49.99]
+                        }
+                    }]
+                }))
+            }
         }),
     );
     let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -169,7 +175,7 @@ async fn mcp_protocol_tools_and_resources_end_to_end() {
     let sc = call_tool_ok(&client, "list_segments", None).await;
     assert_eq!(sc["count"], 2);
 
-    // 5. Call plan_route across Dreieich segment boundary
+    // 5. Call plan_route across Dreieich segment boundary covering (include_gpx, include_geojson) matrix
     let sc = call_tool_ok(
         &client,
         "plan_route",
@@ -186,6 +192,43 @@ async fn mcp_protocol_tools_and_resources_end_to_end() {
     assert!(sc["distance_m"].as_i64().unwrap() > 500);
     assert!(sc["ui_permalink"].as_str().unwrap().starts_with("http://127.0.0.1:17777/#map="));
     assert!(sc["gpx"].as_str().unwrap().contains("<gpx"));
+    assert!(sc["geojson"].is_null());
+
+    // GeoJSON-only & combined GPX+GeoJSON
+    let sc_gj = call_tool_ok(
+        &client,
+        "plan_route",
+        Some(json!({
+            "waypoints": [
+                {"lon": 8.720897, "lat": 50.002515},
+                {"lon": 8.723658, "lat": 49.997510}
+            ],
+            "profile": "trekking",
+            "include_geojson": true
+        })),
+    )
+    .await;
+    assert!(sc_gj["gpx"].is_null());
+    let gj_val: serde_json::Value =
+        serde_json::from_str(sc_gj["geojson"].as_str().unwrap()).unwrap();
+    assert_eq!(gj_val["type"], "FeatureCollection");
+
+    let sc_both = call_tool_ok(
+        &client,
+        "plan_route",
+        Some(json!({
+            "waypoints": [
+                {"lon": 8.720897, "lat": 50.002515},
+                {"lon": 8.723658, "lat": 49.997510}
+            ],
+            "profile": "trekking",
+            "include_gpx": true,
+            "include_geojson": true
+        })),
+    )
+    .await;
+    assert!(sc_both["gpx"].as_str().unwrap().contains("<gpx"));
+    assert!(sc_both["geojson"].as_str().unwrap().contains("FeatureCollection"));
 
     // 6. Call get_point_info
     let sc = call_tool_ok(
@@ -266,12 +309,25 @@ async fn mcp_protocol_tools_and_resources_end_to_end() {
     .await;
     assert_eq!(res.is_error, Some(true));
 
-    // 10. Call geocode against local mock Photon server
+    // 10. Call geocode against local mock Photon server and verify normalized TTL cache hit
     let sc = call_tool_ok(&client, "geocode", Some(json!({ "query": "Dreieich", "limit": 3 }))).await;
     assert_eq!(sc["provider"], "photon");
+    assert_eq!(sc["query"], "Dreieich");
     assert_eq!(sc["results"].as_array().unwrap().len(), 1);
     assert_eq!(sc["results"][0]["bbox"]["min_lat"], 49.99);
     assert_eq!(sc["results"][0]["bbox"]["max_lat"], 50.02);
+    assert_eq!(photon_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let sc_cached =
+        call_tool_ok(&client, "geocode", Some(json!({ "query": "  dreieich  ", "limit": 3 }))).await;
+    assert_eq!(sc_cached["provider"], "photon");
+    assert_eq!(sc_cached["query"], "dreieich");
+    assert_eq!(sc_cached["results"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        photon_hits.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "second normalized geocode call should hit cache without another HTTP request"
+    );
 
     // 11. Call plan_route with a nogo_polygon
     let sc = call_tool_ok(
