@@ -18,7 +18,7 @@ use crate::components::version_footer::VersionFooter;
 use crate::components::waypoint_list::WaypointList;
 use crate::map_bridge;
 use crate::state::{DrawMode, EngineBackend, SidebarTab, UiState};
-use crate::wasm_engine::WasmRouterStore;
+use crate::wasm_client::WasmRouterClient;
 
 pub fn format_duration(secs: i32) -> String {
     let s = secs.max(0);
@@ -276,7 +276,7 @@ fn SidebarResizeHandle(
 #[component]
 pub fn Sidebar(
     state: UiState,
-    wasm_store: StoredValue<WasmRouterStore, LocalStorage>,
+    wasm_client: StoredValue<WasmRouterClient, LocalStorage>,
     close_ref: NodeRef<leptos::html::Button>,
     children: Children,
 ) -> impl IntoView {
@@ -289,7 +289,7 @@ pub fn Sidebar(
         state.editor_seq.set(seq);
         state.editor_open.set(true);
         if state.engine_backend.get_untracked() == EngineBackend::LocalWasm
-            && let Some(src) = wasm_store.with_value(|store| store.resolve_profile_source(&name))
+            && let Some(src) = wasm_client.with_value(|c| c.resolve_profile_source(&name))
         {
             state.editor_source.set(src);
             state.editor_status.set(None);
@@ -736,7 +736,7 @@ pub fn Sidebar(
                     SidebarTab::More => view! {
                         <div class="tab-section more-tab">
                             {move || state.route.read().as_ref().filter(|_| !state.loading.get()).map(|r| view! {
-                                <ExportPanel state=state distance_m=r.distance_m include_gpx_turns=include_gpx_turns />
+                                <ExportPanel state=state wasm_client=wasm_client distance_m=r.distance_m include_gpx_turns=include_gpx_turns />
                             })}
                             <div class="more-links">
                                 <button on:click=move |_| state.sidebar_tab.set(SidebarTab::Parcours)>
@@ -762,8 +762,8 @@ pub fn Sidebar(
                         </div>
                     }.into_any(),
                     SidebarTab::Explore => view! { <ExplorePanel state=state /> }.into_any(),
-                    SidebarTab::Parcours => view! { <ParcoursPanel state=state wasm_store=wasm_store /> }.into_any(),
-                    SidebarTab::Data => view! { <DataTab state=state wasm_store=wasm_store /> }.into_any(),
+                    SidebarTab::Parcours => view! { <ParcoursPanel state=state wasm_client=wasm_client /> }.into_any(),
+                    SidebarTab::Data => view! { <DataTab state=state wasm_client=wasm_client /> }.into_any(),
                 }}
             </div>
             <button class="back-to-map" on:click=move |_| state.sidebar_open.set(false)>

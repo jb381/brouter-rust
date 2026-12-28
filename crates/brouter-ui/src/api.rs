@@ -1,10 +1,15 @@
 //! HTTP API client & DTOs communicating with `brouter-server`.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::fmt;
 
+use brouter_core::OsmTrack;
 use brouter_core::climbs::{Climb, detect_climbs};
 pub use brouter_expressions::{ParamType, ProfileParamMeta};
+use brouter_util::RawCoord;
 use gloo_net::http::Request;
+use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -85,15 +90,15 @@ pub struct NogoPolygon {
     pub points: Vec<(f64, f64)>, // (lon, lat)
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TagShare {
     pub label: String,
     pub distance_m: i32,
     pub percent: f64,
-    pub color: &'static str,
+    pub color: Cow<'static, str>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RoutePoint {
     pub lon: f64,
     pub lat: f64,
@@ -119,7 +124,7 @@ pub fn slope_color(grade_pct: f64) -> &'static str {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ComputedRoute {
     pub distance_m: i32,
     pub filtered_ascend_m: i32,
@@ -673,15 +678,998 @@ pub async fn fetch_roundtrip(
     parse_roundtrip_geojson(&text)
 }
 
-fn parse_i32_prop(props: &serde_json::Value, key: &str) -> i32 {
-    props
-        .get(key)
-        .and_then(|v| {
-            v.as_i64()
-                .map(|n| n as i32)
-                .or_else(|| v.as_str().and_then(|s| s.parse::<i32>().ok()))
-        })
-        .unwrap_or(0)
+#[derive(Default)]
+struct PropInt(i32);
+
+impl<'de> Deserialize<'de> for PropInt {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PropIntVisitor;
+        impl<'de> Visitor<'de> for PropIntVisitor {
+            type Value = PropInt;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("an integer or integer string")
+            }
+
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(PropInt(v as i32))
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(PropInt(v as i32))
+            }
+
+            fn visit_f64<E: de::Error>(self, _v: f64) -> Result<Self::Value, E> {
+                Ok(PropInt(0))
+            }
+
+            fn visit_bool<E: de::Error>(self, _v: bool) -> Result<Self::Value, E> {
+                Ok(PropInt(0))
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(PropInt(v.parse::<i32>().unwrap_or(0)))
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(PropInt(0))
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(PropInt(0))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(PropInt(0))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(PropInt(0))
+            }
+        }
+        deserializer.deserialize_any(PropIntVisitor)
+    }
+}
+
+struct MessageCell(String);
+
+impl<'de> Deserialize<'de> for MessageCell {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct CellVisitor;
+        impl<'de> Visitor<'de> for CellVisitor {
+            type Value = MessageCell;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a message cell")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(MessageCell(v.to_owned()))
+            }
+
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(MessageCell(v))
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(MessageCell(String::new()))
+            }
+
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(MessageCell(String::new()))
+            }
+
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(MessageCell(String::new()))
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(MessageCell(String::new()))
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(MessageCell(String::new()))
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(MessageCell(String::new()))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(MessageCell(String::new()))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(MessageCell(String::new()))
+            }
+        }
+        deserializer.deserialize_any(CellVisitor)
+    }
+}
+
+struct MessageRow(Option<Vec<String>>);
+
+impl<'de> Deserialize<'de> for MessageRow {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct RowVisitor;
+        impl<'de> Visitor<'de> for RowVisitor {
+            type Value = MessageRow;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a message row array")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut cols = Vec::with_capacity(seq.size_hint().unwrap_or(13));
+                while let Some(cell) = seq.next_element::<MessageCell>()? {
+                    cols.push(cell.0);
+                }
+                Ok(MessageRow(Some(cols)))
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(MessageRow(None))
+            }
+
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(MessageRow(None))
+            }
+
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(MessageRow(None))
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(MessageRow(None))
+            }
+
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(MessageRow(None))
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(MessageRow(None))
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(MessageRow(None))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(MessageRow(None))
+            }
+        }
+        deserializer.deserialize_any(RowVisitor)
+    }
+}
+
+#[derive(Default)]
+struct MessageTable(Vec<Vec<String>>);
+
+impl<'de> Deserialize<'de> for MessageTable {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct TableVisitor;
+        impl<'de> Visitor<'de> for TableVisitor {
+            type Value = MessageTable;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a messages array")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                // Skip header row (index 0) without allocating it.
+                if seq.next_element::<IgnoredAny>()?.is_none() {
+                    return Ok(MessageTable(Vec::new()));
+                }
+                let mut rows = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(row) = seq.next_element::<MessageRow>()? {
+                    if let Some(cols) = row.0 {
+                        rows.push(cols);
+                    }
+                }
+                Ok(MessageTable(rows))
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(MessageTable(Vec::new()))
+            }
+
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(MessageTable(Vec::new()))
+            }
+
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(MessageTable(Vec::new()))
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(MessageTable(Vec::new()))
+            }
+
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(MessageTable(Vec::new()))
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(MessageTable(Vec::new()))
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(MessageTable(Vec::new()))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(MessageTable(Vec::new()))
+            }
+        }
+        deserializer.deserialize_any(TableVisitor)
+    }
+}
+
+#[derive(Default)]
+struct GeoJsonProperties {
+    track_length: i32,
+    filtered_ascend: i32,
+    total_time: i32,
+    messages: Vec<Vec<String>>,
+}
+
+impl<'de> Deserialize<'de> for GeoJsonProperties {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PropsVisitor;
+        impl<'de> Visitor<'de> for PropsVisitor {
+            type Value = GeoJsonProperties;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a GeoJSON properties object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut props = GeoJsonProperties::default();
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "track-length" => props.track_length = map.next_value::<PropInt>()?.0,
+                        "filtered ascend" => props.filtered_ascend = map.next_value::<PropInt>()?.0,
+                        "total-time" => props.total_time = map.next_value::<PropInt>()?.0,
+                        "messages" => props.messages = map.next_value::<MessageTable>()?.0,
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(props)
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(GeoJsonProperties::default())
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(GeoJsonProperties::default())
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(GeoJsonProperties::default())
+            }
+
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(GeoJsonProperties::default())
+            }
+
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(GeoJsonProperties::default())
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(GeoJsonProperties::default())
+            }
+
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(GeoJsonProperties::default())
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(GeoJsonProperties::default())
+            }
+        }
+        deserializer.deserialize_any(PropsVisitor)
+    }
+}
+
+struct OptF64(Option<f64>);
+
+impl<'de> Deserialize<'de> for OptF64 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct OptF64Visitor;
+        impl<'de> Visitor<'de> for OptF64Visitor {
+            type Value = OptF64;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("an optional number")
+            }
+
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(OptF64(v.is_finite().then_some(v)))
+            }
+
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(OptF64(Some(v as f64)))
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(OptF64(Some(v as f64)))
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(OptF64(None))
+            }
+
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(OptF64(None))
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OptF64(None))
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OptF64(None))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(OptF64(None))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(OptF64(None))
+            }
+        }
+        deserializer.deserialize_any(OptF64Visitor)
+    }
+}
+
+enum CoordEntry {
+    Valid(f64, f64, Option<f64>),
+    InvalidLon,
+    InvalidLat,
+    NotArray,
+}
+
+impl<'de> Deserialize<'de> for CoordEntry {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct CoordVisitor;
+        impl<'de> Visitor<'de> for CoordVisitor {
+            type Value = CoordEntry;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a coordinate array [lon, lat, ele?]")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let lon = seq.next_element::<OptF64>()?.and_then(|v| v.0);
+                let lat = seq.next_element::<OptF64>()?.and_then(|v| v.0);
+                let ele = seq.next_element::<OptF64>()?.and_then(|v| v.0);
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+
+                let Some(lon) = lon.filter(|v| v.is_finite() && (-180.0..=180.0).contains(v)) else {
+                    return Ok(CoordEntry::InvalidLon);
+                };
+                let Some(lat) = lat.filter(|v| v.is_finite() && (-90.0..=90.0).contains(v)) else {
+                    return Ok(CoordEntry::InvalidLat);
+                };
+                Ok(CoordEntry::Valid(lon, lat, ele))
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(CoordEntry::NotArray)
+            }
+
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(CoordEntry::NotArray)
+            }
+
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(CoordEntry::NotArray)
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(CoordEntry::NotArray)
+            }
+
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(CoordEntry::NotArray)
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(CoordEntry::NotArray)
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(CoordEntry::NotArray)
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(CoordEntry::NotArray)
+            }
+        }
+        deserializer.deserialize_any(CoordVisitor)
+    }
+}
+
+enum LineCoords {
+    Valid(Vec<(f64, f64, Option<f64>)>),
+    InvalidCoord(String),
+    NotArray,
+}
+
+impl<'de> Deserialize<'de> for LineCoords {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct LineCoordsVisitor;
+        impl<'de> Visitor<'de> for LineCoordsVisitor {
+            type Value = LineCoords;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("an array of coordinates")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut coords = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                let mut idx = 0usize;
+                let mut err: Option<String> = None;
+                while let Some(entry) = seq.next_element::<CoordEntry>()? {
+                    if err.is_none() {
+                        match entry {
+                            CoordEntry::Valid(lon, lat, ele) => coords.push((lon, lat, ele)),
+                            CoordEntry::NotArray => err = Some("invalid coord".to_owned()),
+                            CoordEntry::InvalidLon => {
+                                err = Some(format!("invalid longitude at point {idx}"));
+                            }
+                            CoordEntry::InvalidLat => {
+                                err = Some(format!("invalid latitude at point {idx}"));
+                            }
+                        }
+                    }
+                    idx += 1;
+                }
+                if let Some(msg) = err {
+                    Ok(LineCoords::InvalidCoord(msg))
+                } else {
+                    Ok(LineCoords::Valid(coords))
+                }
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(LineCoords::NotArray)
+            }
+
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(LineCoords::NotArray)
+            }
+
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(LineCoords::NotArray)
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(LineCoords::NotArray)
+            }
+
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(LineCoords::NotArray)
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(LineCoords::NotArray)
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(LineCoords::NotArray)
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(LineCoords::NotArray)
+            }
+        }
+        deserializer.deserialize_any(LineCoordsVisitor)
+    }
+}
+
+#[derive(Default)]
+struct RouteGeometry {
+    coordinates: Option<LineCoords>,
+}
+
+impl<'de> Deserialize<'de> for RouteGeometry {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct GeomVisitor;
+        impl<'de> Visitor<'de> for GeomVisitor {
+            type Value = RouteGeometry;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a GeoJSON geometry object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut coordinates = None;
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    if key.as_ref() == "coordinates" {
+                        coordinates = Some(map.next_value::<LineCoords>()?);
+                    } else {
+                        let _ = map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(RouteGeometry { coordinates })
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RouteGeometry::default())
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RouteGeometry::default())
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(RouteGeometry::default())
+            }
+
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(RouteGeometry::default())
+            }
+
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(RouteGeometry::default())
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(RouteGeometry::default())
+            }
+
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(RouteGeometry::default())
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(RouteGeometry::default())
+            }
+        }
+        deserializer.deserialize_any(GeomVisitor)
+    }
+}
+
+#[derive(Default)]
+struct RouteFeature {
+    properties: Option<GeoJsonProperties>,
+    geometry: Option<RouteGeometry>,
+}
+
+impl<'de> Deserialize<'de> for RouteFeature {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct FeatureVisitor;
+        impl<'de> Visitor<'de> for FeatureVisitor {
+            type Value = RouteFeature;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a GeoJSON feature")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut properties = None;
+                let mut geometry = None;
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "properties" => properties = Some(map.next_value::<GeoJsonProperties>()?),
+                        "geometry" => geometry = Some(map.next_value::<RouteGeometry>()?),
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(RouteFeature {
+                    properties,
+                    geometry,
+                })
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RouteFeature::default())
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RouteFeature::default())
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(RouteFeature::default())
+            }
+
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(RouteFeature::default())
+            }
+
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(RouteFeature::default())
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(RouteFeature::default())
+            }
+
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(RouteFeature::default())
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(RouteFeature::default())
+            }
+        }
+        deserializer.deserialize_any(FeatureVisitor)
+    }
+}
+
+struct OptStr(Option<String>);
+
+impl<'de> Deserialize<'de> for OptStr {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct OptStrVisitor;
+        impl<'de> Visitor<'de> for OptStrVisitor {
+            type Value = OptStr;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("an optional string")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(OptStr(Some(v.to_owned())))
+            }
+
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(OptStr(Some(v)))
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(OptStr(None))
+            }
+
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(OptStr(None))
+            }
+
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(OptStr(None))
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OptStr(None))
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OptStr(None))
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OptStr(None))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(OptStr(None))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(OptStr(None))
+            }
+        }
+        deserializer.deserialize_any(OptStrVisitor)
+    }
+}
+
+struct PointGeometry(Option<WaypointPt>);
+
+impl<'de> Deserialize<'de> for PointGeometry {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PtGeomVisitor;
+        impl<'de> Visitor<'de> for PtGeomVisitor {
+            type Value = PointGeometry;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a GeoJSON geometry")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut is_point = false;
+                let mut coord: Option<CoordEntry> = None;
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "type" => {
+                            let ty = map.next_value::<OptStr>()?.0;
+                            is_point = ty.as_deref() == Some("Point");
+                        }
+                        "coordinates" => {
+                            coord = Some(map.next_value::<CoordEntry>()?);
+                        }
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                let pt = if is_point
+                    && let Some(CoordEntry::Valid(lon, lat, _)) = coord
+                    && is_valid_lon_lat(lon, lat)
+                {
+                    Some(WaypointPt::new(lon, lat))
+                } else {
+                    None
+                };
+                Ok(PointGeometry(pt))
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(PointGeometry(None))
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(PointGeometry(None))
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(PointGeometry(None))
+            }
+
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(PointGeometry(None))
+            }
+
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(PointGeometry(None))
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(PointGeometry(None))
+            }
+
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(PointGeometry(None))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(PointGeometry(None))
+            }
+        }
+        deserializer.deserialize_any(PtGeomVisitor)
+    }
+}
+
+struct PointFeatureCandidate(Option<WaypointPt>);
+
+impl<'de> Deserialize<'de> for PointFeatureCandidate {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PtFeatVisitor;
+        impl<'de> Visitor<'de> for PtFeatVisitor {
+            type Value = PointFeatureCandidate;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a GeoJSON feature")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut pt = None;
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    if key.as_ref() == "geometry" {
+                        pt = map.next_value::<PointGeometry>()?.0;
+                    } else {
+                        let _ = map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(PointFeatureCandidate(pt))
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(PointFeatureCandidate(None))
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(PointFeatureCandidate(None))
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(PointFeatureCandidate(None))
+            }
+
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(PointFeatureCandidate(None))
+            }
+
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(PointFeatureCandidate(None))
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(PointFeatureCandidate(None))
+            }
+
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(PointFeatureCandidate(None))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(PointFeatureCandidate(None))
+            }
+        }
+        deserializer.deserialize_any(PtFeatVisitor)
+    }
+}
+
+struct RouteFeatureList {
+    first: Option<RouteFeature>,
+}
+
+impl<'de> Deserialize<'de> for RouteFeatureList {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ListVisitor;
+        impl<'de> Visitor<'de> for ListVisitor {
+            type Value = RouteFeatureList;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a features array")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let first = seq.next_element::<RouteFeature>()?;
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(RouteFeatureList { first })
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(RouteFeatureList { first: None })
+            }
+
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(RouteFeatureList { first: None })
+            }
+
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(RouteFeatureList { first: None })
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(RouteFeatureList { first: None })
+            }
+
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(RouteFeatureList { first: None })
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RouteFeatureList { first: None })
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RouteFeatureList { first: None })
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(RouteFeatureList { first: None })
+            }
+        }
+        deserializer.deserialize_any(ListVisitor)
+    }
+}
+
+struct RoundtripFeatureList {
+    first: Option<RouteFeature>,
+    waypoints: Vec<WaypointPt>,
+}
+
+impl<'de> Deserialize<'de> for RoundtripFeatureList {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct RtListVisitor;
+        impl<'de> Visitor<'de> for RtListVisitor {
+            type Value = RoundtripFeatureList;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a features array")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let first = seq.next_element::<RouteFeature>()?;
+                let mut waypoints = Vec::new();
+                while let Some(cand) = seq.next_element::<PointFeatureCandidate>()? {
+                    if let Some(pt) = cand.0 {
+                        waypoints.push(pt);
+                    }
+                }
+                Ok(RoundtripFeatureList { first, waypoints })
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(RoundtripFeatureList {
+                    first: None,
+                    waypoints: Vec::new(),
+                })
+            }
+
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(RoundtripFeatureList {
+                    first: None,
+                    waypoints: Vec::new(),
+                })
+            }
+
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(RoundtripFeatureList {
+                    first: None,
+                    waypoints: Vec::new(),
+                })
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(RoundtripFeatureList {
+                    first: None,
+                    waypoints: Vec::new(),
+                })
+            }
+
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(RoundtripFeatureList {
+                    first: None,
+                    waypoints: Vec::new(),
+                })
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RoundtripFeatureList {
+                    first: None,
+                    waypoints: Vec::new(),
+                })
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RoundtripFeatureList {
+                    first: None,
+                    waypoints: Vec::new(),
+                })
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(RoundtripFeatureList {
+                    first: None,
+                    waypoints: Vec::new(),
+                })
+            }
+        }
+        deserializer.deserialize_any(RtListVisitor)
+    }
+}
+
+#[derive(Deserialize)]
+struct RouteFeatureCollection {
+    #[serde(default)]
+    features: Option<RouteFeatureList>,
+}
+
+#[derive(Deserialize)]
+struct RoundtripFeatureCollection {
+    #[serde(default)]
+    features: Option<RoundtripFeatureList>,
 }
 
 pub(crate) fn haversine_m(lon1: f64, lat1: f64, lon2: f64, lat2: f64) -> f64 {
@@ -693,46 +1681,17 @@ pub(crate) fn haversine_m(lon1: f64, lat1: f64, lon2: f64, lat2: f64) -> f64 {
     2.0 * r * a.sqrt().atan2((1.0 - a).sqrt())
 }
 
-pub fn parse_route_geojson(raw: &str) -> Result<ComputedRoute, String> {
-    let val: serde_json::Value =
-        serde_json::from_str(raw).map_err(|e| format!("GeoJSON parse error: {e}"))?;
-    parse_route_value(&val)
-}
-
-fn parse_route_value(val: &serde_json::Value) -> Result<ComputedRoute, String> {
-    let feat = val
-        .get("features")
-        .and_then(|f| f.as_array())
-        .and_then(|arr| arr.first())
-        .ok_or_else(|| "missing route feature".to_owned())?;
-    let props = feat
-        .get("properties")
-        .ok_or_else(|| "missing feature properties".to_owned())?;
-    let coords_val = feat
-        .get("geometry")
-        .and_then(|g| g.get("coordinates"))
-        .ok_or_else(|| "missing geometry coordinates".to_owned())?;
-    let coords_arr = coords_val
-        .as_array()
-        .ok_or_else(|| "coordinates is not an array".to_owned())?;
-
-    let mut points = Vec::with_capacity(coords_arr.len());
-    let mut clean_coords: Vec<[f64; 2]> = Vec::with_capacity(coords_arr.len());
+fn build_computed_route(
+    raw_coords: Vec<(f64, f64, Option<f64>)>,
+    distance_m: i32,
+    filtered_ascend_m: i32,
+    total_time_s: i32,
+    message_rows: Vec<Vec<String>>,
+) -> Result<ComputedRoute, String> {
+    let mut points = Vec::with_capacity(raw_coords.len());
+    let mut clean_coords: Vec<[f64; 2]> = Vec::with_capacity(raw_coords.len());
     let mut cum_dist = 0.0f64;
-    for (i, c) in coords_arr.iter().enumerate() {
-        let arr = c.as_array().ok_or_else(|| "invalid coord".to_owned())?;
-        let lon = arr
-            .first()
-            .and_then(|v| v.as_f64())
-            .filter(|v| v.is_finite() && (-180.0..=180.0).contains(v))
-            .ok_or_else(|| format!("invalid longitude at point {i}"))?;
-        let lat = arr
-            .get(1)
-            .and_then(|v| v.as_f64())
-            .filter(|v| v.is_finite() && (-90.0..=90.0).contains(v))
-            .ok_or_else(|| format!("invalid latitude at point {i}"))?;
-        let ele = arr.get(2).and_then(|v| v.as_f64()).filter(|v| v.is_finite());
-
+    for (i, (lon, lat, ele)) in raw_coords.into_iter().enumerate() {
         if i > 0 {
             let prev: &RoutePoint = &points[i - 1];
             cum_dist += haversine_m(prev.lon, prev.lat, lon, lat);
@@ -831,20 +1790,6 @@ fn parse_route_value(val: &serde_json::Value) -> Result<ComputedRoute, String> {
     let slope_segments_json =
         serde_json::to_string(&slope_runs).map_err(|e| format!("slope encode error: {e}"))?;
 
-    let mut message_rows = Vec::new();
-    if let Some(msgs) = props.get("messages").and_then(|v| v.as_array()) {
-        for row in msgs.iter().skip(1) {
-            if let Some(cols) = row.as_array() {
-                message_rows.push(
-                    cols.iter()
-                        .map(|c| c.as_str().unwrap_or("").to_owned())
-                        .collect(),
-                );
-            }
-        }
-    }
-
-    let distance_m = parse_i32_prop(props, "track-length");
     let highway_breakdown =
         aggregate_message_tag_breakdown(&message_rows, "highway", distance_m, 6);
     let surface_breakdown =
@@ -852,8 +1797,8 @@ fn parse_route_value(val: &serde_json::Value) -> Result<ComputedRoute, String> {
 
     Ok(ComputedRoute {
         distance_m,
-        filtered_ascend_m: parse_i32_prop(props, "filtered ascend"),
-        total_time_s: parse_i32_prop(props, "total-time"),
+        filtered_ascend_m,
+        total_time_s,
         coords_json,
         slope_segments_json,
         points,
@@ -864,33 +1809,84 @@ fn parse_route_value(val: &serde_json::Value) -> Result<ComputedRoute, String> {
     })
 }
 
+fn route_from_feature(feat: RouteFeature) -> Result<ComputedRoute, String> {
+    let props = feat
+        .properties
+        .ok_or_else(|| "missing feature properties".to_owned())?;
+    let coords = feat
+        .geometry
+        .and_then(|g| g.coordinates)
+        .ok_or_else(|| "missing geometry coordinates".to_owned())?;
+    let raw_coords = match coords {
+        LineCoords::Valid(c) => c,
+        LineCoords::InvalidCoord(err) => return Err(err),
+        LineCoords::NotArray => return Err("coordinates is not an array".to_owned()),
+    };
+    build_computed_route(
+        raw_coords,
+        props.track_length,
+        props.filtered_ascend,
+        props.total_time,
+        props.messages,
+    )
+}
+
+/// Builds a [`ComputedRoute`] directly from an [`OsmTrack`] without formatting or re-parsing GeoJSON.
+pub fn route_from_osm_track(track: &OsmTrack) -> Result<ComputedRoute, String> {
+    let mut raw_coords = Vec::with_capacity(track.nodes.len());
+    for (i, node) in track.nodes.iter().enumerate() {
+        // Divide by exact power-of-ten 1_000_000.0 so IEEE-754 rounding matches 6-decimal JSON parsing.
+        let lon =
+            (i64::from(node.coord.ilon) - i64::from(RawCoord::LON_OFFSET)) as f64 / 1_000_000.0;
+        let lat =
+            (i64::from(node.coord.ilat) - i64::from(RawCoord::LAT_OFFSET)) as f64 / 1_000_000.0;
+        if !(lon.is_finite() && (-180.0..=180.0).contains(&lon)) {
+            return Err(format!("invalid longitude at point {i}"));
+        }
+        if !(lat.is_finite() && (-90.0..=90.0).contains(&lat)) {
+            return Err(format!("invalid latitude at point {i}"));
+        }
+        let ele = (node.selev != i16::MIN).then(|| f64::from(node.selev) / 4.0);
+        raw_coords.push((lon, lat, ele));
+    }
+
+    let message_rows: Vec<Vec<String>> = track
+        .aggregate_messages()
+        .into_iter()
+        .map(|row| row.split('\t').map(ToOwned::to_owned).collect())
+        .collect();
+
+    build_computed_route(
+        raw_coords,
+        track.distance,
+        track.ascend,
+        track.total_seconds(),
+        message_rows,
+    )
+}
+
+pub fn parse_route_geojson(raw: &str) -> Result<ComputedRoute, String> {
+    let col: RouteFeatureCollection =
+        serde_json::from_str(raw).map_err(|e| format!("GeoJSON parse error: {e}"))?;
+    let feat = col
+        .features
+        .and_then(|f| f.first)
+        .ok_or_else(|| "missing route feature".to_owned())?;
+    route_from_feature(feat)
+}
+
 /// Extracts exported waypoint Point features from a roundtrip GeoJSON FeatureCollection.
 pub fn parse_roundtrip_geojson(raw: &str) -> Result<(ComputedRoute, Vec<WaypointPt>), String> {
-    let val: serde_json::Value =
+    let col: RoundtripFeatureCollection =
         serde_json::from_str(raw).map_err(|e| format!("GeoJSON parse error: {e}"))?;
-    let route = parse_route_value(&val)?;
-    let mut wpts = Vec::new();
-    if let Some(feats) = val.get("features").and_then(|v| v.as_array()) {
-        for f in feats.iter().skip(1) {
-            if f.get("geometry")
-                .and_then(|g| g.get("type"))
-                .and_then(|t| t.as_str())
-                == Some("Point")
-                && let Some(coords) = f
-                    .get("geometry")
-                    .and_then(|g| g.get("coordinates"))
-                    .and_then(|c| c.as_array())
-                && let (Some(lon), Some(lat)) = (
-                    coords.first().and_then(|v| v.as_f64()),
-                    coords.get(1).and_then(|v| v.as_f64()),
-                )
-                && is_valid_lon_lat(lon, lat)
-            {
-                wpts.push(WaypointPt::new(lon, lat));
-            }
-        }
-    }
-    Ok((route, wpts))
+    let list = col
+        .features
+        .ok_or_else(|| "missing route feature".to_owned())?;
+    let feat = list
+        .first
+        .ok_or_else(|| "missing route feature".to_owned())?;
+    let route = route_from_feature(feat)?;
+    Ok((route, list.waypoints))
 }
 
 fn tag_palette_color(key: &str, value: &str, rank: usize) -> &'static str {
@@ -985,7 +1981,7 @@ pub fn aggregate_message_tag_breakdown(
                 label,
                 distance_m: dist,
                 percent: pct,
-                color,
+                color: Cow::Borrowed(color),
             });
         } else {
             other_dist = other_dist.saturating_add(dist);
@@ -997,7 +1993,7 @@ pub fn aggregate_message_tag_breakdown(
             label: "other".to_owned(),
             distance_m: other_dist,
             percent: pct,
-            color: "#cbd5e1",
+            color: Cow::Borrowed("#cbd5e1"),
         });
     }
     out

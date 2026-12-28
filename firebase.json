@@ -90,7 +90,7 @@
         ]
       },
       {
-        "source": "/@(index.html|map.js)",
+        "source": "/@(index.html|map.js|worker-loader.js|brouter-worker.js|brouter-worker_bg.wasm|brouter-worker_loader.js)",
         "headers": [
           {
             "key": "Cache-Control",

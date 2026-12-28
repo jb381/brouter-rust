@@ -33,7 +33,7 @@ jobs:
 
       - name: Check JavaScript & Playwright E2E syntax
         run: |
-          for file in crates/brouter-ui/map.js crates/brouter-ui/e2e/playwright.config.mjs crates/brouter-ui/e2e/tests/*.mjs; do
+          for file in crates/brouter-ui/map.js crates/brouter-ui/worker-loader.js crates/brouter-ui/e2e/playwright.config.mjs crates/brouter-ui/e2e/tests/*.mjs; do
             node --check "$file"
           done
 

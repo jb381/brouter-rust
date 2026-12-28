@@ -5,6 +5,19 @@ edition = "2024"
 license = "MIT"
 repository = "https://github.com/jb381/brouter-rust"
 description = "BRouter interactive Leptos CSR WASM routing web UI with Leaflet"
+autobins = false
+
+[lib]
+name = "brouter_ui"
+path = "src/lib.rs"
+
+[[bin]]
+name = "brouter-ui"
+path = "src/main.rs"
+
+[[bin]]
+name = "brouter-worker"
+path = "src/bin/worker.rs"
 
 [dependencies]
 brouter-util = { path = "../brouter-util" }
@@ -43,6 +56,11 @@ web-sys = { version = "0.3", features = [
     "Navigator",
     "Clipboard",
     "Storage",
+    "Worker",
+    "MessageEvent",
+    "ErrorEvent",
+    "DedicatedWorkerGlobalScope",
+    "WorkerGlobalScope",
 ] }
 gloo-net = "0.6"
 serde = { version = "1", features = ["derive"] }

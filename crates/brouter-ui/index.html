@@ -12,12 +12,14 @@
   <link data-trunk rel="copy-dir" href="assets" />
   <link data-trunk rel="copy-dir" href="vendor" />
   <link data-trunk rel="copy-file" href="map.js" />
+  <link data-trunk rel="copy-file" href="worker-loader.js" />
   <link rel="stylesheet" href="vendor/leaflet/leaflet.css" />
   <link data-trunk rel="css" href="style.css" />
   <script src="vendor/leaflet/leaflet.js"></script>
   <script src="map.js"></script>
 </head>
 <body>
-  <link data-trunk rel="rust" data-wasm-opt="z" />
+  <link data-trunk rel="rust" data-bin="brouter-ui" data-wasm-opt="z" />
+  <link data-trunk rel="rust" data-type="worker" data-bin="brouter-worker" data-wasm-opt="z" />
 </body>
 </html>

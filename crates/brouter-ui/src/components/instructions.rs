@@ -2,11 +2,13 @@
 
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
+use wasm_bindgen_futures::spawn_local;
 
 use crate::api::SegmentInfo;
 use crate::components::icons::IconCpu;
 use crate::state::{EngineBackend, UiState};
-use crate::wasm_engine::{WasmRouterStore, file_list_to_vec, load_rd5_files_into_wasm};
+use crate::wasm_client::{WasmRouterClient, file_list_to_vec, load_rd5_files_into_wasm};
+use crate::wasm_engine::{MAX_WASM_TILES_BYTES, WARN_WASM_TILES_BYTES};
 
 const PAGE_SIZE: usize = 150;
 
@@ -29,7 +31,9 @@ fn SegmentTable(
     name_heading: &'static str,
     segments: RwSignal<Vec<SegmentInfo>>,
     #[prop(optional)] margin_top: bool,
+    #[prop(optional)] on_remove: Option<Callback<String>>,
 ) -> impl IntoView {
+    let removable = on_remove.is_some();
     view! {
         <table
             class="data-table"
@@ -41,6 +45,7 @@ fn SegmentTable(
                     <th>{name_heading}</th>
                     <th>"Bounds"</th>
                     <th style="text-align:right;">"Size"</th>
+                    {removable.then(|| view! { <th></th> })}
                 </tr>
             </thead>
             <tbody>
@@ -50,11 +55,26 @@ fn SegmentTable(
                     } else {
                         format!("{:.1} KB", s.size_bytes as f64 / 1024.0)
                     };
+                    let tile_name = s.name.clone();
                     view! {
                         <tr>
                             <td class="mono">{s.name}</td>
                             <td style="font-size:11px;">{format!("{}..{}°E, {}..{}°N", s.min_lon, s.max_lon, s.min_lat, s.max_lat)}</td>
                             <td style="text-align:right; white-space:nowrap;">{size_str}</td>
+                            {on_remove.map(|cb| {
+                                let name_for_btn = tile_name.clone();
+                                let aria = format!("Remove {tile_name}");
+                                view! {
+                                    <td style="text-align:right; width:24px;">
+                                        <button
+                                            class="icon-btn"
+                                            title="Remove tile"
+                                            aria-label=aria
+                                            on:click=move |_| cb.run(name_for_btn.clone())
+                                        >"×"</button>
+                                    </td>
+                                }
+                            })}
                         </tr>
                     }
                 }).collect_view()}
@@ -66,7 +86,7 @@ fn SegmentTable(
 #[component]
 pub fn DataTab(
     state: UiState,
-    wasm_store: StoredValue<WasmRouterStore, LocalStorage>,
+    wasm_client: StoredValue<WasmRouterClient, LocalStorage>,
 ) -> impl IntoView {
     let visible_rows = RwSignal::new(PAGE_SIZE);
     let wasm_status = RwSignal::new(None::<String>);
@@ -78,8 +98,24 @@ pub fn DataTab(
     });
 
     let load_rd5_files = move |files: web_sys::FileList| {
-        load_rd5_files_into_wasm(file_list_to_vec(&files), state, wasm_store, Some(wasm_status));
+        load_rd5_files_into_wasm(
+            file_list_to_vec(&files),
+            state,
+            wasm_client.with_value(Clone::clone),
+            Some(wasm_status),
+        );
     };
+
+    let remove_local_tile = Callback::new(move |name: String| {
+        state.wasm_upload_gen.update(|g| *g += 1);
+        let client = wasm_client.with_value(Clone::clone);
+        let removed_name = name.clone();
+        spawn_local(async move {
+            let (segs, _) = client.remove_segment(name).await;
+            state.local_segments.set(segs);
+            wasm_status.set(Some(format!("Removed {removed_name} from browser WASM memory.")));
+        });
+    });
 
     view! {
         <div class="tab-section">
@@ -142,7 +178,7 @@ pub fn DataTab(
                             class="danger"
                             on:click=move |_| {
                                 state.wasm_upload_gen.update(|g| *g += 1);
-                                wasm_store.update_value(|s| s.clear_segments());
+                                wasm_client.with_value(|c| c.clear_segments());
                                 state.local_segments.set(Vec::new());
                                 state.local_exports.set(None);
                                 wasm_status.set(Some("Cleared local WASM tiles.".to_owned()));
@@ -153,7 +189,27 @@ pub fn DataTab(
                 {move || wasm_status.get().map(|msg| view! {
                     <p class="hint-sub" style="margin-top:6px;">{msg}</p>
                 })}
-                <SegmentTable name_heading="Local WASM Tile" segments=state.local_segments margin_top=true />
+                {move || {
+                    let segs = state.local_segments.get();
+                    if segs.is_empty() {
+                        return None;
+                    }
+                    let total_bytes: u64 = segs.iter().fold(0u64, |a, s| a.saturating_add(s.size_bytes));
+                    let used_mb = total_bytes as f64 / 1_048_576.0;
+                    let limit_mb = MAX_WASM_TILES_BYTES as f64 / 1_048_576.0;
+                    let warn = total_bytes > WARN_WASM_TILES_BYTES;
+                    Some(view! {
+                        <p class="hint-sub" style=if warn { "margin-top:4px; color:#b45309; font-weight:600;" } else { "margin-top:4px;" }>
+                            {format!("Browser WASM tile memory: {used_mb:.1} / {limit_mb:.0} MB")}
+                        </p>
+                    })
+                }}
+                <SegmentTable
+                    name_heading="Local WASM Tile"
+                    segments=state.local_segments
+                    margin_top=true
+                    on_remove=remove_local_tile
+                />
             </div>
 
             <div class="subcard" style="margin-top:10px;">

@@ -3,11 +3,13 @@
 use brouter_core::format::export_filename;
 use brouter_core::{OutputFormat, TurnInstructionMode};
 use leptos::prelude::*;
+use wasm_bindgen_futures::spawn_local;
 
 use crate::api::{append_pois_to_url, build_route_url, trigger_blob_download};
 use crate::components::icons::{IconDownload, IconExternalLink, IconMapPin};
 use crate::parcours::{PinPlacement, export_course_gpx};
 use crate::state::{EngineBackend, UiState};
+use crate::wasm_client::WasmRouterClient;
 
 const FORMATS: [(&str, OutputFormat); 4] = [
     ("GPX", OutputFormat::Gpx),
@@ -61,15 +63,27 @@ fn export_url(state: UiState, format: OutputFormat, include_gpx_turns: bool) -> 
     }
 }
 
-fn download_local(state: UiState, format: OutputFormat, include_gpx_turns: bool, filename: &str) {
-    if let Some(exports) = state.local_exports.read_untracked().as_ref() {
-        let contents = exports.export(
-            format,
-            &state.pinned_pois.read_untracked(),
-            include_gpx_turns,
-        );
-        trigger_blob_download(filename, format.mime_type(true), &contents);
-    }
+fn download_local(
+    state: UiState,
+    wasm_client: StoredValue<WasmRouterClient, LocalStorage>,
+    format: OutputFormat,
+    include_gpx_turns: bool,
+    filename: String,
+) {
+    let Some(handle) = state.local_exports.read_untracked().clone() else {
+        return;
+    };
+    let pois = state.pinned_pois.get_untracked();
+    let client = wasm_client.with_value(Clone::clone);
+    spawn_local(async move {
+        match client
+            .export_local(&handle, format, &pois, include_gpx_turns)
+            .await
+        {
+            Ok(contents) => trigger_blob_download(&filename, format.mime_type(true), &contents),
+            Err(err) => state.error.set(Some(err)),
+        }
+    });
 }
 
 fn download_course(state: UiState, filename: &str, placement: PinPlacement) {
@@ -92,6 +106,7 @@ fn download_course(state: UiState, filename: &str, placement: PinPlacement) {
 #[component]
 pub fn ExportPanel(
     state: UiState,
+    wasm_client: StoredValue<WasmRouterClient, LocalStorage>,
     distance_m: i32,
     include_gpx_turns: RwSignal<bool>,
 ) -> impl IntoView {
@@ -139,7 +154,7 @@ pub fn ExportPanel(
                         view! {
                             <button class="btn-link" on:click=move |_| {
                                 let name = untrack(|| standard_filename(format));
-                                download_local(state, format, include_turns(), &name);
+                                download_local(state, wasm_client, format, include_turns(), name);
                             }><IconDownload />{label}</button>
                         }.into_any()
                     } else {
