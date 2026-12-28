@@ -532,6 +532,7 @@ fn build_synthetic_rd5(
     elevs: &[i16],
     edges: &[SyntheticEdge<'_>],
     restrictions: &[(usize, bool, i16, RawCoord, RawCoord)],
+    node_tags: &[(usize, &[u8])],
 ) -> MemorySegmentSource {
     let divisor = 32;
     let lon_deg = 188;
@@ -566,7 +567,12 @@ fn build_synthetic_rd5(
             }
             w.write_bool(false);
             w.write_i16(elevs[orig]);
-            w.write_var_bytes(None);
+            w.write_var_bytes(
+                node_tags
+                    .iter()
+                    .find(|&&(idx, _)| idx == orig)
+                    .map(|&(_, tags)| tags),
+            );
 
             for &(u, v, tags, transfers) in edges {
                 if u == orig {
@@ -665,7 +671,7 @@ fn same_segment_oneway_loop_and_coincident_snap_and_endpoint_message_coords() {
         (2, 3, &bi_tags, &[]),
         (3, 0, &bi_tags, &[]),
     ];
-    let mem = build_synthetic_rd5(&lookups, &coords, &elevs, edges, &[]);
+    let mem = build_synthetic_rd5(&lookups, &coords, &elevs, edges, &[], &[]);
     let engine = RoutingEngine::new(Arc::new(mem), strict_oneway_profile(&lookups));
 
     // Start downstream (75%) and end upstream (25%) on the oneway edge 0 -> 1:
@@ -692,7 +698,7 @@ fn same_segment_oneway_loop_and_coincident_snap_and_endpoint_message_coords() {
     let iso_coords = [coords[0], coords[1]];
     let iso_elevs = [400i16, 420];
     let iso_edges: &[SyntheticEdge<'_>] = &[(0, 1, &ow_tags, &[])];
-    let iso_mem = build_synthetic_rd5(&lookups, &iso_coords, &iso_elevs, iso_edges, &[]);
+    let iso_mem = build_synthetic_rd5(&lookups, &iso_coords, &iso_elevs, iso_edges, &[], &[]);
     let iso_engine = RoutingEngine::new(Arc::new(iso_mem), strict_oneway_profile(&lookups));
     let req_zero = RoutingRequest::new(vec![
         WaypointInput::from_coord("from", iso_coords[1]),
@@ -736,7 +742,7 @@ fn parallel_start_edges_prefer_same_segment_arrival_on_radius_tie() {
         (0, 1, &tags, &[(north_mid, 400)]),
         (0, 1, &tags, &[(south_mid, 400)]),
     ];
-    let mem = build_synthetic_rd5(&lookups, &coords, &elevs, edges, &[]);
+    let mem = build_synthetic_rd5(&lookups, &coords, &elevs, edges, &[], &[]);
     let engine = RoutingEngine::new(Arc::new(mem), strict_oneway_profile(&lookups));
 
     // Start at coords[0] (matches BOTH parallel edges at radius 0), end at north_mid or south_mid.
@@ -933,7 +939,7 @@ fn detail_replay_enforces_turn_restriction_on_start_triangle() {
     ];
     // Forbid turning from 1 through 0 onto 2
     let restrictions = [(0usize, false, 0i16, coords[1], coords[2])];
-    let mem = build_synthetic_rd5(&lookups, &coords, &elevs, edges, &restrictions);
+    let mem = build_synthetic_rd5(&lookups, &coords, &elevs, edges, &restrictions, &[]);
     let engine = RoutingEngine::new(Arc::new(mem), strict_oneway_profile(&lookups));
 
     let start = RawCoord::new(base_lon + 2_400, base_lat + 2_000);
@@ -972,7 +978,7 @@ fn nogo_snapped_cleanup_and_same_segment_nogo_accuracy() {
     lookups.way.add_tag_to_data("highway", "cycleway", &mut ld);
     let tags = lookups.way.encode(&ld).unwrap();
     let edges: &[SyntheticEdge<'_>] = &[(0, 1, &tags, &[]), (1, 2, &tags, &[])];
-    let mem = build_synthetic_rd5(&lookups, &coords, &elevs, edges, &[]);
+    let mem = build_synthetic_rd5(&lookups, &coords, &elevs, edges, &[], &[]);
     let engine = RoutingEngine::new(Arc::new(mem), strict_oneway_profile(&lookups));
 
     // (a) Start click is OUTSIDE a hard nogo circle (south of the road) while its snapped
@@ -1052,7 +1058,7 @@ fn point_info_interpolates_curved_transfer_node_elevation() {
     let tags = lookups.way.encode(&ld).unwrap();
 
     let edges: &[SyntheticEdge<'_>] = &[(0, 1, &tags, &[(hill_peak, 800)])];
-    let mem = build_synthetic_rd5(&lookups, &coords, &elevs, edges, &[]);
+    let mem = build_synthetic_rd5(&lookups, &coords, &elevs, edges, &[], &[]);
     let engine = RoutingEngine::new(Arc::new(mem), strict_oneway_profile(&lookups));
 
     let info = engine.point_info(hill_peak, 250.0).expect("point_info");
@@ -1086,4 +1092,126 @@ fn direct_only_route_requires_no_map_tiles_and_autochoose_override() {
     let track = out.track.expect("track");
     assert_eq!(track.nodes.len(), 2);
     assert!(track.distance > 1000);
+}
+
+#[test]
+fn bike_crossing_class_penalties_steer_astar_left_vs_right() {
+    let lookups = Arc::new(
+        LookupMetadata::from_file("../../fixtures/profiles2/lookups.dat").expect("lookups"),
+    );
+    let cell = 1_000_000 / 32;
+    let base_lon = (188 * 32 + 23) * cell;
+    let base_lat = (140 * 32) * cell;
+
+    // Diamond graph:
+    //   0 (south) --[primary, prio=28]--> 1 (junction with estimated_crossing_class=4)
+    //   1 --[turn LEFT (west), residential prio=10]--> 2 --[residential]--> 4 (north)
+    //   1 --[turn RIGHT (east), residential prio=10]--> 3 --[residential]--> 4 (north)
+    // Both left (0->1->2->4) and right (0->1->3->4) branches are geometrically symmetric.
+    let coords = [
+        RawCoord::new(base_lon + 10_000, base_lat + 2_000), // 0: start
+        RawCoord::new(base_lon + 10_000, base_lat + 6_000), // 1: crossing junction
+        RawCoord::new(base_lon + 6_000, base_lat + 6_000),  // 2: west (left turn)
+        RawCoord::new(base_lon + 14_000, base_lat + 6_000), // 3: east (right turn)
+        RawCoord::new(base_lon + 10_000, base_lat + 10_000), // 4: destination
+    ];
+    let elevs = [400i16; 5];
+
+    let mut ld_prim = lookups.way.new_lookup_data();
+    lookups
+        .way
+        .add_tag_to_data("highway", "primary", &mut ld_prim);
+    let prim_tags = lookups.way.encode(&ld_prim).unwrap();
+
+    let mut ld_res = lookups.way.new_lookup_data();
+    lookups
+        .way
+        .add_tag_to_data("highway", "residential", &mut ld_res);
+    let res_tags = lookups.way.encode(&ld_res).unwrap();
+
+    let mut ld_cross = lookups.node.new_lookup_data();
+    lookups
+        .node
+        .add_tag_to_data("highway", "crossing", &mut ld_cross);
+    lookups
+        .node
+        .add_tag_to_data("estimated_crossing_class", "4", &mut ld_cross);
+    let cross_tags = lookups.node.encode(&ld_cross).unwrap();
+
+    let edges: &[SyntheticEdge<'_>] = &[
+        (0, 1, &prim_tags, &[]),
+        (1, 2, &res_tags, &[]),
+        (1, 3, &res_tags, &[]),
+        (2, 4, &res_tags, &[]),
+        (3, 4, &res_tags, &[]),
+    ];
+    let mem = build_synthetic_rd5(&lookups, &coords, &elevs, edges, &[], &[(1, &cross_tags)]);
+    let source: Arc<dyn brouter_mapaccess::SegmentSource> = Arc::new(mem);
+
+    let make_profile = |left_cost: i32, right_cost: i32| {
+        let src = format!(
+            "\
+---context:global
+assign validForBikes = true
+assign consider_crossing = true
+assign crossing_Prio_H = 20
+assign crossing_Prio_L = 15
+assign cost_ToLeft_from_H_class4 = {left_cost}
+assign cost_ToRight_from_H_class4 = {right_cost}
+---context:way
+assign costfactor = 1.0
+assign turncost = 0
+assign priorityclassifier = if highway=primary then 28 else 10
+---context:node
+assign initialcost = 0
+"
+        );
+        Arc::new(
+            CompiledProfile::compile(
+                "crossing_test",
+                &src,
+                Arc::clone(&lookups),
+                &HashMap::new(),
+                false,
+            )
+            .expect("compile crossing profile"),
+        )
+    };
+
+    let req = RoutingRequest::new(vec![
+        WaypointInput::from_coord("from", coords[0]),
+        WaypointInput::from_coord("to", coords[4]),
+    ]);
+
+    // Penalize left turn heavily -> route must take right (east) branch through coords[3]
+    let prof_right = make_profile(5000, 100);
+    let track_right = RoutingEngine::new(Arc::clone(&source), prof_right)
+        .route(&req)
+        .expect("route right")
+        .track
+        .unwrap();
+    assert!(
+        track_right.nodes.iter().any(|n| n.coord == coords[3]),
+        "heavy left crossing penalty must route via east branch (coords[3])"
+    );
+    assert!(
+        !track_right.nodes.iter().any(|n| n.coord == coords[2]),
+        "heavy left crossing penalty must avoid west branch (coords[2])"
+    );
+
+    // Penalize right turn heavily -> route must take left (west) branch through coords[2]
+    let prof_left = make_profile(100, 5000);
+    let track_left = RoutingEngine::new(Arc::clone(&source), prof_left)
+        .route(&req)
+        .expect("route left")
+        .track
+        .unwrap();
+    assert!(
+        track_left.nodes.iter().any(|n| n.coord == coords[2]),
+        "heavy right crossing penalty must route via west branch (coords[2])"
+    );
+    assert!(
+        !track_left.nodes.iter().any(|n| n.coord == coords[3]),
+        "heavy right crossing penalty must avoid east branch (coords[3])"
+    );
 }

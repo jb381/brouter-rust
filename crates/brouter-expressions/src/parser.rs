@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ast::{BinOp, Expr};
 use crate::error::{ExprError, Result};
-use crate::lookup::{LookupMetadata, LookupTable};
+use crate::lookup::{CrossingClassLookup, LookupMetadata, LookupTable};
 
 const CONTEXT_TAG: &str = "---context:";
 const MODEL_TAG: &str = "---model:";
@@ -80,6 +80,12 @@ pub struct CompiledContext {
     /// Pairs of `(lookup_name_idx, lookup_value_idx)` parsed from `# ... noStartWay` comments.
     pub no_start_ways: Vec<(usize, usize)>,
     pub expression_node_count: usize,
+    /// Sorted, deduplicated indices into foreign context outputs (`way:*`) referenced after constant folding.
+    pub foreign_var_indices: Vec<usize>,
+    /// True if this context references at least one foreign variable after constant folding.
+    pub uses_foreign_vars: bool,
+    /// True if a variable reads its previous evaluation's value before its first assignment.
+    pub(crate) reads_previous_vars: bool,
 }
 
 impl CompiledContext {
@@ -128,6 +134,8 @@ pub struct CompiledProfile {
     pub way: CompiledContext,
     pub node: CompiledContext,
     pub declared_params: Vec<ProfileParamMeta>,
+    /// Pre-resolved `estimated_crossing_class` lookup table for zero-alloc A* crossing checks.
+    pub crossing_class_lookup: Option<CrossingClassLookup>,
 }
 
 impl CompiledProfile {
@@ -176,6 +184,7 @@ impl CompiledProfile {
         )?;
 
         let declared_params = extract_profile_params(source, &way_ctx);
+        let crossing_class_lookup = lookups.node.resolve_crossing_class_lookup();
 
         Ok(Self {
             name: name.to_owned(),
@@ -184,6 +193,7 @@ impl CompiledProfile {
             way: way_ctx,
             node: node_ctx,
             declared_params,
+            crossing_class_lookup,
         })
     }
 
@@ -673,6 +683,25 @@ fn parse_context_with_global(
         .map(|&name| ctx_state.var_names.get(name).copied())
         .collect();
 
+    let mut foreign_var_indices = Vec::new();
+    for expr in &expressions {
+        expr.collect_foreign_vars(&mut foreign_var_indices);
+    }
+    foreign_var_indices.sort_unstable();
+    foreign_var_indices.dedup();
+    let uses_foreign_vars = !foreign_var_indices.is_empty();
+
+    // The parser introduces a local variable at its first assignment. Only that
+    // assignment can read a value left behind by a previous evaluation.
+    let mut assigned = vec![false; ctx_state.var_names.len()];
+    let reads_previous_vars = expressions.iter().any(|expr| {
+        let Expr::Assign { var_idx, value } = expr else {
+            return false;
+        };
+        let is_first_assignment = !std::mem::replace(&mut assigned[*var_idx], true);
+        is_first_assignment && value.reads_variable(*var_idx)
+    });
+
     let model_class = global_model.or(ctx_state.tokenizer.model_class);
 
     Ok((
@@ -687,6 +716,9 @@ fn parse_context_with_global(
             lookup_idx_used: ctx_state.lookup_idx_used,
             no_start_ways,
             expression_node_count: ctx_state.expression_node_count,
+            foreign_var_indices,
+            uses_foreign_vars,
+            reads_previous_vars,
         },
         model_class,
     ))

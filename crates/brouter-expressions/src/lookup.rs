@@ -2,6 +2,7 @@
 //! matching `BExpressionMetaData`, `BExpressionLookupValue`, and `BExpressionContext`.
 
 use std::collections::HashMap;
+use std::fmt::{self, Write};
 use std::path::Path;
 
 use brouter_util::{BitReader, BitWriter};
@@ -293,6 +294,70 @@ impl LookupTable {
         }
     }
 
+    /// Decodes a single lookup key index (`>= 1`) directly from bit-packed tag bytes `ab`
+    /// with zero heap allocation, exiting early as soon as the varbits stream reaches or
+    /// passes `key_idx`.
+    ///
+    /// Returns `0` when the key is unset, out of range, or `key_idx == 0`.
+    #[inline]
+    pub fn decode_single_value(&self, key_idx: usize, ab: &[u8]) -> i32 {
+        let table_len = self.values.len();
+        if key_idx == 0 || key_idx >= table_len {
+            return 0;
+        }
+        let mut r = BitReader::new(ab);
+        let mut inum = 1usize;
+        loop {
+            let delta = r.decode_var_bits() as usize;
+            if delta == 0 || delta > table_len.saturating_sub(inum) {
+                return 0;
+            }
+            let tag_idx = inum + delta - 1;
+            if tag_idx > key_idx {
+                return 0;
+            }
+            let dd = r.decode_var_bits();
+            if tag_idx == key_idx {
+                let mut d = if dd == 7 || dd >= i32::MAX as u32 {
+                    1i32
+                } else if dd < 7 {
+                    (dd + 2) as i32
+                } else {
+                    (dd + 1) as i32
+                };
+                if d >= self.values[key_idx].len() as i32 && d < 1000 {
+                    d = 1;
+                }
+                return d;
+            }
+            inum = tag_idx + 1;
+        }
+    }
+
+    /// Pre-resolves `"estimated_crossing_class"` key index and value-to-class table (`"1"`..`"6"` -> `0..6`)
+    /// for zero-allocation bike crossing checks during A* search.
+    pub fn resolve_crossing_class_lookup(&self) -> Option<CrossingClassLookup> {
+        let key_idx = self
+            .name_idx("estimated_crossing_class")
+            .filter(|&idx| idx > 0)?;
+        let value_to_class = self.values[key_idx]
+            .iter()
+            .map(|v| {
+                v.primary
+                    .chars()
+                    .next()
+                    .and_then(|ch| ch.to_digit(10))
+                    .and_then(|d| d.checked_sub(1))
+                    .filter(|&ci| ci < 6)
+                    .map(|ci| ci as u8)
+            })
+            .collect();
+        Some(CrossingClassLookup {
+            key_idx,
+            value_to_class,
+        })
+    }
+
     /// Evaluates numeric lookup value for `v:<name>` expressions (`getLookupValue`).
     pub fn lookup_numeric_value(&self, ld: &[i32], key: usize) -> f32 {
         let val = ld[key];
@@ -334,6 +399,53 @@ impl LookupTable {
         }
         out
     }
+}
+
+/// Pre-resolved `"estimated_crossing_class"` lookup metadata for zero-allocation A* queries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CrossingClassLookup {
+    /// Lookup key index (`>= 1`) for `"estimated_crossing_class"` in the node `LookupTable`.
+    key_idx: usize,
+    /// Maps decoded lookup value index `d` (`0..values.len()`) directly to crossing class `0..6`
+    /// (`"1"`..`"6"`).
+    value_to_class: Vec<Option<u8>>,
+}
+
+impl CrossingClassLookup {
+    /// Extracts the crossing class index (`0..6` for `"1"`..`"6"`) directly from bit-packed
+    /// node tag bytes `ndesc` without allocating.
+    #[inline]
+    pub fn class_index(&self, node_lookups: &LookupTable, ndesc: &[u8]) -> Option<usize> {
+        let d = node_lookups.decode_single_value(self.key_idx, ndesc);
+        if d <= 0 {
+            return None;
+        }
+        if d >= 1000 {
+            return numeric_crossing_class(d);
+        }
+        self.value_to_class
+            .get(d as usize)
+            .and_then(|&c| c)
+            .map(usize::from)
+    }
+}
+
+#[cold]
+fn numeric_crossing_class(value: i32) -> Option<usize> {
+    // Keep the first digit of the same float representation as the legacy description.
+    struct FirstByte(Option<u8>);
+
+    impl Write for FirstByte {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            self.0 = self.0.or_else(|| s.as_bytes().first().copied());
+            Ok(())
+        }
+    }
+
+    let mut first = FirstByte(None);
+    write!(first, "{}", (value - 1000) as f32 / 100.0).ok()?;
+    let digit = first.0?.checked_sub(b'1')?;
+    (digit < 6).then_some(usize::from(digit))
 }
 
 fn format_java_float(v: f32) -> String {
@@ -653,5 +765,115 @@ barrier\tgate
         assert_eq!(meta.way.lookup_numeric_value(&ld, hw_idx), 0.0);
         ld[hw_idx] = 1250;
         assert_eq!(meta.way.lookup_numeric_value(&ld, hw_idx), 2.5);
+    }
+
+    #[test]
+    fn decode_single_value_and_crossing_class_parity() {
+        let meta = LookupMetadata::from_file("../../fixtures/profiles2/lookups.dat").unwrap();
+        let crossing_lookup = meta
+            .node
+            .resolve_crossing_class_lookup()
+            .expect("lookups.dat must contain estimated_crossing_class");
+
+        // Helper reproducing legacy key_value_description string parsing from model.rs
+        let legacy_class = |nag: bool, ab: &[u8]| -> Option<usize> {
+            let node_tags = meta.node.key_value_description(nag, ab);
+            let pos = node_tags.find("estimated_crossing_class=")?;
+            let ch = node_tags[pos + 25..].chars().next()?;
+            let ci = ch.to_digit(10)?.checked_sub(1)? as usize;
+            (ci < 6).then_some(ci)
+        };
+
+        let cases: Vec<Vec<(&str, &str)>> = vec![
+            vec![],
+            vec![("highway", "traffic_signals")],
+            vec![("barrier", "gate")],
+            vec![("estimated_crossing_class", "0")],
+            vec![("estimated_crossing_class", "1")],
+            vec![("estimated_crossing_class", "2")],
+            vec![("estimated_crossing_class", "3")],
+            vec![("estimated_crossing_class", "4")],
+            vec![("estimated_crossing_class", "5")],
+            vec![("estimated_crossing_class", "6")],
+            vec![("estimated_crossing_class", "unknown_val")],
+            vec![
+                ("highway", "crossing"),
+                ("estimated_crossing_class", "3"),
+                ("barrier", "bollard"),
+            ],
+            vec![
+                ("highway", "traffic_signals"),
+                ("estimated_crossing_class", "6"),
+                ("bicycle", "yes"),
+            ],
+            vec![
+                ("highway", "crossing"),
+                ("estimated_crossing_class", "0"),
+                ("barrier", "cycle_barrier"),
+            ],
+        ];
+
+        for tags in &cases {
+            let mut ld = meta.node.new_lookup_data();
+            for &(k, v) in tags {
+                meta.node.add_tag_to_data(k, v, &mut ld);
+            }
+            let ab = meta.node.encode(&ld).unwrap_or_default();
+
+            // Check decode_single_value matches full decode() for every key index >= 1
+            let mut full = meta.node.new_lookup_data();
+            meta.node.decode(&mut full, false, &ab);
+            assert_eq!(meta.node.decode_single_value(0, &ab), 0);
+            assert_eq!(meta.node.decode_single_value(meta.node.len(), &ab), 0);
+            for (k, &expected) in full.iter().enumerate().take(meta.node.len()).skip(1) {
+                assert_eq!(
+                    meta.node.decode_single_value(k, &ab),
+                    expected,
+                    "single-value mismatch at key {k} ({}) for tags {tags:?}",
+                    meta.node.name(k)
+                );
+            }
+
+            // Check CrossingClassLookup matches legacy string parsing for both nag=false and nag=true
+            for nag in [false, true] {
+                assert_eq!(
+                    crossing_lookup.class_index(&meta.node, &ab),
+                    legacy_class(nag, &ab),
+                    "crossing class mismatch (nag={nag}) for tags {tags:?}"
+                );
+            }
+        }
+
+        for value in [1000, 1099, 1100, 1650, 1700, 2000, 11_000, i32::MAX] {
+            let mut writer = BitWriter::new();
+            writer.encode_var_bits(crossing_lookup.key_idx as u32);
+            writer.encode_var_bits(value as u32 - 1);
+            writer.encode_var_bits(0);
+            let ab = writer.finish();
+            assert_eq!(
+                meta.node.decode_single_value(crossing_lookup.key_idx, &ab),
+                value
+            );
+            assert_eq!(
+                crossing_lookup.class_index(&meta.node, &ab),
+                legacy_class(false, &ab)
+            );
+        }
+
+        // Degenerate / corrupted varbits must match full decode() and never panic
+        for raw in [
+            vec![],
+            vec![0x00],
+            vec![0xff, 0xff, 0xff, 0xff],
+            vec![0x7f, 0x80, 0x01],
+        ] {
+            let mut full = meta.node.new_lookup_data();
+            meta.node.decode(&mut full, false, &raw);
+            assert_eq!(
+                meta.node.decode_single_value(crossing_lookup.key_idx, &raw),
+                full[crossing_lookup.key_idx]
+            );
+            let _ = crossing_lookup.class_index(&meta.node, &raw);
+        }
     }
 }

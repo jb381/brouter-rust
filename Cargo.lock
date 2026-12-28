@@ -274,6 +274,7 @@ name = "brouter-server"
 version = "0.12.0"
 dependencies = [
  "axum",
+ "brouter-codec",
  "brouter-core",
  "brouter-expressions",
  "brouter-map-creator",
