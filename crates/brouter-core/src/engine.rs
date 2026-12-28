@@ -217,6 +217,13 @@ fn reverse_guide_edges(edges: &mut [GuideEdge]) {
     }
 }
 
+fn reverse_search_steps(steps: &mut [SearchStep]) {
+    steps.reverse();
+    for step in steps.iter_mut() {
+        std::mem::swap(&mut step.from, &mut step.to);
+    }
+}
+
 impl PartialEq for OpenEntry {
     fn eq(&self, other: &Self) -> bool {
         self.f_cost == other.f_cost && self.seq == other.seq
@@ -709,10 +716,14 @@ impl RoutingEngine {
                     let end_wp = &matched[leg + 1];
                     let heading_valid = leg == 0 && ctx.start_direction.is_some();
 
-                    let seg = if start_wp.wpt_type == WaypointType::Direct {
-                        build_beeline_segment(start_wp, end_wp, leg + 1)
-                    } else {
-                        let leg_res = self.search_routed_leg(
+                    let leg_res = if start_wp.wpt_type == WaypointType::Direct {
+                        if is_final_alt {
+                            Ok(Some(build_beeline_segment(start_wp, end_wp, leg + 1)))
+                        } else {
+                            continue;
+                        }
+                    } else if is_final_alt {
+                        self.search_routed_leg(
                             start_wp,
                             end_wp,
                             cfg.inverse_routing,
@@ -724,34 +735,55 @@ impl RoutingEngine {
                             &mut way_eval,
                             &mut node_eval,
                             &mut island_pairs,
-                        );
-                        match leg_res {
-                            Ok(t) => t,
-                            Err(RoutingError::NoTrackFound(ref msg)) if msg == "__ISLAND__" => {
-                                let island_wp = if cfg.inverse_routing {
-                                    end_wp
-                                } else {
-                                    start_wp
-                                };
-                                if try_freeze_island(&mut island_pairs, island_wp) {
-                                    retry_for_island = true;
-                                    break;
-                                }
-                                return Err(RoutingError::NoTrackFound("island detected".into()));
-                            }
-                            Err(e) => return Err(e),
-                        }
+                        )
+                        .map(Some)
+                    } else {
+                        // Intermediate alternative (`alt_idx < alt_target`): keep
+                        // `cache.detailed = false` and populate `ref_tracks[leg].node_set`
+                        // directly from the winning `SearchGuide` without resetting the
+                        // woven graph cache or running detailed telemetry/detour replay.
+                        self.search_routed_leg_ref_nodes(
+                            start_wp,
+                            end_wp,
+                            cfg.inverse_routing,
+                            heading_valid,
+                            ref_tracks[leg].as_ref(),
+                            &model,
+                            &mut ctx,
+                            &mut cache,
+                            &mut way_eval,
+                            &mut node_eval,
+                            &mut island_pairs,
+                        )
+                        .map(|node_ids| {
+                            let rt = ref_tracks[leg].get_or_insert_with(|| OsmTrack::new("ref"));
+                            rt.node_set.extend(node_ids);
+                            None
+                        })
                     };
 
-                    if is_final_alt {
-                        let tt = total_track.as_mut().unwrap();
-                        if leg > 0 {
-                            matched[leg].index_in_track = tt.nodes.len().saturating_sub(1);
+                    match leg_res {
+                        Ok(Some(seg)) => {
+                            let tt = total_track.as_mut().unwrap();
+                            if leg > 0 {
+                                matched[leg].index_in_track = tt.nodes.len().saturating_sub(1);
+                            }
+                            tt.append_track(seg);
                         }
-                        tt.append_track(seg);
-                    } else {
-                        let rt = ref_tracks[leg].get_or_insert_with(|| OsmTrack::new("ref"));
-                        rt.add_nodes_from(&seg);
+                        Ok(None) => {}
+                        Err(RoutingError::NoTrackFound(ref msg)) if msg == "__ISLAND__" => {
+                            let island_wp = if cfg.inverse_routing {
+                                end_wp
+                            } else {
+                                start_wp
+                            };
+                            if try_freeze_island(&mut island_pairs, island_wp) {
+                                retry_for_island = true;
+                                break;
+                            }
+                            return Err(RoutingError::NoTrackFound("island detected".into()));
+                        }
+                        Err(e) => return Err(e),
                     }
                 }
 
@@ -995,7 +1027,7 @@ impl RoutingEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn search_guide_edges(
+    fn search_routed_leg_ref_nodes(
         &self,
         start_wp: &MatchedWaypoint,
         end_wp: &MatchedWaypoint,
@@ -1008,7 +1040,264 @@ impl RoutingEngine {
         way_eval: &mut WayEvaluator,
         node_eval: &mut NodeEvaluator,
         island_pairs: &mut NodePairSet,
-    ) -> Result<Vec<GuideEdge>> {
+    ) -> Result<Vec<u64>> {
+        ctx.clean_nogo_list(&[
+            start_wp.crosspoint.unwrap_or(start_wp.waypoint),
+            end_wp.crosspoint.unwrap_or(end_wp.waypoint),
+        ]);
+        let res = self.search_routed_leg_ref_nodes_inner(
+            start_wp,
+            end_wp,
+            inverse_routing,
+            heading_valid,
+            ref_track,
+            model,
+            ctx,
+            cache,
+            way_eval,
+            node_eval,
+            island_pairs,
+        );
+        ctx.inverse_direction = false;
+        ctx.start_direction_valid = false;
+        ctx.restore_nogo_list();
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_routed_leg_ref_nodes_inner(
+        &self,
+        start_wp: &MatchedWaypoint,
+        end_wp: &MatchedWaypoint,
+        inverse_routing: bool,
+        heading_valid: bool,
+        ref_track: Option<&OsmTrack>,
+        model: &PathModel,
+        ctx: &mut SearchContext,
+        cache: &mut NodesCache,
+        way_eval: &mut WayEvaluator,
+        node_eval: &mut NodeEvaluator,
+        island_pairs: &mut NodePairSet,
+    ) -> Result<Vec<u64>> {
+        if inverse_routing {
+            match self.search_guide(
+                start_wp,
+                end_wp,
+                true,
+                heading_valid,
+                ref_track,
+                model,
+                ctx,
+                cache,
+                way_eval,
+                node_eval,
+                island_pairs,
+            ) {
+                Ok(mut guide) => {
+                    reverse_search_steps(&mut guide.steps);
+                    ctx.inverse_direction = false;
+                    ctx.start_direction_valid = heading_valid;
+                    if self.validate_guide_forward_lightweight(
+                        start_wp,
+                        end_wp,
+                        &guide.steps,
+                        ref_track,
+                        model,
+                        ctx,
+                        cache,
+                        way_eval,
+                        node_eval,
+                    )? {
+                        return collect_guide_ref_nodes(
+                            self,
+                            ctx.config.timeout_ms,
+                            start_wp,
+                            end_wp,
+                            &guide.steps,
+                            &cache.arena,
+                        );
+                    }
+                }
+                Err(RoutingError::NoTrackFound(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+
+        let guide = self.search_guide(
+            start_wp,
+            end_wp,
+            false,
+            heading_valid,
+            ref_track,
+            model,
+            ctx,
+            cache,
+            way_eval,
+            node_eval,
+            island_pairs,
+        )?;
+        collect_guide_ref_nodes(
+            self,
+            ctx.config.timeout_ms,
+            start_wp,
+            end_wp,
+            &guide.steps,
+            &cache.arena,
+        )
+    }
+
+    /// Validates a reversed inverse `SearchGuide` in forward direction on the existing
+    /// `cache.detailed == false` graph (no graph reset, no `MessageData`, no voice-hint detours).
+    #[allow(clippy::too_many_arguments)]
+    fn validate_guide_forward_lightweight(
+        &self,
+        start_wp: &MatchedWaypoint,
+        end_wp: &MatchedWaypoint,
+        steps: &[SearchStep],
+        ref_track: Option<&OsmTrack>,
+        model: &PathModel,
+        ctx: &mut SearchContext,
+        cache: &mut NodesCache,
+        way_eval: &mut WayEvaluator,
+        node_eval: &mut NodeEvaluator,
+    ) -> Result<bool> {
+        if steps.is_empty() {
+            return Ok(false);
+        }
+
+        let timeout_ms = ctx.config.timeout_ms;
+        #[cfg(not(target_arch = "wasm32"))]
+        let pass_start = Instant::now();
+        let clock_start_ms = self.now_ms.as_ref().map(|f| f());
+
+        let start_cp = start_wp.crosspoint.unwrap_or(start_wp.waypoint);
+        let end_cp = end_wp.crosspoint.unwrap_or(end_wp.waypoint);
+
+        let first_from = steps[0].from;
+        if cache.arena.node(first_from).is_hollow() {
+            let fc = cache.arena.node(first_from).coord;
+            cache.load_tile_for(fc.ilon, fc.ilat, way_eval, None, false)?;
+        }
+        let mut cur_state =
+            PathState::seed(first_from, cache.arena.node(first_from).selev, model);
+        let mut transfer_buf: Vec<TransferNode> = Vec::with_capacity(32);
+        let mut pre_transfer_buf: Vec<TransferNode> = Vec::with_capacity(16);
+        let mut pre_paths: Vec<PrePath> = Vec::with_capacity(8);
+        let mut outgoing: Vec<(LinkId, NodeId)> = Vec::with_capacity(16);
+        let mut prev_node: Option<NodeId> = None;
+
+        let n_steps = steps.len();
+        for (step_idx, step) in steps.iter().enumerate() {
+            if (step_idx & 255) == 0 {
+                self.check_cancel_and_timeout(
+                    timeout_ms,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    pass_start,
+                    clock_start_ms,
+                )?;
+            }
+
+            let cur_node = cur_state.target_node;
+            if cur_node != step.from {
+                return Ok(false);
+            }
+            if cache.arena.node(step.to).is_hollow() {
+                let tc = cache.arena.node(step.to).coord;
+                cache.load_tile_for(tc.ilon, tc.ilat, way_eval, None, false)?;
+            }
+
+            pre_paths.clear();
+            if step_idx > 0 && model.is_kinematic() && cur_state.origin_lon != -1 {
+                cache.expand_hollow_targets(cur_node, way_eval)?;
+                outgoing.clear();
+                outgoing.extend(cache.arena.links_of(cur_node).map(|(l, _, t, _)| (l, t)));
+                let src_prev = prev_node.unwrap_or(cur_node);
+                compute_kinematic_prepaths(
+                    &cache.arena,
+                    cur_node,
+                    src_prev,
+                    cur_state.origin_lon,
+                    cur_state.origin_lat,
+                    &outgoing,
+                    ctx.inverse_direction,
+                    way_eval,
+                    &mut pre_transfer_buf,
+                    &mut pre_paths,
+                );
+            }
+
+            let is_first = step_idx == 0;
+            let is_last = step_idx + 1 == n_steps;
+            if is_first {
+                let pending = is_last.then_some(SegmentTarget {
+                    coord: end_cp,
+                    radius: 1.5,
+                });
+                ctx.set_waypoint(
+                    SegmentTarget {
+                        coord: start_cp,
+                        radius: 1.5,
+                    },
+                    pending,
+                    false,
+                );
+            } else if is_last {
+                ctx.set_waypoint(
+                    SegmentTarget {
+                        coord: end_cp,
+                        radius: 1.5,
+                    },
+                    None,
+                    true,
+                );
+            }
+
+            let next_opt = advance_link(
+                &cur_state,
+                step.link,
+                &cache.arena,
+                model,
+                ctx,
+                way_eval,
+                node_eval,
+                if is_first { None } else { ref_track },
+                &pre_paths,
+                None,
+                &mut transfer_buf,
+            );
+            let start_ok = !is_first || ctx.start_matched;
+            if is_first || is_last {
+                ctx.unset_waypoint();
+            }
+
+            let Some(next_state) = next_opt else {
+                return Ok(false);
+            };
+            if !start_ok || (is_last && !next_state.snapped_endpoint) {
+                return Ok(false);
+            }
+            prev_node = Some(cur_node);
+            cur_state = next_state;
+        }
+
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_guide(
+        &self,
+        start_wp: &MatchedWaypoint,
+        end_wp: &MatchedWaypoint,
+        inverse_routing: bool,
+        heading_valid: bool,
+        ref_track: Option<&OsmTrack>,
+        model: &PathModel,
+        ctx: &mut SearchContext,
+        cache: &mut NodesCache,
+        way_eval: &mut WayEvaluator,
+        node_eval: &mut NodeEvaluator,
+        island_pairs: &mut NodePairSet,
+    ) -> Result<SearchGuide> {
         let (s_wp, e_wp) = if inverse_routing {
             ctx.inverse_direction = true;
             ctx.start_direction_valid = false;
@@ -1058,7 +1347,37 @@ impl RoutingEngine {
             }
         }
 
-        let guide = guide.ok_or_else(|| RoutingError::NoTrackFound("no guide track".into()))?;
+        guide.ok_or_else(|| RoutingError::NoTrackFound("no guide track".into()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_guide_edges(
+        &self,
+        start_wp: &MatchedWaypoint,
+        end_wp: &MatchedWaypoint,
+        inverse_routing: bool,
+        heading_valid: bool,
+        ref_track: Option<&OsmTrack>,
+        model: &PathModel,
+        ctx: &mut SearchContext,
+        cache: &mut NodesCache,
+        way_eval: &mut WayEvaluator,
+        node_eval: &mut NodeEvaluator,
+        island_pairs: &mut NodePairSet,
+    ) -> Result<Vec<GuideEdge>> {
+        let guide = self.search_guide(
+            start_wp,
+            end_wp,
+            inverse_routing,
+            heading_valid,
+            ref_track,
+            model,
+            ctx,
+            cache,
+            way_eval,
+            node_eval,
+            island_pairs,
+        )?;
         guide
             .materialize_edges(&cache.arena)
             .ok_or_else(|| RoutingError::NoTrackFound("missing guide link data".into()))
@@ -1920,6 +2239,167 @@ fn build_start_path(
     }
 
     best_path
+}
+
+fn collect_guide_ref_nodes(
+    engine: &RoutingEngine,
+    timeout_ms: Option<u64>,
+    start_wp: &MatchedWaypoint,
+    end_wp: &MatchedWaypoint,
+    steps: &[SearchStep],
+    arena: &GraphArena,
+) -> Result<Vec<u64>> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let pass_start = Instant::now();
+    let clock_start_ms = engine.now_ms.as_ref().map(|f| f());
+    let n_steps = steps.len();
+    let mut out = Vec::with_capacity(n_steps * 2);
+    if n_steps == 0 {
+        return Ok(out);
+    }
+
+    let start_cp = start_wp.crosspoint.unwrap_or(start_wp.waypoint);
+    let end_cp = end_wp.crosspoint.unwrap_or(end_wp.waypoint);
+    let mut transfer_buf: Vec<TransferNode> = Vec::with_capacity(32);
+
+    for (step_idx, step) in steps.iter().enumerate() {
+        if (step_idx & 255) == 0 {
+            engine.check_cancel_and_timeout(
+                timeout_ms,
+                #[cfg(not(target_arch = "wasm32"))]
+                pass_start,
+                clock_start_ms,
+            )?;
+        }
+        let is_first = step_idx == 0;
+        let is_last = step_idx + 1 == n_steps;
+        let source_node = arena.node(step.from);
+        let target_node = arena.node(step.to);
+        let link = arena.link(step.link);
+        let is_reverse = link.is_reverse(step.from);
+
+        transfer_buf.clear();
+        if let Some(geom) = arena.link_geometry(link)
+            && brouter_mapaccess::decode_geometry(
+                geom,
+                source_node.coord,
+                source_node.selev,
+                target_node.coord,
+                target_node.selev,
+                is_reverse,
+                &mut transfer_buf,
+            )
+            .is_err()
+        {
+            return Err(RoutingError::NoTrackFound("re-tracking failed".into()));
+        }
+
+        if !is_first && !is_last {
+            for tn in &transfer_buf {
+                out.push(tn.coord.pack_id());
+            }
+            out.push(target_node.coord.pack_id());
+            continue;
+        }
+
+        // Exact mirror of `advance_link` start/end snap node collection (`model.rs:573-613, 768-856`)
+        // so `ref_tracks[leg].node_set` is bit-for-bit identical to `replay_guide_detailed`.
+        let mut active_target = Some(SegmentTarget {
+            coord: if is_first { start_cp } else { end_cp },
+            radius: 1.5,
+        });
+        let mut pending_endpoint = (is_first && is_last).then_some(SegmentTarget {
+            coord: end_cp,
+            radius: 1.5,
+        });
+        let mut is_endpoint = !is_first;
+        let mut link_ids = Vec::with_capacity(transfer_buf.len() + 2);
+        let mut lon1 = source_node.coord.ilon;
+        let mut lat1 = source_node.coord.ilat;
+        let n_sections = transfer_buf.len() + 1;
+        let mut start_matched = false;
+        let mut stopped = false;
+
+        for nsection in 0..n_sections {
+            let (lon2, lat2) = if nsection < transfer_buf.len() {
+                let tn = transfer_buf[nsection];
+                (tn.coord.ilon, tn.coord.ilat)
+            } else {
+                (target_node.coord.ilon, target_node.coord.ilat)
+            };
+
+            let [dlon2m, dlat2m] = lon_lat_to_meter_scales((lat1 + lat2) >> 1);
+            let seg_geo = SegmentGeo::new(
+                RawCoord::new(lon1, lat1),
+                RawCoord::new(lon2, lat2),
+                dlon2m,
+                dlat2m,
+            );
+
+            let mut stop_at_endpoint = false;
+            let mut end_coord = RawCoord::new(lon1, lat1);
+
+            if let Some(target) = active_target.as_mut()
+                && let Some(proj) = seg_geo.project_point(target.coord, target.radius, false)
+            {
+                target.radius = proj.radius;
+                let shortest_coord = proj.point;
+
+                if is_endpoint {
+                    stop_at_endpoint = true;
+                    end_coord = shortest_coord;
+                } else {
+                    start_matched = true;
+                    link_ids.clear();
+                    if proj.way_fraction > 0.0 {
+                        link_ids.push(shortest_coord.pack_id());
+                    }
+                    if let Some(ep) = pending_endpoint.take() {
+                        active_target = Some(ep);
+                        is_endpoint = true;
+                        let [dl2, dlat2] =
+                            lon_lat_to_meter_scales((shortest_coord.ilat + lat2) >> 1);
+                        let sub_geo = SegmentGeo::new(
+                            shortest_coord,
+                            RawCoord::new(lon2, lat2),
+                            dl2,
+                            dlat2,
+                        );
+                        if let Some(end_target) = active_target.as_mut()
+                            && let Some(end_proj) =
+                                sub_geo.project_point(end_target.coord, end_target.radius, false)
+                        {
+                            end_target.radius = end_proj.radius;
+                            stop_at_endpoint = true;
+                            end_coord = end_proj.point;
+                        }
+                    }
+                }
+            }
+
+            if stop_at_endpoint {
+                link_ids.push(end_coord.pack_id());
+                stopped = true;
+                break;
+            }
+            if nsection + 1 == n_sections {
+                break;
+            }
+            link_ids.push(RawCoord::new(lon2, lat2).pack_id());
+            lon1 = lon2;
+            lat1 = lat2;
+        }
+
+        if (is_first && !start_matched) || (is_last && !stopped) {
+            return Err(RoutingError::NoTrackFound("re-tracking failed".into()));
+        }
+        if !stopped {
+            link_ids.push(target_node.coord.pack_id());
+        }
+        out.extend(link_ids);
+    }
+
+    Ok(out)
 }
 
 fn build_beeline_segment(start_wp: &MatchedWaypoint, end_wp: &MatchedWaypoint, seg_num: usize) -> OsmTrack {
