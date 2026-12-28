@@ -339,6 +339,38 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather & Overlays)", () => {
     tracker.assertNoErrors();
   });
 
+  test("paginates places and refreshes details for an existing OSM ID", async ({ page }) => {
+    const tracker = await setupPage(page);
+    await page.route("https://postpass.geofabrik.de/api/interpreter", (route) => {
+      const query = new URLSearchParams(route.request().postData()).get("data");
+      const areaSearch = query.includes("ST_MakeEnvelope");
+      const features = Array.from({ length: 55 }, (_, i) => ({
+        type: "Feature",
+        geometry: { type: "Point", coordinates: [MOCK_POIS[0].lon, MOCK_POIS[0].lat] },
+        properties: {
+          osm_type: "N",
+          osm_id: 4000 + i,
+          tags: { shop: "bicycle", name: areaSearch ? `Updated shop ${i + 1}` : `Shop ${i + 1}` },
+        },
+      }));
+      return route.fulfill({ json: { type: "FeatureCollection", features } });
+    });
+
+    await openExploreOnTestRoute(page);
+    await page.getByRole("button", { name: "Along route", exact: true }).click();
+    const rows = page.locator(".poi-item");
+    await expect(rows).toHaveCount(50);
+    const first = await rows.first().elementHandle();
+    await page.getByRole("button", { name: "Show more (+5)", exact: true }).click();
+    await expect(rows).toHaveCount(55);
+    expect(await first.evaluate((row) => row.isConnected)).toBe(true);
+
+    await page.getByRole("button", { name: "This area", exact: true }).click();
+    await expect(rows).toHaveCount(50);
+    await expect(rows.first()).toContainText("Updated shop");
+    tracker.assertNoErrors();
+  });
+
   test("reports area search progress and accepts a valid empty result", async ({ page }) => {
     const tracker = await setupPage(page);
     let releasePrimary, releaseRegional;
