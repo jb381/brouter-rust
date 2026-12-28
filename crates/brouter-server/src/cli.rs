@@ -1,4 +1,4 @@
-//! Unified `brouter` CLI subcommands (`serve`, `route`, `check`, `download`, `build-segments`, `diff`, `patch`, `mcp`).
+//! Unified `brouter` CLI subcommands (`serve`, `route`, `check`, `download`, `build-segments`, `diff`, `patch`, `mcp`, `healthcheck`).
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
@@ -221,6 +221,16 @@ pub enum Commands {
     Mcp {
         #[command(flatten)]
         runtime: CommonRuntimeArgs,
+    },
+
+    /// Probe a running `brouter serve` HTTP endpoint and exit non-zero if unhealthy
+    Healthcheck {
+        /// Healthcheck URL to probe
+        #[arg(long, default_value = "http://127.0.0.1:17777/api/version")]
+        url: String,
+        /// Request timeout in seconds
+        #[arg(long, default_value_t = 4)]
+        timeout_secs: u64,
     },
 }
 
@@ -595,6 +605,17 @@ pub async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 .await
                 .map_err(|e| -> Box<dyn std::error::Error> { e })?;
         }
+
+        Commands::Healthcheck { url, timeout_secs } => {
+            let client = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(timeout_secs.max(1)))
+                .build()?;
+            let resp = client.get(&url).send().await?;
+            if !resp.status().is_success() {
+                return Err(format!("healthcheck {url} returned HTTP {}", resp.status()).into());
+            }
+        }
     }
     Ok(())
 }
@@ -657,5 +678,52 @@ mod tests {
             format_ui_base_url("[2001:db8::1]:8080".parse().unwrap()),
             "http://[2001:db8::1]:8080"
         );
+    }
+
+    #[tokio::test]
+    async fn healthcheck_subcommand_checks_http_status() {
+        use axum::{Router, http::StatusCode, response::Redirect, routing::get};
+
+        let app = Router::new()
+            .route("/ok", get(|| async { StatusCode::OK }))
+            .route("/redir", get(|| async { Redirect::temporary("/ok") }))
+            .route("/fail", get(|| async { StatusCode::SERVICE_UNAVAILABLE }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let ok = run_cli(Cli {
+            command: Commands::Healthcheck {
+                url: format!("http://{addr}/ok"),
+                timeout_secs: 2,
+            },
+        })
+        .await;
+        assert!(ok.is_ok(), "expected 200 OK healthcheck to succeed: {ok:?}");
+
+        let redir = run_cli(Cli {
+            command: Commands::Healthcheck {
+                url: format!("http://{addr}/redir"),
+                timeout_secs: 2,
+            },
+        })
+        .await;
+        assert!(
+            redir.is_err(),
+            "expected redirect healthcheck to fail without following"
+        );
+
+        let fail = run_cli(Cli {
+            command: Commands::Healthcheck {
+                url: format!("http://{addr}/fail"),
+                timeout_secs: 2,
+            },
+        })
+        .await;
+        assert!(fail.is_err(), "expected 503 healthcheck to fail");
+
+        server.abort();
     }
 }

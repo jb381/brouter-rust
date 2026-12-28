@@ -54,6 +54,15 @@
         ]
       },
       {
+        "source": "/map-*.js",
+        "headers": [
+          {
+            "key": "Cache-Control",
+            "value": "public, max-age=31536000, immutable"
+          }
+        ]
+      },
+      {
         "source": "/style-*.css",
         "headers": [
           {
@@ -76,7 +85,7 @@
         "headers": [
           {
             "key": "Cache-Control",
-            "value": "public, max-age=604800"
+            "value": "public, max-age=604800, stale-while-revalidate=604800"
           }
         ]
       },
@@ -90,7 +99,7 @@
         ]
       },
       {
-        "source": "/@(index.html|map.js)",
+        "source": "/index.html",
         "headers": [
           {
             "key": "Cache-Control",
