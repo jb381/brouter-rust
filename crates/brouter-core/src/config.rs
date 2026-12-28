@@ -169,6 +169,9 @@ pub struct RoutingRequest {
     pub pois: Vec<Poi>,
     pub alternative_idx: u8,
     pub format: OutputFormat,
+    /// When `true`, skip serializing track output into `RouteOutput::formatted`
+    /// (leaving it empty while still returning `RouteOutput::track` and metadata).
+    pub skip_format: bool,
     pub track_name: Option<String>,
     pub export_waypoints: bool,
     pub export_corrected_waypoints: bool,
@@ -191,6 +194,7 @@ impl RoutingRequest {
             pois: Vec::new(),
             alternative_idx: 0,
             format: OutputFormat::Gpx,
+            skip_format: false,
             track_name: None,
             export_waypoints: false,
             export_corrected_waypoints: false,

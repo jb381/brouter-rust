@@ -30,12 +30,12 @@ use rmcp::{RoleServer, ServerHandler, ServiceExt, tool, tool_handler, tool_route
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
-use crate::geocode::{build_geocode_client, run_geocode};
+use crate::geocode::{GeocodeCache, build_geocode_client, run_geocode_with_cache};
 use crate::repository::ProfileRepository;
 use crate::types::{
     Coordinate, ExportRouteGpxRequest, ExportRouteGpxResponse, GeocodeRequest, GeocodeResponse,
     GetPointInfoRequest, GetPointInfoResponse, GetProfileSourceRequest, GetProfileSourceResponse,
-    ListProfilesRequest, ListProfilesResponse, ListSegmentsResponse, NogoCircleInput,
+    IndexedField, ListProfilesRequest, ListProfilesResponse, ListSegmentsResponse, NogoCircleInput,
     NogoShapeInput, PlanRoundtripRequest, PlanRouteRequest, PointInfoItem, RouteRequestParams,
     RouteSummaryResponse, SegmentTileInfo, ValidateProfileRequest, ValidateProfileResponse,
     build_ui_permalink, round_distance_km, summarize_route, to_waypoint_input,
@@ -46,6 +46,7 @@ const MAX_WAYPOINTS: usize = 50;
 const MAX_NOGOS: usize = 50;
 const MAX_INFO_POINTS: usize = 50;
 const MAX_CONCURRENT_GEOCODES: usize = 4;
+const MAX_CONCURRENT_METADATA: usize = 8;
 
 static EXPORT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -131,12 +132,8 @@ impl Drop for TempFileGuard {
     }
 }
 
-/// BRouter MCP server handling `tools/*` and `resources/*` via `rmcp`.
-#[derive(Clone)]
-pub struct BrouterMcpServer {
-    segments: Arc<dyn SegmentSource>,
-    profiles: Arc<dyn ProfileRepository>,
-    concurrency: Arc<Semaphore>,
+#[derive(Debug)]
+struct SharedMcpConfig {
     timeout: Duration,
     ui_base_url: Option<String>,
     openapi_yaml: Option<String>,
@@ -144,7 +141,25 @@ pub struct BrouterMcpServer {
     offline: bool,
     geocode_base_url: Option<String>,
     allow_nominatim_fallback: bool,
+}
+
+struct PinnedExportDir {
+    canonical_dir: PathBuf,
+    dir_handle: fs::File,
+    #[cfg(unix)]
+    expected_id: (u64, u64),
+}
+
+/// BRouter MCP server handling `tools/*` and `resources/*` via `rmcp`.
+#[derive(Clone)]
+pub struct BrouterMcpServer {
+    segments: Arc<dyn SegmentSource>,
+    profiles: Arc<dyn ProfileRepository>,
+    concurrency: Arc<Semaphore>,
+    metadata_concurrency: Arc<Semaphore>,
+    config: Arc<SharedMcpConfig>,
     geocode_permits: Arc<Semaphore>,
+    geocode_cache: Arc<GeocodeCache>,
     http_client: Arc<OnceLock<Result<reqwest::Client, String>>>,
     tool_router: ToolRouter<Self>,
 }
@@ -152,10 +167,10 @@ pub struct BrouterMcpServer {
 impl std::fmt::Debug for BrouterMcpServer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BrouterMcpServer")
-            .field("timeout", &self.timeout)
-            .field("ui_base_url", &self.ui_base_url)
-            .field("export_dir", &self.export_dir)
-            .field("offline", &self.offline)
+            .field("timeout", &self.config.timeout)
+            .field("ui_base_url", &self.config.ui_base_url)
+            .field("export_dir", &self.config.export_dir)
+            .field("offline", &self.config.offline)
             .finish_non_exhaustive()
     }
 }
@@ -178,10 +193,8 @@ impl BrouterMcpServer {
         concurrency: Arc<Semaphore>,
         config: McpConfig,
     ) -> Self {
-        Self {
-            segments,
-            profiles,
-            concurrency,
+        let metadata_permits = config.max_concurrency.max(MAX_CONCURRENT_METADATA);
+        let shared_config = Arc::new(SharedMcpConfig {
             timeout: config.timeout.max(Duration::from_secs(1)),
             ui_base_url: config.ui_base_url,
             openapi_yaml: config.openapi_yaml,
@@ -189,7 +202,15 @@ impl BrouterMcpServer {
             offline: config.offline,
             geocode_base_url: config.geocode_base_url,
             allow_nominatim_fallback: config.allow_nominatim_fallback,
+        });
+        Self {
+            segments,
+            profiles,
+            concurrency,
+            metadata_concurrency: Arc::new(Semaphore::new(metadata_permits)),
+            config: shared_config,
             geocode_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_GEOCODES)),
+            geocode_cache: Arc::new(GeocodeCache::new()),
             http_client: Arc::new(OnceLock::new()),
             tool_router: Self::tool_router(),
         }
@@ -200,6 +221,26 @@ impl BrouterMcpServer {
             .get_or_init(build_geocode_client)
             .as_ref()
             .map_err(Clone::clone)
+    }
+
+    /// Executes lightweight discovery/metadata work on a dedicated semaphore so listing profiles,
+    /// reading profile sources, listing segments, and reading resources do not stall behind
+    /// long-running A* routes.
+    async fn run_metadata_blocking_cancellable<T, F>(
+        &self,
+        ctx: &RequestContext<RoleServer>,
+        work: F,
+    ) -> Result<T, String>
+    where
+        T: Send + 'static,
+        F: FnOnce(Arc<AtomicBool>, Duration) -> Result<T, String> + Send + 'static,
+    {
+        self.run_blocking_on_semaphore(
+            &self.metadata_concurrency,
+            ctx,
+            move |cancel, rem, _commit| work(cancel, rem),
+        )
+        .await
     }
 
     /// Executes CPU-bound or blocking work under a single deadline covering both semaphore
@@ -233,11 +274,28 @@ impl BrouterMcpServer {
             + Send
             + 'static,
     {
+        self.run_blocking_on_semaphore(&self.concurrency, ctx, work)
+            .await
+    }
+
+    async fn run_blocking_on_semaphore<T, F>(
+        &self,
+        semaphore: &Arc<Semaphore>,
+        ctx: &RequestContext<RoleServer>,
+        work: F,
+    ) -> Result<T, String>
+    where
+        T: Send + 'static,
+        F: FnOnce(Arc<AtomicBool>, Duration, Arc<std::sync::Mutex<CommitPhase>>) -> Result<T, String>
+            + Send
+            + 'static,
+    {
         if ctx.ct.is_cancelled() {
             return Err("operation cancelled".to_owned());
         }
-        let deadline = Instant::now() + self.timeout;
-        let timeout_secs = self.timeout.as_secs();
+        let timeout = self.config.timeout;
+        let deadline = Instant::now() + timeout;
+        let timeout_secs = timeout.as_secs();
 
         let permit = tokio::select! {
             biased;
@@ -247,7 +305,7 @@ impl BrouterMcpServer {
             () = tokio::time::sleep_until(deadline) => {
                 return Err(format!("operation timed out waiting for worker after {timeout_secs} s"));
             }
-            acq = self.concurrency.clone().acquire_owned() => {
+            acq = Arc::clone(semaphore).acquire_owned() => {
                 acq.map_err(|_| "server shutting down".to_owned())?
             }
         };
@@ -331,20 +389,29 @@ impl BrouterMcpServer {
             ));
         }
         for (idx, pl) in polylines.iter().enumerate() {
-            pl.validate(false, &format!("nogo_polylines[{idx}]"))?;
+            pl.validate(false, IndexedField("nogo_polylines", idx))?;
             out.push(pl.to_nogo_area(format!("nogo_polyline{idx}"), false));
         }
         for (idx, pg) in polygons.iter().enumerate() {
-            pg.validate(true, &format!("nogo_polygons[{idx}]"))?;
+            pg.validate(true, IndexedField("nogo_polygons", idx))?;
             out.push(pg.to_nogo_area(format!("nogo_polygon{idx}"), true));
         }
         Ok(out)
+    }
+
+    fn route_output_format(include_gpx: bool, include_geojson: bool) -> (OutputFormat, bool) {
+        match (include_gpx, include_geojson) {
+            (false, false) => (OutputFormat::GeoJson, true),
+            (true, false) => (OutputFormat::Gpx, false),
+            (_, true) => (OutputFormat::GeoJson, false),
+        }
     }
 
     fn prepare_point_to_point_request(
         tool_name: &str,
         route: &RouteRequestParams,
         format: OutputFormat,
+        skip_format: bool,
         track_name: Option<String>,
     ) -> Result<RoutingRequest, String> {
         if route.waypoints.len() < 2 {
@@ -354,7 +421,7 @@ impl BrouterMcpServer {
             return Err(format!("too many waypoints (max {MAX_WAYPOINTS})"));
         }
         for (idx, wp) in route.waypoints.iter().enumerate() {
-            wp.validate(&format!("waypoints[{idx}]"))?;
+            wp.validate(IndexedField("waypoints", idx))?;
         }
         if route.alternative_idx > 3 {
             return Err("alternative_idx must be between 0 and 3".to_owned());
@@ -386,6 +453,7 @@ impl BrouterMcpServer {
 
         let mut routing_req = RoutingRequest::new(wp_inputs);
         routing_req.format = format;
+        routing_req.skip_format = skip_format;
         routing_req.alternative_idx = route.alternative_idx;
         routing_req.nogos = nogos;
         routing_req.turn_instruction_mode = Some(TurnInstructionMode::from_code(timode));
@@ -440,7 +508,7 @@ impl BrouterMcpServer {
     ) -> Result<RouteSummaryResponse, String> {
         let profiles = Arc::clone(&self.profiles);
         let segments = Arc::clone(&self.segments);
-        let ui_url = self.ui_base_url.clone();
+        let config = Arc::clone(&self.config);
         let alt = req.alternative_idx;
         let has_heading = req.heading.is_some();
 
@@ -455,7 +523,7 @@ impl BrouterMcpServer {
                 remaining,
             )?;
             summarize_route(
-                &output,
+                output,
                 &profile_name,
                 alt,
                 &permalink_waypoints,
@@ -467,7 +535,7 @@ impl BrouterMcpServer {
                 max_turns,
                 include_gpx,
                 include_geojson,
-                ui_url.as_deref(),
+                config.ui_base_url.as_deref(),
             )
         })
         .await
@@ -499,19 +567,16 @@ impl BrouterMcpServer {
         Ok(())
     }
 
-    fn write_gpx_atomic(
+    fn pin_and_precheck_export_dir(
         export_dir: &Path,
         filename: &str,
-        gpx_bytes: &[u8],
         overwrite: bool,
-        cancel: &AtomicBool,
-        commit_phase: &std::sync::Mutex<CommitPhase>,
-    ) -> Result<PathBuf, String> {
+    ) -> Result<PinnedExportDir, String> {
         let canonical_dir = fs::canonicalize(export_dir).map_err(|e| {
             tracing::error!(error = %e, "export directory is not accessible");
             "export directory is not accessible".to_owned()
         })?;
-        // Hold an open handle to pin the directory inode while exporting
+        // Hold an open handle to pin the directory inode from pre-check through publish
         let dir_handle = fs::File::open(&canonical_dir).map_err(|e| {
             tracing::error!(error = %e, "export directory is not accessible");
             "export directory is not accessible".to_owned()
@@ -533,12 +598,41 @@ impl BrouterMcpServer {
                     "refusing to overwrite symlink `{filename}` in export_dir"
                 ));
             }
+            if !meta.file_type().is_file() {
+                return Err(format!(
+                    "destination `{filename}` in export_dir is not a regular file"
+                ));
+            }
             if !overwrite {
                 return Err(format!(
                     "file `{filename}` already exists in export_dir; pass overwrite=true to replace it"
                 ));
             }
         }
+
+        Ok(PinnedExportDir {
+            canonical_dir,
+            dir_handle,
+            #[cfg(unix)]
+            expected_id,
+        })
+    }
+
+    fn write_gpx_atomic(
+        pinned: PinnedExportDir,
+        filename: &str,
+        gpx_bytes: &[u8],
+        overwrite: bool,
+        cancel: &AtomicBool,
+        commit_phase: &std::sync::Mutex<CommitPhase>,
+    ) -> Result<PathBuf, String> {
+        let PinnedExportDir {
+            canonical_dir,
+            dir_handle,
+            #[cfg(unix)]
+            expected_id,
+        } = pinned;
+        let dest_path = canonical_dir.join(filename);
 
         let seq = EXPORT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_path =
@@ -578,12 +672,17 @@ impl BrouterMcpServer {
             expected_id,
         )?;
         if overwrite {
-            if let Ok(meta) = fs::symlink_metadata(&dest_path)
-                && meta.file_type().is_symlink()
-            {
-                return Err(format!(
-                    "refusing to overwrite symlink `{filename}` in export_dir"
-                ));
+            if let Ok(meta) = fs::symlink_metadata(&dest_path) {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "refusing to overwrite symlink `{filename}` in export_dir"
+                    ));
+                }
+                if !meta.file_type().is_file() {
+                    return Err(format!(
+                        "destination `{filename}` in export_dir is not a regular file"
+                    ));
+                }
             }
             fs::rename(&tmp_path, &dest_path)
                 .map_err(|e| format!("failed publishing GPX export file: {e}"))?;
@@ -635,7 +734,7 @@ impl BrouterMcpServer {
             ));
         }
         let mut list = self
-            .run_blocking_cancellable(&ctx, move |_cancel, _rem| {
+            .run_metadata_blocking_cancellable(&ctx, move |_cancel, _rem| {
                 profiles.list_profiles().map_err(|e| e.to_string())
             })
             .await?;
@@ -678,7 +777,7 @@ impl BrouterMcpServer {
         }
         let name_for_task = name.clone();
         let source = self
-            .run_blocking_cancellable(&ctx, move |_cancel, _rem| {
+            .run_metadata_blocking_cancellable(&ctx, move |_cancel, _rem| {
                 profiles
                     .read_source(&name_for_task)
                     .map_err(|e| e.to_string())
@@ -705,7 +804,7 @@ impl BrouterMcpServer {
     ) -> Result<Json<ListSegmentsResponse>, String> {
         let segments = Arc::clone(&self.segments);
         let tiles: Vec<SegmentTileInfo> = self
-            .run_blocking_cancellable(&ctx, move |_cancel, _rem| {
+            .run_metadata_blocking_cancellable(&ctx, move |_cancel, _rem| {
                 Ok(segments
                     .list_segments()
                     .into_iter()
@@ -736,10 +835,13 @@ impl BrouterMcpServer {
         ctx: RequestContext<RoleServer>,
         Parameters(req): Parameters<PlanRouteRequest>,
     ) -> Result<Json<RouteSummaryResponse>, String> {
+        let (format, skip_format) =
+            Self::route_output_format(req.include_gpx, req.include_geojson);
         let routing_req = Self::prepare_point_to_point_request(
             "plan_route",
             &req.route,
-            OutputFormat::GeoJson,
+            format,
+            skip_format,
             None,
         )?;
         let has_polylines = !req.route.nogo_polylines.is_empty();
@@ -799,10 +901,13 @@ impl BrouterMcpServer {
         let has_polylines = !req.nogo_polylines.is_empty();
         let nogos = Self::convert_nogos(&req.nogos, &req.nogo_polylines, &req.nogo_polygons)?;
 
+        let (format, skip_format) =
+            Self::route_output_format(req.include_gpx, req.include_geojson);
         let mut routing_req =
             RoutingRequest::new(vec![to_waypoint_input(&req.start, "start".to_owned())]);
         routing_req.engine_mode = EngineMode::Roundtrip;
-        routing_req.format = OutputFormat::GeoJson;
+        routing_req.format = format;
+        routing_req.skip_format = skip_format;
         routing_req.alternative_idx = req.alternative_idx;
         routing_req.nogos = nogos;
         routing_req.roundtrip_distance_m = Some(radius_km * 1000.0);
@@ -853,7 +958,7 @@ impl BrouterMcpServer {
             return Err(format!("too many points (max {MAX_INFO_POINTS})"));
         }
         for (idx, pt) in req.points.iter().enumerate() {
-            pt.validate(&format!("points[{idx}]"))?;
+            pt.validate(IndexedField("points", idx))?;
         }
 
         let profiles = Arc::clone(&self.profiles);
@@ -873,12 +978,7 @@ impl BrouterMcpServer {
                     .iter()
                     .map(|pt| RawCoord::from_lon_lat(pt.lon, pt.lat))
                     .collect();
-                let wp_inputs: Vec<_> = points
-                    .iter()
-                    .enumerate()
-                    .map(|(i, pt)| to_waypoint_input(pt, format!("info{i}")))
-                    .collect();
-                let r = RoutingRequest::new(wp_inputs);
+                let r = RoutingRequest::new(Vec::new());
                 let engine = RoutingEngine::new(Arc::clone(&segments), Arc::clone(&compiled));
                 let batch = engine.points_info_with_cancel(&raw_coords, &r, Arc::clone(&cancel));
                 let mut items = Vec::with_capacity(points.len());
@@ -1005,29 +1105,24 @@ impl BrouterMcpServer {
         ctx: RequestContext<RoleServer>,
         Parameters(req): Parameters<GeocodeRequest>,
     ) -> Result<Json<GeocodeResponse>, String> {
-        if self.offline {
+        if self.config.offline {
             return Err("geocoding is disabled in --offline mode".to_owned());
         }
         let client = self.geocode_client()?;
-        let deadline = Instant::now() + self.timeout;
-        let timeout_secs = self.timeout.as_secs();
-        let _permit = tokio::select! {
-            biased;
-            () = ctx.ct.cancelled() => return Err("operation cancelled".to_owned()),
-            () = tokio::time::sleep_until(deadline) => {
-                return Err(format!("geocoding timed out waiting for slot after {timeout_secs} s"));
-            }
-            acq = self.geocode_permits.clone().acquire_owned() => {
-                acq.map_err(|_| "server shutting down".to_owned())?
-            }
-        };
+        let timeout = self.config.timeout;
+        let deadline = Instant::now() + timeout;
+        let timeout_secs = timeout.as_secs();
         let resp = tokio::time::timeout_at(
             deadline,
-            run_geocode(
+            run_geocode_with_cache(
                 client,
                 &req,
-                self.geocode_base_url.as_deref(),
-                self.allow_nominatim_fallback,
+                self.config.geocode_base_url.as_deref(),
+                self.config.allow_nominatim_fallback,
+                &self.geocode_cache,
+                &self.geocode_permits,
+                deadline,
+                timeout_secs,
                 &ctx.ct,
             ),
         )
@@ -1053,9 +1148,11 @@ impl BrouterMcpServer {
         ctx: RequestContext<RoleServer>,
         Parameters(req): Parameters<ExportRouteGpxRequest>,
     ) -> Result<Json<ExportRouteGpxResponse>, String> {
-        let export_dir = self.export_dir.clone().ok_or_else(|| {
-            "GPX file export is disabled; start the server with --export-dir <DIR>".to_owned()
-        })?;
+        if self.config.export_dir.is_none() {
+            return Err(
+                "GPX file export is disabled; start the server with --export-dir <DIR>".to_owned(),
+            );
+        }
         validate_export_filename(&req.filename)?;
         if let Some(ref tn) = req.track_name {
             let len = tn.chars().count();
@@ -1067,13 +1164,14 @@ impl BrouterMcpServer {
             "export_route_gpx",
             &req.route,
             OutputFormat::Gpx,
+            false,
             req.track_name,
         )?;
         let has_polylines = !req.route.nogo_polylines.is_empty();
 
         let profiles = Arc::clone(&self.profiles);
         let segments = Arc::clone(&self.segments);
-        let ui_url = self.ui_base_url.clone();
+        let config = Arc::clone(&self.config);
         let has_heading = routing_req.heading.is_some();
         let route = req.route;
         let filename = req.filename;
@@ -1081,29 +1179,12 @@ impl BrouterMcpServer {
 
         let resp = self
             .run_blocking_with_commit(&ctx, move |cancel, remaining, commit_phase| {
-                // Pre-check destination before running expensive route computation
-                let canonical_dir = fs::canonicalize(&export_dir).map_err(|e| {
-                    tracing::error!(error = %e, "export directory is not accessible");
-                    "export directory is not accessible".to_owned()
+                // Pin export_dir and pre-check destination once before running expensive routing.
+                let export_dir = config.export_dir.as_deref().ok_or_else(|| {
+                    "GPX file export is disabled; start the server with --export-dir <DIR>"
+                        .to_owned()
                 })?;
-                let dest_path = canonical_dir.join(&filename);
-                if let Ok(meta) = fs::symlink_metadata(&dest_path) {
-                    if meta.file_type().is_symlink() {
-                        return Err(format!(
-                            "refusing to overwrite symlink `{filename}` in export_dir"
-                        ));
-                    }
-                    if !meta.file_type().is_file() {
-                        return Err(format!(
-                            "destination `{filename}` in export_dir is not a regular file"
-                        ));
-                    }
-                    if !overwrite {
-                        return Err(format!(
-                            "file `{filename}` already exists in export_dir; pass overwrite=true to replace it"
-                        ));
-                    }
-                }
+                let pinned = Self::pin_and_precheck_export_dir(export_dir, &filename, overwrite)?;
 
                 let output = Self::compile_and_route(
                     &profiles,
@@ -1127,7 +1208,7 @@ impl BrouterMcpServer {
                 // Pre-compute response metadata before entering the commit phase
                 let (bbox, _, _) = track_bbox_and_elevation(track);
                 let ui_permalink = build_ui_permalink(
-                    ui_url.as_deref(),
+                    config.ui_base_url.as_deref(),
                     &route.waypoints,
                     &route.nogos,
                     &route.nogo_polygons,
@@ -1145,7 +1226,7 @@ impl BrouterMcpServer {
                 let bytes_written = gpx_text.len();
 
                 let saved_path = Self::write_gpx_atomic(
-                    &export_dir,
+                    pinned,
                     &filename,
                     gpx_text.as_bytes(),
                     overwrite,
@@ -1204,7 +1285,7 @@ impl ServerHandler for BrouterMcpServer {
                 )
                 .with_mime_type("application/json"),
         ];
-        if self.openapi_yaml.is_some() {
+        if self.config.openapi_yaml.is_some() {
             resources.push(
                 Resource::new("brouter://openapi", "openapi")
                     .with_title("BRouter HTTP OpenAPI 3.1 Specification")
@@ -1226,41 +1307,41 @@ impl ServerHandler for BrouterMcpServer {
         match uri.as_str() {
             "brouter://profiles" => {
                 let profiles = Arc::clone(&self.profiles);
-                let list = self
-                    .run_blocking_cancellable(&context, move |_cancel, _rem| {
-                        profiles.list_profiles().map_err(|e| {
+                let json = self
+                    .run_metadata_blocking_cancellable(&context, move |_cancel, _rem| {
+                        let list = profiles.list_profiles().map_err(|e| {
                             tracing::error!(error = %e, "failed reading profiles resource");
                             "internal error reading profiles".to_owned()
+                        })?;
+                        serde_json::to_string(&list).map_err(|e| {
+                            tracing::error!(error = %e, "failed serializing profiles resource");
+                            "internal error serializing profiles".to_owned()
                         })
                     })
                     .await
                     .map_err(|e| McpError::internal_error(e, None))?;
-                let json = serde_json::to_string_pretty(&list).map_err(|e| {
-                    tracing::error!(error = %e, "failed serializing profiles resource");
-                    McpError::internal_error("internal error serializing profiles", None)
-                })?;
                 Ok(text_resource(uri, "application/json", json))
             }
             "brouter://segments" => {
                 let segments = Arc::clone(&self.segments);
-                let tiles: Vec<SegmentTileInfo> = self
-                    .run_blocking_cancellable(&context, move |_cancel, _rem| {
-                        Ok(segments
+                let json = self
+                    .run_metadata_blocking_cancellable(&context, move |_cancel, _rem| {
+                        let tiles: Vec<SegmentTileInfo> = segments
                             .list_segments()
                             .into_iter()
                             .map(Into::into)
-                            .collect())
+                            .collect();
+                        serde_json::to_string(&tiles).map_err(|e| {
+                            tracing::error!(error = %e, "failed serializing segments resource");
+                            "internal error serializing segments".to_owned()
+                        })
                     })
                     .await
                     .map_err(|e| McpError::internal_error(e, None))?;
-                let json = serde_json::to_string_pretty(&tiles).map_err(|e| {
-                    tracing::error!(error = %e, "failed serializing segments resource");
-                    McpError::internal_error("internal error serializing segments", None)
-                })?;
                 Ok(text_resource(uri, "application/json", json))
             }
             "brouter://openapi" => {
-                let Some(yaml) = &self.openapi_yaml else {
+                let Some(yaml) = &self.config.openapi_yaml else {
                     return Err(McpError::resource_not_found(
                         "OpenAPI specification is not configured",
                         None,
@@ -1480,6 +1561,273 @@ mod tests {
 
         client.cancel().await.unwrap();
         let _ = server_task.await;
+        let _ = fs::remove_dir_all(&export_dir);
+    }
+
+    #[derive(Debug)]
+    struct BlockingProfileRepo {
+        started: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+        release: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    }
+
+    impl ProfileRepository for BlockingProfileRepo {
+        fn list_profiles(&self) -> Result<Vec<ProfileInfo>, ProfileRepoError> {
+            Ok(vec![ProfileInfo {
+                name: "trekking".into(),
+                model: "StdModel".into(),
+                valid_for_bikes: true,
+                valid_for_cars: false,
+                valid_for_foot: false,
+                params: Vec::new(),
+            }])
+        }
+
+        fn read_source(&self, name: &str) -> Result<String, ProfileRepoError> {
+            Ok(format!("---context:global\n# {name}\n"))
+        }
+
+        fn get_compiled(
+            &self,
+            _name: &str,
+            _overrides: &HashMap<String, String>,
+        ) -> Result<Arc<CompiledProfile>, ProfileRepoError> {
+            {
+                let (lock, cvar) = &*self.started;
+                *lock.lock().unwrap() = true;
+                cvar.notify_all();
+            }
+            {
+                let (lock, cvar) = &*self.release;
+                let mut released = lock.lock().unwrap();
+                while !*released {
+                    released = cvar.wait(released).unwrap();
+                }
+            }
+            Err(ProfileRepoError::NotFound("released".into()))
+        }
+
+        fn validate_only(&self, _source: &str) -> Result<ProfileInfo, ProfileRepoError> {
+            Err(ProfileRepoError::NotFound("unused".into()))
+        }
+
+        fn upload_custom(
+            &self,
+            _existing_id: Option<&str>,
+            _source: &str,
+        ) -> Result<(String, ProfileInfo), ProfileRepoError> {
+            Err(ProfileRepoError::NotFound("unused".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn metadata_discovery_does_not_stall_behind_saturated_routing_semaphore() {
+        let started = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let repo = Arc::new(BlockingProfileRepo {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+        });
+        let server = BrouterMcpServer::new(
+            Arc::new(EmptySegmentSource),
+            repo as Arc<dyn ProfileRepository>,
+            McpConfig {
+                max_concurrency: 1,
+                timeout: Duration::from_secs(10),
+                offline: true,
+                ..McpConfig::default()
+            },
+        );
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(async move {
+            let running = server.serve(server_io).await.unwrap();
+            let _ = running.waiting().await;
+        });
+        let client = Arc::new(().serve(client_io).await.unwrap());
+
+        // Saturate the single routing permit
+        let c_route = Arc::clone(&client);
+        let route_task = tokio::spawn(async move {
+            c_route
+                .call_tool(
+                    CallToolRequestParams::new("plan_route").with_arguments(
+                        serde_json::json!({
+                            "waypoints": [
+                                {"lon": 8.72, "lat": 50.00},
+                                {"lon": 8.73, "lat": 50.01}
+                            ]
+                        })
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                    ),
+                )
+                .await
+        });
+
+        // Wait until routing worker holds the sole routing permit
+        tokio::task::spawn_blocking(move || {
+            let (lock, cvar) = &*started;
+            let mut s = lock.lock().unwrap();
+            while !*s {
+                s = cvar.wait(s).unwrap();
+            }
+        })
+        .await
+        .unwrap();
+
+        // All lightweight discovery tools and resources must succeed promptly while routing is blocked
+        let profs = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.call_tool(CallToolRequestParams::new("list_profiles")),
+        )
+        .await
+        .expect("list_profiles must not stall behind routing")
+        .unwrap();
+        assert_ne!(profs.is_error, Some(true));
+
+        let src = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.call_tool(
+                CallToolRequestParams::new("get_profile_source").with_arguments(
+                    serde_json::json!({"name": "trekking"})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                ),
+            ),
+        )
+        .await
+        .expect("get_profile_source must not stall behind routing")
+        .unwrap();
+        assert_ne!(src.is_error, Some(true));
+
+        let segs = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.call_tool(CallToolRequestParams::new("list_segments")),
+        )
+        .await
+        .expect("list_segments must not stall behind routing")
+        .unwrap();
+        assert_ne!(segs.is_error, Some(true));
+
+        let prof_res = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.read_resource(ReadResourceRequestParams::new("brouter://profiles")),
+        )
+        .await
+        .expect("brouter://profiles must not stall behind routing")
+        .unwrap();
+        match &prof_res.contents[0] {
+            ResourceContents::TextResourceContents { text, .. } => {
+                assert!(!text.contains('\n'), "expected compact JSON, got: {text}");
+                let parsed: serde_json::Value = serde_json::from_str(text).unwrap();
+                assert_eq!(parsed.as_array().unwrap().len(), 1);
+            }
+            other => panic!("unexpected resource content: {other:?}"),
+        }
+
+        let seg_res = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.read_resource(ReadResourceRequestParams::new("brouter://segments")),
+        )
+        .await
+        .expect("brouter://segments must not stall behind routing")
+        .unwrap();
+        match &seg_res.contents[0] {
+            ResourceContents::TextResourceContents { text, .. } => {
+                assert!(!text.contains('\n'), "expected compact JSON, got: {text}");
+                let parsed: serde_json::Value = serde_json::from_str(text).unwrap();
+                assert!(parsed.is_array());
+            }
+            other => panic!("unexpected resource content: {other:?}"),
+        }
+
+        // Release blocked routing task and clean up
+        {
+            let (lock, cvar) = &*release;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        let _ = route_task.await;
+        Arc::try_unwrap(client).ok().unwrap().cancel().await.unwrap();
+        let _ = server_task.await;
+    }
+
+    #[test]
+    fn export_toctou_checks_pin_dir_and_clean_up_temp_files() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let export_dir =
+            std::env::temp_dir().join(format!("brouter_mcp_toctou_{}_{nanos}", std::process::id()));
+        fs::create_dir_all(&export_dir).unwrap();
+
+        // 1. Directory destination rejected at pre-check
+        fs::create_dir(export_dir.join("dir.gpx")).unwrap();
+        let err = BrouterMcpServer::pin_and_precheck_export_dir(&export_dir, "dir.gpx", true)
+            .err()
+            .expect("directory destination must fail");
+        assert!(err.contains("not a regular file"), "got: {err}");
+
+        // 2. Raced destination created after pin_and_precheck fails atomically on overwrite=false
+        //    and leaves no temporary files behind
+        let pinned =
+            BrouterMcpServer::pin_and_precheck_export_dir(&export_dir, "race.gpx", false).unwrap();
+        fs::write(export_dir.join("race.gpx"), b"original").unwrap();
+        let err = BrouterMcpServer::write_gpx_atomic(
+            pinned,
+            "race.gpx",
+            b"new",
+            false,
+            &AtomicBool::new(false),
+            &std::sync::Mutex::new(CommitPhase::Pending),
+        )
+        .unwrap_err();
+        assert!(err.contains("already exists"), "got: {err}");
+        assert_eq!(fs::read(export_dir.join("race.gpx")).unwrap(), b"original");
+        let leftovers: Vec<_> = fs::read_dir(&export_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".brouter_export."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+
+        // 3. Symlink created after pin_and_precheck is rejected even with overwrite=true
+        #[cfg(unix)]
+        {
+            let target = export_dir.join("victim.txt");
+            fs::write(&target, b"safe").unwrap();
+            let pinned =
+                BrouterMcpServer::pin_and_precheck_export_dir(&export_dir, "sym.gpx", true)
+                    .unwrap();
+            std::os::unix::fs::symlink(&target, export_dir.join("sym.gpx")).unwrap();
+            let err = BrouterMcpServer::write_gpx_atomic(
+                pinned,
+                "sym.gpx",
+                b"<gpx/>",
+                true,
+                &AtomicBool::new(false),
+                &std::sync::Mutex::new(CommitPhase::Pending),
+            )
+            .unwrap_err();
+            assert!(err.contains("symlink"), "got: {err}");
+            assert_eq!(fs::read(&target).unwrap(), b"safe");
+
+            // 4. Directory replacement detected by verify_pinned_dir
+            let sub = export_dir.join("pinned_sub");
+            fs::create_dir(&sub).unwrap();
+            let pinned_sub =
+                BrouterMcpServer::pin_and_precheck_export_dir(&sub, "ok.gpx", false).unwrap();
+            fs::remove_dir(&sub).unwrap();
+            fs::create_dir(&sub).unwrap();
+            let err = BrouterMcpServer::verify_pinned_dir(
+                &pinned_sub.canonical_dir,
+                pinned_sub.expected_id,
+            )
+            .unwrap_err();
+            assert!(err.contains("replaced concurrently"), "got: {err}");
+        }
+
         let _ = fs::remove_dir_all(&export_dir);
     }
 }
