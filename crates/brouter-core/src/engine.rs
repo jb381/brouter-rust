@@ -1925,7 +1925,7 @@ fn build_beeline_segment(start_wp: &MatchedWaypoint, end_wp: &MatchedWaypoint, s
 
     let msg = MessageData {
         linkdist: dist,
-        way_key_values: Some(format!("direct_segment={seg_num}")),
+        way_key_values: Some(format!("direct_segment={seg_num}").into()),
         lon: c2.ilon,
         lat: c2.ilat,
         ele: i16::MIN,
