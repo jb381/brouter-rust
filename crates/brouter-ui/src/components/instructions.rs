@@ -107,11 +107,15 @@ pub fn DataTab(
     };
 
     let remove_local_tile = Callback::new(move |name: String| {
-        state.wasm_upload_gen.update(|g| *g += 1);
+        let op_gen = state.wasm_upload_gen.get_untracked();
         let client = wasm_client.with_value(Clone::clone);
         let removed_name = name.clone();
         spawn_local(async move {
             let (segs, _) = client.remove_segment(name).await;
+            // A "Clear tiles" bump supersedes this removal; ignore its stale tile list.
+            if state.wasm_upload_gen.get_untracked() != op_gen {
+                return;
+            }
             state.local_segments.set(segs);
             wasm_status.set(Some(format!("Removed {removed_name} from browser WASM memory.")));
         });
@@ -177,8 +181,9 @@ pub fn DataTab(
                         <button
                             class="danger"
                             on:click=move |_| {
-                                state.wasm_upload_gen.update(|g| *g += 1);
-                                wasm_client.with_value(|c| c.clear_segments());
+                                let epoch = state.wasm_upload_gen.get_untracked() + 1;
+                                state.wasm_upload_gen.set(epoch);
+                                wasm_client.with_value(|c| c.clear_segments(epoch));
                                 state.local_segments.set(Vec::new());
                                 state.local_exports.set(None);
                                 wasm_status.set(Some("Cleared local WASM tiles.".to_owned()));

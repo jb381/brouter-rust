@@ -35,7 +35,7 @@ use crate::worker_protocol::{
 #[derive(Debug, Clone)]
 pub enum LocalExportHandle {
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-    Worker(u64),
+    Worker { session: u64, export_id: u64 },
     Inline(LocalExports),
 }
 
@@ -161,6 +161,15 @@ struct ClientInner {
     profile_sources: HashMap<String, String>,
     #[cfg(target_arch = "wasm32")]
     next_id: u64,
+    /// Monotonic worker session id so restored export handles from a terminated worker
+    /// can never resolve against a fresh worker's reused export ids.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    session_id: u64,
+    /// Latest clear-tiles upload epoch, used to reject superseded uploads in inline fallback.
+    clear_epoch: u64,
+    /// Optional UI callback invoked when an already-ready worker fails mid-session.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    failure_callback: Option<Rc<dyn Fn(String)>>,
     #[cfg(target_arch = "wasm32")]
     backend: BackendState,
     #[cfg(target_arch = "wasm32")]
@@ -193,6 +202,9 @@ impl WasmRouterClient {
                 profile_sources: HashMap::new(),
                 #[cfg(target_arch = "wasm32")]
                 next_id: 1,
+                session_id: 0,
+                clear_epoch: 0,
+                failure_callback: None,
                 #[cfg(target_arch = "wasm32")]
                 backend: BackendState::Uninitialized,
                 #[cfg(target_arch = "wasm32")]
@@ -205,6 +217,12 @@ impl WasmRouterClient {
                 fallback_store: WasmRouterStore::new(),
             })),
         }
+    }
+
+    /// Registers a callback invoked when an already-initialized worker crashes mid-session
+    /// (used by the UI to clear stale tile/export state).
+    pub fn set_failure_callback(&self, cb: impl Fn(String) + 'static) {
+        self.inner.borrow_mut().failure_callback = Some(Rc::new(cb));
     }
 
     /// Caches a fetched or custom `.brf` profile source for offline reuse.
@@ -315,6 +333,7 @@ impl WasmRouterClient {
                         worker.set_onerror(Some(onerror.as_ref().unchecked_ref()));
 
                         let (tx, rx) = oneshot();
+                        inner.session_id = inner.session_id.wrapping_add(1).max(1);
                         inner.backend = BackendState::Starting {
                             handle: WorkerHandle {
                                 worker,
@@ -352,10 +371,15 @@ impl WasmRouterClient {
         worker: &web_sys::Worker,
         id: u64,
         filename: String,
+        upload_epoch: u64,
         buffer: js_sys::ArrayBuffer,
     ) -> Result<(), String> {
-        let header = serde_json::to_string(&WorkerRequest::InsertRd5 { id, filename })
-            .map_err(|e| format!("worker serialize error: {e}"))?;
+        let header = serde_json::to_string(&WorkerRequest::InsertRd5 {
+            id,
+            filename,
+            upload_epoch,
+        })
+        .map_err(|e| format!("worker serialize error: {e}"))?;
         let envelope = js_sys::Object::new();
         js_sys::Reflect::set(
             &envelope,
@@ -381,6 +405,7 @@ impl WasmRouterClient {
     pub async fn insert_rd5_buffer(
         &self,
         filename: String,
+        upload_epoch: u64,
         buffer: js_sys::ArrayBuffer,
     ) -> Result<InsertRd5Reply, String> {
         if self.ensure_backend().await {
@@ -389,7 +414,13 @@ impl WasmRouterClient {
                 let mut inner = self.inner.borrow_mut();
                 let id = Self::next_req_id(&mut inner);
                 if let BackendState::Ready { handle } = &inner.backend {
-                    let res = Self::post_rd5_transfer(&handle.worker, id, filename, buffer);
+                    let res = Self::post_rd5_transfer(
+                        &handle.worker,
+                        id,
+                        filename,
+                        upload_epoch,
+                        buffer,
+                    );
                     if res.is_ok() {
                         inner.pending.insert(id, PendingReply::InsertRd5(tx));
                     }
@@ -403,6 +434,9 @@ impl WasmRouterClient {
         } else {
             yield_to_paint().await;
             let mut inner = self.inner.borrow_mut();
+            if upload_epoch < inner.clear_epoch {
+                return Err("Upload was superseded by a clear-tiles action.".to_owned());
+            }
             let BackendState::Fallback(store) = &mut inner.backend else {
                 return Err("Local WASM fallback unavailable".to_owned());
             };
@@ -461,18 +495,21 @@ impl WasmRouterClient {
     }
 
     /// Clears all `.rd5` tiles from worker (or inline fallback) memory.
-    pub fn clear_segments(&self) {
+    /// `upload_epoch` prevents any already-dispatched older upload from landing after the clear.
+    pub fn clear_segments(&self, upload_epoch: u64) {
         self.cancel_queued_route();
         #[cfg(target_arch = "wasm32")]
         {
             let mut inner = self.inner.borrow_mut();
+            inner.clear_epoch = inner.clear_epoch.max(upload_epoch);
             let id = Self::next_req_id(&mut inner);
+            let req = WorkerRequest::ClearSegments { id, upload_epoch };
             match &mut inner.backend {
                 BackendState::Ready { handle } => {
-                    let _ = Self::post_json(&handle.worker, &WorkerRequest::ClearSegments { id });
+                    let _ = Self::post_json(&handle.worker, &req);
                 }
                 BackendState::Starting { handle, .. } => {
-                    let _ = Self::post_json(&handle.worker, &WorkerRequest::ClearSegments { id });
+                    let _ = Self::post_json(&handle.worker, &req);
                 }
                 BackendState::Fallback(store) => {
                     store.clear_segments();
@@ -482,7 +519,9 @@ impl WasmRouterClient {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.inner.borrow_mut().fallback_store.clear_segments();
+            let mut inner = self.inner.borrow_mut();
+            inner.clear_epoch = inner.clear_epoch.max(upload_epoch);
+            inner.fallback_store.clear_segments();
         }
     }
 
@@ -585,10 +624,10 @@ impl WasmRouterClient {
             LocalExportHandle::Inline(exports) => {
                 Ok(exports.export(format, pois, include_gpx_turns))
             }
-            LocalExportHandle::Worker(export_id) => {
+            LocalExportHandle::Worker { session, export_id } => {
                 #[cfg(target_arch = "wasm32")]
                 {
-                    let export_id = *export_id;
+                    let (session, export_id) = (*session, *export_id);
                     let wire_pois: Vec<ExportPoi> = pois
                         .iter()
                         .map(|p| ExportPoi {
@@ -601,7 +640,10 @@ impl WasmRouterClient {
                     let send_res = {
                         let mut inner = self.inner.borrow_mut();
                         let id = Self::next_req_id(&mut inner);
-                        if let BackendState::Ready { handle } = &inner.backend {
+                        if inner.session_id != session {
+                            Err("Route export expired after the WASM worker restarted; recalculate the route to export again."
+                                .to_owned())
+                        } else if let BackendState::Ready { handle } = &inner.backend {
                             let req = WorkerRequest::Export {
                                 id,
                                 export_id,
@@ -624,7 +666,7 @@ impl WasmRouterClient {
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 {
-                    let _ = (export_id, format, pois, include_gpx_turns);
+                    let _ = (session, export_id, format, pois, include_gpx_turns);
                     Err("Worker export handle is unavailable outside wasm32".to_owned())
                 }
             }
@@ -728,22 +770,26 @@ fn handle_worker_response(rc: &Rc<RefCell<ClientInner>>, resp: WorkerResponse) {
             }
         }
         WorkerResponse::Route { id, result } => {
-            let pending = {
+            let (pending, session) = {
                 let mut inner = rc.borrow_mut();
                 let pending = inner.pending.remove(&id);
+                let session = inner.session_id;
                 if inner.in_flight_interactive_route == Some(id) {
                     inner.in_flight_interactive_route = None;
                     if let Some(q) = inner.queued_interactive_route.take() {
                         dispatch_interactive_route(&mut inner, q.args, q.tx);
                     }
                 }
-                pending
+                (pending, session)
             };
             if let Some(PendingReply::Route(tx)) = pending {
                 let mapped = result.map(|r: RouteReply| {
                     Box::new(LocalRouteResult {
                         route: r.route,
-                        exports: LocalExportHandle::Worker(r.export_id),
+                        exports: LocalExportHandle::Worker {
+                            session,
+                            export_id: r.export_id,
+                        },
                         loop_waypoints: r.loop_waypoints,
                     })
                 });
@@ -761,9 +807,11 @@ fn handle_worker_response(rc: &Rc<RefCell<ClientInner>>, resp: WorkerResponse) {
 
 #[cfg(target_arch = "wasm32")]
 fn handle_worker_failure(rc: &Rc<RefCell<ClientInner>>, detail: &str) {
-    let (startup_waiters, pending_all, queued) = {
+    let (startup_waiters, pending_all, queued, lost_worker_cb) = {
         let mut inner = rc.borrow_mut();
+        let cb = inner.failure_callback.clone();
         let prev = std::mem::replace(&mut inner.backend, BackendState::Uninitialized);
+        let mut notify_lost = false;
         let waiters = match prev {
             BackendState::Starting { waiters, .. } => {
                 // Worker failed during startup -> fall back cleanly to inline WASM store.
@@ -771,8 +819,11 @@ fn handle_worker_failure(rc: &Rc<RefCell<ClientInner>>, detail: &str) {
                 waiters
             }
             BackendState::Ready { .. } => {
-                // Worker crashed mid-session -> reset to Uninitialized so next action can spawn fresh.
+                // Worker crashed mid-session -> invalidate session/export handles and
+                // reset so the next action can spawn a fresh worker.
                 inner.backend = BackendState::Uninitialized;
+                inner.session_id = inner.session_id.wrapping_add(1).max(1);
+                notify_lost = true;
                 Vec::new()
             }
             other => {
@@ -783,11 +834,14 @@ fn handle_worker_failure(rc: &Rc<RefCell<ClientInner>>, detail: &str) {
         inner.in_flight_interactive_route = None;
         let queued = inner.queued_interactive_route.take();
         let pending_all: Vec<PendingReply> = inner.pending.drain().map(|(_, v)| v).collect();
-        (waiters, pending_all, queued)
+        (waiters, pending_all, queued, notify_lost.then_some(cb).flatten())
     };
 
     for w in startup_waiters {
         w.send(false);
+    }
+    if let Some(cb) = lost_worker_cb {
+        cb(detail.to_owned());
     }
     let err_msg = format!("Local WASM worker failed ({detail}).");
     for p in pending_all {
@@ -834,6 +888,8 @@ pub fn load_rd5_files_into_wasm(
     if rd5_files.is_empty() {
         return;
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = &wasm_client;
     let upload_gen = state.wasm_upload_gen.get_untracked();
     let backend_gen = state.backend_user_gen.get_untracked();
     if let Some(sig) = status_out {
@@ -859,7 +915,11 @@ pub fn load_rd5_files_into_wasm(
                     let res = {
                         use wasm_bindgen::JsCast;
                         match buf_val.dyn_into::<js_sys::ArrayBuffer>() {
-                            Ok(array_buf) => wasm_client.insert_rd5_buffer(name.clone(), array_buf).await,
+                            Ok(array_buf) => {
+                                wasm_client
+                                    .insert_rd5_buffer(name.clone(), upload_gen, array_buf)
+                                    .await
+                            }
                             Err(_) => Err(format!("Could not read .rd5 buffer for {name}")),
                         }
                     };
@@ -870,9 +930,9 @@ pub fn load_rd5_files_into_wasm(
                     };
 
                     if state.wasm_upload_gen.get_untracked() != upload_gen {
-                        // A "Clear tiles" happened while this file was validating in the worker;
-                        // ensure worker memory stays cleared.
-                        wasm_client.clear_segments();
+                        // A "Clear tiles" happened while this file was validating in the worker.
+                        // The clear's epoch/request already prevents stale tiles from reappearing;
+                        // just discard this superseded upload result.
                         return;
                     }
 

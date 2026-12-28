@@ -57,11 +57,17 @@ impl From<ExportFormatWire> for OutputFormat {
 #[serde(tag = "type")]
 pub enum WorkerRequest {
     /// Sent with a companion transferable `ArrayBuffer` containing raw `.rd5` bytes.
-    InsertRd5 { id: u64, filename: String },
+    /// `upload_epoch` lets the worker reject stale uploads superseded by a later clear.
+    InsertRd5 {
+        id: u64,
+        filename: String,
+        upload_epoch: u64,
+    },
     /// Removes a single `.rd5` tile by name (with or without `.rd5` suffix).
     RemoveSegment { id: u64, name: String },
     /// Clears all `.rd5` tiles and retained export tracks from worker memory.
-    ClearSegments { id: u64 },
+    /// `upload_epoch` advances the worker's clear watermark so older transfers are dropped.
+    ClearSegments { id: u64, upload_epoch: u64 },
     /// Lists currently installed `.rd5` tiles in worker memory.
     ListSegments { id: u64 },
     /// Computes a local route or roundtrip directly into [`ComputedRoute`] (no GeoJSON round-trip).

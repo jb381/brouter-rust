@@ -35,12 +35,14 @@ pub fn run_worker() {
         InsertRd5Reply, RouteReply, WorkerRequest, WorkerResponse,
     };
 
-    const MAX_RETAINED_EXPORTS: usize = 8;
+    const MAX_RETAINED_EXPORTS: usize = 128;
+    const MAX_RETAINED_EXPORT_NODES: usize = 500_000;
 
     struct WorkerState {
         store: WasmRouterStore,
         next_export_id: u64,
-        exports: VecDeque<(u64, LocalExports)>,
+        exports: VecDeque<(u64, usize, LocalExports)>,
+        last_clear_epoch: u64,
     }
 
     impl WorkerState {
@@ -49,21 +51,32 @@ pub fn run_worker() {
                 store: WasmRouterStore::new(),
                 next_export_id: 1,
                 exports: VecDeque::new(),
+                last_clear_epoch: 0,
             }
         }
 
         fn store_exports(&mut self, exp: LocalExports) -> u64 {
             let id = self.next_export_id;
             self.next_export_id = self.next_export_id.wrapping_add(1).max(1);
-            if self.exports.len() >= MAX_RETAINED_EXPORTS {
+            let nodes = exp.node_count();
+            self.exports.push_back((id, nodes, exp));
+            loop {
+                let total_nodes: usize = self.exports.iter().map(|(_, n, _)| *n).sum();
+                if self.exports.len() <= MAX_RETAINED_EXPORTS
+                    && (self.exports.len() <= 1 || total_nodes <= MAX_RETAINED_EXPORT_NODES)
+                {
+                    break;
+                }
                 self.exports.pop_front();
             }
-            self.exports.push_back((id, exp));
             id
         }
 
         fn find_exports(&self, id: u64) -> Option<&LocalExports> {
-            self.exports.iter().find(|(k, _)| *k == id).map(|(_, v)| v)
+            self.exports
+                .iter()
+                .find(|(k, _, _)| *k == id)
+                .map(|(_, _, v)| v)
         }
     }
 
@@ -106,25 +119,37 @@ pub fn run_worker() {
 
             let mut st = state.borrow_mut();
             match req {
-                WorkerRequest::InsertRd5 { id, filename } => {
-                    let result = match transferred_buf {
-                        Some(array_buf) => {
-                            let incoming_len = u64::from(array_buf.byte_length());
-                            // Validate canonical filename and memory budget BEFORE allocating in WASM memory.
-                            match st.store.validate_and_check_budget(&filename, incoming_len) {
-                                Ok(_) => {
-                                    let bytes = js_sys::Uint8Array::new(&array_buf).to_vec();
-                                    st.store.insert_rd5(&filename, bytes).map(|out| InsertRd5Reply {
-                                        info: out.info,
-                                        total_bytes: out.total_bytes,
-                                        memory_warning: out.memory_warning,
-                                        segments: st.store.list_segments(),
-                                    })
+                WorkerRequest::InsertRd5 {
+                    id,
+                    filename,
+                    upload_epoch,
+                } => {
+                    let result = if upload_epoch < st.last_clear_epoch {
+                        Err("Upload was cancelled because local tiles were cleared.".to_owned())
+                    } else {
+                        match transferred_buf {
+                            Some(array_buf) => {
+                                let incoming_len = u64::from(array_buf.byte_length());
+                                // Validate canonical filename and memory budget BEFORE allocating in WASM memory.
+                                match st.store.validate_and_check_budget(&filename, incoming_len) {
+                                    Ok(_) => {
+                                        let bytes = js_sys::Uint8Array::new(&array_buf).to_vec();
+                                        st.store.insert_rd5(&filename, bytes).map(|out| {
+                                            InsertRd5Reply {
+                                                info: out.info,
+                                                total_bytes: out.total_bytes,
+                                                memory_warning: out.memory_warning,
+                                                segments: st.store.list_segments(),
+                                            }
+                                        })
+                                    }
+                                    Err(e) => Err(e),
                                 }
-                                Err(e) => Err(e),
+                            }
+                            None => {
+                                Err(format!("missing transferred ArrayBuffer for `{filename}`"))
                             }
                         }
-                        None => Err(format!("missing transferred ArrayBuffer for `{filename}`")),
                     };
                     post_response(&scope_for_msg, &WorkerResponse::InsertRd5 { id, result });
                 }
@@ -141,7 +166,8 @@ pub fn run_worker() {
                         },
                     );
                 }
-                WorkerRequest::ClearSegments { id } => {
+                WorkerRequest::ClearSegments { id, upload_epoch } => {
+                    st.last_clear_epoch = st.last_clear_epoch.max(upload_epoch);
                     st.store.clear_segments();
                     st.exports.clear();
                     post_response(

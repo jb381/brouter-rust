@@ -221,6 +221,12 @@ impl LocalExports {
         Self { track }
     }
 
+    /// Returns the number of track nodes used to budget the worker's export LRU cache.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub fn node_count(&self) -> usize {
+        self.track.nodes.len()
+    }
+
     /// Formats the stored track using wire POIs (used by the Web Worker).
     pub fn export_wire(
         &self,
@@ -361,17 +367,20 @@ impl WasmRouterStore {
         }
 
         let existing = self.source.segment_size(&canonical).unwrap_or(0);
-        let projected = self
-            .source
-            .total_bytes()
+        let loaded_bytes = self.source.total_bytes();
+        let projected = loaded_bytes
             .saturating_sub(existing)
             .saturating_add(incoming_bytes);
-        if projected > self.max_tile_bytes {
+        // During replacement/validation the old tile stays resident while the incoming
+        // bytes are copied into WASM linear memory, so budget for that transient peak too.
+        let transient_peak = loaded_bytes.saturating_add(incoming_bytes);
+        if projected > self.max_tile_bytes || transient_peak > self.max_tile_bytes {
             let incoming_mb = incoming_bytes as f64 / 1_048_576.0;
-            let loaded_mb = self.source.total_bytes() as f64 / 1_048_576.0;
+            let loaded_mb = loaded_bytes as f64 / 1_048_576.0;
+            let peak_mb = transient_peak as f64 / 1_048_576.0;
             let limit_mb = self.max_tile_bytes as f64 / 1_048_576.0;
             return Err(format!(
-                "Loading `{canonical}.rd5` ({incoming_mb:.1} MB) exceeds the {limit_mb:.0} MB browser WASM tile memory budget ({loaded_mb:.1} MB currently loaded). Clear unused tiles first."
+                "Loading `{canonical}.rd5` ({incoming_mb:.1} MB, peak {peak_mb:.1} MB with {loaded_mb:.1} MB currently resident) exceeds the {limit_mb:.0} MB browser WASM tile memory budget. Clear unused tiles first."
             ));
         }
 
@@ -731,15 +740,29 @@ mod tests {
         assert!(!store.remove_segment("E5_N50.rd5"));
         assert!(store.list_segments().is_empty());
 
-        // Memory budget warning and hard cap
-        let mut tight = WasmRouterStore::new().with_memory_limits(rd5_len / 2, rd5_len + 16);
+        // Memory budget warning and hard cap (allow room for transient old + new during replacement)
+        let mut tight = WasmRouterStore::new().with_memory_limits(rd5_len / 2, rd5_len * 2 + 16);
         let warned = tight.insert_rd5("E5_N50.rd5", rd5.clone()).expect("fits cap");
         assert!(warned.memory_warning.is_some());
         // Replacing the same tile stays within budget because old tile size is subtracted
         let replaced = tight.insert_rd5("E5_N50.rd5", rd5.clone()).expect("replace fits cap");
         assert_eq!(replaced.total_bytes, rd5_len);
         // Adding a second tile exceeding hard cap is rejected before allocation
-        assert!(tight.validate_and_check_budget("E10_N50.rd5", rd5_len).is_err());
+        assert!(
+            tight
+                .validate_and_check_budget("E10_N50.rd5", rd5_len + 32)
+                .is_err()
+        );
+        // A replacement whose transient old + new allocation exceeds the cap is rejected too
+        let mut peak_cap = WasmRouterStore::new().with_memory_limits(rd5_len / 2, rd5_len + 16);
+        peak_cap
+            .insert_rd5("E5_N50.rd5", rd5.clone())
+            .expect("first tile fits");
+        assert!(
+            peak_cap
+                .insert_rd5("E5_N50.rd5", rd5.clone())
+                .is_err()
+        );
 
         // Clear removes all
         rd5.clear();

@@ -144,6 +144,17 @@ pub fn App() -> impl IntoView {
     let state = UiState::new();
     let tools_open = RwSignal::new(false);
     let wasm_client = StoredValue::new_local(WasmRouterClient::new());
+    wasm_client.with_value(|client| {
+        client.set_failure_callback(move |detail| {
+            state.wasm_upload_gen.update(|g| *g += 1);
+            state.local_segments.set(Vec::new());
+            state.local_exports.set(None);
+            state.loading.set(false);
+            state.error.set(Some(format!(
+                "Local WASM worker stopped ({detail}); loaded tiles were cleared. Reload tiles to continue offline routing."
+            )));
+        });
+    });
 
     // Restore initial state from URL hash permalink if present
     let initial_permalink = web_sys::window()
