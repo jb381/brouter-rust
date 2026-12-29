@@ -309,5 +309,5 @@ openssl rand -hex 32 | tr -d '\n' | gcloud secrets versions add brouter-mcp-toke
 
 `--max-instances=4` in [`.github/workflows/deploy.yml`](../.github/workflows/deploy.yml) limits scaling, but four instances running all month would still cost about $650, and ordinary budget alerts only send emails. Set up both of these in **GCP Console → Billing → Budgets & alerts**:
 
-1. A [**spend cap budget**](https://docs.cloud.google.com/billing/docs/how-to/budgets-spend-caps) for this project and the **Cloud Run** service, monthly, e.g. **$20**. When usage passes the amount, Cloud Run pauses until the next month or until you lift the cap. It counts list prices before the free tier and can overshoot slightly.
-2. An alerts-only budget for the whole project (e.g. **€10/month**) with alerts at **50% / 90% / 100%**, which also covers storage, images and egress.
+1. A [**spend cap budget**](https://docs.cloud.google.com/billing/docs/how-to/budgets-spend-caps) for this project and the **Cloud Run** service, monthly, e.g. **$20**. When usage passes the amount, Cloud Run pauses until the next month or until you lift the cap. It counts list prices before the free tier, so keep it well above $5, and it can overshoot slightly.
+2. An alerts-only budget for the whole project (e.g. **$10/month**) with alerts at **50% / 90% / 100%**, which also covers storage, images and egress.

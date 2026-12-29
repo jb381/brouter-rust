@@ -266,7 +266,7 @@ jobs:
             --port=17777 \
             --cpu=2 \
             --memory=6Gi \
-            --concurrency=2 \
+            --concurrency=3 \
             --min-instances=0 \
             --max-instances=4 \
             --timeout=60s \
