@@ -191,11 +191,6 @@ impl WayEvaluator {
         self.decode_forbidden = decode_forbidden;
     }
 
-    /// Size in bytes of an inline `CachedEval` entry (useful for diagnostics & benchmarks).
-    pub const fn cached_eval_inline_bytes() -> usize {
-        std::mem::size_of::<CachedEval>()
-    }
-
     /// Returns `(entries_len, outputs_slab_bytes)` for memory footprint verification.
     pub fn cache_memory_stats(&self) -> (usize, usize) {
         (
@@ -1097,9 +1092,9 @@ mod tests {
             }
             let profile =
                 CompiledProfile::from_file(&path, Arc::clone(&lookups), &HashMap::new()).unwrap();
-            assert!(!profile.way.uses_foreign_vars);
+            assert!(!profile.way.program.uses_foreign_vars);
             assert!(profile.way.foreign_var_indices.is_empty());
-            if profile.node.uses_foreign_vars {
+            if profile.node.program.uses_foreign_vars {
                 assert_eq!(
                     profile.node.foreign_var_indices,
                     vec![9],
@@ -1132,7 +1127,7 @@ assign initialcost = if use_foreign then way:priorityclassifier else 42
         let dead_prof =
             CompiledProfile::compile("dead_foreign", dead_src, lookups, &HashMap::new(), false)
                 .unwrap();
-        assert!(!dead_prof.node.uses_foreign_vars);
+        assert!(!dead_prof.node.program.uses_foreign_vars);
         assert!(dead_prof.node.foreign_var_indices.is_empty());
     }
 
@@ -1248,7 +1243,7 @@ assign maxspeed = way:turncost
             CompiledProfile::compile("f2", src_2, Arc::clone(&lookups), &HashMap::new(), false)
                 .unwrap(),
         );
-        assert!(prof_2.node.uses_foreign_vars);
+        assert!(prof_2.node.program.uses_foreign_vars);
         assert_eq!(prof_2.node.foreign_var_indices.len(), 2);
 
         let mut eval_2 = NodeEvaluator::new(Arc::clone(&prof_2));
@@ -1321,7 +1316,7 @@ assign initialcost = add add add add way:costfactor way:turncost way:initialcost
             CompiledProfile::compile("f5", src_5, Arc::clone(&lookups), &HashMap::new(), false)
                 .unwrap(),
         );
-        assert!(prof_5.node.uses_foreign_vars);
+        assert!(prof_5.node.program.uses_foreign_vars);
         assert_eq!(prof_5.node.foreign_var_indices.len(), 5);
 
         let mut eval_5 = NodeEvaluator::new(Arc::clone(&prof_5));

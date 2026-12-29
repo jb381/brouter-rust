@@ -39,8 +39,8 @@ use crate::types::{
     IndexedField, ListProfilesRequest, ListProfilesResponse, ListSegmentsResponse, NogoCircleInput,
     NogoShapeInput, PlanRoundtripRequest, PlanRouteRequest, PointInfoItem, RouteRequestParams,
     RouteSummaryResponse, SegmentTileInfo, ValidateProfileRequest, ValidateProfileResponse,
-    build_ui_permalink, round_distance_km, summarize_route, to_waypoint_input,
-    track_bbox_and_elevation, validate_export_filename,
+    build_ui_permalink, round_distance_km, summarize_route, to_waypoint_input, track_bbox,
+    validate_export_filename,
 };
 
 const MAX_WAYPOINTS: usize = 50;
@@ -1305,7 +1305,7 @@ impl BrouterMcpServer {
                 };
 
                 // Pre-compute response metadata before entering the commit phase
-                let (bbox, _, _) = track_bbox_and_elevation(track);
+                let bbox = track_bbox(track);
                 let ui_permalink = build_ui_permalink(
                     config.ui_base_url.as_deref(),
                     &route.waypoints,

@@ -12,7 +12,7 @@ use brouter_core::{
 use brouter_expressions::{CompiledProfile, LookupMetadata};
 use brouter_mapaccess::source::MemorySegmentReader;
 use brouter_mapaccess::{
-    MemorySegmentSource, PhysicalFile, SegmentSource, parse_segment_name, segment_base_name,
+    MemorySegmentSource, PhysicalFile, SegmentSource, parse_canonical_segment_name,
 };
 use brouter_util::RawCoord;
 
@@ -20,7 +20,7 @@ use crate::api::{
     ComputedRoute, NogoCircle, NogoPolygon, ProfileSummary, SegmentInfo, WaypointPt,
     route_from_osm_track,
 };
-use crate::worker_protocol::ExportPoi;
+use crate::worker_protocol::{ExportPoi, InsertRd5Reply};
 
 const EMBEDDED_LOOKUPS: &str = include_str!("../../../fixtures/profiles2/lookups.dat");
 const WASM_ROUTE_TIMEOUT_MS: u64 = 15_000;
@@ -267,14 +267,7 @@ impl LocalExports {
         pois: &[crate::enrichment::PinnedPoi],
         include_gpx_turns: bool,
     ) -> String {
-        let wire: Vec<ExportPoi> = pois
-            .iter()
-            .map(|p| ExportPoi {
-                name: p.sanitized_wire_name(),
-                lon: p.lon,
-                lat: p.lat,
-            })
-            .collect();
+        let wire: Vec<ExportPoi> = pois.iter().map(ExportPoi::from).collect();
         self.export_wire(fmt, &wire, include_gpx_turns)
     }
 }
@@ -339,32 +332,12 @@ impl WasmRouterStore {
         filename: &str,
         incoming_bytes: u64,
     ) -> Result<(String, i32, i32), String> {
-        let trimmed = filename.trim();
-        let base = if trimmed.len() > 4
-            && trimmed.as_bytes()[trimmed.len() - 4..].eq_ignore_ascii_case(b".rd5")
-        {
-            &trimmed[..trimmed.len() - 4]
-        } else {
-            trimmed
-        };
-        let Some((lon_min, lat_min)) = parse_segment_name(base) else {
+        let Some((canonical, lon_min, lat_min)) = parse_canonical_segment_name(filename, true)
+        else {
             return Err(format!(
-                "invalid .rd5 tile name `{filename}` (expected e.g. E5_N50.rd5)"
+                "invalid or non-canonical .rd5 tile name `{filename}` (expected e.g. E5_N50.rd5)"
             ));
         };
-        if lon_min.rem_euclid(5) != 0
-            || lat_min.rem_euclid(5) != 0
-            || !(-180..180).contains(&lon_min)
-            || !(-90..90).contains(&lat_min)
-        {
-            return Err(format!("non-canonical .rd5 tile bounds in `{filename}`"));
-        }
-        let canonical = segment_base_name(lon_min + 180, lat_min + 90);
-        if canonical != base {
-            return Err(format!(
-                "non-canonical tile name `{filename}` (expected `{canonical}.rd5`)"
-            ));
-        }
 
         let existing = self.source.segment_size(&canonical).unwrap_or(0);
         let loaded_bytes = self.source.total_bytes();
@@ -428,6 +401,22 @@ impl WasmRouterStore {
             },
             total_bytes,
             memory_warning,
+        })
+    }
+
+    /// Inserts a validated `.rd5` tile and assembles the full worker/fallback reply snapshot.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub fn insert_rd5_with_reply(
+        &mut self,
+        filename: &str,
+        bytes: Vec<u8>,
+    ) -> Result<InsertRd5Reply, String> {
+        let out = self.insert_rd5(filename, bytes)?;
+        Ok(InsertRd5Reply {
+            info: out.info,
+            total_bytes: out.total_bytes,
+            memory_warning: out.memory_warning,
+            segments: self.list_segments(),
         })
     }
 
@@ -825,7 +814,6 @@ mod tests {
         track.nodes.push(PathElement::new(coord, 400, 0, None));
         track.voice_hints = Some(VoiceHintList {
             turn_instruction_mode: TurnInstructionMode::OsmAndStyle,
-            transport_mode: 1,
             list: vec![hint],
         });
         let exports = LocalExports::new(Arc::new(track));

@@ -1226,7 +1226,7 @@
 
       const latlngs = flatToLatLngs(coordsFlat, 0, coordsFlat.length >> 1);
       // Crisp white outer casing so route stands out cleanly on OSM/CyclOSM/Topo maps
-      const casing = L.polyline(latlngs, {
+      L.polyline(latlngs, {
         color: "#ffffff",
         weight: 8,
         opacity: 0.9,
@@ -1262,7 +1262,6 @@
 
       routeCache = {
         latlngs,
-        casing,
         classicLine,
         slopeGroup,
         slopeFlat,
@@ -1538,7 +1537,6 @@
         // Lazy popup factory: build DOM subtree and listeners only when opened.
         marker.bindPopup(() => buildPoiPopup(poi, marker), {
           maxWidth: 260,
-          className: "brouter-rich-popup",
         });
       }
     },

@@ -29,6 +29,4 @@ pub trait WaypointMatcher {
     fn transfer_node(&mut self, ilon: i32, ilat: i32);
 
     fn end(&mut self);
-
-    fn has_match(&self, lon: i32, lat: i32) -> bool;
 }

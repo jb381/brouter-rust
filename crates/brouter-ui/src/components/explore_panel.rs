@@ -11,6 +11,7 @@ use crate::components::icons::{
     IconBasket, IconBike, IconChevronDown, IconCoffee, IconDroplet, IconGrid, IconMapPin,
     IconPin, IconShelter, IconSun, IconTent, IconTrain, IconWind,
 };
+use crate::components::instructions::LoadMoreBar;
 use crate::components::sidebar::format_distance;
 use crate::components::squadrats_panel::SquadratsPanel;
 use crate::enrichment::{
@@ -420,20 +421,7 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
                             }
                         />
                     </div>
-                    {move || {
-                        let total = poi_count.get();
-                        let limit = visible_pois.get().min(total);
-                        (limit < total).then(|| view! {
-                            <div class="btn-row" style="margin-top:8px;">
-                                <button on:click=move |_| visible_pois.update(|n| *n += POI_PAGE_SIZE)>
-                                    {format!("Show more (+{})", (total - limit).min(POI_PAGE_SIZE))}
-                                </button>
-                                <button on:click=move |_| visible_pois.set(total)>
-                                    {format!("Show all ({total})")}
-                                </button>
-                            </div>
-                        })
-                    }}
+                    <LoadMoreBar visible_count=visible_pois total=poi_count.into() page_size=POI_PAGE_SIZE />
                 })}
             </div>
 

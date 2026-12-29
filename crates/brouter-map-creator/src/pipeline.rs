@@ -136,8 +136,6 @@ struct RawRestriction {
     from_wid: i64,
     to_wid: i64,
     via_nid: i64,
-    via_lon: i32,
-    via_lat: i32,
     from_lon: i32,
     from_lat: i32,
     to_lon: i32,
@@ -169,8 +167,6 @@ impl RawRestriction {
             from_wid,
             to_wid,
             via_nid,
-            via_lon: 0,
-            via_lat: 0,
             from_lon: 0,
             from_lat: 0,
             to_lon: 0,
@@ -1268,11 +1264,7 @@ fn compile_segment(
         if border_nids.contains(&nid) {
             bits |= BORDER_BIT;
         }
-        let mut rests = restrictions_by_via.get(&nid).cloned().unwrap_or_default();
-        for r in &mut rests {
-            r.via_lon = rn.ilon;
-            r.via_lat = rn.ilat;
-        }
+        let rests = restrictions_by_via.get(&nid).cloned().unwrap_or_default();
         arena_nodes.push(LinkerNode {
             ilon: rn.ilon,
             ilat: rn.ilat,
@@ -1627,7 +1619,7 @@ fn write_node_data2(
 
     // 1. Turn restrictions
     for r in &node.restrictions {
-        if r.is_valid() && r.from_lon != 0 && r.to_lon != 0 {
+        if r.is_valid() {
             w.write_bool(true);
             w.write_i16(r.exceptions);
             w.write_bool(r.is_positive());

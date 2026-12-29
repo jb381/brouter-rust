@@ -46,12 +46,6 @@ impl LookupValue {
         self.aliases.push(alias.into());
     }
 
-    /// Matches primary value OR any alias (used when encoding OSM tags).
-    #[inline]
-    pub fn matches(&self, s: &str) -> bool {
-        self.primary == s || self.aliases.iter().any(|a| a == s)
-    }
-
     /// Matches ONLY primary value (used when compiling `.brf` expressions).
     #[inline]
     pub fn equals_primary(&self, s: &str) -> bool {
@@ -217,13 +211,6 @@ impl LookupTable {
         };
     }
 
-    /// Sets a lookup slot directly by numeric index (used for pseudo-tags / relations).
-    pub fn set_value_index(&self, name: &str, value_index: i32, ld: &mut [i32]) {
-        if let Some(&num) = self.name_to_idx.get(name) {
-            self.set_value_index_by_idx(num, value_index, ld);
-        }
-    }
-
     /// Sets a lookup slot directly by pre-resolved name index and value index.
     #[inline]
     pub fn set_value_index_by_idx(&self, num: usize, value_index: i32, ld: &mut [i32]) {
@@ -233,13 +220,6 @@ impl LookupTable {
             && (value_index as usize) < self.values[num].len()
         {
             ld[num] = value_index;
-        }
-    }
-
-    /// Special relation helper matching `BExpressionContext.addSmallestLookupValue`.
-    pub fn add_smallest_value_index(&self, name: &str, value_index: i32, ld: &mut [i32]) {
-        if let Some(&num) = self.name_to_idx.get(name) {
-            self.add_smallest_value_index_by_idx(num, value_index, ld);
         }
     }
 

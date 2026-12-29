@@ -7,6 +7,7 @@ use std::fmt;
 use brouter_core::OsmTrack;
 use brouter_core::climbs::{Climb, detect_climbs};
 pub use brouter_expressions::{ParamType, ProfileParamMeta};
+pub(crate) use brouter_util::is_valid_lon_lat;
 use brouter_util::RawCoord;
 use gloo_net::http::Request;
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -158,28 +159,26 @@ pub struct ComputedRoute {
 impl ComputedRoute {
     /// Returns the route's geographic bounds `(west, south, east, north)`.
     pub fn geo_bounds(&self) -> Option<(f64, f64, f64, f64)> {
-        self.bounds.or_else(|| {
-            if self.points.len() < 2 {
-                return None;
-            }
-            let (mut west, mut east) = (f64::INFINITY, f64::NEG_INFINITY);
-            let (mut south, mut north) = (f64::INFINITY, f64::NEG_INFINITY);
-            for p in &self.points {
-                west = west.min(p.lon);
-                east = east.max(p.lon);
-                south = south.min(p.lat);
-                north = north.max(p.lat);
-            }
-            Some((west, south, east, north))
-        })
+        self.bounds
+            .or_else(|| compute_geo_bounds(self.points.iter().map(|p| (p.lon, p.lat))))
     }
 }
 
-pub(crate) fn is_valid_lon_lat(lon: f64, lat: f64) -> bool {
-    lon.is_finite()
-        && lat.is_finite()
-        && (-180.0..=180.0).contains(&lon)
-        && (-90.0..=90.0).contains(&lat)
+/// Computes `(west, south, east, north)` bounding box over at least 2 `(lon, lat)` points.
+pub(crate) fn compute_geo_bounds(
+    coords: impl IntoIterator<Item = (f64, f64)>,
+) -> Option<(f64, f64, f64, f64)> {
+    let (mut west, mut east) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut south, mut north) = (f64::INFINITY, f64::NEG_INFINITY);
+    let mut count = 0usize;
+    for (lon, lat) in coords {
+        west = west.min(lon);
+        east = east.max(lon);
+        south = south.min(lat);
+        north = north.max(lat);
+        count += 1;
+    }
+    (count >= 2).then_some((west, south, east, north))
 }
 
 /// Returns evenly strided indices covering `0..len` (at most `~max_samples` points),

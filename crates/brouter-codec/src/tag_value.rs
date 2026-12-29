@@ -58,23 +58,6 @@ pub struct TagValueDecoder {
 }
 
 impl TagValueDecoder {
-    #[inline]
-    fn empty() -> Self {
-        Self {
-            root: NONE_LEAF,
-            nodes: Vec::new(),
-            leaves: Vec::new(),
-            lut: [NONE_LEAF; LUT_SIZE],
-        }
-    }
-
-    pub fn from_reader(
-        reader: &mut BitReader<'_>,
-        validator: Option<&mut dyn TagValueValidator>,
-    ) -> Self {
-        Self::try_from_reader(reader, validator).unwrap_or_else(|_| Self::empty())
-    }
-
     pub fn try_from_reader(
         reader: &mut BitReader<'_>,
         mut validator: Option<&mut dyn TagValueValidator>,
@@ -615,7 +598,7 @@ mod tests {
         }
 
         let mut r = BitReader::new(&encoded);
-        let dec = TagValueDecoder::from_reader(&mut r, None);
+        let dec = TagValueDecoder::try_from_reader(&mut r, None).unwrap();
         for &expected in &seq {
             let got = dec.decode_tag_value_set(&mut r).map(|w| w.data.as_ref());
             assert_eq!(got, expected);

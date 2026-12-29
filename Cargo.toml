@@ -43,7 +43,7 @@ tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["cors", "compression-gzip", "fs", "trace"] }
 clap = { version = "4", features = ["derive"] }
 prost = "0.13"
-rmcp = { version = "3.12", default-features = false, features = ["base64", "macros", "server", "transport-io", "transport-streamable-http-server"] }
+rmcp = { version = "3.12", default-features = false, features = ["macros", "server", "transport-io", "transport-streamable-http-server"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 schemars = "1"
 

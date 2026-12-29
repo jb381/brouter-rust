@@ -57,6 +57,7 @@ struct StringTable {
 #[derive(Clone, PartialEq, Message)]
 struct SkipMessage {}
 
+#[cfg(test)]
 #[derive(Clone, PartialEq, Message)]
 struct PrimitiveBlock {
     #[prost(message, required, tag = "1")]
@@ -71,6 +72,7 @@ struct PrimitiveBlock {
     lon_offset: Option<i64>,
 }
 
+#[cfg(test)]
 #[derive(Clone, PartialEq, Message)]
 struct PrimitiveGroup {
     #[prost(message, repeated, tag = "1")]
@@ -195,8 +197,9 @@ pub struct ParsedRelation<'a> {
     pub via_nids: &'a [i64],
 }
 
-/// Visitor trait invoked while streaming an OSM `.pbf` file.
-pub trait PbfVisitor {
+/// Reference single-pass visitor trait used by unit tests to verify two-pass PBF parity.
+#[cfg(test)]
+trait PbfVisitor {
     fn on_node(&mut self, id: i64, coord: RawCoord, tags: &[(&str, &str)]) -> Result<()>;
     fn on_way(&mut self, id: i64, node_ids: &[i64], tags: &[(&str, &str)]) -> Result<()>;
     fn on_relation(&mut self, rel: ParsedRelation<'_>) -> Result<()>;
@@ -215,15 +218,9 @@ pub(crate) trait PbfPass2Visitor {
     fn on_node(&mut self, id: i64, coord: RawCoord, tags: &[(&str, &str)]) -> Result<()>;
 }
 
-/// Streams an OSM `.pbf` file from disk, invoking `visitor` for every node, way, and relation.
-pub fn parse_pbf_file(path: &Path, visitor: &mut impl PbfVisitor) -> Result<()> {
-    let file = File::open(path)?;
-    let mut reader = BufReader::with_capacity(PBF_BUF_READER_CAPACITY, file);
-    parse_pbf_reader(&mut reader, visitor)
-}
-
-/// Streams an OSM `.pbf` byte stream, invoking `visitor` for every primitive.
-pub fn parse_pbf_reader<R: Read>(reader: &mut R, visitor: &mut impl PbfVisitor) -> Result<()> {
+/// Reference single-pass `.pbf` byte stream reader kept for unit-test parity verification.
+#[cfg(test)]
+fn parse_pbf_reader<R: Read>(reader: &mut R, visitor: &mut impl PbfVisitor) -> Result<()> {
     let mut len_buf = [0u8; 4];
     let mut header_buf = Vec::new();
     let mut blob_buf = Vec::new();
@@ -353,8 +350,10 @@ pub fn parse_pbf_reader<R: Read>(reader: &mut R, visitor: &mut impl PbfVisitor) 
     Ok(())
 }
 
+#[cfg(test)]
 struct AllNodesAdapter<'a, V>(&'a mut V);
 
+#[cfg(test)]
 impl<V: PbfVisitor> PbfPass2Visitor for AllNodesAdapter<'_, V> {
     #[inline]
     fn want_node(&self, _id: i64) -> bool {
@@ -1116,7 +1115,6 @@ fn decode_string_table(st: &StringTable) -> Vec<Cow<'_, str>> {
         .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn visit_nodes<'a>(
     nodes: &[PbfNode],
     strings: &'a [Cow<'a, str>],
@@ -1145,7 +1143,6 @@ fn visit_nodes<'a>(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn visit_dense_nodes<'a>(
     dense: &DenseNodes,
     strings: &'a [Cow<'a, str>],

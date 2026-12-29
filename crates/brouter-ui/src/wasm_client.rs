@@ -27,9 +27,7 @@ use crate::wasm_engine::{LocalExports, WasmRouterStore, embedded_profile_source}
 use crate::worker_protocol::InsertRd5Reply;
 
 #[cfg(target_arch = "wasm32")]
-use crate::worker_protocol::{
-    ExportFormatWire, ExportPoi, RouteReply, WorkerRequest, WorkerResponse,
-};
+use crate::worker_protocol::{ExportPoi, RouteReply, WorkerRequest, WorkerResponse};
 
 /// Handle to a lazily formatted local WASM route export (either stored in the worker or inline fallback).
 #[derive(Debug, Clone)]
@@ -168,7 +166,6 @@ struct ClientInner {
     /// Latest clear-tiles upload epoch, used to reject superseded uploads in inline fallback.
     clear_epoch: u64,
     /// Optional UI callback invoked when an already-ready worker fails mid-session.
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     failure_callback: Option<Rc<dyn Fn(String)>>,
     #[cfg(target_arch = "wasm32")]
     backend: BackendState,
@@ -460,14 +457,7 @@ impl WasmRouterClient {
             };
             store.validate_and_check_budget(&filename, u64::from(buffer.byte_length()))?;
             let bytes = js_sys::Uint8Array::new(&buffer).to_vec();
-            let out = store.insert_rd5(&filename, bytes)?;
-            let segments = store.list_segments();
-            Ok(InsertRd5Reply {
-                info: out.info,
-                total_bytes: out.total_bytes,
-                memory_warning: out.memory_warning,
-                segments,
-            })
+            store.insert_rd5_with_reply(&filename, bytes)
         }
     }
 
@@ -591,16 +581,7 @@ impl WasmRouterClient {
                     let mut inner = self.inner.borrow_mut();
                     let id = Self::next_req_id(&mut inner);
                     if let BackendState::Ready { handle } = &inner.backend {
-                        let req = WorkerRequest::Route {
-                            id,
-                            waypoints: args.waypoints,
-                            nogos: args.nogos,
-                            nogo_polygons: args.nogo_polygons,
-                            profile_source: args.profile_source,
-                            overrides: args.overrides,
-                            alternative_idx: args.alternative_idx,
-                            roundtrip: args.roundtrip,
-                        };
+                        let req = build_route_request(id, args);
                         let res = Self::post_json(&handle.worker, &req);
                         if res.is_ok() {
                             inner.pending.insert(id, PendingReply::Route(tx));
@@ -646,14 +627,7 @@ impl WasmRouterClient {
                 #[cfg(target_arch = "wasm32")]
                 {
                     let (session, export_id) = (*session, *export_id);
-                    let wire_pois: Vec<ExportPoi> = pois
-                        .iter()
-                        .map(|p| ExportPoi {
-                            name: p.sanitized_wire_name(),
-                            lon: p.lon,
-                            lat: p.lat,
-                        })
-                        .collect();
+                    let wire_pois: Vec<ExportPoi> = pois.iter().map(ExportPoi::from).collect();
                     let (tx, rx) = oneshot();
                     let send_res = {
                         let mut inner = self.inner.borrow_mut();
@@ -665,7 +639,7 @@ impl WasmRouterClient {
                             let req = WorkerRequest::Export {
                                 id,
                                 export_id,
-                                format: ExportFormatWire::from(format),
+                                format,
                                 pois: wire_pois,
                                 include_gpx_turns,
                             };
@@ -714,6 +688,20 @@ fn run_inline_route(
 }
 
 #[cfg(target_arch = "wasm32")]
+fn build_route_request(id: u64, args: LocalRouteArgs) -> WorkerRequest {
+    WorkerRequest::Route {
+        id,
+        waypoints: args.waypoints,
+        nogos: args.nogos,
+        nogo_polygons: args.nogo_polygons,
+        profile_source: args.profile_source,
+        overrides: args.overrides,
+        alternative_idx: args.alternative_idx,
+        roundtrip: args.roundtrip,
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
 fn dispatch_interactive_route(
     inner: &mut ClientInner,
     args: LocalRouteArgs,
@@ -721,16 +709,7 @@ fn dispatch_interactive_route(
 ) {
     let id = WasmRouterClient::next_req_id(inner);
     let send_res = if let BackendState::Ready { handle } = &inner.backend {
-        let req = WorkerRequest::Route {
-            id,
-            waypoints: args.waypoints,
-            nogos: args.nogos,
-            nogo_polygons: args.nogo_polygons,
-            profile_source: args.profile_source,
-            overrides: args.overrides,
-            alternative_idx: args.alternative_idx,
-            roundtrip: args.roundtrip,
-        };
+        let req = build_route_request(id, args);
         WasmRouterClient::post_json(&handle.worker, &req)
     } else {
         Err("Local WASM worker is not ready".to_owned())

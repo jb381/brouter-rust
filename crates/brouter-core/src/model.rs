@@ -1065,7 +1065,6 @@ impl<'a> PreparedLink<'a> {
 
 /// Expands a single incoming `origin` state across a pre-evaluated [`PreparedLink`] during
 /// non-detail A\* search (`holder_buf.len() > 1`), avoiding repeated link-invariant work.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn advance_prepared_link<M: SearchModel>(
     prepared: &PreparedLink<'_>,
     origin: &PathState<M::State>,

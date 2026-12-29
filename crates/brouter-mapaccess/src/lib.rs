@@ -22,7 +22,7 @@ pub use physical_file::PhysicalFile;
 pub use source::{FileSegmentReader, FileSegmentSource};
 pub use source::{
     MemorySegmentSource, SegmentBounds, SegmentReader, SegmentSource, SubTileBytes,
-    parse_segment_name, segment_base_name,
+    parse_canonical_segment_name, parse_segment_name, segment_base_name,
 };
 pub use turn_restriction::{TurnRestriction, is_turn_forbidden};
 pub use waypoint::{

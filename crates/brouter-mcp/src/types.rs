@@ -6,6 +6,7 @@ use std::fmt;
 use brouter_core::{OsmTrack, OutputFormat, RouteOutput, format_track};
 use brouter_mapaccess::SegmentBounds;
 use brouter_util::RawCoord;
+pub use brouter_util::is_valid_lon_lat;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -26,14 +27,6 @@ pub struct Coordinate {
     /// When `true`, connect directly (beeline) from this waypoint to the next.
     #[serde(default)]
     pub direct: bool,
-}
-
-/// Returns `true` when `(lon, lat)` are finite WGS84 coordinates within valid bounds.
-pub fn is_valid_lon_lat(lon: f64, lat: f64) -> bool {
-    lon.is_finite()
-        && lat.is_finite()
-        && (-180.0..=180.0).contains(&lon)
-        && (-90.0..=90.0).contains(&lat)
 }
 
 /// Zero-allocation display helper for indexed request fields (e.g. `waypoints[0]`).
@@ -788,17 +781,15 @@ fn track_summary_stats(track: &OsmTrack, breakdown_limit: usize) -> TrackSummary
     }
 }
 
-/// Computes the WGS84 bounding box and optional `(min_ele_m, max_ele_m)` over a track in one pass.
-pub fn track_bbox_and_elevation(track: &OsmTrack) -> (Option<BoundingBox>, Option<f64>, Option<f64>) {
+/// Computes the WGS84 bounding box over a track in one pass.
+pub fn track_bbox(track: &OsmTrack) -> Option<BoundingBox> {
     if track.nodes.is_empty() {
-        return (None, None, None);
+        return None;
     }
     let mut min_lon = f64::INFINITY;
     let mut min_lat = f64::INFINITY;
     let mut max_lon = f64::NEG_INFINITY;
     let mut max_lat = f64::NEG_INFINITY;
-    let mut ele_min = f64::INFINITY;
-    let mut ele_max = f64::NEG_INFINITY;
 
     for node in &track.nodes {
         let ll = node.coord.to_lon_lat();
@@ -806,23 +797,14 @@ pub fn track_bbox_and_elevation(track: &OsmTrack) -> (Option<BoundingBox>, Optio
         min_lat = min_lat.min(ll.lat);
         max_lon = max_lon.max(ll.lon);
         max_lat = max_lat.max(ll.lat);
-        if node.selev != i16::MIN {
-            let e = f64::from(node.selev) / 4.0;
-            ele_min = ele_min.min(e);
-            ele_max = ele_max.max(e);
-        }
     }
 
-    (
-        Some(BoundingBox {
-            min_lon,
-            min_lat,
-            max_lon,
-            max_lat,
-        }),
-        ele_min.is_finite().then_some((ele_min * 10.0).round() / 10.0),
-        ele_max.is_finite().then_some((ele_max * 10.0).round() / 10.0),
-    )
+    Some(BoundingBox {
+        min_lon,
+        min_lat,
+        max_lon,
+        max_lat,
+    })
 }
 
 /// Converts integer distance in meters to kilometers rounded to 2 decimal places.

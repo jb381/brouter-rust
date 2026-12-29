@@ -18,12 +18,23 @@ import threading
 import time
 from collections import defaultdict
 from pathlib import Path
-from typing import Any, Callable, Iterable, Sequence
+from typing import Any, Callable, Sequence
 
 
 # ---------------------------------------------------------------------------
 # Statistics
 # ---------------------------------------------------------------------------
+
+
+def fmt_opt(value: Any, digits: int = 2, signed: bool = False, default: str = "n/a") -> str:
+    """Format an optional float with fixed decimals, falling back to ``default``."""
+    if value is None:
+        return default
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return default
+    return f"{num:+.{digits}f}" if signed else f"{num:.{digits}f}"
 
 
 def quantile(sorted_vals: Sequence[float], p: float) -> float:
