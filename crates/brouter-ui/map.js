@@ -35,6 +35,8 @@
   let resizeObserver = null;
   let resizeRaf = null;
 
+  const BASE_LAYER_KEY = "brouter_base_layer";
+
   const LINE_CAPS = { lineJoin: "round", lineCap: "round", interactive: false };
   const SLOPE_PALETTE = [
     "#15803d",
@@ -70,6 +72,20 @@
       return JSON.parse(jsonStr);
     } catch (err) {
       console.warn(`[brouter-map] Failed to parse JSON in ${label}:`, err);
+      return null;
+    }
+  }
+
+  // Leaflet reports longitudes beyond ±180° when the view shows a neighbouring world copy.
+  function lonLat(latlng) {
+    const { lng, lat } = latlng.wrap();
+    return [lng, lat];
+  }
+
+  function savedBaseLayer() {
+    try {
+      return localStorage.getItem(BASE_LAYER_KEY);
+    } catch {
       return null;
     }
   }
@@ -740,7 +756,11 @@
     },
 
     fitGeoBounds(west, south, east, north) {
-      map?.fitBounds([[south, west], [north, east]], { padding: [40, 40] });
+      map?.fitBounds([[south, west], [north, east]], { padding: [40, 40], maxZoom: 17 });
+    },
+
+    setView(lon, lat, zoom) {
+      map?.setView([lat, lon], zoom, { animate: false });
     },
 
     setSquadratsCallbacks(onVisibleChange) {
@@ -861,7 +881,7 @@
         "osm-de"
       );
       const osm = attachTileErrorHandler(
-        L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+        L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
           maxZoom: 19,
           attribution: "&copy; OpenStreetMap contributors",
         }),
@@ -896,11 +916,28 @@
         "satellite"
       );
 
+      const baseLayers = {
+        "OSM Germany": osmDe,
+        OpenStreetMap: osm,
+        CyclOSM: cyclosm,
+        OpenTopoMap: topo,
+        Satellite: satellite,
+      };
+      const savedBase = savedBaseLayer();
+
       map = L.map(container, {
         center: [initialLat, initialLon],
         zoom: initialZoom,
-        layers: [osmDe],
+        layers: [Object.hasOwn(baseLayers, savedBase) ? baseLayers[savedBase] : osmDe],
         zoomControl: false,
+        worldCopyJump: true,
+      });
+      map.on("baselayerchange", ({ name }) => {
+        try {
+          localStorage.setItem(BASE_LAYER_KEY, name);
+        } catch {
+          // Blocked or full storage only means the choice is not remembered.
+        }
       });
       // Mount shared Canvas renderer before SVG renderer inside overlayPane so
       // SVG route-selection highlights always paint above Canvas route polylines.
@@ -936,13 +973,7 @@
 
       L.control
         .layers(
-          {
-            "OSM Germany": osmDe,
-            OpenStreetMap: osm,
-            CyclOSM: cyclosm,
-            OpenTopoMap: topo,
-            Satellite: satellite,
-          },
+          baseLayers,
           {
             "Waymarked Cycling": waymarkedLayer("cycling"),
             "Waymarked Hiking": waymarkedLayer("hiking"),
@@ -963,13 +994,14 @@
       L.control.scale({ imperial: false, position: "bottomleft" }).addTo(map);
 
       map.on("click", (e) => {
-        if (callbacks.onMapClick) callbacks.onMapClick(e.latlng.lng, e.latlng.lat);
+        if (callbacks.onMapClick) callbacks.onMapClick(...lonLat(e.latlng));
       });
 
       map.on("moveend", () => {
         if (callbacks.onViewChange && map) {
           const c = map.getCenter();
-          callbacks.onViewChange(map.getZoom(), c.lat, c.lng, locationControl.privateView(c));
+          const [lon, lat] = lonLat(c);
+          callbacks.onViewChange(map.getZoom(), lat, lon, locationControl.privateView(c));
         }
       });
 
@@ -1075,8 +1107,8 @@
           marker.bindTooltip(tip, { direction: "top", offset: [0, -17] });
           marker.on("dragend", (ev) => {
             if (marker._wptLocked) return;
-            const ll = ev.target.getLatLng();
-            if (callbacks.onWaypointDrag) callbacks.onWaypointDrag(marker._wptIdx, ll.lng, ll.lat);
+            const position = lonLat(ev.target.getLatLng());
+            if (callbacks.onWaypointDrag) callbacks.onWaypointDrag(marker._wptIdx, ...position);
           });
           marker.on("contextmenu", (ev) => {
             if (marker._wptLocked) return;
@@ -1224,7 +1256,7 @@
         "Click route to insert a via-point",
         { sticky: true, opacity: 0.9 },
         (ev) => {
-          if (callbacks.onRouteClick) callbacks.onRouteClick(ev.latlng.lng, ev.latlng.lat);
+          if (callbacks.onRouteClick) callbacks.onRouteClick(...lonLat(ev.latlng));
         }
       );
 
@@ -1475,11 +1507,12 @@
     getBounds() {
       if (!map) return "";
       const b = map.getBounds();
+      // A wide view reaches into neighbouring world copies, which place queries reject.
       return JSON.stringify({
-        south: b.getSouth(),
-        west: b.getWest(),
-        north: b.getNorth(),
-        east: b.getEast(),
+        south: Math.max(b.getSouth(), -90),
+        west: Math.max(b.getWest(), -180),
+        north: Math.min(b.getNorth(), 90),
+        east: Math.min(b.getEast(), 180),
       });
     },
 
@@ -1513,8 +1546,8 @@
     setWeatherPoints(jsonStr) {
       if (!map || !weatherLayer) return;
       weatherLayer.clearLayers();
-      const pts = JSON.parse(jsonStr);
-      if (!pts || pts.length === 0) return;
+      const pts = safeParseJson(jsonStr, "setWeatherPoints");
+      if (!Array.isArray(pts)) return;
 
       for (const wp of pts) {
         // Rotate arrow toward direction wind blows TO (wind_from + 180 deg)

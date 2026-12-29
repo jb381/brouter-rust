@@ -96,6 +96,14 @@ impl ParcoursSegment {
 /// Identifies a free routing leg connecting the end of `from_segment_id` to the start of `to_segment_id`.
 pub type FreeLegKey = (u64, u64);
 
+fn replace_if_changed<T: PartialEq>(slot: &mut T, value: T) -> bool {
+    let changed = *slot != value;
+    if changed {
+        *slot = value;
+    }
+    changed
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SavedFreeLeg {
     /// Intermediate via-points between the anchored start (`from.end`) and end (`to.start`).
@@ -107,6 +115,8 @@ pub struct SavedFreeLeg {
     pub param_overrides: HashMap<String, String>,
     pub alternative_idx: u8,
     pub route: Option<Arc<ComputedRoute>>,
+    /// `route` was computed for earlier inputs and its replacement has not arrived yet.
+    pub route_outdated: bool,
     pub error: Option<String>,
 }
 
@@ -124,6 +134,7 @@ impl SavedFreeLeg {
             param_overrides,
             alternative_idx: 0,
             route: None,
+            route_outdated: false,
             error: None,
         }
     }
@@ -147,12 +158,36 @@ impl SavedFreeLeg {
         out
     }
 
-    /// Updates `start_direct` and `via_waypoints` from an editor waypoint list `[start, ...vias, end]`.
-    pub fn update_from_editor_waypoints(&mut self, wpts: &[WaypointPt]) {
-        if wpts.len() >= 2 {
-            self.start_direct = wpts[0].direct;
-            self.via_waypoints = wpts[1..wpts.len() - 1].to_vec();
+    /// Copies the planner inputs (`wpts` is `[start, ...vias, end]`) into this leg and
+    /// flags the saved route as outdated if any of them changed.
+    pub fn update_from_editor(
+        &mut self,
+        wpts: &[WaypointPt],
+        profile: String,
+        custom_profile_id: Option<String>,
+        param_overrides: HashMap<String, String>,
+        alternative_idx: u8,
+    ) {
+        let mut changed = replace_if_changed(&mut self.profile, profile)
+            | replace_if_changed(&mut self.custom_profile_id, custom_profile_id)
+            | replace_if_changed(&mut self.param_overrides, param_overrides)
+            | replace_if_changed(&mut self.alternative_idx, alternative_idx);
+        if let [start, vias @ .., _end] = wpts {
+            changed |= replace_if_changed(&mut self.start_direct, start.direct)
+                | replace_if_changed(&mut self.via_waypoints, vias.to_vec());
         }
+        self.route_outdated |= changed;
+    }
+
+    pub fn set_route(&mut self, route: Arc<ComputedRoute>) {
+        self.route = Some(route);
+        self.route_outdated = false;
+        self.error = None;
+    }
+
+    pub fn clear_route(&mut self) {
+        self.route = None;
+        self.route_outdated = false;
     }
 }
 

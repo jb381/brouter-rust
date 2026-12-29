@@ -21,6 +21,13 @@ pub fn ProfileEditorModal(
         state.editor_open.set(false);
     };
 
+    let source_input = NodeRef::<leptos::html::Textarea>::new();
+    Effect::new(move |_| {
+        if let Some(input) = source_input.get() {
+            let _ = input.focus();
+        }
+    });
+
     let apply_custom = move |_| {
         let seq = state.editor_seq.get_untracked() + 1;
         state.editor_seq.set(seq);
@@ -87,7 +94,7 @@ pub fn ProfileEditorModal(
                         <span>{format!("Profile editor · {}.brf", state.active_profile_name())}</span>
                         <button on:click=move |_| close_editor()>"Close"</button>
                     </div>
-                    <textarea autofocus=true aria-label="Profile source" spellcheck="false"
+                    <textarea node_ref=source_input aria-label="Profile source" spellcheck="false"
                         prop:value=move || state.editor_source.get()
                         on:input=move |ev| {
                             state.editor_seq.update(|s| *s += 1);
@@ -101,7 +108,11 @@ pub fn ProfileEditorModal(
                     })}
                     <div class="btn-row" style="justify-content:flex-end;">
                         <button on:click=move |_| close_editor()>"Cancel"</button>
-                        <button class="primary" disabled=move || uploading.get() on:click=apply_custom>"Compile and apply"</button>
+                        <button class="primary"
+                            // Empty while the source loads, and still empty if that fails.
+                            disabled=move || uploading.get() || state.editor_source.read().trim().is_empty()
+                            on:click=apply_custom
+                        >"Compile and apply"</button>
                     </div>
                 </div>
             </div>
