@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.1] - Full-stack benchmark suite upgrade, interleaved A/B runners, and opt-in Server-Timing
+
+### Added
+- **Opt-in `Server-Timing` response headers (`brouter-server`)**: Added `brouter serve --timing-headers` and `RouterOptions` / `build_router_with_options` to emit per-stage `parse`, `queue`, `profile`, `route`, and `total` timing metrics with zero overhead when disabled (#57).
+- **Shared statistical & parity benchmark libraries (`brouter-server`, `scripts/`)**: Added zero-unsafe `brouter_server::bench_stats` and stdlib-only `scripts/bench_common.py` (with unit tests) providing FIPS 180-4 SHA-256 parity checks, R-7 quantiles, median/IQR/MAD/CV, seeded paired bootstrap 95% CIs, significance classification, deterministic stratified sampling, and Linux `/proc` background RSS/HWM tracking (#57).
+- **Interleaved A/B binary comparison & stratified presets**: Added `--baseline-bin` vs `--candidate-bin` randomized AB/BA benchmarking to `scripts/run_route_suite.py`, deterministic stratified `smoke` / `quick` (`fast`) / `medium` / `full` presets across runners, and `docs/benchmarking.md` (#57).
+- **Workspace Criterion microbenchmarks**: Added `codec_bench` (`brouter-codec`), `util_bench` (`brouter-util`), `core_hot_bench` (`brouter-core`), and `mcp_bench` (`brouter-mcp`), plus `BuildStats::stage_timings` in `brouter-map-creator` (#57).
+- **Frontend performance comparator (`brouter-ui/e2e`)**: Added `perf_helpers.mjs` browser instrumentation (FCP/LCP, rAF pacing, Long Tasks, Web Worker boot) and `perf-compare.mjs` (`npm run perf:compare`) for structured JSON baseline comparisons (#57).
+
+### Changed
+- **Route suite corpus (`fixtures/route-suite/routes.json`)**: Expanded from 1,305 to 1,528 calibrated European routes adding `tretvieh` and `vibepacking` profiles, full 12×15 `profile_matrix` coverage, 60 `nogo_stress` cases, 10–32 waypoint chains, additive `schema_revision: 2` metadata, and `--check` drift detection (#57).
+- **Upgraded existing benchmarks & CI**: Upgraded `nogo_bench`, `expr_bench`, `mapaccess_bench`, `routing_bench`, `bench_pipeline.rs`, `bench_vs_java.py`, `07_frontend_performance.spec.mjs` (covering offline WASM worker, `.rd5` transfer, Canvas/Squadrats, and POI projection), and `.github/workflows/route-suite-bench.yml` (#57).
+
 ## [1.0.0] - Full-stack performance architecture, non-blocking offline WASM worker, and Squadrats onboarding
 
 ### Added
