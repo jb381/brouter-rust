@@ -200,8 +200,7 @@ pub fn ParcoursPanel(
                 match result {
                     Ok((route, exports)) => {
                         let route = Arc::new(route);
-                        leg.route = Some(Arc::clone(&route));
-                        leg.error = None;
+                        leg.set_route(Arc::clone(&route));
                         state.free_legs.update(|map| {
                             map.insert(key, leg);
                         });
@@ -213,11 +212,16 @@ pub fn ParcoursPanel(
                     }
                     Err(err) => {
                         failed += 1;
-                        leg.route = None;
+                        leg.clear_route();
                         leg.error = Some(err);
                         state.free_legs.update(|map| {
                             map.insert(key, leg);
                         });
+                        // Otherwise the next snapshot would save the old route again.
+                        if state.active_leg.get_untracked() == Some(key) {
+                            state.local_exports.set(None);
+                            state.route.set(None);
+                        }
                     }
                 }
             }

@@ -159,14 +159,25 @@ pub struct UiState {
     pub squadrats_seq: RwSignal<u64>,
 }
 
+/// Browser offset east of UTC at `utc_secs`, which differs across a daylight-saving change.
+#[cfg(target_arch = "wasm32")]
+pub fn tz_offset_east_min_at(utc_secs: i64) -> i32 {
+    let date = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(utc_secs as f64 * 1000.0));
+    -(date.get_timezone_offset() as i32)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn tz_offset_east_min_at(_utc_secs: i64) -> i32 {
+    0
+}
+
 fn default_clock_utc_and_tz() -> (i64, i32) {
     #[cfg(target_arch = "wasm32")]
     {
         let now_secs = (js_sys::Date::now() / 1000.0).floor() as i64;
         // Round to the nearest 5-minute mark for a clean datetime-local default
         let rounded = (now_secs / 300) * 300;
-        let tz_east_min = -(js_sys::Date::new_0().get_timezone_offset() as i32);
-        (rounded, tz_east_min)
+        (rounded, tz_offset_east_min_at(rounded))
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -399,6 +410,8 @@ impl UiState {
         let custom_profile_id = self.custom_profile_id.get_untracked();
         let param_overrides = self.param_overrides.get_untracked();
         let alternative_idx = self.alternative_idx.get_untracked();
+        // Until the pending response lands, `self.route` still shows earlier inputs.
+        let loading = self.loading.get_untracked();
         let route = self.route.get_untracked();
         let err = self.error.get_untracked();
 
@@ -410,15 +423,21 @@ impl UiState {
                     param_overrides.clone(),
                 )
             });
-            entry.update_from_editor_waypoints(&wpts);
-            entry.profile = profile;
-            entry.custom_profile_id = custom_profile_id;
-            entry.param_overrides = param_overrides;
-            entry.alternative_idx = alternative_idx;
-            if route.is_some() {
-                entry.route = route;
-                entry.error = None;
-            } else if err.is_some() {
+            entry.update_from_editor(
+                &wpts,
+                profile,
+                custom_profile_id,
+                param_overrides,
+                alternative_idx,
+            );
+            if !loading && let Some(route) = route {
+                entry.set_route(route);
+                return;
+            }
+            if entry.route_outdated {
+                entry.clear_route();
+            }
+            if !loading && err.is_some() {
                 entry.error = err;
             }
         });
@@ -443,6 +462,9 @@ impl UiState {
         // Cancel any running batch route operation and persist the outgoing active leg
         self.cancel_batch_routing();
         if self.active_leg.get_untracked().is_none() {
+            // A route still being computed is recalculated on return instead of
+            // restoring the outdated geometry it was about to replace.
+            let settled = !self.loading.get_untracked();
             let snap = NormalPlannerSnapshot {
                 waypoints: self.waypoints.get_untracked(),
                 selected_profile: self.selected_profile.get_untracked(),
@@ -452,8 +474,8 @@ impl UiState {
                 engine_backend: self.engine_backend.get_untracked(),
                 nogos: self.nogos.get_untracked(),
                 nogo_polygons: self.nogo_polygons.get_untracked(),
-                route: self.route.get_untracked(),
-                local_exports: self.local_exports.get_untracked(),
+                route: self.route.get_untracked().filter(|_| settled),
+                local_exports: self.local_exports.get_untracked().filter(|_| settled),
             };
             self.normal_snapshot.set_value(Some(snap));
         } else {
@@ -485,6 +507,8 @@ impl UiState {
         self.param_overrides.set(leg.param_overrides);
         self.alternative_idx.set(leg.alternative_idx);
         self.error.set(None);
+        self.local_exports.set(None);
+        self.route.set(leg.route);
         self.waypoints.set(wpts);
         Some((start, end))
     }
@@ -703,7 +727,7 @@ impl UiState {
         self.free_legs.update(|legs| {
             for (&(from_id, to_id), leg) in legs.iter_mut() {
                 if from_id == id || to_id == id {
-                    leg.route = None;
+                    leg.clear_route();
                     leg.error = None;
                 }
             }
@@ -1118,5 +1142,97 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[test]
+    fn switching_legs_while_routing_never_saves_another_routes_geometry() {
+        let mk_route = |distance_m| {
+            Arc::new(ComputedRoute {
+                distance_m,
+                filtered_ascend_m: 0,
+                total_time_s: 60,
+                bounds: None,
+                slope_lat_lon: Vec::new(),
+                slope_run_colors: Vec::new(),
+                slope_run_counts: Vec::new(),
+                points: Vec::new(),
+                message_rows: Vec::new(),
+                highway_breakdown: Vec::new(),
+                surface_breakdown: Vec::new(),
+                climbs: Vec::new(),
+            })
+        };
+        let owner = Owner::new();
+        owner.with(|| {
+            let state = UiState::new();
+            state.waypoints.set(vec![WaypointPt::new(8.68, 50.11), WaypointPt::new(8.80, 50.20)]);
+            state.route.set(Some(mk_route(111)));
+            let id1 = state.add_parcours_segment(mk_parsed("One", &[(8.0, 50.0), (8.1, 50.0)]));
+            let id2 = state.add_parcours_segment(mk_parsed("Two", &[(8.2, 50.0), (8.3, 50.0)]));
+            let id3 = state.add_parcours_segment(mk_parsed("Three", &[(8.4, 50.0), (8.5, 50.0)]));
+            let (first, second) = ((id1, id2), (id2, id3));
+            let saved = |key| {
+                state
+                    .free_legs
+                    .with_untracked(|legs| legs[&key].route.as_ref().map(|r| r.distance_m))
+            };
+            let shown = || state.route.get_untracked().map(|r| r.distance_m);
+
+            // Entering a leg must not show the main route as if it belonged to the leg.
+            assert!(state.select_free_leg(first).is_some());
+            assert_eq!(shown(), None);
+            state.loading.set(true);
+            assert!(state.select_free_leg(second).is_some());
+            assert_eq!(saved(first), None);
+
+            // A finished leg keeps its route while selecting it again recalculates it.
+            state.loading.set(false);
+            state.route.set(Some(mk_route(222)));
+            assert!(state.select_free_leg(first).is_some());
+            assert_eq!(saved(second), Some(222));
+            assert!(state.select_free_leg(second).is_some());
+            assert_eq!(shown(), Some(222));
+            state.loading.set(true);
+            assert!(state.select_free_leg(first).is_some());
+            assert_eq!(saved(second), Some(222));
+
+            // Leaving in the middle of an edit drops the route from before the edit.
+            state.loading.set(false);
+            assert!(state.select_free_leg(second).is_some());
+            state.waypoints.update(|w| w.insert(1, WaypointPt::new(8.35, 50.1)));
+            state.loading.set(true);
+            state.exit_free_leg(true);
+            assert_eq!(saved(second), None);
+            assert_eq!(shown(), Some(111));
+        });
+    }
+
+    #[test]
+    fn entering_a_leg_while_the_main_route_loads_recalculates_it_on_return() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let state = UiState::new();
+            let id1 = state.add_parcours_segment(mk_parsed("One", &[(8.0, 50.0), (8.1, 50.0)]));
+            let id2 = state.add_parcours_segment(mk_parsed("Two", &[(8.2, 50.0), (8.3, 50.0)]));
+            state.route.set(Some(Arc::new(ComputedRoute {
+                distance_m: 111,
+                filtered_ascend_m: 0,
+                total_time_s: 60,
+                bounds: None,
+                slope_lat_lon: Vec::new(),
+                slope_run_colors: Vec::new(),
+                slope_run_counts: Vec::new(),
+                points: Vec::new(),
+                message_rows: Vec::new(),
+                highway_breakdown: Vec::new(),
+                surface_breakdown: Vec::new(),
+                climbs: Vec::new(),
+            })));
+            state.loading.set(true);
+            assert!(state.select_free_leg((id1, id2)).is_some());
+            state.exit_free_leg(true);
+            assert_eq!(state.route.get_untracked(), None);
+            assert!(!state.skip_next_route_calc.get_untracked());
+        });
     }
 }

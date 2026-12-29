@@ -12,7 +12,7 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 use crate::api::{
     ComputedRoute, NogoPolygon, PermalinkState, ProfileSummary, WaypointPt,
     build_roundtrip_url, build_route_url, extract_missing_segment, fetch_profiles, fetch_roundtrip,
-    fetch_route, fetch_segments, find_via_insert_index, format_permalink_hash,
+    fetch_route, fetch_segments, find_via_insert_index, format_permalink_hash, is_retryable_error,
     parse_permalink_hash,
 };
 use crate::components::elevation_chart::ElevationChart;
@@ -75,6 +75,52 @@ fn handle_draw_click(state: UiState, lon: f64, lat: f64, on_waypoint: impl FnOnc
     }
 }
 
+/// Moves the map to a link's view, or around its stops when the link has none.
+fn show_link_on_map(link: &PermalinkState) {
+    if let Some((zoom, lat, lon)) = link.map_view {
+        map_bridge::set_view(lon, lat, zoom);
+    } else if let Some((w, s, e, n)) = link.waypoint_bounds() {
+        map_bridge::fit_geo_bounds(w, s, e, n);
+    }
+}
+
+/// Opens a link pasted into a running planner. Undo brings the previous stops back.
+fn open_link(state: UiState, link: PermalinkState) {
+    show_link_on_map(&link);
+    if !link.has_plan() {
+        return;
+    }
+    if state.active_leg.get_untracked().is_some() {
+        state.exit_free_leg(true);
+        // The restored route is replaced right away, so its recalculation must not be skipped.
+        state.skip_next_route_calc.set(false);
+    }
+    state.roundtrip_open.set(false);
+    state.push_history();
+    if let Some(profile) = link.profile {
+        let in_catalog = state.profiles.with_untracked(|list| {
+            list.is_empty() || list.iter().any(|p| p.name == profile)
+        });
+        if in_catalog && !profile.starts_with("custom_") {
+            state.custom_profile_id.set(None);
+            state.selected_profile.set(profile);
+        } else {
+            state.custom_profile_id.set(Some(profile));
+        }
+    }
+    state.param_overrides.set(link.profile_overrides);
+    state.alternative_idx.set(link.alternative_idx.unwrap_or(0));
+    state.nogos.set(link.nogos);
+    state.nogo_polygons.set(link.nogo_polygons);
+    state.waypoints.set(link.waypoints);
+}
+
+/// Text, links and images can be dragged too. Only files are ours to handle.
+fn dragged_files(ev: &web_sys::DragEvent) -> Option<web_sys::DataTransfer> {
+    ev.data_transfer()
+        .filter(|dt| dt.types().includes(&wasm_bindgen::JsValue::from_str("Files"), 0))
+}
+
 #[derive(Clone)]
 struct ArcPtrEq(Arc<ComputedRoute>);
 
@@ -126,8 +172,7 @@ fn commit_route_result(
                 let r_clone = Arc::clone(&route);
                 state.free_legs.update(|legs| {
                     if let Some(entry) = legs.get_mut(&key) {
-                        entry.route = Some(r_clone);
-                        entry.error = None;
+                        entry.set_route(r_clone);
                     }
                 });
             }
@@ -140,7 +185,7 @@ fn commit_route_result(
                 let e_clone = err.clone();
                 state.free_legs.update(|legs| {
                     if let Some(entry) = legs.get_mut(&key) {
-                        entry.route = None;
+                        entry.clear_route();
                         entry.error = Some(e_clone);
                     }
                 });
@@ -218,6 +263,10 @@ pub fn App() -> impl IntoView {
         .unwrap_or_default();
 
     let permalink_profile = initial_permalink.profile.clone();
+    let fit_initial_link = initial_permalink
+        .map_view
+        .is_none()
+        .then(|| initial_permalink.clone());
     if !initial_permalink.waypoints.is_empty() {
         state.waypoints.set(initial_permalink.waypoints);
     }
@@ -244,6 +293,19 @@ pub fn App() -> impl IntoView {
     state.map_view.set(Some((zoom, lat, lon)));
     // Keep the last public viewport in copied links while viewing a GPS fix.
     let permalink_view = RwSignal::new(Some((zoom, lat, lon)));
+
+    // The app rewrites the hash with `replaceState`, which stays silent. This event means
+    // a link was pasted into the address bar or the browser went back to an earlier one.
+    let hashchange_handle = window_event_listener(ev::hashchange, move |_| {
+        let link = web_sys::window()
+            .and_then(|w| w.location().hash().ok())
+            .map(|h| parse_permalink_hash(&h))
+            .unwrap_or_default();
+        open_link(state, link);
+        // Write the hash again, in case the new one was empty or had no planner state.
+        permalink_view.notify();
+    });
+    on_cleanup(move || hashchange_handle.remove());
 
     // Let focused controls handle their own keys before applying planner shortcuts.
     let keydown_handle = window_event_listener(ev::keydown, move |ev: web_sys::KeyboardEvent| {
@@ -421,6 +483,9 @@ pub fn App() -> impl IntoView {
             },
             (lat, lon, zoom),
         );
+        if let Some(link) = &fit_initial_link {
+            show_link_on_map(link);
+        }
         map_bridge::register_enrichment_callbacks(
             move |lon, lat| {
                 state.insert_via_point_smart(lon, lat);
@@ -670,11 +735,7 @@ pub fn App() -> impl IntoView {
                 let entry = legs
                     .entry(key)
                     .or_insert_with(|| SavedFreeLeg::new(sp.clone(), cp.clone(), ov_snap.clone()));
-                entry.update_from_editor_waypoints(&wpts_snap);
-                entry.profile = sp;
-                entry.custom_profile_id = cp;
-                entry.param_overrides = ov_snap;
-                entry.alternative_idx = alt;
+                entry.update_from_editor(&wpts_snap, sp, cp, ov_snap, alt);
             });
         }
 
@@ -777,6 +838,40 @@ pub fn App() -> impl IntoView {
             import_gpx_files(gpx_files, state, true);
         }
     };
+
+    // Listen on the window: a file dropped beside the map would otherwise replace the page.
+    let dragover_handle = window_event_listener(ev::dragover, move |ev| {
+        if let Some(dt) = dragged_files(&ev) {
+            ev.prevent_default();
+            let accepts = !state.editor_open.get_untracked();
+            dt.set_drop_effect(if accepts { "copy" } else { "none" });
+            if state.gpx_dragging.get_untracked() != accepts {
+                state.gpx_dragging.set(accepts);
+            }
+        }
+    });
+    let dragleave_handle = window_event_listener(ev::dragleave, move |ev| {
+        // Moving between elements also fires `dragleave`. Only leaving the window has no target.
+        if ev.related_target().is_none() {
+            state.gpx_dragging.set(false);
+        }
+    });
+    let drop_handle = window_event_listener(ev::drop, move |ev| {
+        state.gpx_dragging.set(false);
+        if let Some(dt) = dragged_files(&ev) {
+            ev.prevent_default();
+            if !state.editor_open.get_untracked()
+                && let Some(files) = dt.files()
+            {
+                load_dropped_files(files);
+            }
+        }
+    });
+    on_cleanup(move || {
+        dragover_handle.remove();
+        dragleave_handle.remove();
+        drop_handle.remove();
+    });
 
     let generate_roundtrip = move |_| {
         if state.active_leg.get_untracked().is_some() {
@@ -984,27 +1079,7 @@ pub fn App() -> impl IntoView {
                     <ShareButton state=state />
                 </Sidebar>
                 <main class="main-pane" inert=move || state.ride_tab.get().is_some()>
-                    <div
-                        class="map-wrap"
-                        on:dragover=move |ev: web_sys::DragEvent| {
-                            ev.prevent_default();
-                            if !state.gpx_dragging.get_untracked() {
-                                state.gpx_dragging.set(true);
-                            }
-                        }
-                        on:dragleave=move |_| {
-                            state.gpx_dragging.set(false);
-                        }
-                        on:drop=move |ev: web_sys::DragEvent| {
-                            ev.prevent_default();
-                            state.gpx_dragging.set(false);
-                            if let Some(dt) = ev.data_transfer()
-                                && let Some(files) = dt.files()
-                            {
-                                load_dropped_files(files);
-                            }
-                        }
-                    >
+                    <div class="map-wrap">
                         <div id="brouter-map" role="region" aria-label="Route map" on:keydown=map_keydown></div>
 
                         // Hidden multi-file input for GPX parcours & .rd5 import button
@@ -1323,6 +1398,9 @@ pub fn App() -> impl IntoView {
 
                         {move || state.error.get().map(|err| {
                             let missing_tile = extract_missing_segment(&err).map(ToOwned::to_owned);
+                            let can_retry = is_retryable_error(&err)
+                                && state.route.read_untracked().is_none()
+                                && state.waypoints.read_untracked().len() >= 2;
                             view! {
                                 <div class="map-error-toast" role="alert">
                                     <span class="map-error-msg">{err}</span>
@@ -1335,6 +1413,11 @@ pub fn App() -> impl IntoView {
                                             <IconLayers />
                                             <span>"Show tiles"</span>
                                         </button>
+                                    })}
+                                    {can_retry.then(|| view! {
+                                        <button class="map-error-action"
+                                            on:click=move |_| state.waypoints.notify()
+                                        >"Retry"</button>
                                     })}
                                     <button
                                         class="map-error-dismiss"

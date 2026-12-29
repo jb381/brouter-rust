@@ -20,7 +20,7 @@ use crate::enrichment::{
     parse_datetime_local_input, wmo_weather_label,
 };
 use crate::map_bridge;
-use crate::state::{ExploreSection, UiState};
+use crate::state::{ExploreSection, UiState, tz_offset_east_min_at};
 
 const MAX_VIEWPORT_BBOX_DEG_SQ: f64 = 0.85;
 const POI_PAGE_SIZE: usize = 50;
@@ -460,7 +460,12 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
                                 let raw = event_target_value(&ev);
                                 let tz = state.tz_offset_east_min.get_untracked();
                                 state.clear_weather();
-                                if let Some(ts) = parse_datetime_local_input(&raw, tz) {
+                                // Interpret the time with the offset in force on the chosen day.
+                                let local = parse_datetime_local_input(&raw, tz)
+                                    .map(tz_offset_east_min_at)
+                                    .and_then(|tz| Some((tz, parse_datetime_local_input(&raw, tz)?)));
+                                if let Some((tz, ts)) = local {
+                                    state.tz_offset_east_min.set(tz);
                                     state.departure_utc_secs.set(ts);
                                 } else {
                                     state.departure_utc_secs.notify();

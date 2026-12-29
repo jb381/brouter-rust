@@ -440,6 +440,32 @@ impl Drop for TimeoutGuard {
     }
 }
 
+const UNREACHABLE: &str = "Could not reach the server. Check your connection and try again.";
+const UNAVAILABLE: &str = "The server is temporarily unavailable. Try again in a moment.";
+
+/// Replaces the browser's `TypeError: Failed to fetch` with advice; the detail goes to the console.
+fn network_error(err: &gloo_net::Error) -> String {
+    leptos::logging::warn!("[brouter-ui] request failed: {err}");
+    UNREACHABLE.to_owned()
+}
+
+/// The router explains its errors in plain text. Proxies and CDNs answer with HTML pages instead.
+fn route_http_error(status: u16, body: &str) -> String {
+    let msg = body.trim();
+    if !msg.is_empty() && !msg.starts_with('<') && msg.len() <= 1000 {
+        return msg.to_owned();
+    }
+    match status {
+        429 | 502..=504 => UNAVAILABLE.to_owned(),
+        _ => format!("The route could not be calculated (HTTP {status})."),
+    }
+}
+
+/// Failures where sending the same request again may succeed.
+pub fn is_retryable_error(err: &str) -> bool {
+    err == UNREACHABLE || err == UNAVAILABLE
+}
+
 pub(crate) async fn get_text_with_timeout(
     url: &str,
     timeout_ms: u64,
@@ -463,7 +489,7 @@ pub(crate) async fn get_text_with_timeout(
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("network error: {e}"))?;
+        .map_err(|e| network_error(&e))?;
     if !resp.ok() {
         return Err(format!("HTTP {}", resp.status()));
     }
@@ -605,7 +631,7 @@ async fn fetch_json<T: serde::de::DeserializeOwned>(url: &str) -> Result<T, Stri
     let resp = Request::get(url)
         .send()
         .await
-        .map_err(|e| format!("network error: {e}"))?;
+        .map_err(|e| network_error(&e))?;
     if !resp.ok() {
         return Err(format!("HTTP {}", resp.status()));
     }
@@ -622,7 +648,7 @@ pub async fn fetch_profile_source(name: &str) -> Result<String, String> {
     let resp = Request::get(&format!("/api/profiles/{}", encode_uri_component(name)))
         .send()
         .await
-        .map_err(|e| format!("network error: {e}"))?;
+        .map_err(|e| network_error(&e))?;
     if !resp.ok() {
         return Err(format!("HTTP {}", resp.status()));
     }
@@ -638,7 +664,7 @@ pub async fn upload_custom_profile(body: &str) -> Result<String, String> {
         .map_err(|e| format!("request build error: {e}"))?
         .send()
         .await
-        .map_err(|e| format!("network error: {e}"))?;
+        .map_err(|e| network_error(&e))?;
     let status = resp.status();
     let ok = resp.ok();
     let text = resp
@@ -687,18 +713,13 @@ async fn fetch_route_text(
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("network error: {e}"))?;
+        .map_err(|e| network_error(&e))?;
     let text = resp
         .text()
         .await
         .map_err(|e| format!("read error: {e}"))?;
     if !resp.ok() {
-        let msg = text.trim();
-        return Err(if msg.is_empty() {
-            format!("HTTP {}", resp.status())
-        } else {
-            msg.to_owned()
-        });
+        return Err(route_http_error(resp.status(), &text));
     }
     Ok(text)
 }
@@ -2055,6 +2076,21 @@ pub struct PermalinkState {
     pub alternative_idx: Option<u8>,
 }
 
+impl PermalinkState {
+    /// Whether the link describes a plan, not just a map position.
+    pub fn has_plan(&self) -> bool {
+        !(self.waypoints.is_empty() && self.nogos.is_empty() && self.nogo_polygons.is_empty())
+    }
+
+    /// Bounding box `(west, south, east, north)` around the linked stops.
+    pub fn waypoint_bounds(&self) -> Option<(f64, f64, f64, f64)> {
+        self.waypoints.iter().fold(None, |acc, p| {
+            let (w, s, e, n) = acc.unwrap_or((p.lon, p.lat, p.lon, p.lat));
+            Some((w.min(p.lon), s.min(p.lat), e.max(p.lon), n.max(p.lat)))
+        })
+    }
+}
+
 /// Parses a `location.hash` string (with or without leading `#`) into `PermalinkState`.
 pub fn parse_permalink_hash(hash: &str) -> PermalinkState {
     let mut out = PermalinkState::default();
@@ -2824,5 +2860,31 @@ mod tests {
         ];
         let with_pois = append_pois_to_url(base, &pois);
         assert!(with_pois.ends_with("&pois=8.650000,50.120000,Bike%20Repair%20Hub|8.680000,50.150000,Fountain"));
+    }
+
+    #[test]
+    fn route_errors_keep_router_messages_and_hide_proxy_pages() {
+        let missing = "datafile W10_N50.rd5 not found";
+        assert_eq!(route_http_error(400, &format!(" {missing}\n")), missing);
+        assert!(!is_retryable_error(missing));
+
+        let page = "<!doctype html><h1>Service Unavailable</h1>";
+        assert_eq!(route_http_error(503, page), UNAVAILABLE);
+        assert!(is_retryable_error(&route_http_error(429, "")));
+        let other = route_http_error(500, page);
+        assert!(other.contains("HTTP 500") && !other.contains('<'));
+        assert!(route_http_error(500, &"x".repeat(5000)).len() < 100);
+    }
+
+    #[test]
+    fn permalink_without_a_view_exposes_the_area_to_show() {
+        let link = parse_permalink_hash("#lonlats=13.5,52.5;13.4,52.6");
+        assert!(link.has_plan());
+        assert_eq!(link.map_view, None);
+        assert_eq!(link.waypoint_bounds(), Some((13.4, 52.5, 13.5, 52.6)));
+
+        let view_only = parse_permalink_hash("#map=12/50/8");
+        assert!(!view_only.has_plan());
+        assert_eq!(view_only.waypoint_bounds(), None);
     }
 }

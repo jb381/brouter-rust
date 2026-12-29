@@ -474,6 +474,15 @@ pub fn sync_weather(report: Option<&RouteWeatherReport>, tz_offset_east_min: i32
     send_json("setWeatherPoints", &payload);
 }
 
+pub fn set_view(lon: f64, lat: f64, zoom: u8) {
+    let args = Array::of3(
+        &JsValue::from_f64(lon),
+        &JsValue::from_f64(lat),
+        &JsValue::from_f64(f64::from(zoom)),
+    );
+    call_bridge("setView", &args);
+}
+
 /// Fits the map smoothly to a geographic bounding box `(west, south, east, north)`.
 pub fn fit_geo_bounds(west: f64, south: f64, east: f64, north: f64) {
     let args = Array::new();

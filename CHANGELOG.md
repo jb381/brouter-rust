@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Live share links**: Pasting a link into an open planner now opens it, with undo. Links without a map view show their stops (`brouter-ui`).
+- **Retry for failed requests**: Connection errors are explained in plain language and offer a Retry button (`brouter-ui`).
+- **Remembered base map**: The chosen map style is kept between visits (`brouter-ui`).
+
+### Fixed
+- **Wrong routes in race exports**: Leaving a free leg while it was still routing could save another route's geometry for that leg and export it in the stitched GPX. The main route could also come back outdated (`brouter-ui`).
+- **File drops outside the map**: Dropping a file on the planner or elevation panel no longer navigates away from the page, and the drop hint no longer flickers (`brouter-ui`).
+- **Stops across the antimeridian**: Longitudes beyond ±180° are wrapped before routing and sharing (`brouter-ui`).
+- **Departure times across clock changes**: Forecast and daylight times use the UTC offset of the chosen day (`brouter-ui`).
+- **Profile editor**: An empty or unloaded profile can no longer be applied, and keyboard focus moves into the editor and back (`brouter-ui`).
+
 ## [1.0.1] - Full-stack benchmark suite upgrade, interleaved A/B runners, and opt-in Server-Timing
 
 ### Added

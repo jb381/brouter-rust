@@ -330,6 +330,21 @@ pub fn Sidebar(
     let panel = NodeRef::<leptos::html::Aside>::new();
     let width = RwSignal::new(None::<i32>);
     let include_gpx_turns = RwSignal::new(false);
+    let edit_button = NodeRef::<leptos::html::Button>::new();
+    // The panel is inert while the editor is open, which drops focus. Return it on close.
+    Effect::watch(
+        move || state.editor_open.get(),
+        move |open, _, _| {
+            if !open {
+                request_animation_frame(move || {
+                    if let Some(button) = edit_button.try_get_untracked().flatten() {
+                        let _ = button.focus();
+                    }
+                });
+            }
+        },
+        false,
+    );
     let open_editor = move |_| {
         let name = state.active_profile_name();
         let seq = state.editor_seq.get_untracked() + 1;
@@ -475,7 +490,7 @@ pub fn Sidebar(
                             <div class="subcard">
                                 <div class="subcard-header">
                                     <span class="subcard-title">"Profile script"</span>
-                                    <button class="primary" on:click=open_editor>"Edit .brf"</button>
+                                    <button class="primary" node_ref=edit_button on:click=open_editor>"Edit .brf"</button>
                                 </div>
                                 {move || match state.custom_profile_id.get() {
                                     Some(cid) => view! {
