@@ -340,6 +340,8 @@ pub struct AppState {
     pub concurrency: Arc<Semaphore>,
     /// Total per-request budget, covering both the wait for a worker and its execution.
     pub max_running_time: Duration,
+    /// Finished-route cache budget in bytes (`0` disables caching).
+    pub route_cache_bytes: usize,
     pub use_rfc_mime_type: bool,
     pub ui_dist_dir: Option<PathBuf>,
     pub mcp: Option<McpHttpConfig>,
@@ -428,7 +430,8 @@ pub fn build_router_with_options(state: AppState, options: RouterOptions) -> Rou
         Arc::clone(&state.profiles) as Arc<dyn ProfileRepository>,
         WorkerPool::from_semaphore(Arc::clone(&state.concurrency)),
         state.max_running_time,
-    );
+    )
+    .with_route_cache_bytes(state.route_cache_bytes);
     let timing_headers = options.timing_headers;
 
     let router_state = RouterState {
@@ -660,15 +663,19 @@ async fn execute_route(state: RouterState, raw_params: HashMap<String, String>) 
     let job_profile = profile.clone();
     let overrides = parsed.profile_overrides;
     let mut req = parsed.request;
-    let result = state
-        .routes
-        .workers()
-        .run(job_limits(&state), std::future::pending(), move |job| {
-            routes
-                .route(job, &job_profile, &overrides, &mut req)
-                .map(|routed| (routed, job.queue_time()))
-        })
-        .await;
+    let result = if let Some(routed) = routes.try_route_cached(&job_profile, &overrides, &req).await {
+        Ok(Ok((routed, Duration::ZERO)))
+    } else {
+        state
+            .routes
+            .workers()
+            .run(job_limits(&state), std::future::pending(), move |job| {
+                routes
+                    .route(job, &job_profile, &overrides, &mut req)
+                    .map(|routed| (routed, job.queue_time()))
+            })
+            .await
+    };
     let elapsed_ms = started.elapsed().as_millis() as u64;
 
     let (routed, queue_time) = match result {
@@ -1054,6 +1061,7 @@ mod tests {
             ),
             concurrency: Arc::new(Semaphore::new(2)),
             max_running_time: Duration::from_secs(10),
+            route_cache_bytes: 64 * 1024 * 1024,
             use_rfc_mime_type: false,
             ui_dist_dir: Some(ui_dir),
             mcp: None,
@@ -1235,6 +1243,7 @@ mod tests {
             profiles: Arc::new(store),
             concurrency: Arc::new(Semaphore::new(2)),
             max_running_time: Duration::from_secs(10),
+            route_cache_bytes: 64 * 1024 * 1024,
             use_rfc_mime_type: false,
             ui_dist_dir: None,
             mcp: None,
@@ -1286,6 +1295,7 @@ mod tests {
             ),
             concurrency: Arc::new(Semaphore::new(0)),
             max_running_time: Duration::from_millis(100),
+            route_cache_bytes: 64 * 1024 * 1024,
             use_rfc_mime_type: false,
             ui_dist_dir: None,
             mcp: None,
@@ -1339,6 +1349,7 @@ mod tests {
             ),
             concurrency: Arc::new(Semaphore::new(2)),
             max_running_time: Duration::from_secs(30),
+            route_cache_bytes: 64 * 1024 * 1024,
             use_rfc_mime_type: false,
             ui_dist_dir: None,
             mcp: None,

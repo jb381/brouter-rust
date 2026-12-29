@@ -784,6 +784,10 @@ impl SegmentSource for DownloadOnDemandSegmentSource {
         self.inner.try_list_segments_cached()
     }
 
+    fn segment_revision_strict(&self) -> Option<u64> {
+        self.inner.segment_revision_strict()
+    }
+
     fn open_physical_file(
         &self,
         base_name: &str,

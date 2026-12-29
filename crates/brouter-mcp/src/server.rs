@@ -60,6 +60,8 @@ pub struct McpConfig {
     pub max_concurrency: usize,
     /// Per-call deadline covering both queue admission and worker execution.
     pub timeout: Duration,
+    /// Finished-route cache budget in bytes (`0` disables caching).
+    pub route_cache_bytes: usize,
     /// Optional base URL of the running `brouter-ui` web app (e.g. `http://127.0.0.1:17777`)
     /// used to attach clickable map permalinks to route responses.
     pub ui_base_url: Option<String>,
@@ -80,6 +82,7 @@ impl Default for McpConfig {
         Self {
             max_concurrency: 4,
             timeout: Duration::from_secs(60),
+            route_cache_bytes: brouter_service::DEFAULT_ROUTE_CACHE_BYTES,
             ui_base_url: None,
             openapi_yaml: None,
             export_dir: None,
@@ -138,8 +141,10 @@ impl BrouterMcpServer {
     ) -> Self {
         let workers = WorkerPool::new(config.max_concurrency);
         let timeout = config.timeout.max(Duration::from_secs(1));
+        let route_cache_bytes = config.route_cache_bytes;
         Self::with_routes(
-            RouteService::new(segments, profiles, workers, timeout),
+            RouteService::new(segments, profiles, workers, timeout)
+                .with_route_cache_bytes(route_cache_bytes),
             config,
         )
     }
@@ -342,6 +347,39 @@ impl BrouterMcpServer {
         let config = Arc::clone(&self.config);
         let alt = req.alternative_idx;
         let has_heading = req.heading.is_some();
+
+        if let Some(routed) = self
+            .routes
+            .try_route_cached(&profile_name, &overrides, &req)
+            .await
+        {
+            let metadata_workers = self.metadata_workers.clone();
+            let config_url = config.ui_base_url.clone();
+            return metadata_workers
+                .run(
+                    JobLimits::new(self.routes.timeout()),
+                    ctx.ct.cancelled(),
+                    move |_job| {
+                        summarize_route(
+                            routed.output,
+                            &profile_name,
+                            alt,
+                            &permalink_waypoints,
+                            &nogos_input,
+                            &nogo_polygons_input,
+                            &overrides,
+                            has_heading,
+                            has_polylines,
+                            max_turns,
+                            include_gpx,
+                            include_geojson,
+                            config_url.as_deref(),
+                        )
+                    },
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+        }
 
         self.run_routing(ctx, move |job| {
             let output = routes
