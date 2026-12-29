@@ -20,7 +20,7 @@ COPY crates/brouter-map-creator/Cargo.toml crates/brouter-map-creator/Cargo.toml
 COPY crates/brouter-mcp/Cargo.toml crates/brouter-mcp/Cargo.toml
 COPY crates/brouter-server/Cargo.toml crates/brouter-server/Cargo.toml
 
-RUN mkdir -p /out/crates/brouter-server/benches \
+RUN mkdir -p /out/crates \
     && awk ' \
         /^\[workspace\.package\]/ { in_ws = 1 } \
         /^\[/ && !/^\[workspace\.package\]/ { in_ws = 0 } \
@@ -36,9 +36,12 @@ RUN mkdir -p /out/crates/brouter-server/benches \
         mkdir -p "/out/crates/${crate}/src"; \
         cp "crates/${crate}/Cargo.toml" "/out/crates/${crate}/Cargo.toml"; \
         : > "/out/crates/${crate}/src/lib.rs"; \
+        for bench in $(awk '/^\[\[bench\]\]/{b=1;next} /^\[/{b=0} b && /^name *= *"/{gsub(/^name *= *"|".*$/,""); print}' "crates/${crate}/Cargo.toml"); do \
+            mkdir -p "/out/crates/${crate}/benches"; \
+            printf 'fn main() {}\n' > "/out/crates/${crate}/benches/${bench}.rs"; \
+        done; \
       done \
     && printf 'fn main() {}\n' > /out/crates/brouter-server/src/main.rs \
-    && printf 'fn main() {}\n' > /out/crates/brouter-server/benches/routing_bench.rs \
     && find /out -exec touch -d '1970-01-01T00:00:00Z' {} +
 
 # ---------------------------------------------------------------------------
