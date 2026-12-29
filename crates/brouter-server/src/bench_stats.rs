@@ -45,8 +45,8 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     padded.extend_from_slice(&bit_len.to_be_bytes());
 
     let mut w = [0u32; 64];
-    for chunk in padded.as_slice().as_chunks::<64>().0 {
-        for (i, word) in chunk.as_slice().as_chunks::<4>().0.iter().enumerate() {
+    for chunk in padded.as_chunks::<64>().0 {
+        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
             w[i] = u32::from_be_bytes(*word);
         }
         for i in 16..64 {
