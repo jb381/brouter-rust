@@ -17,6 +17,7 @@ use std::os::unix::fs::MetadataExt;
 use brouter_expressions::{CompiledProfile, ExprError, LookupMetadata, ProfileParamMeta};
 use bytes::Bytes;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::fs::TempFileGuard;
@@ -930,6 +931,14 @@ impl ProfileStore {
         }
     }
 
+    /// Names an upload after its content, so that servers sharing one directory never hand out the
+    /// same ID for different profiles, and applying a profile again does not store another copy.
+    fn content_id(source: &str) -> String {
+        let hash = Sha256::digest(source.as_bytes());
+        let hex: String = hash[..16].iter().map(|b| format!("{b:02x}")).collect();
+        format!("{CUSTOM_PREFIX}{hex}")
+    }
+
     /// Validates and stores an uploaded custom `.brf` profile (matching `ProfileUploadHandler`).
     pub fn upload_custom(
         &self,
@@ -965,12 +974,7 @@ impl ProfileStore {
                 // Validate the final prefixed ID length & characters before committing
                 Self::validate_id(&candidate)?.to_owned()
             }
-            None => {
-                let ts = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_or(0, |d| d.as_millis());
-                format!("{CUSTOM_PREFIX}{ts}_{seq}")
-            }
+            None => Self::content_id(body),
         };
 
         // Compile to validate syntax & lookup references before storing
@@ -1345,6 +1349,34 @@ mod tests {
             store.memory_custom.lock().unwrap().len(),
             MAX_MEMORY_CUSTOM_PROFILES
         );
+    }
+
+    #[test]
+    fn stores_sharing_a_directory_see_each_others_uploads() {
+        let custom_dir = temp_test_dir("brouter_profile_shared_dir");
+        let open_store = || {
+            ProfileStore::new(
+                Path::new("../../fixtures/profiles2/lookups.dat"),
+                "../../fixtures/profiles2",
+                Some(custom_dir.clone()),
+                None,
+            )
+            .unwrap()
+        };
+        let (a, b) = (open_store(), open_store());
+        let changed = format!("{MINIMAL_BRF}\n# changed\n");
+
+        let id = a.upload_custom(None, MINIMAL_BRF).unwrap();
+        assert_eq!(b.read_source(&id).unwrap(), MINIMAL_BRF);
+        assert!(b.get_compiled(&id, &HashMap::new()).is_ok());
+
+        // The same profile keeps its ID on every server; another profile never reuses it.
+        assert_eq!(b.upload_custom(None, MINIMAL_BRF).unwrap(), id);
+        assert_ne!(b.upload_custom(None, &changed).unwrap(), id);
+        assert_eq!(a.read_source(&id).unwrap(), MINIMAL_BRF);
+        assert_eq!(fs::read_dir(&custom_dir).unwrap().count(), 2);
+
+        let _ = fs::remove_dir_all(&custom_dir);
     }
 
     #[test]

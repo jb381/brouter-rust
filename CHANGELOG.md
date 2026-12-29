@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Faster search with unchanged routes**: A 4-ary open queue, cheaper turn angles and rounding, and elevation factors computed once per way type (`brouter-core`).
 
 ### Fixed
+- **Custom profiles in production**: Uploaded profiles can be kept in a storage bucket shared by all Cloud Run instances (`GCS_PROFILES_BUCKET`). They were previously found only on the instance that received them. IDs now come from the profile's content, so uploading the same profile again returns the same ID (`brouter-service`).
 - **Request timeout covers queueing**: `--timeout-secs` now limits the wait for a worker plus the routing time. `/brouter` could previously take up to 15 s longer than configured and outlive the 60 s Cloud Run request limit (`brouter-server`).
 - **Wrong routes in race exports**: Leaving a free leg while it was still routing could save another route's geometry for that leg and export it in the stitched GPX. The main route could also come back outdated (`brouter-ui`).
 - **File drops outside the map**: Dropping a file on the planner or elevation panel no longer navigates away from the page, and the drop hint no longer flickers (`brouter-ui`).

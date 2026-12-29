@@ -194,10 +194,24 @@ jobs:
           GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
           GCP_WIF_PROVIDER: ${{ vars.GCP_WIF_PROVIDER }}
           GCS_SEGMENTS_BUCKET: ${{ vars.GCS_SEGMENTS_BUCKET }}
+          GCS_PROFILES_BUCKET: ${{ vars.GCS_PROFILES_BUCKET }}
         run: |
           sa_flag=()
           if [[ -n "$RUNTIME_SA" ]]; then
             sa_flag=(--service-account="$RUNTIME_SA")
+          fi
+
+          # Custom profiles live in a bucket shared by all instances. Without one they stay on
+          # the instance that received them and are lost when it stops.
+          profiles_volume=()
+          if [[ -n "$GCS_PROFILES_BUCKET" ]]; then
+            # Volumes belong to root by default; 10001 is the image's `brouter` user.
+            profiles_volume=(
+              --add-volume="name=custom-profiles,type=cloud-storage,bucket=${GCS_PROFILES_BUCKET},mount-options=uid=10001"
+              --add-volume-mount="volume=custom-profiles,mount-path=/data/custom-profiles"
+            )
+          else
+            echo "::warning::GCS_PROFILES_BUCKET is not set: uploaded profiles are not kept. See docs/deploy-gcp.md."
           fi
 
           # Allowlist both the public domain and Cloud Run's own *.run.app hostname(s),
@@ -263,6 +277,7 @@ jobs:
             --add-volume="name=segments,type=cloud-storage,bucket=${GCS_SEGMENTS_BUCKET},readonly=true,mount-options=cache-dir=cr-volume:gcs-cache;file-cache-max-size-mb=1400;file-cache-cache-file-for-range-read=true;file-cache-enable-parallel-downloads=true;metadata-cache-ttl-secs=300" \
             --add-volume-mount="volume=gcs-cache,mount-path=/tmp/gcs-cache" \
             --add-volume-mount="volume=segments,mount-path=/data/segments" \
+            "${profiles_volume[@]}" \
             --set-env-vars="RUST_LOG=info" \
             --set-secrets="BROUTER_MCP_TOKEN=${MCP_TOKEN_SECRET}:latest" \
             --args="${SERVE_ARGS}" \
