@@ -156,42 +156,6 @@ impl MessageData {
     pub fn is_good_for_cars(&self) -> bool {
         (self.classifiermask & 16) != 0
     }
-
-    pub fn add_from(&mut self, other: &Self) {
-        self.linkdist += other.linkdist;
-        self.linkelevationcost += other.linkelevationcost;
-        self.linkturncost += other.linkturncost;
-        self.linknodecost += other.linknodecost;
-        self.linkinitcost += other.linkinitcost;
-    }
-
-    pub fn write_tsv_row(&self, out: &mut String) {
-        let row = AggregatedMessage {
-            lon: self.lon,
-            lat: self.lat,
-            ele: self.ele,
-            linkdist: self.linkdist,
-            costfactor: self.costfactor,
-            linkelevationcost: self.linkelevationcost,
-            linkturncost: self.linkturncost,
-            linknodecost: self.linknodecost,
-            linkinitcost: self.linkinitcost,
-            way_key_values: self.way_key_values.as_deref().unwrap_or(""),
-            node_key_values: self.node_key_values.as_deref(),
-            time: self.time,
-            energy: self.energy,
-        };
-        row.write_tsv_row(out);
-    }
-
-    pub fn to_tsv_row(&self) -> String {
-        let mut out = String::with_capacity(
-            64 + self.way_key_values.as_deref().map_or(0, str::len)
-                + self.node_key_values.as_deref().map_or(0, str::len),
-        );
-        self.write_tsv_row(&mut out);
-        out
-    }
 }
 
 /// Borrowed view of an aggregated message row emitted by [`OsmTrack::for_each_aggregated_message`].
@@ -278,11 +242,6 @@ impl PathElement {
     }
 
     #[inline]
-    pub fn elev_meters(&self) -> f64 {
-        f64::from(self.selev) / 4.0
-    }
-
-    #[inline]
     pub fn time(&self) -> f32 {
         self.message.as_ref().map_or(0.0, |m| m.time)
     }
@@ -346,13 +305,6 @@ impl OsmTrack {
 
     pub fn contains_node(&self, id64: u64) -> bool {
         self.node_set.contains(&id64)
-    }
-
-    pub fn add_nodes_from(&mut self, other: &Self) {
-        self.node_set.reserve(other.nodes.len());
-        for n in &other.nodes {
-            self.node_set.insert(n.coord.pack_id());
-        }
     }
 
     /// Appends a subsequent leg `seg` onto this multi-waypoint track, adjusting cumulative time/energy
@@ -608,7 +560,7 @@ impl OsmTrack {
         }
     }
 
-    /// Returns whether `aggregate_speed_profile` would emit at least one row.
+    /// Returns whether `for_each_speed_profile` would emit at least one row.
     pub(crate) fn has_speed_profile(&self) -> bool {
         for i in (1..self.nodes.len()).rev() {
             let Some(m) = &self.nodes[i].message else {
@@ -625,14 +577,6 @@ impl OsmTrack {
             }
         }
         false
-    }
-
-    /// Computes speed-profile rows (`[index, vmaxExplicit, vmax, vmin, vnode, extraTime]`)
-    /// matching `OsmTrack.aggregateSpeedProfile`.
-    pub fn aggregate_speed_profile(&self) -> Vec<[i32; 6]> {
-        let mut res = Vec::new();
-        self.for_each_speed_profile(|row| res.push(row));
-        res
     }
 
     pub fn total_seconds(&self) -> i32 {

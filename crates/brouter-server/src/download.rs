@@ -16,7 +16,7 @@ use brouter_mapaccess::io_context::{
 };
 use brouter_mapaccess::{
     FileSegmentSource, OsmFile, PhysicalFile, SegmentBounds, SegmentReader, SegmentSource,
-    SubTileBytes, parse_segment_name, segment_base_name,
+    SubTileBytes, parse_canonical_segment_name, segment_base_name,
 };
 use brouter_mcp::TempFileGuard;
 use brouter_util::{crc32, crc32_update};
@@ -72,23 +72,9 @@ pub enum DownloadOutcome {
 /// Validates and canonicalizes a 5°×5° segment tile name (e.g. `"E10_N50"` or `"E10_N50.rd5"`),
 /// returning the canonical base name without `.rd5`.
 pub fn validate_tile_name(raw: &str) -> Result<String, DownloadError> {
-    let trimmed = raw.trim();
-    let base = trimmed.strip_suffix(".rd5").unwrap_or(trimmed);
-    let Some((lon, lat)) = parse_segment_name(base) else {
-        return Err(DownloadError::InvalidTileName(raw.to_owned()));
-    };
-    if lon.rem_euclid(5) != 0
-        || lat.rem_euclid(5) != 0
-        || !(-180..180).contains(&lon)
-        || !(-90..90).contains(&lat)
-    {
-        return Err(DownloadError::InvalidTileName(raw.to_owned()));
-    }
-    let canonical = segment_base_name(lon + 180, lat + 90);
-    if canonical != base {
-        return Err(DownloadError::InvalidTileName(raw.to_owned()));
-    }
-    Ok(canonical)
+    parse_canonical_segment_name(raw, false)
+        .map(|(canonical, _, _)| canonical)
+        .ok_or_else(|| DownloadError::InvalidTileName(raw.to_owned()))
 }
 
 /// Parses a `min_lon,min_lat,max_lon,max_lat` bounding box string and computes all 5°×5° tiles

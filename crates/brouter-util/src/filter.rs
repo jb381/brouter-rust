@@ -97,10 +97,6 @@ impl ByteArrayUnifier {
     pub fn is_empty(&self) -> bool {
         self.interned.is_empty()
     }
-
-    pub fn clear(&mut self) {
-        self.interned.clear();
-    }
 }
 
 #[cfg(test)]

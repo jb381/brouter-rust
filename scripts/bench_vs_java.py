@@ -37,6 +37,7 @@ from bench_common import (
     ProcessMemorySampler,
     canonical_geometry_sha256,
     classify_change,
+    fmt_opt as _fmt_opt,
     latency_stats,
     paired_bootstrap_ci,
     read_docker_cgroup_memory_mb,
@@ -123,14 +124,6 @@ def fetch_json_safe(url: str, timeout: float = 60.0) -> tuple[dict[str, Any] | N
         return fc, ms, None
     except Exception as e:
         return None, 0.0, str(e)
-
-
-def pct(sorted_vals: list[float], p: float) -> float:
-    if not sorted_vals:
-        return 0.0
-    st = latency_stats(sorted_vals)
-    key = f"p{int(p)}"
-    return round(st[key], 2) if key in st else round(st["median"], 2)
 
 
 def fetch_rust_version_info(base: str) -> dict[str, Any]:
@@ -440,11 +433,6 @@ def summarize_concurrency(
     }
 
 
-def run_concurrency(base: str, cases: list[RouteCase], workers: int, duration_s: float) -> dict[str, Any]:
-    latencies, errors, elapsed = run_concurrency_raw(base, cases, workers, duration_s)
-    return summarize_concurrency(latencies, errors, elapsed, workers)
-
-
 def suite_to_cases(routes: list[dict[str, Any]]) -> tuple[list[RouteCase], int]:
     """Convert corpus routes into differential benchmark cases (routing GeoJSON only)."""
     out: list[RouteCase] = []
@@ -487,16 +475,6 @@ _CLASS_BADGE = {
     "within_noise": "⚪ noise",
     "insufficient_data": "⚠️ insufficient data",
 }
-
-
-def _fmt_opt(value: Any, digits: int = 2, signed: bool = False, default: str = "n/a") -> str:
-    if value is None:
-        return default
-    try:
-        num = float(value)
-    except (TypeError, ValueError):
-        return default
-    return f"{num:+.{digits}f}" if signed else f"{num:.{digits}f}"
 
 
 def render_java_markdown(report: dict[str, Any]) -> str:

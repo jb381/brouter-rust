@@ -449,29 +449,6 @@ async fn acquire_photon_permit(
     }
 }
 
-/// Validates and runs a geocoding query against Photon (with optional rate-limited Nominatim
-/// fallback when `allow_nominatim_fallback` is `true` and no custom base URL is configured).
-pub async fn run_geocode(
-    client: &Client,
-    req: &GeocodeRequest,
-    custom_base_url: Option<&str>,
-    allow_nominatim_fallback: bool,
-    ct: &CancellationToken,
-) -> Result<GeocodeResponse, String> {
-    run_geocode_inner(
-        client,
-        req,
-        custom_base_url,
-        allow_nominatim_fallback,
-        None,
-        None,
-        DEFAULT_NOMINATIM_URL,
-        global_nominatim_gate(),
-        ct,
-    )
-    .await
-}
-
 /// Validates and runs a geocoding query using a bounded TTL/LRU [`GeocodeCache`] and a
 /// Photon-only concurrency semaphore so cache hits bypass permits and Nominatim fallback waits
 /// never starve Photon requests.

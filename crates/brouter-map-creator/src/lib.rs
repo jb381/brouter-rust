@@ -9,5 +9,5 @@ pub mod pipeline;
 pub use dp_filter::{DpPoint, dp_filter, dp_filter_with_stack};
 pub use elevation::{ElevationProvider, ElevationRaster};
 pub use error::{MapCreatorError, Result};
-pub use pbf::{ParsedRelation, PbfVisitor, parse_pbf_file, parse_pbf_reader};
+pub use pbf::ParsedRelation;
 pub use pipeline::{BuildStats, MapCreatorConfig, StageTimings, build_segments};

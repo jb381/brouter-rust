@@ -4,14 +4,13 @@
 //! `.rd5` tile payloads are NOT serialized into JSON; instead they are transferred zero-copy
 //! alongside `WorkerRequest::InsertRd5` via `postMessage(..., [arrayBuffer])`.
 
-#![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-
 use std::collections::HashMap;
 
 use brouter_core::OutputFormat;
 use serde::{Deserialize, Serialize};
 
 use crate::api::{ComputedRoute, NogoCircle, NogoPolygon, SegmentInfo, WaypointPt};
+use crate::enrichment::PinnedPoi;
 
 /// Minimal wire representation of a pinned POI for lazy route export inside the worker.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -21,38 +20,18 @@ pub struct ExportPoi {
     pub lat: f64,
 }
 
-/// Wire enum mirroring [`brouter_core::OutputFormat`] for worker export RPCs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ExportFormatWire {
-    Gpx,
-    GeoJson,
-    Kml,
-    Csv,
-}
-
-impl From<OutputFormat> for ExportFormatWire {
-    fn from(fmt: OutputFormat) -> Self {
-        match fmt {
-            OutputFormat::Gpx => Self::Gpx,
-            OutputFormat::GeoJson => Self::GeoJson,
-            OutputFormat::Kml => Self::Kml,
-            OutputFormat::Csv => Self::Csv,
-        }
-    }
-}
-
-impl From<ExportFormatWire> for OutputFormat {
-    fn from(fmt: ExportFormatWire) -> Self {
-        match fmt {
-            ExportFormatWire::Gpx => Self::Gpx,
-            ExportFormatWire::GeoJson => Self::GeoJson,
-            ExportFormatWire::Kml => Self::Kml,
-            ExportFormatWire::Csv => Self::Csv,
+impl From<&PinnedPoi> for ExportPoi {
+    fn from(p: &PinnedPoi) -> Self {
+        Self {
+            name: p.sanitized_wire_name(),
+            lon: p.lon,
+            lat: p.lat,
         }
     }
 }
 
 /// Control messages sent from the main UI thread to the dedicated WASM routing worker.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum WorkerRequest {
@@ -68,8 +47,6 @@ pub enum WorkerRequest {
     /// Clears all `.rd5` tiles and retained export tracks from worker memory.
     /// `upload_epoch` advances the worker's clear watermark so older transfers are dropped.
     ClearSegments { id: u64, upload_epoch: u64 },
-    /// Lists currently installed `.rd5` tiles in worker memory.
-    ListSegments { id: u64 },
     /// Computes a local route or roundtrip directly into [`ComputedRoute`] (no GeoJSON round-trip).
     Route {
         id: u64,
@@ -85,7 +62,7 @@ pub enum WorkerRequest {
     Export {
         id: u64,
         export_id: u64,
-        format: ExportFormatWire,
+        format: OutputFormat,
         pois: Vec<ExportPoi>,
         include_gpx_turns: bool,
     },
@@ -101,6 +78,7 @@ pub struct InsertRd5Reply {
 }
 
 /// Computed route payload returned by the worker without GeoJSON string round-tripping.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RouteReply {
     pub route: ComputedRoute,
@@ -109,6 +87,7 @@ pub struct RouteReply {
 }
 
 /// Responses sent from the dedicated WASM routing worker back to the main UI thread.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum WorkerResponse {
@@ -154,7 +133,7 @@ mod tests {
         let req = WorkerRequest::Export {
             id: 42,
             export_id: 7,
-            format: ExportFormatWire::from(OutputFormat::Gpx),
+            format: OutputFormat::Gpx,
             pois: vec![ExportPoi {
                 name: "Water".into(),
                 lon: 8.7,
@@ -174,7 +153,7 @@ mod tests {
             } => {
                 assert_eq!(id, 42);
                 assert_eq!(export_id, 7);
-                assert_eq!(OutputFormat::from(format), OutputFormat::Gpx);
+                assert_eq!(format, OutputFormat::Gpx);
                 assert_eq!(pois.len(), 1);
                 assert!(include_gpx_turns);
             }

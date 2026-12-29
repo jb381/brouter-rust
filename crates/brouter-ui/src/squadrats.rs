@@ -202,7 +202,6 @@ pub struct LayerTrophies {
     pub total: usize,
     pub yard_tiles: TileSet,
     pub yard_size: usize,
-    pub backyard_count: usize,
     pub uber: Option<UberSquare>,
     /// Unvisited tiles that are 1 tile away from directly extending the Yard.
     pub yard_targets: Vec<TileCoord>,
@@ -255,7 +254,6 @@ impl SquadratsDataset {
 /// Live tile-hunting impact of a planned route against a `SquadratsDataset`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SquadratsRouteImpact {
-    pub crossed_z14: usize,
     pub new_z14: Vec<TileCoord>,
     pub crossed_z17: usize,
     pub new_z17: Vec<TileCoord>,
@@ -726,7 +724,6 @@ pub fn compute_layer_trophies(tiles: &TileSet, zoom: u8) -> LayerTrophies {
     }
 
     let yard_size = best_yard.len();
-    let backyard_count = yard_comp_sizes.len().saturating_sub(1);
 
     // 3. Übersquadrat: largest N x N filled square via O(K) 2-column rolling DP on `sorted_tiles`
     let uber = compute_uber_square_sorted(&sorted_tiles);
@@ -789,7 +786,6 @@ pub fn compute_layer_trophies(tiles: &TileSet, zoom: u8) -> LayerTrophies {
         total,
         yard_tiles: best_yard,
         yard_size,
-        backyard_count,
         uber,
         yard_targets,
         yard_comp_id,
@@ -1148,7 +1144,6 @@ fn analyze_coords_iter(
         };
 
     SquadratsRouteImpact {
-        crossed_z14: z14_crossed.len(),
         new_z14,
         crossed_z17,
         new_z17,

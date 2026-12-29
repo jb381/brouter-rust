@@ -26,14 +26,11 @@ pub fn run_worker() {
     use std::collections::VecDeque;
     use std::rc::Rc;
 
-    use brouter_core::OutputFormat;
     use wasm_bindgen::JsCast;
     use wasm_bindgen::closure::Closure;
 
     use crate::wasm_engine::{LocalExports, WasmRouterStore};
-    use crate::worker_protocol::{
-        InsertRd5Reply, RouteReply, WorkerRequest, WorkerResponse,
-    };
+    use crate::worker_protocol::{RouteReply, WorkerRequest, WorkerResponse};
 
     const MAX_RETAINED_EXPORTS: usize = 128;
     const MAX_RETAINED_EXPORT_NODES: usize = 500_000;
@@ -134,14 +131,7 @@ pub fn run_worker() {
                                 match st.store.validate_and_check_budget(&filename, incoming_len) {
                                     Ok(_) => {
                                         let bytes = js_sys::Uint8Array::new(&array_buf).to_vec();
-                                        st.store.insert_rd5(&filename, bytes).map(|out| {
-                                            InsertRd5Reply {
-                                                info: out.info,
-                                                total_bytes: out.total_bytes,
-                                                memory_warning: out.memory_warning,
-                                                segments: st.store.list_segments(),
-                                            }
-                                        })
+                                        st.store.insert_rd5_with_reply(&filename, bytes)
                                     }
                                     Err(e) => Err(e),
                                 }
@@ -176,18 +166,6 @@ pub fn run_worker() {
                             id,
                             segments: Vec::new(),
                             total_bytes: 0,
-                        },
-                    );
-                }
-                WorkerRequest::ListSegments { id } => {
-                    let segments = st.store.list_segments();
-                    let total_bytes = st.store.total_segment_bytes();
-                    post_response(
-                        &scope_for_msg,
-                        &WorkerResponse::Segments {
-                            id,
-                            segments,
-                            total_bytes,
                         },
                     );
                 }
@@ -230,11 +208,7 @@ pub fn run_worker() {
                     include_gpx_turns,
                 } => {
                     let result = match st.find_exports(export_id) {
-                        Some(exp) => Ok(exp.export_wire(
-                            OutputFormat::from(format),
-                            &pois,
-                            include_gpx_turns,
-                        )),
+                        Some(exp) => Ok(exp.export_wire(format, &pois, include_gpx_turns)),
                         None => Err(
                             "Route export cache expired; recalculate the route to export again."
                                 .to_owned(),

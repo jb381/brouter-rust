@@ -486,7 +486,7 @@ fn bench_tag_value_coder(c: &mut Criterion) {
         group.bench_function("decode_corpus_256", |b| {
             b.iter(|| {
                 let mut r = BitReader::new(black_box(&encoded));
-                let dec = TagValueDecoder::from_reader(&mut r, None);
+                let dec = TagValueDecoder::try_from_reader(&mut r, None).unwrap();
                 let mut total = 0usize;
                 for _ in 0..corpus.len() {
                     if let Some(set) = dec.decode_tag_value_set(&mut r) {

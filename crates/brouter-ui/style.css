@@ -113,7 +113,6 @@ select { cursor: pointer; }
 }
 .tabs button.current { color: var(--accent); box-shadow: inset 0 -2px; }
 .route-actions, .nav-stats { gap: 18px; }
-.route-actions button { padding: 7px 12px; }
 .nav-share-btn.copied { color: var(--start); }
 .nav-stats > span { display: flex; flex-direction: column; }
 .nav-stats small { color: var(--muted); font: 550 11px/1.45 var(--font); }
@@ -1199,7 +1198,6 @@ h1 { font: 650 20px/1.3 var(--font); letter-spacing: -.035em; }
   .map-wrap:has(.leaflet-control-layers-expanded) .map-search { visibility: hidden; }
   .ele-range-badge { display: none; }
   .route-actions, .nav-stats { gap: 10px; }
-  .route-actions button { padding: 8px; }
   .elevation-header { padding: 6px 8px; }
 }
 @container (max-width: 640px) {
@@ -1264,7 +1262,7 @@ button.tools-toggle[aria-expanded="true"] { color: white; background: var(--acce
 @media (max-width: 768px), (max-height: 560px) {
   .map-history .tool-btn:disabled { display: none; }
   .planner-launch, .planner-header button, .sidebar-close-btn,
-  .route-actions button, .route-actions a, .ele-collapse-btn {
+  .ele-collapse-btn {
     min-height: 44px;
     min-width: 44px;
   }
@@ -1274,7 +1272,6 @@ button.tools-toggle[aria-expanded="true"] { color: white; background: var(--acce
   .map-search { max-width: calc(100% - 84px); }
   .map-search .search-input-row { padding-right: 4px; }
   .search-go-btn, .search-icon-btn { width: 40px; height: 40px; }
-  .elevation-header { padding: 4px 8px; }
   .gpx-ref-pill { bottom: 100px; max-width: calc(100% - 90px); left: var(--inset); transform: none; }
   .map-search .search-dropdown { max-height: min(290px, calc(100dvh - 100px)); }
   .search-result-main, .search-add-btn { min-height: 44px; }
@@ -1319,7 +1316,6 @@ button.tools-toggle[aria-expanded="true"] { color: white; background: var(--acce
     }
     .map-toolbar .tool-divider { display: none; }
   }
-  #brouter-map .leaflet-control-zoom { margin-bottom: 14px; }
   .roundtrip-popover, .nogo-floating-pill { top: 8px; max-height: calc(100% - 16px); overflow: auto; z-index: 1001; }
   .map-wrap:has(.roundtrip-popover, .nogo-floating-pill) :is(.map-history, .tools-toggle) { display: none; }
 }

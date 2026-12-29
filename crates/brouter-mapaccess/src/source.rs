@@ -121,6 +121,40 @@ pub fn parse_segment_name(name: &str) -> Option<(i32, i32)> {
     Some((lon, lat))
 }
 
+/// Validates and canonicalizes a 5°×5° segment tile name (e.g. `"E10_N50"` or `"E10_N50.rd5"`),
+/// returning `(canonical_base, lon_min, lat_min)` when aligned on the 5° grid within
+/// `[-180, 180) × [-90, 90)` and already in canonical form.
+pub fn parse_canonical_segment_name(
+    raw: &str,
+    case_insensitive_suffix: bool,
+) -> Option<(String, i32, i32)> {
+    let trimmed = raw.trim();
+    let base = if case_insensitive_suffix {
+        if trimmed.len() > 4
+            && trimmed.as_bytes()[trimmed.len() - 4..].eq_ignore_ascii_case(b".rd5")
+        {
+            &trimmed[..trimmed.len() - 4]
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed.strip_suffix(".rd5").unwrap_or(trimmed)
+    };
+    let (lon, lat) = parse_segment_name(base)?;
+    if lon.rem_euclid(5) != 0
+        || lat.rem_euclid(5) != 0
+        || !(-180..180).contains(&lon)
+        || !(-90..90).contains(&lat)
+    {
+        return None;
+    }
+    let canonical = segment_base_name(lon + 180, lat + 90);
+    if canonical != base {
+        return None;
+    }
+    Some((canonical, lon, lat))
+}
+
 /// Random-access reader over a single `.rd5` segment file.
 pub trait SegmentReader: Send + Sync + std::fmt::Debug {
     fn name(&self) -> &str;
