@@ -6,10 +6,9 @@ pub mod docs;
 pub mod download;
 pub mod http;
 pub mod params;
-pub mod profiles;
 
+pub use brouter_service::ProfileStore;
 pub use http::{AppState, McpHttpConfig, RouterOptions, build_router, build_router_with_options};
-pub use profiles::ProfileStore;
 
 #[cfg(test)]
 mod tests {
@@ -27,8 +26,8 @@ mod tests {
     use tokio::sync::Semaphore;
     use tower::ServiceExt;
 
+    use crate::ProfileStore;
     use crate::http::{AppState, McpHttpConfig, build_router};
-    use crate::profiles::ProfileStore;
 
     async fn send_req(app: &Router, req: Request<Body>) -> Response {
         app.clone().oneshot(req).await.unwrap()

@@ -4,13 +4,13 @@ use std::collections::HashMap;
 use std::fmt;
 
 use brouter_core::{OsmTrack, OutputFormat, RouteOutput, format_track};
+use brouter_expressions::{ParamType, ProfileParamMeta};
 use brouter_mapaccess::SegmentBounds;
+use brouter_service::ProfileSummary;
 use brouter_util::RawCoord;
 pub use brouter_util::is_valid_lon_lat;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-
-use crate::repository::ProfileInfo;
 
 /// Geographic coordinate in WGS84 decimal degrees.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -137,6 +137,82 @@ impl NogoShapeInput {
             .map(|p| RawCoord::from_lon_lat(p.lon, p.lat))
             .collect();
         brouter_core::NogoArea::polygon(name, coords, closed, self.weight)
+    }
+}
+
+/// Public profile summary exposed via MCP tools and resources.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct ProfileInfo {
+    /// Profile identifier without `.brf` extension (e.g. `trekking`, `gravel`, `car-vario`).
+    pub name: String,
+    /// Cost model class (`StdModel`, `KinematicModel`, or `KinematicNoCostModel`).
+    pub model: String,
+    /// Whether the profile sets `validForBikes`.
+    pub valid_for_bikes: bool,
+    /// Whether the profile sets `validForCars`.
+    pub valid_for_cars: bool,
+    /// Whether the profile sets `validForFoot`.
+    pub valid_for_foot: bool,
+    /// Tunable `%param%` variables parsed from `.brf` comments.
+    pub params: Vec<ProfileParamInfo>,
+}
+
+/// Tunable parameter metadata extracted from a `.brf` profile.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct ProfileParamInfo {
+    pub name: String,
+    pub description: String,
+    pub default_value: f32,
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub choices: Option<Vec<ProfileChoiceOption>>,
+}
+
+/// One labeled choice option for a `choice`-typed `.brf` parameter.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct ProfileChoiceOption {
+    pub value: String,
+    pub label: String,
+}
+
+impl From<&ProfileSummary> for ProfileInfo {
+    fn from(summary: &ProfileSummary) -> Self {
+        Self {
+            name: summary.name.clone(),
+            model: summary.model.clone(),
+            valid_for_bikes: summary.valid_for_bikes,
+            valid_for_cars: summary.valid_for_cars,
+            valid_for_foot: summary.valid_for_foot,
+            params: summary.params.iter().map(Into::into).collect(),
+        }
+    }
+}
+
+impl From<&ProfileParamMeta> for ProfileParamInfo {
+    fn from(meta: &ProfileParamMeta) -> Self {
+        let (kind, choices) = match &meta.param_type {
+            ParamType::Boolean => ("boolean", None),
+            ParamType::Number => ("number", None),
+            ParamType::Choice { options } => (
+                "choice",
+                Some(
+                    options
+                        .iter()
+                        .map(|(v, l)| ProfileChoiceOption {
+                            value: v.clone(),
+                            label: l.clone(),
+                        })
+                        .collect(),
+                ),
+            ),
+        };
+        Self {
+            name: meta.name.clone(),
+            description: meta.description.clone(),
+            default_value: meta.default_value,
+            kind: kind.to_owned(),
+            choices,
+        }
     }
 }
 

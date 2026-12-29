@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use brouter_map_creator::{MapCreatorConfig, build_segments};
-use brouter_server::profiles::ProfileStore;
+use brouter_server::ProfileStore;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 

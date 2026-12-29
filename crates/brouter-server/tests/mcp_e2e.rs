@@ -7,8 +7,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use brouter_mapaccess::{FileSegmentSource, SegmentSource};
-use brouter_mcp::{BrouterMcpServer, McpConfig, ProfileRepository};
+use brouter_mcp::{BrouterMcpServer, McpConfig};
 use brouter_server::http::OPENAPI_YAML;
+use brouter_service::ProfileRepository;
 use rmcp::ServiceExt;
 use rmcp::model::{CallToolRequestParams, CallToolResult, ReadResourceRequestParams, ResourceContents};
 use serde_json::json;

@@ -1,0 +1,22 @@
+[package]
+name = "brouter-service"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Transport-independent BRouter application layer: profile store, worker admission, and route execution"
+
+[lints]
+workspace = true
+
+[dependencies]
+brouter-util.workspace = true
+brouter-expressions.workspace = true
+brouter-mapaccess.workspace = true
+brouter-core.workspace = true
+bytes.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true

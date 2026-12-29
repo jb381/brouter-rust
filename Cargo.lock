@@ -264,6 +264,7 @@ dependencies = [
  "brouter-core",
  "brouter-expressions",
  "brouter-mapaccess",
+ "brouter-service",
  "brouter-util",
  "criterion",
  "reqwest",
@@ -271,7 +272,6 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
- "thiserror",
  "tokio",
  "tokio-util",
  "tracing",
@@ -288,6 +288,7 @@ dependencies = [
  "brouter-map-creator",
  "brouter-mapaccess",
  "brouter-mcp",
+ "brouter-service",
  "brouter-util",
  "clap",
  "criterion",
@@ -303,6 +304,21 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "brouter-service"
+version = "1.0.1"
+dependencies = [
+ "brouter-core",
+ "brouter-expressions",
+ "brouter-mapaccess",
+ "brouter-util",
+ "bytes",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]

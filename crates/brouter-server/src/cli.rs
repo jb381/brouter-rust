@@ -14,7 +14,8 @@ use brouter_mapaccess::rd5_diff::{apply_rd5_diff, diff_rd5};
 use brouter_mapaccess::{
     FileSegmentReader, FileSegmentSource, PhysicalFile, SegmentReader, SegmentSource,
 };
-use brouter_mcp::{BrouterMcpServer, McpConfig, ProfileRepository, serve_stdio};
+use brouter_mcp::{BrouterMcpServer, McpConfig, serve_stdio};
+use brouter_service::{ProfileRepository, ProfileStore};
 use clap::{Args, Parser, Subcommand};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -29,7 +30,6 @@ use crate::http::{
     AppState, McpHttpConfig, OPENAPI_YAML, RouterOptions, build_router_with_options,
 };
 use crate::params::parse_lonlats;
-use crate::profiles::ProfileStore;
 
 #[derive(Debug, Parser)]
 #[command(

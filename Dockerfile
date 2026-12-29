@@ -17,6 +17,7 @@ COPY crates/brouter-expressions/Cargo.toml crates/brouter-expressions/Cargo.toml
 COPY crates/brouter-mapaccess/Cargo.toml crates/brouter-mapaccess/Cargo.toml
 COPY crates/brouter-core/Cargo.toml crates/brouter-core/Cargo.toml
 COPY crates/brouter-map-creator/Cargo.toml crates/brouter-map-creator/Cargo.toml
+COPY crates/brouter-service/Cargo.toml crates/brouter-service/Cargo.toml
 COPY crates/brouter-mcp/Cargo.toml crates/brouter-mcp/Cargo.toml
 COPY crates/brouter-server/Cargo.toml crates/brouter-server/Cargo.toml
 
@@ -32,7 +33,7 @@ RUN mkdir -p /out/crates \
         is_ws && /^version = "/ { print "version = \"0.0.0\""; is_ws = 0; next } \
         { is_ws = 0; print } \
       ' Cargo.lock > /out/Cargo.lock \
-    && for crate in brouter-util brouter-codec brouter-expressions brouter-mapaccess brouter-core brouter-map-creator brouter-mcp brouter-server; do \
+    && for crate in brouter-util brouter-codec brouter-expressions brouter-mapaccess brouter-core brouter-map-creator brouter-service brouter-mcp brouter-server; do \
         mkdir -p "/out/crates/${crate}/src"; \
         cp "crates/${crate}/Cargo.toml" "/out/crates/${crate}/Cargo.toml"; \
         : > "/out/crates/${crate}/src/lib.rs"; \

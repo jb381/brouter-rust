@@ -18,7 +18,7 @@ use brouter_mapaccess::{
     FileSegmentSource, OsmFile, PhysicalFile, SegmentBounds, SegmentReader, SegmentSource,
     SubTileBytes, parse_canonical_segment_name, segment_base_name,
 };
-use brouter_mcp::TempFileGuard;
+use brouter_service::TempFileGuard;
 use brouter_util::{crc32, crc32_update};
 use reqwest::Client;
 use thiserror::Error;

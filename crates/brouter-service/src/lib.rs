@@ -1,0 +1,18 @@
+//! Transport-independent application layer shared by the HTTP, MCP, and CLI adapters.
+//!
+//! Everything a front end needs to run a routing request lives here: the `.brf`
+//! [`ProfileStore`], the [`WorkerPool`] that admits CPU-bound work under one deadline, and
+//! the [`RouteService`] that ties both to `brouter-core`. Adapters translate their wire
+//! format into calls on this crate and never depend on each other.
+
+pub mod fs;
+pub mod profiles;
+pub mod repository;
+pub mod route;
+pub mod worker;
+
+pub use fs::TempFileGuard;
+pub use profiles::{ProfileStore, ProfileStoreError, ProfileSummary};
+pub use repository::ProfileRepository;
+pub use route::{RouteError, RouteService, RoutedJob};
+pub use worker::{CommitGate, JobContext, JobError, JobLimits, SemaphorePermitYielder, WorkerPool};

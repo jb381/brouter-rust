@@ -4,7 +4,6 @@
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -19,12 +18,14 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use brouter_core::{RoutingEngine, RoutingError};
-use brouter_mapaccess::SegmentSource;
-use brouter_mapaccess::io_context::enter_request_io_context;
+use brouter_core::RoutingError;
+use brouter_mapaccess::{SegmentBounds, SegmentSource};
 use brouter_mcp::{
-    BrouterMcpServer, CancelOnDrop, McpConfig, ProfileRepository, SegmentTileInfo,
-    SemaphorePermitYielder, StreamableHttpServerConfig, streamable_http_service,
+    BrouterMcpServer, McpConfig, StreamableHttpServerConfig, streamable_http_service,
+};
+use brouter_service::{
+    JobError, JobLimits, ProfileRepository, ProfileStore, ProfileStoreError, RouteError,
+    RouteService, WorkerPool,
 };
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -39,7 +40,6 @@ use tower_http::trace::TraceLayer;
 
 use crate::docs::API_DOCS_HTML;
 use crate::params::{parse_form_urlencoded_into, parse_route_params};
-use crate::profiles::{ProfileStore, ProfileStoreError};
 
 /// Embedded OpenAPI 3.1 YAML specification served at `GET /api/openapi.yaml`.
 pub const OPENAPI_YAML: &str = include_str!("../../../docs/openapi.yaml");
@@ -126,10 +126,6 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 const MAX_MCP_BODY_BYTES: usize = 1_000_000;
 const MAX_QUEUE_WAIT: Duration = Duration::from_secs(15);
-
-fn queue_wait_timeout(max_running_time: Duration) -> Duration {
-    max_running_time.min(MAX_QUEUE_WAIT)
-}
 
 /// Case-insensitive RFC 6750 `Bearer <token>` prefix parser.
 fn strip_bearer_prefix(header: &str) -> Option<&str> {
@@ -342,6 +338,7 @@ pub struct AppState {
     pub segments: Arc<dyn SegmentSource>,
     pub profiles: Arc<ProfileStore>,
     pub concurrency: Arc<Semaphore>,
+    /// Total per-request budget, covering both the wait for a worker and its execution.
     pub max_running_time: Duration,
     pub use_rfc_mime_type: bool,
     pub ui_dist_dir: Option<PathBuf>,
@@ -360,21 +357,35 @@ pub struct RouterOptions {
 #[derive(Debug, Clone)]
 struct RouterState {
     app: AppState,
+    routes: RouteService,
     options: RouterOptions,
     segments_json_cache: Arc<RwLock<Option<(u64, Bytes)>>>,
 }
 
 const SERVER_TIMING_HEADER: HeaderName = HeaderName::from_static("server-timing");
 
-struct BlockingRouteOutcome {
-    result: Result<brouter_core::RouteOutput, ExecuteRouteError>,
-    profile_ms: f64,
-    route_ms: f64,
+/// `GET /api/segments` entry.
+#[derive(Debug, Serialize)]
+struct SegmentJson<'a> {
+    name: &'a str,
+    min_lon: i32,
+    min_lat: i32,
+    max_lon: i32,
+    max_lat: i32,
+    size_bytes: u64,
 }
 
-enum ExecuteRouteError {
-    ProfileIo,
-    Route(RoutingError),
+impl<'a> From<&'a SegmentBounds> for SegmentJson<'a> {
+    fn from(b: &'a SegmentBounds) -> Self {
+        Self {
+            name: &b.name,
+            min_lon: b.lon_min,
+            min_lat: b.lat_min,
+            max_lon: b.lon_max,
+            max_lat: b.lat_max,
+            size_bytes: b.size_bytes,
+        }
+    }
 }
 
 /// Build-time version metadata exposed by `GET /api/version`.
@@ -412,14 +423,17 @@ pub fn build_router(state: AppState) -> Router {
 pub fn build_router_with_options(state: AppState, options: RouterOptions) -> Router {
     let ui_dir = state.ui_dist_dir.clone();
     let mcp_cfg = state.mcp.clone();
-    let shared_segments = Arc::clone(&state.segments);
-    let shared_profiles = Arc::clone(&state.profiles);
-    let shared_concurrency = Arc::clone(&state.concurrency);
-    let max_running_time = state.max_running_time;
+    let routes = RouteService::new(
+        Arc::clone(&state.segments),
+        Arc::clone(&state.profiles) as Arc<dyn ProfileRepository>,
+        WorkerPool::from_semaphore(Arc::clone(&state.concurrency)),
+        state.max_running_time,
+    );
     let timing_headers = options.timing_headers;
 
     let router_state = RouterState {
         app: state,
+        routes: routes.clone(),
         options,
         segments_json_cache: Arc::new(RwLock::new(None)),
     };
@@ -472,19 +486,16 @@ pub fn build_router_with_options(state: AppState, options: RouterOptions) -> Rou
     );
 
     if let Some(cfg) = mcp_cfg {
-        let mcp_server = BrouterMcpServer::with_shared_semaphore(
-            shared_segments,
-            shared_profiles as Arc<dyn ProfileRepository>,
-            shared_concurrency,
+        let mcp_server = BrouterMcpServer::with_routes(
+            routes,
             McpConfig {
-                max_concurrency: 1, // ignored because shared semaphore is supplied
-                timeout: max_running_time,
                 ui_base_url: cfg.ui_base_url,
                 openapi_yaml: Some(OPENAPI_YAML.to_owned()),
                 export_dir: cfg.export_dir,
                 offline: cfg.offline,
                 geocode_base_url: cfg.geocode_base_url,
                 allow_nominatim_fallback: cfg.allow_nominatim_fallback,
+                ..McpConfig::default()
             },
         );
         let mut http_cfg = StreamableHttpServerConfig::default();
@@ -611,8 +622,7 @@ async fn handle_route_get(
     State(state): State<RouterState>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    let timing_headers = state.options.timing_headers;
-    execute_route(state.app, query, timing_headers).await
+    execute_route(state, query).await
 }
 
 async fn handle_route_body(
@@ -622,15 +632,15 @@ async fn handle_route_body(
 ) -> Response {
     let text = String::from_utf8_lossy(&body);
     parse_form_urlencoded_into(&text, &mut query);
-    let timing_headers = state.options.timing_headers;
-    execute_route(state.app, query, timing_headers).await
+    execute_route(state, query).await
 }
 
-async fn execute_route(
-    state: AppState,
-    raw_params: HashMap<String, String>,
-    timing_headers: bool,
-) -> Response {
+/// Time budget for jobs that compete for a routing worker.
+fn job_limits(state: &RouterState) -> JobLimits {
+    JobLimits::new(state.app.max_running_time).with_max_queue_wait(MAX_QUEUE_WAIT)
+}
+
+async fn execute_route(state: RouterState, raw_params: HashMap<String, String>) -> Response {
     let started = Instant::now();
     let parsed = match parse_route_params(&raw_params) {
         Ok(p) => p,
@@ -639,230 +649,150 @@ async fn execute_route(
             return (StatusCode::BAD_REQUEST, format!("{e}\n")).into_response();
         }
     };
-    let parse_ms = started.elapsed().as_secs_f64() * 1000.0;
-    let log_profile = parsed.profile.clone();
-    let log_wpts = parsed.request.waypoints.len();
-    let log_nogos = parsed.request.nogos.len();
-    let log_alt = parsed.request.alternative_idx;
-
-    let queue_started = Instant::now();
-    let permit = match tokio::time::timeout(
-        queue_wait_timeout(state.max_running_time),
-        state.concurrency.clone().acquire_owned(),
-    )
-    .await
-    {
-        Ok(Ok(p)) => p,
-        Ok(Err(_)) => {
-            return (StatusCode::SERVICE_UNAVAILABLE, "server shutting down\n").into_response();
-        }
-        Err(_) => {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "server busy, try again shortly\n",
-            )
-                .into_response();
-        }
-    };
-    let queue_ms = queue_started.elapsed().as_secs_f64() * 1000.0;
-
-    let cancel = Arc::new(AtomicBool::new(false));
-    let _cancel_guard = CancelOnDrop::new(Arc::clone(&cancel));
-    let worker_cancel = Arc::clone(&cancel);
-
-    let profiles = Arc::clone(&state.profiles);
-    let segments = Arc::clone(&state.segments);
-    let concurrency = Arc::clone(&state.concurrency);
-    let runtime = tokio::runtime::Handle::current();
-    let deadline = Instant::now() + state.max_running_time;
-    let mut req = parsed.request;
-    req.timeout_ms = Some(state.max_running_time.as_millis().min(u64::MAX as u128) as u64);
-    let profile_name = parsed.profile;
-    let overrides = parsed.profile_overrides;
-    let use_rfc_mime = state.use_rfc_mime_type;
+    let parse_time = started.elapsed();
+    let profile = parsed.profile;
     let explicit_format = parsed.explicit_format;
+    let waypoints = parsed.request.waypoints.len();
+    let nogos = parsed.request.nogos.len();
+    let alt = parsed.request.alternative_idx;
 
-    let mut handle = tokio::task::spawn_blocking(move || {
-        // Hold permit until blocking work completes (temporarily yielded only while parked
-        // on idle on-demand .rd5 download waits, honoring cancellation & deadline).
-        let yielder = SemaphorePermitYielder::new(concurrency, permit, runtime);
-        let _io_guard = enter_request_io_context(
-            Arc::clone(&worker_cancel),
-            Some(deadline),
-            Some(Box::new(yielder)),
-        );
-        let profile_started = Instant::now();
-        let profile_res = profiles.get_compiled(&profile_name, &overrides);
-        let profile_ms = profile_started.elapsed().as_secs_f64() * 1000.0;
-        let profile = match profile_res {
-            Ok(p) => p,
-            Err(ProfileStoreError::NotFound(name)) => {
-                return BlockingRouteOutcome {
-                    result: Err(ExecuteRouteError::Route(RoutingError::InvalidRequest(
-                        format!("profile {name} not found"),
-                    ))),
-                    profile_ms,
-                    route_ms: 0.0,
-                };
-            }
-            Err(ProfileStoreError::Io(e)) => {
-                tracing::error!(profile = %profile_name, error = %e, "I/O error loading profile");
-                return BlockingRouteOutcome {
-                    result: Err(ExecuteRouteError::ProfileIo),
-                    profile_ms,
-                    route_ms: 0.0,
-                };
-            }
-            Err(e) => {
-                return BlockingRouteOutcome {
-                    result: Err(ExecuteRouteError::Route(RoutingError::InvalidRequest(
-                        e.to_string(),
-                    ))),
-                    profile_ms,
-                    route_ms: 0.0,
-                };
-            }
-        };
-        if worker_cancel.load(Ordering::Relaxed) {
-            return BlockingRouteOutcome {
-                result: Err(ExecuteRouteError::Route(RoutingError::Cancelled)),
-                profile_ms,
-                route_ms: 0.0,
-            };
-        }
-        let engine = RoutingEngine::new(segments, profile);
-        let route_started = Instant::now();
-        let route_res = engine.route_with_cancel(&req, worker_cancel);
-        let route_ms = route_started.elapsed().as_secs_f64() * 1000.0;
-        BlockingRouteOutcome {
-            result: route_res.map_err(ExecuteRouteError::Route),
-            profile_ms,
-            route_ms,
-        }
-    });
+    let routes = state.routes.clone();
+    let job_profile = profile.clone();
+    let overrides = parsed.profile_overrides;
+    let mut req = parsed.request;
+    let result = state
+        .routes
+        .workers()
+        .run(job_limits(&state), std::future::pending(), move |job| {
+            routes
+                .route(job, &job_profile, &overrides, &mut req)
+                .map(|routed| (routed, job.queue_time()))
+        })
+        .await;
+    let elapsed_ms = started.elapsed().as_millis() as u64;
 
-    let res = tokio::select! {
-        r = &mut handle => r,
-        () = tokio::time::sleep(state.max_running_time) => {
-            cancel.store(true, Ordering::Relaxed);
-            return (StatusCode::REQUEST_TIMEOUT, "operation killed by thread-priority-watchdog after timeout\n").into_response();
+    let (routed, queue_time) = match result {
+        Ok(Ok(routed)) => routed,
+        Ok(Err(e)) => {
+            return route_error_response(&e, &profile, waypoints, nogos, elapsed_ms);
         }
+        Err(e) => return job_error_response(&e, &profile, elapsed_ms),
     };
 
-    match res {
-        Ok(BlockingRouteOutcome {
-            result: Ok(output),
-            profile_ms,
-            route_ms,
-        }) => {
-            let dist_m = output.track.as_ref().map_or(0, |t| t.distance);
-            let total_ms = started.elapsed().as_secs_f64() * 1000.0;
-            tracing::info!(
-                profile = %log_profile,
-                waypoints = log_wpts,
-                nogos = log_nogos,
-                alt = log_alt,
-                dist_m,
-                elapsed_ms = started.elapsed().as_millis() as u64,
-                "routed /brouter"
-            );
-            let mut headers = HeaderMap::new();
-            let mime = match explicit_format {
-                Some(_) => {
-                    if use_rfc_mime && output.mime_type == "application/vnd.geo+json" {
-                        "application/geo+json"
-                    } else {
-                        output.mime_type
-                    }
-                }
-                None => "text/plain",
-            };
-            if let Ok(val) = HeaderValue::from_str(&format!("{mime}; charset=utf-8")) {
-                headers.insert(CONTENT_TYPE, val);
-            }
-            if explicit_format.is_some()
-                && let Ok(val) =
-                    HeaderValue::from_str(&format!("attachment; filename=\"{}\"", output.file_name))
-            {
-                headers.insert(CONTENT_DISPOSITION, val);
-            }
-            if timing_headers {
-                let timing = format!(
-                    "parse;dur={parse_ms:.3}, queue;dur={queue_ms:.3}, profile;dur={profile_ms:.3}, route;dur={route_ms:.3}, total;dur={total_ms:.3}"
-                );
-                if let Ok(val) = HeaderValue::from_str(&timing) {
-                    headers.insert(SERVER_TIMING_HEADER, val);
-                }
-            }
-            (StatusCode::OK, headers, output.formatted).into_response()
+    let output = routed.output;
+    tracing::info!(
+        profile = %profile,
+        waypoints,
+        nogos,
+        alt,
+        dist_m = output.track.as_ref().map_or(0, |t| t.distance),
+        elapsed_ms,
+        "routed /brouter"
+    );
+    let mut headers = HeaderMap::new();
+    let mime = match explicit_format {
+        Some(_)
+            if state.app.use_rfc_mime_type && output.mime_type == "application/vnd.geo+json" =>
+        {
+            "application/geo+json"
         }
-        Ok(BlockingRouteOutcome {
-            result: Err(ExecuteRouteError::ProfileIo),
-            ..
-        }) => (StatusCode::INTERNAL_SERVER_ERROR, "internal storage error\n").into_response(),
-        Ok(BlockingRouteOutcome {
-            result: Err(ExecuteRouteError::Route(RoutingError::Cancelled)),
-            ..
-        }) => {
-            tracing::warn!(profile = %log_profile, elapsed_ms = started.elapsed().as_millis() as u64, "routing cancelled");
-            (StatusCode::REQUEST_TIMEOUT, "routing cancelled\n").into_response()
+        Some(_) => output.mime_type,
+        None => "text/plain",
+    };
+    if let Ok(val) = HeaderValue::from_str(&format!("{mime}; charset=utf-8")) {
+        headers.insert(CONTENT_TYPE, val);
+    }
+    if explicit_format.is_some()
+        && let Ok(val) =
+            HeaderValue::from_str(&format!("attachment; filename=\"{}\"", output.file_name))
+    {
+        headers.insert(CONTENT_DISPOSITION, val);
+    }
+    if state.options.timing_headers {
+        let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+        let timing = format!(
+            "parse;dur={:.3}, queue;dur={:.3}, profile;dur={:.3}, route;dur={:.3}, total;dur={:.3}",
+            ms(parse_time),
+            ms(queue_time),
+            ms(routed.profile_time),
+            ms(routed.route_time),
+            ms(started.elapsed()),
+        );
+        if let Ok(val) = HeaderValue::from_str(&timing) {
+            headers.insert(SERVER_TIMING_HEADER, val);
         }
-        Ok(BlockingRouteOutcome {
-            result: Err(ExecuteRouteError::Route(RoutingError::Timeout(ms))),
-            ..
-        }) => {
-            tracing::warn!(profile = %log_profile, timeout_ms = ms, "routing timed out");
-            (
-                StatusCode::REQUEST_TIMEOUT,
-                format!("operation timed out after {ms} ms\n"),
-            )
-                .into_response()
+    }
+    (StatusCode::OK, headers, output.formatted).into_response()
+}
+
+fn route_error_response(
+    err: &RouteError,
+    profile: &str,
+    waypoints: usize,
+    nogos: usize,
+    elapsed_ms: u64,
+) -> Response {
+    let (status, body) = match err {
+        RouteError::Profile(ProfileStoreError::NotFound(name)) => (
+            StatusCode::BAD_REQUEST,
+            format!("profile {name} not found\n"),
+        ),
+        RouteError::Profile(ProfileStoreError::Io(_)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal storage error\n".to_owned(),
+        ),
+        RouteError::Routing(RoutingError::MapAccess(_)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal map access error\n".to_owned(),
+        ),
+        RouteError::Routing(RoutingError::Cancelled) => (
+            StatusCode::REQUEST_TIMEOUT,
+            "routing cancelled\n".to_owned(),
+        ),
+        RouteError::Routing(RoutingError::Timeout(_)) => {
+            (StatusCode::REQUEST_TIMEOUT, format!("{err}\n"))
         }
-        Ok(BlockingRouteOutcome {
-            result: Err(ExecuteRouteError::Route(RoutingError::MapAccess(e))),
-            ..
-        }) => {
-            tracing::error!(
-                profile = %log_profile,
-                waypoints = log_wpts,
-                nogos = log_nogos,
-                error = %e,
-                elapsed_ms = started.elapsed().as_millis() as u64,
-                "internal map/storage error during routing"
-            );
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal map access error\n",
-            )
-                .into_response()
-        }
-        Ok(BlockingRouteOutcome {
-            result: Err(ExecuteRouteError::Route(e)),
-            ..
-        }) => {
-            tracing::warn!(
-                profile = %log_profile,
-                waypoints = log_wpts,
-                nogos = log_nogos,
-                error = %e,
-                elapsed_ms = started.elapsed().as_millis() as u64,
-                "routing failed"
-            );
-            (StatusCode::BAD_REQUEST, format!("{e}\n")).into_response()
-        }
-        Err(e) => {
-            tracing::error!(profile = %log_profile, error = %e, "routing task join failure");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal routing task failure\n",
-            )
-                .into_response()
-        }
+        other => (StatusCode::BAD_REQUEST, format!("{other}\n")),
+    };
+    if status.is_server_error() {
+        tracing::error!(%profile, waypoints, nogos, error = %err, elapsed_ms, "routing failed");
+    } else {
+        tracing::warn!(%profile, waypoints, nogos, error = %err, elapsed_ms, "routing failed");
+    }
+    (status, body).into_response()
+}
+
+fn job_error_response(err: &JobError, profile: &str, elapsed_ms: u64) -> Response {
+    let (status, body) = job_error_parts(err);
+    if status == StatusCode::INTERNAL_SERVER_ERROR {
+        tracing::error!(%profile, error = %err, elapsed_ms, "routing job failed");
+    } else {
+        tracing::warn!(%profile, error = %err, elapsed_ms, "routing job did not complete");
+    }
+    (status, format!("{body}\n")).into_response()
+}
+
+fn job_error_parts(err: &JobError) -> (StatusCode, &'static str) {
+    match err {
+        JobError::ShuttingDown => (StatusCode::SERVICE_UNAVAILABLE, "server shutting down"),
+        JobError::QueueTimeout(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server busy, try again shortly",
+        ),
+        JobError::Cancelled => (StatusCode::REQUEST_TIMEOUT, "routing cancelled"),
+        JobError::DeadlineExceeded(_) => (
+            StatusCode::REQUEST_TIMEOUT,
+            "operation killed by thread-priority-watchdog after timeout",
+        ),
+        JobError::WorkerFailed(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal routing task failure",
+        ),
     }
 }
 
 async fn handle_profile_upload_new(State(state): State<RouterState>, body: Bytes) -> Response {
-    upload_profile_inner(state.app, None, body).await
+    upload_profile_inner(state, None, body).await
 }
 
 async fn handle_profile_upload_id(
@@ -870,10 +800,10 @@ async fn handle_profile_upload_id(
     Path(id): Path<String>,
     body: Bytes,
 ) -> Response {
-    upload_profile_inner(state.app, Some(id), body).await
+    upload_profile_inner(state, Some(id), body).await
 }
 
-async fn upload_profile_inner(state: AppState, id: Option<String>, body: Bytes) -> Response {
+async fn upload_profile_inner(state: RouterState, id: Option<String>, body: Bytes) -> Response {
     const JSON_CT: [(HeaderName, &str); 1] = [(CONTENT_TYPE, "application/json; charset=utf-8")];
     let text = match std::str::from_utf8(&body) {
         Ok(s) => s.to_owned(),
@@ -882,55 +812,43 @@ async fn upload_profile_inner(state: AppState, id: Option<String>, body: Bytes) 
             return (StatusCode::OK, JSON_CT, payload).into_response();
         }
     };
-    let permit = match tokio::time::timeout(
-        queue_wait_timeout(state.max_running_time),
-        state.concurrency.clone().acquire_owned(),
-    )
-    .await
-    {
-        Ok(Ok(p)) => p,
-        Ok(Err(_)) => {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                JSON_CT,
-                "{\"error\":\"shutting down\"}",
-            )
-                .into_response();
-        }
-        Err(_) => {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                JSON_CT,
-                "{\"error\":\"server busy, try again shortly\"}",
-            )
-                .into_response();
-        }
-    };
-    let profiles = Arc::clone(&state.profiles);
-    let res = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        profiles.upload_custom(id.as_deref(), &text)
-    })
-    .await;
+    let profiles = Arc::clone(&state.app.profiles);
+    let res = state
+        .routes
+        .workers()
+        .run(job_limits(&state), std::future::pending(), move |job| {
+            profiles.upload_custom_with_hook(id.as_deref(), &text, || {
+                if job.gate().begin_commit() {
+                    Ok(())
+                } else {
+                    Err(ProfileStoreError::Cancelled)
+                }
+            })
+        })
+        .await;
 
+    let error_json = |status: StatusCode, message: &str| {
+        let payload = serde_json::json!({ "error": message }).to_string();
+        (status, JSON_CT, payload).into_response()
+    };
     match res {
-        Ok(Ok(profile_id)) => {
+        Ok(Ok((profile_id, _))) => {
             let payload = serde_json::json!({ "profileid": profile_id }).to_string();
             (StatusCode::OK, JSON_CT, payload).into_response()
         }
         Ok(Err(ProfileStoreError::Io(e))) => {
             tracing::error!(error = %e, "I/O error saving custom profile");
-            let payload = serde_json::json!({ "error": "internal storage error" }).to_string();
-            (StatusCode::INTERNAL_SERVER_ERROR, JSON_CT, payload).into_response()
+            error_json(StatusCode::INTERNAL_SERVER_ERROR, "internal storage error")
         }
-        Ok(Err(e)) => {
-            let payload = serde_json::json!({ "error": e.to_string() }).to_string();
-            (StatusCode::OK, JSON_CT, payload).into_response()
+        // Upstream BRouter reports compile errors as `200 {"error": ...}`.
+        Ok(Err(e)) => error_json(StatusCode::OK, &e.to_string()),
+        Err(JobError::WorkerFailed(e)) => {
+            tracing::error!(error = %e, "profile upload worker failed");
+            error_json(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
         }
         Err(e) => {
-            tracing::error!(error = %e, "profile upload task join failure");
-            let payload = serde_json::json!({ "error": "internal server error" }).to_string();
-            (StatusCode::INTERNAL_SERVER_ERROR, JSON_CT, payload).into_response()
+            let (status, message) = job_error_parts(&e);
+            error_json(status, message)
         }
     }
 }
@@ -1005,7 +923,7 @@ async fn handle_list_segments(State(state): State<RouterState>) -> Response {
             return bytes.clone();
         }
         let (list, rev) = segments.list_segments_cached();
-        let json_list: Vec<SegmentTileInfo> = list.iter().cloned().map(Into::into).collect();
+        let json_list: Vec<SegmentJson> = list.iter().map(Into::into).collect();
         let bytes = Bytes::from(serde_json::to_vec(&json_list).unwrap_or_else(|_| b"[]".to_vec()));
         if let Some(r) = rev
             && let Ok(mut guard) = json_cache.write()
@@ -1352,6 +1270,38 @@ mod tests {
         assert_eq!(s2[0]["size_bytes"], 20);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn saturated_workers_reject_with_503_within_the_request_budget() {
+        use tower::ServiceExt;
+
+        let profiles_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/profiles2");
+        let app = build_router(AppState {
+            segments: Arc::new(brouter_mapaccess::MemorySegmentSource::new()),
+            profiles: Arc::new(
+                ProfileStore::new(&profiles_dir.join("lookups.dat"), &profiles_dir, None, None)
+                    .unwrap(),
+            ),
+            concurrency: Arc::new(Semaphore::new(0)),
+            max_running_time: Duration::from_millis(100),
+            use_rfc_mime_type: false,
+            ui_dist_dir: None,
+            mcp: None,
+        });
+        let route = "/brouter?lonlats=8.72,50.00|8.73,50.01&profile=trekking";
+        for request in [
+            axum::http::Request::get(route).body(Body::empty()),
+            axum::http::Request::post("/brouter/profile").body(Body::from("---context:way\n")),
+        ] {
+            let resp = app.clone().oneshot(request.unwrap()).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert!(String::from_utf8_lossy(&body).contains("server busy, try again shortly"));
+        }
     }
 
     #[tokio::test]

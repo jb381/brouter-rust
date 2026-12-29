@@ -44,6 +44,7 @@ An idiomatic, zero-`unsafe` Rust port of [`abrensch/brouter`](https://github.com
 | [`brouter-mapaccess`](crates/brouter-mapaccess) | `.rd5` reader/writer, inode-validated header cache + 64 MiB micro-tile LRU, arena-backed `GraphArena` & `NodesCache`, turn restrictions, `.df5` diff/patch | Yes |
 | [`brouter-core`](crates/brouter-core) | 2-pass guided A\*, `StdModel` & `KinematicModel`, no-go geometry, voice hints, roundtrips, batched point queries, GPX/GeoJSON/KML/CSV formatters | Yes |
 | [`brouter-map-creator`](crates/brouter-map-creator) | Pure-Rust OSM `.pbf` + DEM (`.bef`/`.hgt`) → 5°×5° `.rd5` segment compiler | Native |
+| [`brouter-service`](crates/brouter-service) | Transport-independent application layer: `.brf` profile store, worker pool (admission, deadline, cancellation), and route execution shared by HTTP and MCP | Native |
 | [`brouter-mcp`](crates/brouter-mcp) | Model Context Protocol (MCP) server built on `rmcp 3.12` (stdio + Streamable HTTP, 9 tools + 3 resources) | Native |
 | [`brouter-server`](crates/brouter-server) | Axum HTTP server (`/brouter`, `/brouter/profile`, `/api/*`, `/api/docs`, `/mcp`, static UI), `.rd5` downloader, Criterion benchmarks & unified `brouter` CLI | Native |
 | [`brouter-ui`](crates/brouter-ui) | Leptos 0.7 CSR WASM + Leaflet web UI with embedded offline `brouter-core` WASM engine (built with `trunk`) | WASM |
