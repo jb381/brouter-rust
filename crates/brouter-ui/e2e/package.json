@@ -8,6 +8,7 @@
     "test": "playwright test",
     "test:headed": "playwright test --headed",
     "test:perf": "playwright test --project=chromium-perf --no-deps",
+    "perf:compare": "node perf-compare.mjs",
     "report": "playwright show-report"
   },
   "devDependencies": {

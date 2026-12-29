@@ -9,9 +9,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
-use brouter_map_creator::{MapCreatorConfig, build_segments};
+use brouter_map_creator::{BuildStats, MapCreatorConfig, StageTimings, build_segments};
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use prost::Message;
@@ -174,9 +173,13 @@ impl Rng {
 }
 
 /// Generates a realistic 4-tile (E5_N45, E5_N50, E10_N45, E10_N50) regional PBF + 16 SRTM3 `.hgt` tiles:
-/// - ~450,000 total nodes (~92% unroutable building/POI nodes, ~8% routable road network nodes)
-/// - ~3,600 routable road ways (including border-crossing ways, curved DP chains, bridges, tunnels, oneways)
-/// - ~36,000 unroutable building polygon ways
+/// - 50×50 junctions (2,500) + 5 intermediate nodes per road edge (4,900 road edges) =
+///   27,000 routable road nodes, plus 400,000 unroutable building/POI nodes
+///   (40,000 building polygons × 4 nodes + 240,000 standalone nodes) ≈ 427,000 total nodes
+///   (~94% unroutable building/POI nodes, ~6% routable road network nodes)
+/// - 4,900 routable road ways (including border-crossing ways, curved DP chains, bridges,
+///   tunnels, oneways)
+/// - 40,000 unroutable building polygon ways
 /// - 160 route relations across multiple networks + 60 turn restrictions
 /// - 16 `.hgt` files (more than old `MAX_CACHED_RASTERS = 8`)
 fn generate_synthetic(work_dir: &Path) {
@@ -216,9 +219,9 @@ fn generate_synthetic(work_dir: &Path) {
     write_blob(&mut file, "OSMHeader", &hb.encode_to_vec());
 
     // Build road grid covering lon [8.05, 11.95] x lat [48.05, 51.95]
-    // 60 x 60 main junctions = 3,600 junctions; edges between adjacent junctions with 4 intermediate nodes
-    // Total routable nodes: 3,600 + 2 * 60 * 59 * 4 ≈ 31,920 routable nodes
-    // Plus 420,000 unroutable building/POI nodes => ~452,000 total nodes (~93% unroutable!)
+    // 50 x 50 main junctions = 2,500 junctions; 4,900 edges between adjacent junctions
+    // with 5 intermediate nodes each => 2,500 + 24,500 = 27,000 routable nodes
+    // Plus 400,000 unroutable building/POI nodes => ~427,000 total nodes (~94% unroutable!)
     let mut rng = Rng(0xDEAD_BEEF_CAFE_BABEu64);
     let mut nodes: Vec<NodeRec> = Vec::with_capacity(460_000);
     let mut next_nid = 1i64;
@@ -558,10 +561,10 @@ fn generate_synthetic(work_dir: &Path) {
     );
 }
 
-fn read_vm_hwm_kib() -> Option<u64> {
+fn read_vm_status_kib(field: &str) -> Option<u64> {
     let status = fs::read_to_string("/proc/self/status").ok()?;
     for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("VmHWM:") {
+        if let Some(rest) = line.strip_prefix(field) {
             let num = rest.split_whitespace().next()?;
             return num.parse().ok();
         }
@@ -569,10 +572,20 @@ fn read_vm_hwm_kib() -> Option<u64> {
     None
 }
 
+/// Current resident set size (`VmRSS`) in KiB, or `None` when `/proc/self/status` is unavailable.
+fn read_vm_rss_kib() -> Option<u64> {
+    read_vm_status_kib("VmRSS:")
+}
+
+/// Peak resident set size (`VmHWM`) in KiB, or `None` when `/proc/self/status` is unavailable.
+fn read_vm_hwm_kib() -> Option<u64> {
+    read_vm_status_kib("VmHWM:")
+}
+
 /// Computes a deterministic FNV-1a 128-bit digest of `.rd5` bytes with the 8-byte
 /// `creation_time` trailer (`[len-113..len-105]`) zeroed so runs at different timestamps match bit-for-bit.
-fn rd5_normalized_digest(path: &Path) -> (usize, u128) {
-    let mut bytes = fs::read(path).unwrap();
+fn rd5_normalized_digest(path: &Path) -> Result<(usize, u128), String> {
+    let mut bytes = fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
     let len = bytes.len();
     if len >= 113 {
         for b in &mut bytes[len - 113..len - 105] {
@@ -584,58 +597,492 @@ fn rd5_normalized_digest(path: &Path) -> (usize, u128) {
         h ^= u128::from(b);
         h = h.wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b);
     }
-    (len, h)
+    Ok((len, h))
 }
 
-fn run_bench(label: &str, cfg: &MapCreatorConfig, iters: usize) {
-    let mut times_ms = Vec::with_capacity(iters);
-    let mut last_stats = None;
-    for _ in 0..iters {
-        let _ = fs::remove_dir_all(&cfg.output_dir);
-        let t0 = Instant::now();
-        let stats = build_segments(cfg).expect("build_segments failed");
-        let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
-        times_ms.push(elapsed);
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct Distribution {
+    min: f64,
+    p25: f64,
+    median: f64,
+    p75: f64,
+    p95: f64,
+    max: f64,
+    iqr: f64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct StageSummary {
+    profile_load_ms: Distribution,
+    pass1_pbf_ms: Distribution,
+    pass2_pbf_ms: Distribution,
+    relations_ms: Distribution,
+    indexing_dem_ms: Distribution,
+    linking_encode_ms: Distribution,
+    total_ms: Distribution,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct Counts {
+    nodes_parsed: u64,
+    nodes_kept: u64,
+    ways_parsed: u64,
+    ways_kept: u64,
+    relations_parsed: u64,
+    restrictions_parsed: u64,
+    segments_written: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct SegmentDigest {
+    file: String,
+    len: usize,
+    digest: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct BenchmarkReport {
+    label: String,
+    iterations: usize,
+    verify_encoding: bool,
+    counts: Counts,
+    stages: StageSummary,
+    vm_rss_kib_per_iter: Vec<Option<u64>>,
+    vm_hwm_kib_per_iter: Vec<Option<u64>>,
+    segments: Vec<SegmentDigest>,
+}
+
+fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = (((sorted.len() - 1) as f64) * p.clamp(0.0, 1.0)).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+fn distribution(values: &[f64]) -> Distribution {
+    let mut sorted = values.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    if sorted.is_empty() {
+        return Distribution {
+            min: 0.0,
+            p25: 0.0,
+            median: 0.0,
+            p75: 0.0,
+            p95: 0.0,
+            max: 0.0,
+            iqr: 0.0,
+        };
+    }
+    let n = sorted.len();
+    let median = if n.is_multiple_of(2) {
+        (sorted[n / 2 - 1] + sorted[n / 2]) * 0.5
+    } else {
+        sorted[n / 2]
+    };
+    let p25 = percentile_sorted(&sorted, 0.25);
+    let p75 = percentile_sorted(&sorted, 0.75);
+    let p95 = percentile_sorted(&sorted, 0.95);
+    Distribution {
+        min: sorted[0],
+        p25,
+        median,
+        p75,
+        p95,
+        max: sorted[n - 1],
+        iqr: p75 - p25,
+    }
+}
+
+fn summarize_stages(stages: &[StageTimings]) -> StageSummary {
+    let pick = |f: fn(&StageTimings) -> f64| -> Distribution {
+        let values: Vec<f64> = stages.iter().map(f).collect();
+        distribution(&values)
+    };
+    StageSummary {
+        profile_load_ms: pick(|s| s.profile_load_ms),
+        pass1_pbf_ms: pick(|s| s.pass1_pbf_ms),
+        pass2_pbf_ms: pick(|s| s.pass2_pbf_ms),
+        relations_ms: pick(|s| s.relations_ms),
+        indexing_dem_ms: pick(|s| s.indexing_dem_ms),
+        linking_encode_ms: pick(|s| s.linking_encode_ms),
+        total_ms: pick(|s| s.total_ms),
+    }
+}
+
+fn collect_segment_digests(stats: &BuildStats) -> Result<Vec<SegmentDigest>, String> {
+    let mut out = Vec::with_capacity(stats.segments_written.len());
+    for seg in &stats.segments_written {
+        let (len, digest) = rd5_normalized_digest(seg)?;
+        out.push(SegmentDigest {
+            file: seg
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("unknown")
+                .to_owned(),
+            len,
+            digest: format!("{digest:032x}"),
+        });
+    }
+    out.sort_by(|a, b| a.file.cmp(&b.file));
+    Ok(out)
+}
+
+fn run_bench(
+    label: &str,
+    cfg: &MapCreatorConfig,
+    iters: usize,
+    verify_encoding: bool,
+) -> Result<BenchmarkReport, String> {
+    let mut stage_samples = Vec::with_capacity(iters);
+    let mut rss_samples = Vec::with_capacity(iters);
+    let mut hwm_samples = Vec::with_capacity(iters);
+    let mut expected_digests: Option<Vec<SegmentDigest>> = None;
+    let mut last_stats: Option<BuildStats> = None;
+
+    for iter in 0..iters {
+        if cfg.output_dir.exists() {
+            fs::remove_dir_all(&cfg.output_dir).map_err(|e| {
+                format!(
+                    "failed to clean benchmark output dir {}: {e}",
+                    cfg.output_dir.display()
+                )
+            })?;
+        }
+        let stats = build_segments(cfg)
+            .map_err(|e| format!("build_segments failed on iteration {iter}: {e}"))?;
+        stage_samples.push(stats.stage_timings.clone());
+        rss_samples.push(read_vm_rss_kib());
+        hwm_samples.push(read_vm_hwm_kib());
+
+        let digests = collect_segment_digests(&stats)?;
+        match &expected_digests {
+            Some(expected) if *expected != digests => {
+                return Err(format!(
+                    "non-deterministic normalized .rd5 digest on iteration {iter}:\n  expected={expected:?}\n  observed={digests:?}"
+                ));
+            }
+            Some(_) => {}
+            None => expected_digests = Some(digests),
+        }
         last_stats = Some(stats);
     }
-    times_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    let median = times_ms[times_ms.len() / 2];
-    let min = times_ms[0];
-    let stats = last_stats.unwrap();
-    let hwm = read_vm_hwm_kib().unwrap_or(0);
+
+    let stats = last_stats.ok_or_else(|| "no benchmark iterations were executed".to_owned())?;
+    let report = BenchmarkReport {
+        label: label.to_owned(),
+        iterations: iters,
+        verify_encoding,
+        counts: Counts {
+            nodes_parsed: stats.nodes_parsed,
+            nodes_kept: stats.nodes_kept,
+            ways_parsed: stats.ways_parsed,
+            ways_kept: stats.ways_kept,
+            relations_parsed: stats.relations_parsed,
+            restrictions_parsed: stats.restrictions_parsed,
+            segments_written: stats.segments_written.len(),
+        },
+        stages: summarize_stages(&stage_samples),
+        vm_rss_kib_per_iter: rss_samples,
+        vm_hwm_kib_per_iter: hwm_samples,
+        segments: expected_digests.unwrap_or_default(),
+    };
+    Ok(report)
+}
+
+fn format_kib(value: Option<u64>) -> String {
+    value.map_or_else(|| "n/a".to_owned(), |v| format!("{v}KiB"))
+}
+
+fn print_report(report: &BenchmarkReport) {
+    let c = &report.counts;
     println!(
-        "[{label}] iters={iters} min={min:.2}ms median={median:.2}ms VmHWM={hwm}KiB nodes={}/{} ways={}/{} rels={} restr={} segs={}",
-        stats.nodes_kept,
-        stats.nodes_parsed,
-        stats.ways_kept,
-        stats.ways_parsed,
-        stats.relations_parsed,
-        stats.restrictions_parsed,
-        stats.segments_written.len()
+        "[{}] iters={} verify_encoding={} nodes={}/{} ways={}/{} rels={} restr={} segs={}",
+        report.label,
+        report.iterations,
+        report.verify_encoding,
+        c.nodes_kept,
+        c.nodes_parsed,
+        c.ways_kept,
+        c.ways_parsed,
+        c.relations_parsed,
+        c.restrictions_parsed,
+        c.segments_written,
     );
-    for seg in &stats.segments_written {
-        let (len, digest) = rd5_normalized_digest(seg);
+    let stage_rows: [(&str, &Distribution); 7] = [
+        ("profile_load", &report.stages.profile_load_ms),
+        ("pass1_pbf", &report.stages.pass1_pbf_ms),
+        ("pass2_pbf", &report.stages.pass2_pbf_ms),
+        ("relations", &report.stages.relations_ms),
+        ("indexing_dem", &report.stages.indexing_dem_ms),
+        ("linking_encode", &report.stages.linking_encode_ms),
+        ("total", &report.stages.total_ms),
+    ];
+    for (name, d) in stage_rows {
         println!(
-            "  RD5 {} len={} digest={digest:032x}",
-            seg.file_name().unwrap().to_string_lossy(),
-            len
+            "  {name:<15} min={:8.3}ms median={:8.3}ms p95={:8.3}ms max={:8.3}ms IQR={:8.3}ms",
+            d.min, d.median, d.p95, d.max, d.iqr
         );
+    }
+    let rss_last = report.vm_rss_kib_per_iter.last().copied().flatten();
+    let rss_max = report.vm_rss_kib_per_iter.iter().flatten().copied().max();
+    let hwm_last = report.vm_hwm_kib_per_iter.last().copied().flatten();
+    let hwm_max = report.vm_hwm_kib_per_iter.iter().flatten().copied().max();
+    println!(
+        "  memory: VmRSS last={} max={} | VmHWM last={} max={}",
+        format_kib(rss_last),
+        format_kib(rss_max),
+        format_kib(hwm_last),
+        format_kib(hwm_max),
+    );
+    for (idx, (rss, hwm)) in report
+        .vm_rss_kib_per_iter
+        .iter()
+        .zip(&report.vm_hwm_kib_per_iter)
+        .enumerate()
+    {
+        println!(
+            "  iter[{idx}] VmRSS={} VmHWM={}",
+            format_kib(*rss),
+            format_kib(*hwm)
+        );
+    }
+    println!(
+        "  normalized .rd5 digests identical across all {} iterations",
+        report.iterations
+    );
+    for seg in &report.segments {
+        println!("  RD5 {} len={} digest={}", seg.file, seg.len, seg.digest);
     }
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().collect();
+fn write_json_report(path: &Path, report: &BenchmarkReport) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(report)
+        .map_err(|e| format!("failed to serialize benchmark report: {e}"))?;
+    fs::write(path, format!("{json}\n"))
+        .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+    println!("[json] wrote {}", path.display());
+    Ok(())
+}
+
+fn read_json_report(path: &Path) -> Result<BenchmarkReport, String> {
+    let text =
+        fs::read_to_string(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    serde_json::from_str(&text)
+        .map_err(|e| format!("failed to parse baseline {}: {e}", path.display()))
+}
+
+fn compare_against_baseline(
+    current: &BenchmarkReport,
+    baseline: &BenchmarkReport,
+) -> Result<(), String> {
+    if current.segments != baseline.segments {
+        return Err(format!(
+            "segment digests differ from baseline:\n  baseline={:?}\n  current={:?}",
+            baseline.segments, current.segments
+        ));
+    }
+    println!(
+        "[compare] normalized .rd5 digests match baseline ({} file(s))",
+        current.segments.len()
+    );
+    let stage_rows: [(&str, &Distribution, &Distribution); 7] = [
+        (
+            "profile_load",
+            &baseline.stages.profile_load_ms,
+            &current.stages.profile_load_ms,
+        ),
+        (
+            "pass1_pbf",
+            &baseline.stages.pass1_pbf_ms,
+            &current.stages.pass1_pbf_ms,
+        ),
+        (
+            "pass2_pbf",
+            &baseline.stages.pass2_pbf_ms,
+            &current.stages.pass2_pbf_ms,
+        ),
+        (
+            "relations",
+            &baseline.stages.relations_ms,
+            &current.stages.relations_ms,
+        ),
+        (
+            "indexing_dem",
+            &baseline.stages.indexing_dem_ms,
+            &current.stages.indexing_dem_ms,
+        ),
+        (
+            "linking_encode",
+            &baseline.stages.linking_encode_ms,
+            &current.stages.linking_encode_ms,
+        ),
+        (
+            "total",
+            &baseline.stages.total_ms,
+            &current.stages.total_ms,
+        ),
+    ];
+    for (name, base, cur) in stage_rows {
+        let delta_pct = if base.median.abs() > f64::EPSILON {
+            (cur.median - base.median) / base.median * 100.0
+        } else {
+            0.0
+        };
+        println!(
+            "[compare] {name:<15} median {:8.3}ms -> {:8.3}ms ({delta_pct:+6.1}%)",
+            base.median, cur.median
+        );
+    }
+    Ok(())
+}
+
+#[derive(Debug, Default)]
+struct CliFlags {
+    json_out: Option<PathBuf>,
+    compare_baseline: Option<PathBuf>,
+    verify_encoding: bool,
+}
+
+#[derive(Debug)]
+enum Command {
+    Generate {
+        work_dir: PathBuf,
+    },
+    RunDreieich {
+        out_dir: PathBuf,
+        iters: usize,
+        flags: CliFlags,
+    },
+    RunSynthetic {
+        work_dir: PathBuf,
+        out_dir: PathBuf,
+        iters: usize,
+        flags: CliFlags,
+    },
+}
+
+fn usage() -> String {
+    [
+        "Usage:",
+        "  bench_pipeline generate <work_dir>",
+        "  bench_pipeline run-dreieich <out_dir> [iters] [--json-out <path>] [--compare-baseline <path>] [--verify-encoding]",
+        "  bench_pipeline run-synthetic <work_dir> <out_dir> [iters] [--json-out <path>] [--compare-baseline <path>] [--verify-encoding]",
+    ]
+    .join("\n")
+}
+
+fn parse_iters(text: &str) -> Result<usize, String> {
+    let iters = text
+        .parse::<usize>()
+        .map_err(|_| format!("invalid iteration count `{text}`: expected a positive integer"))?;
+    if iters == 0 {
+        return Err("iteration count must be >= 1".to_owned());
+    }
+    Ok(iters)
+}
+
+fn parse_cli(args: &[String]) -> Result<Command, String> {
+    let Some(cmd) = args.get(1).map(String::as_str) else {
+        return Err(usage());
+    };
+    let mut flags = CliFlags::default();
+    let mut positional = Vec::new();
+    let mut i = 2usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json-out" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--json-out requires a path argument".to_owned())?;
+                flags.json_out = Some(PathBuf::from(value));
+                i += 2;
+            }
+            "--compare-baseline" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--compare-baseline requires a path argument".to_owned())?;
+                flags.compare_baseline = Some(PathBuf::from(value));
+                i += 2;
+            }
+            "--verify-encoding" => {
+                flags.verify_encoding = true;
+                i += 1;
+            }
+            arg if arg.starts_with("--") => {
+                return Err(format!("unknown option `{arg}`\n{}", usage()));
+            }
+            arg => {
+                positional.push(arg.to_owned());
+                i += 1;
+            }
+        }
+    }
+
+    match cmd {
+        "generate" => {
+            if positional.len() != 1 {
+                return Err(format!(
+                    "generate requires exactly <work_dir>\n{}",
+                    usage()
+                ));
+            }
+            Ok(Command::Generate {
+                work_dir: PathBuf::from(&positional[0]),
+            })
+        }
+        "run-dreieich" => {
+            if positional.is_empty() || positional.len() > 2 {
+                return Err(format!(
+                    "run-dreieich requires <out_dir> [iters]\n{}",
+                    usage()
+                ));
+            }
+            let iters = match positional.get(1) {
+                Some(text) => parse_iters(text)?,
+                None => 5,
+            };
+            Ok(Command::RunDreieich {
+                out_dir: PathBuf::from(&positional[0]),
+                iters,
+                flags,
+            })
+        }
+        "run-synthetic" => {
+            if positional.len() < 2 || positional.len() > 3 {
+                return Err(format!(
+                    "run-synthetic requires <work_dir> <out_dir> [iters]\n{}",
+                    usage()
+                ));
+            }
+            let iters = match positional.get(2) {
+                Some(text) => parse_iters(text)?,
+                None => 3,
+            };
+            Ok(Command::RunSynthetic {
+                work_dir: PathBuf::from(&positional[0]),
+                out_dir: PathBuf::from(&positional[1]),
+                iters,
+                flags,
+            })
+        }
+        other => Err(format!("unknown subcommand `{other}`\n{}", usage())),
+    }
+}
+
+fn execute_command(cmd: Command) -> Result<(), String> {
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let profiles = repo_root.join("fixtures/profiles2");
-
-    match args.get(1).map(String::as_str) {
-        Some("generate") => {
-            let work_dir = PathBuf::from(&args[2]);
+    match cmd {
+        Command::Generate { work_dir } => {
             generate_synthetic(&work_dir);
+            Ok(())
         }
-        Some("run-dreieich") => {
-            let out_dir = PathBuf::from(&args[2]);
-            let iters: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(5);
+        Command::RunDreieich {
+            out_dir,
+            iters,
+            flags,
+        } => {
             let cfg = MapCreatorConfig {
                 pbf_path: repo_root.join("fixtures/map-creator/dreieich.pbf"),
                 lookups_path: profiles.join("lookups.dat"),
@@ -645,14 +1092,25 @@ fn main() {
                 elevation_dir: Some(repo_root.join("fixtures/map-creator")),
                 elevation_fallback_dir: None,
                 output_dir: out_dir,
-                skip_encoding_check: true,
+                skip_encoding_check: !flags.verify_encoding,
             };
-            run_bench("dreieich", &cfg, iters);
+            let report = run_bench("dreieich", &cfg, iters, flags.verify_encoding)?;
+            print_report(&report);
+            if let Some(path) = &flags.json_out {
+                write_json_report(path, &report)?;
+            }
+            if let Some(path) = &flags.compare_baseline {
+                let baseline = read_json_report(path)?;
+                compare_against_baseline(&report, &baseline)?;
+            }
+            Ok(())
         }
-        Some("run-synthetic") => {
-            let work_dir = PathBuf::from(&args[2]);
-            let out_dir = PathBuf::from(&args[3]);
-            let iters: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(3);
+        Command::RunSynthetic {
+            work_dir,
+            out_dir,
+            iters,
+            flags,
+        } => {
             let cfg = MapCreatorConfig {
                 pbf_path: work_dir.join("synthetic.pbf"),
                 lookups_path: profiles.join("lookups.dat"),
@@ -662,13 +1120,27 @@ fn main() {
                 elevation_dir: Some(work_dir.join("dem")),
                 elevation_fallback_dir: None,
                 output_dir: out_dir,
-                skip_encoding_check: true,
+                skip_encoding_check: !flags.verify_encoding,
             };
-            run_bench("synthetic", &cfg, iters);
+            let report = run_bench("synthetic", &cfg, iters, flags.verify_encoding)?;
+            print_report(&report);
+            if let Some(path) = &flags.json_out {
+                write_json_report(path, &report)?;
+            }
+            if let Some(path) = &flags.compare_baseline {
+                let baseline = read_json_report(path)?;
+                compare_against_baseline(&report, &baseline)?;
+            }
+            Ok(())
         }
-        _ => {
-            eprintln!("Usage: bench_pipeline <generate|run-dreieich|run-synthetic> ...");
-            std::process::exit(1);
-        }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let result = parse_cli(&args).and_then(execute_command);
+    if let Err(err) = result {
+        eprintln!("error: {err}");
+        std::process::exit(1);
     }
 }

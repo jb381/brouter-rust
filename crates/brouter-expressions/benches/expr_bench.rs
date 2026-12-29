@@ -11,7 +11,17 @@ use brouter_codec::TagValueValidator;
 use brouter_expressions::{
     CompiledProfile, LookupMetadata, LookupTable, NodeEvaluator, WayEvaluator,
 };
-use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+
+const PROFILES: [&str; 7] = [
+    "trekking",
+    "car-vario",
+    "tretvieh",
+    "vibepacking",
+    "gravel",
+    "mtb",
+    "fastbike",
+];
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -167,11 +177,11 @@ fn bench_compile(c: &mut Criterion) {
         });
     });
 
-    for target in ["trekking", "car-vario", "tretvieh"] {
+    for target in PROFILES {
         let (_, src) = all_profiles
             .iter()
             .find(|(n, _)| n == target)
-            .expect("profile present");
+            .unwrap_or_else(|| panic!("profile {target} present"));
         group.throughput(Throughput::Elements(1));
         group.bench_function(target, |b| {
             b.iter(|| {
@@ -195,7 +205,7 @@ fn bench_way_eval_uncached(c: &mut Criterion) {
     let mut group = c.benchmark_group("way_eval_uncached");
     group.throughput(Throughput::Elements(corpus.len() as u64));
 
-    for target in ["trekking", "car-vario", "tretvieh"] {
+    for target in PROFILES {
         let profile = Arc::new(
             CompiledProfile::from_file(
                 root.join(format!("fixtures/profiles2/{target}.brf")),
@@ -310,7 +320,7 @@ fn bench_node_eval(c: &mut Criterion) {
     let mut group = c.benchmark_group("node_eval");
     group.throughput(Throughput::Elements((node_corpus.len() * 2) as u64));
 
-    for target in ["trekking", "car-vario"] {
+    for target in PROFILES {
         let profile = Arc::new(
             CompiledProfile::from_file(
                 root.join(format!("fixtures/profiles2/{target}.brf")),
@@ -325,14 +335,31 @@ fn bench_node_eval(c: &mut Criterion) {
         let way_ab = lookups.way.encode(&ld).unwrap();
         let _ = way_ev.evaluate(false, &way_ab);
 
-        let mut node_ev = NodeEvaluator::new(Arc::clone(&profile));
-        group.bench_function(target, |b| {
+        let mut node_ev_cached = NodeEvaluator::new(Arc::clone(&profile));
+        group.bench_function(BenchmarkId::new(target, "cached"), |b| {
             b.iter(|| {
                 let mut sum = 0.0f32;
                 let way_out = way_ev.current_outputs();
                 for ab in &node_corpus {
-                    sum += node_ev.evaluate(false, ab, Some(way_out)).initial_cost;
-                    sum += node_ev.evaluate(true, ab, Some(way_out)).initial_cost;
+                    sum += node_ev_cached.evaluate(false, ab, Some(way_out)).initial_cost;
+                    sum += node_ev_cached.evaluate(true, ab, Some(way_out)).initial_cost;
+                }
+                black_box(sum)
+            });
+        });
+
+        let mut node_ev_uncached = NodeEvaluator::new(Arc::clone(&profile));
+        group.bench_function(BenchmarkId::new(target, "uncached_evaluate_uncached"), |b| {
+            b.iter(|| {
+                let mut sum = 0.0f32;
+                let way_out = way_ev.current_outputs();
+                for ab in &node_corpus {
+                    sum += node_ev_uncached
+                        .evaluate_uncached(false, ab, Some(way_out))
+                        .initial_cost;
+                    sum += node_ev_uncached
+                        .evaluate_uncached(true, ab, Some(way_out))
+                        .initial_cost;
                 }
                 black_box(sum)
             });
@@ -421,6 +448,121 @@ fn bench_lookup(c: &mut Criterion) {
         });
     });
 
+    let mut encode_ld = lookups.way.new_lookup_data();
+    for &(k, v) in &normal_tags {
+        lookups.way.add_tag_to_data(k, v, &mut encode_ld);
+    }
+    group.throughput(Throughput::Elements(normal_tags.len() as u64));
+    group.bench_function("encode_normal_tags", |b| {
+        b.iter(|| {
+            let encoded = lookups.way.encode(black_box(&encode_ld));
+            black_box(encoded.map_or(0, |v| v.len()))
+        });
+    });
+
+    let highway_key = lookups.way.name_idx("highway").expect("highway lookup key");
+    group.throughput(Throughput::Elements(way_corpus.len() as u64));
+    group.bench_function("decode_single_value_highway", |b| {
+        b.iter(|| {
+            let mut sum = 0i64;
+            for ab in &way_corpus {
+                sum += i64::from(lookups.way.decode_single_value(highway_key, ab));
+            }
+            black_box(sum)
+        });
+    });
+
+    group.throughput(Throughput::Elements(1));
+    group.bench_function("resolve_crossing_class_lookup", |b| {
+        b.iter(|| black_box(lookups.node.resolve_crossing_class_lookup()));
+    });
+
+    group.finish();
+}
+
+fn bench_program_execute(c: &mut Criterion) {
+    let root = repo_root();
+    let lookups = Arc::new(
+        LookupMetadata::from_file(root.join("fixtures/profiles2/lookups.dat")).expect("lookups"),
+    );
+    let empty = HashMap::new();
+    let profile = Arc::new(
+        CompiledProfile::from_file(
+            root.join("fixtures/profiles2/trekking.brf"),
+            Arc::clone(&lookups),
+            &empty,
+        )
+        .expect("trekking"),
+    );
+
+    let way_corpus = build_way_corpus(&lookups.way);
+    let way_sample = &way_corpus[..way_corpus.len().min(64)];
+    let way_lookup_data: Vec<Vec<i32>> = way_sample
+        .iter()
+        .map(|ab| {
+            let mut ld = lookups.way.new_lookup_data();
+            lookups.way.decode(&mut ld, false, ab);
+            ld
+        })
+        .collect();
+    let node_corpus = build_node_corpus(&lookups.node);
+    let node_lookup_data: Vec<Vec<i32>> = node_corpus
+        .iter()
+        .map(|ab| {
+            let mut ld = lookups.node.new_lookup_data();
+            lookups.node.decode(&mut ld, false, ab);
+            ld
+        })
+        .collect();
+
+    let mut group = c.benchmark_group("program_execute");
+
+    group.throughput(Throughput::Elements(way_lookup_data.len() as u64));
+    let way_program = &profile.way.program;
+    let mut way_vars = vec![0.0f32; profile.way.total_vars];
+    way_vars[..profile.way.initial_global_vars.len()]
+        .copy_from_slice(&profile.way.initial_global_vars);
+    let mut way_scratch = Vec::new();
+    group.bench_function("way_program_execute_batch64", |b| {
+        b.iter(|| {
+            let mut acc = 0.0f32;
+            for ld in &way_lookup_data {
+                way_program.execute(
+                    &mut way_vars,
+                    black_box(ld),
+                    &lookups.way,
+                    None,
+                    &mut way_scratch,
+                );
+                acc += way_vars[0];
+            }
+            black_box(acc)
+        });
+    });
+
+    group.throughput(Throughput::Elements(node_lookup_data.len() as u64));
+    let node_program = &profile.node.program;
+    let mut node_vars = vec![0.0f32; profile.node.total_vars];
+    node_vars[..profile.node.initial_global_vars.len()]
+        .copy_from_slice(&profile.node.initial_global_vars);
+    let mut node_scratch = Vec::new();
+    group.bench_function("node_program_execute_batch", |b| {
+        b.iter(|| {
+            let mut acc = 0.0f32;
+            for ld in &node_lookup_data {
+                node_program.execute(
+                    &mut node_vars,
+                    black_box(ld),
+                    &lookups.node,
+                    None,
+                    &mut node_scratch,
+                );
+                acc += node_vars[0];
+            }
+            black_box(acc)
+        });
+    });
+
     group.finish();
 }
 
@@ -430,6 +572,7 @@ criterion_group!(
     bench_way_eval_uncached,
     bench_way_eval_cached,
     bench_node_eval,
-    bench_lookup
+    bench_lookup,
+    bench_program_execute
 );
 criterion_main!(benches);

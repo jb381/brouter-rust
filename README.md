@@ -178,8 +178,39 @@ cargo test --manifest-path crates/brouter-ui/Cargo.toml
 cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy --manifest-path crates/brouter-ui/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
 cargo check --target wasm32-unknown-unknown -p brouter-core
-cargo bench -p brouter-server --bench routing_bench
 ```
+
+### Benchmarks
+
+See [`docs/benchmarking.md`](docs/benchmarking.md) for the unified benchmark guide covering routing hot paths, HTTP/server changes, profiles, codecs, map creator, MCP, and Web UI/WASM performance. Key commands:
+
+```bash
+# One-time Central Europe tiles for the 1,528-route corpus
+./target/release/brouter download --output segments-full E5_N45 E5_N50 E10_N45 E10_N50
+./target/release/brouter check segments-full
+
+# Native route-suite run (default presets: smoke 32 / quick 84 / medium 301 / full 1,528)
+cargo run --release -p brouter-server --example route_suite -- \
+  --preset quick --trials 3 --warmup all --threads 4 \
+  --json-out /tmp/route-suite.json --markdown-out /tmp/route-suite.md
+
+# Interleaved HTTP A/B comparison of two binaries (Server-Timing + paired bootstrap CI)
+python3 scripts/run_route_suite.py --preset quick --trials 5 --warmup all \
+  --timing-headers --baseline-bin /tmp/brouter-old --candidate-bin target/release/brouter \
+  --out ab-report.json --markdown-out ab-report.md
+
+# Differential parity & performance vs upstream Java BRouter
+python3 scripts/bench_vs_java.py --java-dir /path/to/java-brouter \
+  --suite fixtures/route-suite/routes.json --preset quick
+
+# Criterion microbenchmarks, map-creator pipeline, and frontend performance
+cargo bench -p brouter-server --bench routing_bench
+cargo run --release -p brouter-map-creator --example bench_pipeline -- \
+  run-dreieich /tmp/dreieich-out 5 --json-out /tmp/dreieich.json --verify-encoding
+(cd crates/brouter-ui/e2e && PERF_JSON_OUT=/tmp/frontend-perf.json npm run test:perf)
+```
+
+The [`Route Suite Benchmark`](.github/workflows/route-suite-bench.yml) GitHub Actions workflow can be dispatched manually for quick/full corpus runs, baseline comparison by artifact or git ref, Criterion microbenchmarks, and map-creator pipeline benchmarks.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for contributor guidelines and [CHANGELOG.md](CHANGELOG.md) for release notes.
 

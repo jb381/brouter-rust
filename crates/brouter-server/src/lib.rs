@@ -1,5 +1,6 @@
 //! BRouter HTTP server (Axum) and CLI library.
 
+pub mod bench_stats;
 pub mod cli;
 pub mod docs;
 pub mod download;
@@ -7,7 +8,7 @@ pub mod http;
 pub mod params;
 pub mod profiles;
 
-pub use http::{AppState, McpHttpConfig, build_router};
+pub use http::{AppState, McpHttpConfig, RouterOptions, build_router, build_router_with_options};
 pub use profiles::ProfileStore;
 
 #[cfg(test)]

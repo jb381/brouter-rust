@@ -17,3 +17,10 @@ serde = { workspace = true, optional = true }
 [features]
 default = ["serde"]
 serde = ["dep:serde"]
+
+[dev-dependencies]
+criterion = "0.5"
+
+[[bench]]
+name = "util_bench"
+harness = false

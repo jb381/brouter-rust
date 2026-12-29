@@ -6,7 +6,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use brouter_codec::{MicroCache, MicroCacheBuilder};
 use brouter_expressions::{CompiledProfile, LookupMetadata, LookupTable, WayEvaluator};
@@ -56,6 +56,28 @@ pub struct MapCreatorConfig {
     pub skip_encoding_check: bool,
 }
 
+/// Per-stage wall-clock timings (milliseconds) collected by [`build_segments`].
+///
+/// All values are measured with [`Instant`] within the current build and are intended for
+/// telemetry and benchmark breakdowns. Zero denotes a stage that did not run or an empty build.
+#[derive(Debug, Clone, Default)]
+pub struct StageTimings {
+    /// Loading `lookups.dat` and compiling the filter profile.
+    pub profile_load_ms: f64,
+    /// Pass 1 parallel PBF scan (ways, relations, used-node set).
+    pub pass1_pbf_ms: f64,
+    /// Pass 2 parallel PBF scan (referenced nodes only).
+    pub pass2_pbf_ms: f64,
+    /// Route relation merging and way-tag re-evaluation.
+    pub relations_ms: f64,
+    /// Tile assignment, border detection, DEM lookup, and position unification.
+    pub indexing_dem_ms: f64,
+    /// Way linking, MicroCache encoding, and `.rd5` container writing.
+    pub linking_encode_ms: f64,
+    /// Total wall-clock time for [`build_segments`] from entry to return.
+    pub total_ms: f64,
+}
+
 /// Summary metrics returned by [`build_segments`].
 #[derive(Debug, Clone, Default)]
 pub struct BuildStats {
@@ -66,6 +88,8 @@ pub struct BuildStats {
     pub relations_parsed: u64,
     pub restrictions_parsed: u64,
     pub segments_written: Vec<PathBuf>,
+    /// Per-stage timing breakdown for this build.
+    pub stage_timings: StageTimings,
 }
 
 #[derive(Debug, Clone)]
@@ -770,9 +794,11 @@ pub(crate) fn build_segments_with_threads(
     config: &MapCreatorConfig,
     threads: usize,
 ) -> Result<BuildStats> {
+    let total_start = Instant::now();
     fs::create_dir_all(&config.output_dir)?;
 
     let workers = threads.max(1);
+    let profile_start = Instant::now();
     let lookups = Arc::new(LookupMetadata::from_file(&config.lookups_path)?);
     let empty_params = HashMap::new();
     let filter_profile = Arc::new(CompiledProfile::from_file(
@@ -780,12 +806,15 @@ pub(crate) fn build_segments_with_threads(
         Arc::clone(&lookups),
         &empty_params,
     )?);
+    let profile_load_ms = profile_start.elapsed().as_secs_f64() * 1000.0;
 
     // 1. Two-pass parallel PBF ingest:
     //    Pass 1 parses ways + relations and builds `used_nodes`.
     //    Pass 2 loads ONLY nodes referenced by kept ways (skipping ~90-95% of PBF nodes).
+    let pass1_start = Instant::now();
     let mut pass1 = Pass1Collector::new(Arc::clone(&lookups), Arc::clone(&filter_profile));
     let node_blob_index = parse_pbf_file_pass1(&config.pbf_path, workers, &mut pass1)?;
+    let pass1_pbf_ms = pass1_start.elapsed().as_secs_f64() * 1000.0;
 
     // Destructure & drop Pass-1 scratch before Pass 2 to minimize peak RAM
     let ways_parsed = pass1.ways_parsed;
@@ -801,8 +830,10 @@ pub(crate) fn build_segments_with_threads(
     drop(pass1.norm_buf);
     drop(pass1.tagname_buf);
 
+    let pass2_start = Instant::now();
     let mut pass2 = Pass2Collector::new(&lookups, &used_nodes);
     parse_pbf_file_pass2(&config.pbf_path, node_blob_index, workers, &mut pass2)?;
+    let pass2_pbf_ms = pass2_start.elapsed().as_secs_f64() * 1000.0;
 
     let nodes_parsed = pass2.nodes_parsed;
     let mut nodes = pass2.nodes;
@@ -822,6 +853,7 @@ pub(crate) fn build_segments_with_threads(
     );
 
     // 2. Merge route relations into way tag vectors (RelationMerger) in O(memberships)
+    let relations_start = Instant::now();
     if !way_route_tags.is_empty() {
         let mut report_eval = match &config.report_profile_path {
             Some(p) => Some(WayEvaluator::new(Arc::new(CompiledProfile::from_file(
@@ -888,8 +920,10 @@ pub(crate) fn build_segments_with_threads(
     drop(way_route_tags);
     drop(way_extra_tags);
     drop(way_unifier);
+    let relations_ms = relations_start.elapsed().as_secs_f64() * 1000.0;
 
     // 3. Assign nodes to 5°×5° tiles, detect border nodes, add DEM elevation & unify positions (WayCutter5 + PosUnifier)
+    let indexing_start = Instant::now();
     let mut tile_nodes: BTreeMap<(i32, i32), Vec<i64>> = BTreeMap::new();
     for (&nid, node) in &nodes {
         let tk = tile_key_5x5(node.ilon, node.ilat);
@@ -1053,7 +1087,10 @@ pub(crate) fn build_segments_with_threads(
         restrictions_by_via.entry(r.via_nid).or_default().push(r);
     }
 
+    let indexing_dem_ms = indexing_start.elapsed().as_secs_f64() * 1000.0;
+
     // 4. WayLinker pass: build 5°×5° .rd5 segment files (parallelized across independent segments)
+    let linking_start = Instant::now();
     let bridge_idx = lookups.way.name_idx("bridge");
     let tunnel_idx = lookups.way.name_idx("tunnel");
 
@@ -1170,6 +1207,9 @@ pub(crate) fn build_segments_with_threads(
         }
     }
 
+    let linking_encode_ms = linking_start.elapsed().as_secs_f64() * 1000.0;
+    let total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
+
     Ok(BuildStats {
         nodes_parsed,
         nodes_kept,
@@ -1178,6 +1218,15 @@ pub(crate) fn build_segments_with_threads(
         relations_parsed,
         restrictions_parsed,
         segments_written,
+        stage_timings: StageTimings {
+            profile_load_ms,
+            pass1_pbf_ms,
+            pass2_pbf_ms,
+            relations_ms,
+            indexing_dem_ms,
+            linking_encode_ms,
+            total_ms,
+        },
     })
 }
 
