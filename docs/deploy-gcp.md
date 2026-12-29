@@ -4,7 +4,7 @@ Low-cost, serverless production setup using:
 
 - **Firebase Hosting** — Global CDN + automatic HTTPS for `brouter.courses`, serving the Leptos WASM Web UI (`crates/brouter-ui/dist`) with zero cold start and proxying `/brouter`, `/brouter/**`, `/api/**`, and `/mcp` to Cloud Run.
 - **Cloud Run** (`brouter-api`, `europe-west1`) — Scales to zero when idle; serves the routing HTTP API and stateless Streamable HTTP MCP (`--mcp-stateless`) protected by a Bearer token from **GCP Secret Manager**. (`--export-dir` is omitted on Cloud Run so `export_route_gpx` refuses writes to ephemeral container disk.)
-- **Cloud Storage (GCS)** — Holds the ~12–16 GB of European 5°×5° `.rd5` tiles, mounted read-only into Cloud Run via GCS FUSE (`~$0.30/mo`).
+- **Cloud Storage (GCS)** — Holds the ~3 GB of European 5°×5° `.rd5` tiles, mounted read-only into Cloud Run via GCS FUSE (`~$0.05/mo`).
 - **Cloud Storage (GCS), second bucket** — Holds uploaded custom profiles, mounted read-write and shared by all Cloud Run instances. Profiles are deleted 180 days after their last upload.
 - **Cloud Run Job** (`brouter-sync-segments`) — Downloads & CRC32-verifies `.rd5` tiles from `brouter.de` straight into the GCS bucket (on demand or weekly via Cloud Scheduler).
 - **GitHub Actions** ([`.github/workflows/deploy.yml`](../.github/workflows/deploy.yml)) — Keyless auto-deployment via Workload Identity Federation on `v*` release tags (plus manual `workflow_dispatch`).
@@ -228,7 +228,7 @@ In GitHub, open **Settings → Secrets and variables → Actions → Variables**
    - Verify the deployed version at `https://brouter.courses/api/version` and in the Web UI sidebar footer.
 2. In the **Run workflow** dialog, check **`trigger_segment_sync = true`** and pick:
    - `dach` (4 tiles, ~730 MB, ~30 s) for a quick smoke test, or
-   - `europe` (~60 land tiles, ~12–16 GB, ~10–15 min inside Cloud Run Job).
+   - `europe` (~60 land tiles, ~3 GB, a few minutes inside Cloud Run Job).
 
 Or run the sync job directly from your terminal:
 
@@ -307,4 +307,7 @@ openssl rand -hex 32 | tr -d '\n' | gcloud secrets versions add brouter-mcp-toke
 
 ## 7. Protect Your Credits (Recommended)
 
-In **GCP Console → Billing → Budgets & alerts**, create a monthly budget (e.g. **€10/month**) with email alerts at **50% / 90% / 100%**. Cloud Run is already capped at `--max-instances=4` in [`.github/workflows/deploy.yml`](../.github/workflows/deploy.yml) to prevent runaway scaling.
+`--max-instances=4` in [`.github/workflows/deploy.yml`](../.github/workflows/deploy.yml) limits scaling, but four instances running all month would still cost about $650, and ordinary budget alerts only send emails. Set up both of these in **GCP Console → Billing → Budgets & alerts**:
+
+1. A [**spend cap budget**](https://docs.cloud.google.com/billing/docs/how-to/budgets-spend-caps) for this project and the **Cloud Run** service, monthly, e.g. **$20**. When usage passes the amount, Cloud Run pauses until the next month or until you lift the cap. It counts list prices before the free tier, so keep it well above $5, and it can overshoot slightly.
+2. An alerts-only budget for the whole project (e.g. **$10/month**) with alerts at **50% / 90% / 100%**, which also covers storage, images and egress.
