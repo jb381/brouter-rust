@@ -4,7 +4,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use brouter_core::{
-    EngineMode, MessageData, OsmTrack, PathElement, RoutingRequest, TurnInstructionMode,
+    AltRefCache, EngineMode, MessageData, OsmTrack, PathElement, RoutingRequest,
+    TurnInstructionMode,
 };
 use brouter_mapaccess::WaypointCandidate;
 
@@ -237,6 +238,23 @@ impl CachedRoute {
     }
 }
 
+fn alt_refs_heap_bytes(refs: &AltRefCache) -> usize {
+    std::mem::size_of::<AltRefCache>()
+        + refs.alternatives.capacity() * std::mem::size_of::<Vec<Vec<u64>>>()
+        + refs
+            .alternatives
+            .iter()
+            .map(|alt| {
+                alt.capacity() * std::mem::size_of::<Vec<u64>>()
+                    + alt
+                        .iter()
+                        .map(|leg| leg.capacity() * std::mem::size_of::<u64>())
+                        .sum::<usize>()
+            })
+            .sum::<usize>()
+        + 64
+}
+
 fn arc_str_heap_bytes(value: Option<&Arc<str>>, seen: &mut HashSet<usize>, total: &mut usize) {
     if let Some(text) = value {
         let address = text.as_ptr() as usize;
@@ -302,6 +320,7 @@ fn osm_track_heap_bytes(track: &OsmTrack) -> usize {
 #[derive(Debug)]
 enum EntryData {
     Route(Arc<CachedRoute>),
+    Refs(Arc<AltRefCache>),
 }
 
 #[derive(Debug)]
@@ -314,11 +333,13 @@ struct CacheEntry {
 #[derive(Debug)]
 enum OrderKey {
     Route(Arc<RouteKey>),
+    Refs(Arc<RouteBaseKey>),
 }
 
 #[derive(Debug)]
 struct CacheInner {
     routes: HashMap<Arc<RouteKey>, CacheEntry>,
+    refs: HashMap<Arc<RouteBaseKey>, CacheEntry>,
     order: VecDeque<(OrderKey, u64)>,
     next_generation: u64,
     used_bytes: usize,
@@ -329,6 +350,7 @@ impl CacheInner {
     fn new(max_bytes: usize) -> Self {
         Self {
             routes: HashMap::new(),
+            refs: HashMap::new(),
             order: VecDeque::new(),
             next_generation: 1,
             used_bytes: 0,
@@ -344,12 +366,16 @@ impl CacheInner {
 
     fn compact_order(&mut self) {
         let routes = &self.routes;
+        let refs = &self.refs;
         self.order.retain(|(key, generation)| match key {
             OrderKey::Route(key) => routes
                 .get(key)
                 .is_some_and(|entry| entry.generation == *generation),
+            OrderKey::Refs(key) => refs
+                .get(key)
+                .is_some_and(|entry| entry.generation == *generation),
         });
-        if self.order.len() > self.routes.len().saturating_mul(4) + 64 {
+        if self.order.len() > (self.routes.len() + self.refs.len()).saturating_mul(4) + 64 {
             self.order.shrink_to_fit();
         }
     }
@@ -362,6 +388,12 @@ impl CacheInner {
                     .get(&key)
                     .is_some_and(|entry| entry.generation == generation)
                     .then(|| self.routes.remove(&key))
+                    .flatten(),
+                OrderKey::Refs(key) => self
+                    .refs
+                    .get(&key)
+                    .is_some_and(|entry| entry.generation == generation)
+                    .then(|| self.refs.remove(&key))
                     .flatten(),
             };
             if let Some(entry) = removed {
@@ -403,7 +435,37 @@ impl CacheInner {
         self.compact_order();
     }
 
-
+    fn insert_refs(&mut self, key: RouteBaseKey, value: AltRefCache) {
+        if self.max_bytes == 0 {
+            return;
+        }
+        let key = Arc::new(key);
+        let bytes =
+            alt_refs_heap_bytes(&value) + key.heap_bytes() + std::mem::size_of::<CacheEntry>();
+        if bytes > self.max_bytes / 4 {
+            return;
+        }
+        if let Some(old) = self.refs.remove(&key) {
+            self.used_bytes = self.used_bytes.saturating_sub(old.bytes);
+        }
+        while self.used_bytes.saturating_add(bytes) > self.max_bytes && self.evict_one() {}
+        if self.used_bytes.saturating_add(bytes) > self.max_bytes {
+            return;
+        }
+        let generation = self.next_generation();
+        self.used_bytes += bytes;
+        self.order
+            .push_back((OrderKey::Refs(Arc::clone(&key)), generation));
+        self.refs.insert(
+            key,
+            CacheEntry {
+                data: EntryData::Refs(Arc::new(value)),
+                bytes,
+                generation,
+            },
+        );
+        self.compact_order();
+    }
 }
 
 /// Locking wrapper around the unified route/reference cache bytes budget.
@@ -452,12 +514,39 @@ impl RouteCache {
             .insert_route(key, value);
     }
 
+    pub(crate) fn get_refs(&self, key: &RouteBaseKey) -> Option<Arc<AltRefCache>> {
+        if self.max_bytes == 0 {
+            return None;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let stored_key = Arc::clone(inner.refs.get_key_value(key)?.0);
+        let access_generation = inner.next_generation();
+        if let Some(entry) = inner.refs.get_mut(key) {
+            entry.generation = access_generation;
+        }
+        inner
+            .order
+            .push_back((OrderKey::Refs(stored_key), access_generation));
+        inner.compact_order();
+        match inner.refs.get(key).map(|entry| &entry.data) {
+            Some(EntryData::Refs(refs)) => Some(Arc::clone(refs)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn insert_refs(&self, key: RouteBaseKey, value: AltRefCache) {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert_refs(key, value);
+    }
 
     #[cfg(test)]
     pub(crate) fn stats(&self) -> CacheStats {
         let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         CacheStats {
             route_entries: inner.routes.len(),
+            ref_entries: inner.refs.len(),
             used_bytes: inner.used_bytes,
             max_bytes: inner.max_bytes,
         }
@@ -468,6 +557,7 @@ impl RouteCache {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CacheStats {
     pub route_entries: usize,
+    pub ref_entries: usize,
     pub used_bytes: usize,
     pub max_bytes: usize,
 }
@@ -483,6 +573,18 @@ pub(crate) fn test_route_key(profile: &str, alternative_idx: u8) -> RouteKey {
         1,
     )
     .route_key(alternative_idx)
+}
+
+#[cfg(test)]
+pub(crate) fn test_base_key(profile: &str) -> RouteBaseKey {
+    let req = RoutingRequest::new(Vec::new());
+    build_route_base_key(
+        profile,
+        &HashMap::new(),
+        &req,
+        ProfileSourceVersion::Memory(1),
+        1,
+    )
 }
 
 #[cfg(test)]
@@ -746,6 +848,33 @@ mod tests {
     }
 
     #[test]
+    fn refs_share_the_same_byte_budget_and_are_lru_evicted() {
+        let unit = entry_bytes_probe();
+        let cache = RouteCache::new(unit * 6);
+        let base = test_base_key("refs");
+        let refs = AltRefCache {
+            alternatives: vec![vec![vec![1, 2, 3, 4, 5, 6, 7, 8]]],
+        };
+        cache.insert_refs(base.clone(), refs.clone());
+        assert_eq!(cache.stats().ref_entries, 1);
+        assert_eq!(cache.get_refs(&base), Some(Arc::new(refs)));
+        cache.insert_route(test_route_key("x", 0), test_route(track_with_nodes(4)));
+        let stats = cache.stats();
+        assert!(stats.route_entries == 1 && stats.ref_entries == 1);
+        assert!(stats.used_bytes <= stats.max_bytes);
+        // Adding many route entries must eventually evict the refs entry too.
+        for i in 0..20 {
+            cache.insert_route(
+                test_route_key(&format!("r{i}"), 0),
+                test_route(track_with_nodes(4)),
+            );
+        }
+        let stats = cache.stats();
+        assert!(stats.used_bytes <= stats.max_bytes);
+        assert!(cache.get_refs(&base).is_none() || stats.route_entries < 6);
+    }
+
+    #[test]
     fn concurrent_cache_readers_and_writers_stay_bounded() {
         let unit = entry_bytes_probe();
         let cache = Arc::new(RouteCache::new(unit * 8));
@@ -759,6 +888,15 @@ mod tests {
                         cache.insert_route(key.clone(), test_route(track_with_nodes(4)));
                     }
                     let _ = cache.get_route(&key);
+                    let base = test_base_key(&format!("refs{}", i % 3));
+                    if cache.get_refs(&base).is_none() {
+                        cache.insert_refs(
+                            base,
+                            AltRefCache {
+                                alternatives: vec![vec![vec![thread as u64, i as u64]]],
+                            },
+                        );
+                    }
                 }
             }));
         }

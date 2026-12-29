@@ -3,12 +3,12 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use brouter_codec::MicroCacheBuilder;
 use brouter_core::{
-    MessageData, NogoArea, OsmTrack, OutputFormat, PathElement, RoutingConfig, RoutingEngine,
-    RoutingRequest, TurnInstructionMode, WaypointInput,
+    AltRefCache, MessageData, NogoArea, OsmTrack, OutputFormat, PathElement, RoutingConfig,
+    RoutingEngine, RoutingRequest, TurnInstructionMode, WaypointInput,
 };
 use brouter_expressions::{CompiledProfile, LookupMetadata};
 use brouter_mapaccess::{
@@ -1631,4 +1631,117 @@ assign initialcost = 0
         !track_left.nodes.iter().any(|n| n.coord == coords[3]),
         "heavy right crossing penalty must avoid east branch (coords[3])"
     );
+}
+
+#[test]
+fn cached_alternative_refs_match_independent_routes_byte_for_byte() {
+    let lookups = Arc::new(
+        LookupMetadata::from_file("../../fixtures/profiles2/lookups.dat").expect("lookups"),
+    );
+    let profile = Arc::new(
+        CompiledProfile::from_file(
+            "../../fixtures/profiles2/trekking.brf",
+            Arc::clone(&lookups),
+            &HashMap::new(),
+        )
+        .expect("trekking"),
+    );
+    let (mem, coords) = build_three_corridor_rd5(&lookups);
+    let source: Arc<dyn SegmentSource> = Arc::new(mem);
+    let make_req = |alt_idx: u8| {
+        let mut req = RoutingRequest::new(vec![
+            WaypointInput::from_coord("from", coords[0]),
+            WaypointInput::from_coord("to", coords[6]),
+        ]);
+        req.alternative_idx = alt_idx;
+        req.format = OutputFormat::GeoJson;
+        req
+    };
+
+    let mut baseline = Vec::new();
+    for alt_idx in 0u8..=2 {
+        let engine = RoutingEngine::new(Arc::clone(&source), Arc::clone(&profile));
+        baseline.push(engine.route(&make_req(alt_idx)).expect("baseline alt"));
+    }
+
+    // Sequential alt0 -> alt1 -> alt2 reuses prior reference node sets.
+    let mut refs: Option<AltRefCache> = None;
+    for alt_idx in 0u8..=2 {
+        let engine = RoutingEngine::new(Arc::clone(&source), Arc::clone(&profile));
+        let (out, next_refs) = engine
+            .route_with_alt_refs(
+                &make_req(alt_idx),
+                Arc::new(AtomicBool::new(false)),
+                refs.as_ref(),
+            )
+            .expect("cached alt");
+        assert_eq!(
+            out.formatted, baseline[alt_idx as usize].formatted,
+            "alt {alt_idx}"
+        );
+        assert_eq!(out.file_name, baseline[alt_idx as usize].file_name);
+        assert_eq!(out.mime_type, baseline[alt_idx as usize].mime_type);
+        refs = next_refs;
+        assert!(refs.is_some(), "clean alternatives should be cacheable");
+    }
+
+    // Requesting alt2 first stores refs for 0, 1 and 2; alt1 afterwards must match too.
+    let engine = RoutingEngine::new(Arc::clone(&source), Arc::clone(&profile));
+    let (alt2_first, from_alt2) = engine
+        .route_with_alt_refs(&make_req(2), Arc::new(AtomicBool::new(false)), None)
+        .expect("alt2 first");
+    assert_eq!(alt2_first.formatted, baseline[2].formatted);
+    let engine = RoutingEngine::new(Arc::clone(&source), Arc::clone(&profile));
+    let (alt1_after, _) = engine
+        .route_with_alt_refs(
+            &make_req(1),
+            Arc::new(AtomicBool::new(false)),
+            from_alt2.as_ref(),
+        )
+        .expect("alt1 after alt2");
+    assert_eq!(alt1_after.formatted, baseline[1].formatted);
+
+    // Multi-waypoint with a Direct leg also reuses refs byte-identically.
+    let direct_wp = {
+        let mut wp = WaypointInput::from_coord("direct", coords[6]);
+        wp.is_direct = true;
+        wp
+    };
+    let end = RawCoord::new(coords[6].ilon + 3000, coords[6].ilat);
+    let mut multi_req = RoutingRequest::new(vec![
+        WaypointInput::from_coord("from", coords[0]),
+        direct_wp,
+        WaypointInput::from_coord("end", end),
+    ]);
+    multi_req.format = OutputFormat::GeoJson;
+    let mut multi_baseline = Vec::new();
+    for alt_idx in 0u8..=1 {
+        multi_req.alternative_idx = alt_idx;
+        let engine = RoutingEngine::new(Arc::clone(&source), Arc::clone(&profile));
+        multi_baseline.push(engine.route(&multi_req).expect("multi baseline"));
+    }
+    let engine = RoutingEngine::new(Arc::clone(&source), Arc::clone(&profile));
+    let (multi0, multi_refs) = engine
+        .route_with_alt_refs(
+            &RoutingRequest {
+                alternative_idx: 0,
+                ..multi_req.clone()
+            },
+            Arc::new(AtomicBool::new(false)),
+            None,
+        )
+        .expect("multi alt0");
+    assert_eq!(multi0.formatted, multi_baseline[0].formatted);
+    let engine = RoutingEngine::new(Arc::clone(&source), Arc::clone(&profile));
+    let (multi1, _) = engine
+        .route_with_alt_refs(
+            &RoutingRequest {
+                alternative_idx: 1,
+                ..multi_req.clone()
+            },
+            Arc::new(AtomicBool::new(false)),
+            multi_refs.as_ref(),
+        )
+        .expect("multi alt1");
+    assert_eq!(multi1.formatted, multi_baseline[1].formatted);
 }

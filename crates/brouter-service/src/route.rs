@@ -158,16 +158,28 @@ impl RouteService {
 
         req.timeout_ms = Some(millis(job.remaining()).max(1));
         let started = Instant::now();
-        let output = engine
-            .route_with_cancel(req, Arc::clone(job.cancel_flag()))
-            .map_err(|e| map_routing_error(e, self.timeout))?;
+        let (output, computed_refs) = if let Some(base) = &store_base {
+            let cached_refs = (req.alternative_idx > 0)
+                .then(|| self.cache.get_refs(base))
+                .flatten();
+            engine
+                .route_with_alt_refs(req, Arc::clone(job.cancel_flag()), cached_refs.as_deref())
+                .map_err(|e| map_routing_error(e, self.timeout))?
+        } else {
+            (
+                engine
+                    .route_with_cancel(req, Arc::clone(job.cancel_flag()))
+                    .map_err(|e| map_routing_error(e, self.timeout))?,
+                None,
+            )
+        };
         let route_time = started.elapsed();
 
         if let Some(base) = &store_base
             && !job.is_cancelled()
             && !job.remaining().is_zero()
         {
-            self.store_result(profile, &output, base, req, &compiled);
+            self.store_result(profile, &output, computed_refs, base, req, &compiled);
         }
 
         Ok(RoutedJob {
@@ -266,12 +278,24 @@ impl RouteService {
         &self,
         profile: &str,
         output: &RouteOutput,
+        computed_refs: Option<brouter_core::AltRefCache>,
         base: &RouteBaseKey,
         req: &RoutingRequest,
         compiled: &Arc<brouter_expressions::CompiledProfile>,
     ) {
         if !self.versions_match(profile, base) {
             return;
+        }
+        if let Some(mut refs) = computed_refs {
+            // Keep higher cached alternatives when this request only targeted a lower index.
+            if let Some(existing) = self.cache.get_refs(base) {
+                let keep_from = refs.alternatives.len();
+                if existing.alternatives.len() > keep_from {
+                    refs.alternatives
+                        .extend(existing.alternatives[keep_from..].iter().cloned());
+                }
+            }
+            self.cache.insert_refs(base.clone(), refs);
         }
         let Some(track) = &output.track else {
             return;
