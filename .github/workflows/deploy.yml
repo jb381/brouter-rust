@@ -236,6 +236,7 @@ jobs:
               --bind=0.0.0.0:17777
               --threads=2
               --timeout-secs=55
+              --tile-cache-mb=512
               --mcp-stateless
               "--ui-url=https://${PUBLIC_DOMAIN}"
               "--mcp-allowed-origin=https://${PUBLIC_DOMAIN}"
