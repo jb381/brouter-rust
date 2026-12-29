@@ -3,26 +3,84 @@ name: Route Suite Benchmark
 on:
   workflow_dispatch:
     inputs:
-      category:
-        description: "Optional category filter (empty = all 1,305 routes)"
+      preset:
+        description: "Route corpus preset"
         required: false
-        default: ""
-      profile:
-        description: "Optional profile filter (empty = all 13 profiles)"
+        type: choice
+        default: quick
+        options:
+          - smoke
+          - quick
+          - medium
+          - full
+      trials:
+        description: "Trials per selected route"
         required: false
-        default: ""
+        type: string
+        default: "2"
+      warmup:
+        description: "Untimed warmup runs: 'all' or a route count"
+        required: false
+        type: string
+        default: "all"
       threads:
         description: "Worker threads for benchmark execution"
         required: false
+        type: string
         default: "4"
-      cold_cache:
-        description: "Disable 64 MiB micro-tile LRU cache (cold decoding benchmark)"
+      cache_mode:
+        description: "Segment tile cache mode"
+        required: false
+        type: choice
+        default: warm
+        options:
+          - warm
+          - tile-disabled
+          - cold-source
+      category:
+        description: "Optional category filter (empty = all categories)"
+        required: false
+        type: string
+        default: ""
+      profile:
+        description: "Optional profile filter (empty = all 15 profiles)"
+        required: false
+        type: string
+        default: ""
+      baseline_run_id:
+        description: "Optional previous workflow run ID to download route-suite-benchmark-report from"
+        required: false
+        type: string
+        default: ""
+      baseline_ref:
+        description: "Optional git ref/commit/tag to build and run as an interleaved A/B baseline"
+        required: false
+        type: string
+        default: ""
+      strict_parity:
+        description: "Require byte-for-byte formatted output parity against baseline"
+        required: false
+        type: boolean
+        default: false
+      fail_on_regression:
+        description: "Fail on statistically significant paired-bootstrap latency regression"
+        required: false
+        type: boolean
+        default: false
+      run_criterion:
+        description: "Also run workspace Criterion microbenchmarks"
+        required: false
+        type: boolean
+        default: false
+      run_map_creator:
+        description: "Also run the map-creator Dreieich pipeline benchmark"
         required: false
         type: boolean
         default: false
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -33,9 +91,9 @@ env:
 
 jobs:
   benchmark:
-    name: Central Europe 1,305-Route Suite
+    name: Route Suite (${{ inputs.preset }})
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
 
@@ -49,42 +107,188 @@ jobs:
       - name: Build brouter CLI and native route_suite runner
         run: cargo build --release --locked -p brouter-server --bin brouter --example route_suite
 
-      - name: Download Central Europe .rd5 tiles
-        run: |
-          ./target/release/brouter download --output segments-full \
-            E5_N45 E5_N50 E10_N45 E10_N50
+      - name: Download baseline report from previous run
+        if: inputs.baseline_run_id != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: route-suite-benchmark-report
+          path: baseline
+          run-id: ${{ inputs.baseline_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Run 1,305-route functional & performance benchmark suite
+      - name: Cache segments-full tiles
+        id: segments-cache
+        uses: actions/cache@v4
+        with:
+          path: segments-full
+          key: brouter-segments-full-E5_N45-E5_N50-E10_N45-E10_N50-v1
+
+      - name: Ensure Central Europe .rd5 tiles are present and valid
+        run: |
+          set -euo pipefail
+          if [[ "${{ steps.segments-cache.outputs.cache-hit }}" == "true" ]] \
+            && ./target/release/brouter check segments-full; then
+            echo "Cached segments-full tiles verified."
+            exit 0
+          fi
+          rm -rf segments-full
+          downloaded=false
+          for attempt in 1 2 3 4; do
+            echo "Downloading .rd5 tiles (attempt ${attempt}/4)..."
+            if ./target/release/brouter download --output segments-full \
+              E5_N45 E5_N50 E10_N45 E10_N50; then
+              downloaded=true
+              break
+            fi
+            if [[ "$attempt" -eq 4 ]]; then
+              break
+            fi
+            sleep $((attempt * 5))
+          done
+          if [[ "$downloaded" != "true" ]]; then
+            echo "Failed to download required .rd5 tiles after 4 attempts." >&2
+            exit 1
+          fi
+          ./target/release/brouter check segments-full
+
+      - name: Run native route suite benchmark
         env:
+          BENCH_PRESET: ${{ inputs.preset }}
+          BENCH_TRIALS: ${{ inputs.trials }}
+          BENCH_WARMUP: ${{ inputs.warmup }}
           BENCH_THREADS: ${{ inputs.threads }}
+          BENCH_CACHE_MODE: ${{ inputs.cache_mode }}
           BENCH_CATEGORY: ${{ inputs.category }}
           BENCH_PROFILE: ${{ inputs.profile }}
-          BENCH_COLD_CACHE: ${{ inputs.cold_cache }}
+          BENCH_BASELINE_RUN_ID: ${{ inputs.baseline_run_id }}
+          BENCH_STRICT_PARITY: ${{ inputs.strict_parity }}
+          BENCH_FAIL_ON_REGRESSION: ${{ inputs.fail_on_regression }}
         run: |
+          set -euo pipefail
           args=(
             --suite fixtures/route-suite/routes.json
             --segments segments-full
             --profiles fixtures/profiles2
+            --preset "${BENCH_PRESET}"
+            --trials "${BENCH_TRIALS}"
+            --warmup "${BENCH_WARMUP}"
+            --cache-mode "${BENCH_CACHE_MODE}"
             --threads "${BENCH_THREADS}"
             --json-out route-suite-report.json
             --markdown-out route-suite-report.md
           )
-          if [[ -n "$BENCH_CATEGORY" ]]; then
-            args+=(--category "$BENCH_CATEGORY")
+          if [[ -n "${BENCH_CATEGORY}" ]]; then
+            args+=(--category "${BENCH_CATEGORY}")
           fi
-          if [[ -n "$BENCH_PROFILE" ]]; then
-            args+=(--profile "$BENCH_PROFILE")
+          if [[ -n "${BENCH_PROFILE}" ]]; then
+            args+=(--profile "${BENCH_PROFILE}")
           fi
-          if [[ "$BENCH_COLD_CACHE" == "true" ]]; then
-            args+=(--cold-cache)
+          if [[ -n "${BENCH_BASELINE_RUN_ID}" ]]; then
+            args+=(--compare-baseline baseline/route-suite-report.json)
+          fi
+          if [[ "${BENCH_STRICT_PARITY}" == "true" ]]; then
+            args+=(--strict-parity)
+          fi
+          if [[ "${BENCH_FAIL_ON_REGRESSION}" == "true" ]]; then
+            args+=(--fail-on-regression)
           fi
           ./target/release/examples/route_suite "${args[@]}"
 
-      - name: Publish benchmark summary
-        if: always() && hashFiles('route-suite-report.md') != ''
-        run: cat route-suite-report.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Checkout baseline ref
+        if: inputs.baseline_ref != ''
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.baseline_ref }}
+          path: baseline-src
 
-      - name: Upload benchmark JSON & Markdown artifacts
+      - name: Build baseline brouter binary
+        if: inputs.baseline_ref != ''
+        working-directory: baseline-src
+        run: cargo build --release --locked -p brouter-server --bin brouter
+
+      - name: Run interleaved A/B comparison vs baseline ref
+        if: inputs.baseline_ref != ''
+        env:
+          BENCH_PRESET: ${{ inputs.preset }}
+          BENCH_TRIALS: ${{ inputs.trials }}
+          BENCH_WARMUP: ${{ inputs.warmup }}
+          BENCH_THREADS: ${{ inputs.threads }}
+          BENCH_CATEGORY: ${{ inputs.category }}
+          BENCH_PROFILE: ${{ inputs.profile }}
+          BENCH_STRICT_PARITY: ${{ inputs.strict_parity }}
+          BENCH_FAIL_ON_REGRESSION: ${{ inputs.fail_on_regression }}
+        run: |
+          set -euo pipefail
+          args=(
+            --suite fixtures/route-suite/routes.json
+            --segments segments-full
+            --profiles fixtures/profiles2
+            --preset "${BENCH_PRESET}"
+            --trials "${BENCH_TRIALS}"
+            --warmup "${BENCH_WARMUP}"
+            --threads "${BENCH_THREADS}"
+            --timing-headers
+            --baseline-bin baseline-src/target/release/brouter
+            --candidate-bin target/release/brouter
+            --out ab-report.json
+            --markdown-out ab-report.md
+          )
+          if [[ -n "${BENCH_CATEGORY}" ]]; then
+            args+=(--category "${BENCH_CATEGORY}")
+          fi
+          if [[ -n "${BENCH_PROFILE}" ]]; then
+            args+=(--profile "${BENCH_PROFILE}")
+          fi
+          if [[ "${BENCH_STRICT_PARITY}" == "true" ]]; then
+            args+=(--strict-parity --fail-on-parity)
+          fi
+          if [[ "${BENCH_FAIL_ON_REGRESSION}" == "true" ]]; then
+            args+=(--fail-on-regression)
+          fi
+          python3 scripts/run_route_suite.py "${args[@]}"
+
+      - name: Publish benchmark summary
+        if: always()
+        env:
+          BENCH_PRESET: ${{ inputs.preset }}
+          BENCH_TRIALS: ${{ inputs.trials }}
+          BENCH_WARMUP: ${{ inputs.warmup }}
+          BENCH_THREADS: ${{ inputs.threads }}
+          BENCH_CACHE_MODE: ${{ inputs.cache_mode }}
+          BENCH_BASELINE_RUN_ID: ${{ inputs.baseline_run_id }}
+          BENCH_BASELINE_REF: ${{ inputs.baseline_ref }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## Route Suite Benchmark"
+            echo ""
+            echo "| Field | Value |"
+            echo "|---|---|"
+            echo "| Commit | \`${GITHUB_SHA}\` |"
+            echo "| Ref | \`${GITHUB_REF_NAME}\` |"
+            echo "| Preset | \`${BENCH_PRESET}\` |"
+            echo "| Trials | ${BENCH_TRIALS} |"
+            echo "| Warmup | \`${BENCH_WARMUP}\` |"
+            echo "| Cache mode | \`${BENCH_CACHE_MODE}\` |"
+            echo "| Threads | ${BENCH_THREADS} |"
+            echo "| Runner | \`${RUNNER_NAME}\` |"
+            echo "| Baseline run ID | ${BENCH_BASELINE_RUN_ID:-none} |"
+            echo "| Baseline ref | ${BENCH_BASELINE_REF:-none} |"
+            echo ""
+            if [[ -f route-suite-report.md ]]; then
+              cat route-suite-report.md
+            else
+              echo "_No native route-suite Markdown report was produced._"
+            fi
+            if [[ -f ab-report.md ]]; then
+              echo ""
+              echo "---"
+              echo ""
+              cat ab-report.md
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload primary benchmark artifacts
         if: always()
         uses: actions/upload-artifact@v7
         with:
@@ -92,4 +296,168 @@ jobs:
           path: |
             route-suite-report.json
             route-suite-report.md
-          retention-days: 14
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload A/B benchmark artifacts
+        if: always() && inputs.baseline_ref != '' && hashFiles('ab-report.json') != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: route-suite-ab-report
+          path: |
+            ab-report.json
+            ab-report.md
+          if-no-files-found: error
+          retention-days: 30
+
+  criterion-bench:
+    name: Criterion Microbenchmarks
+    if: inputs.run_criterion
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: workspace-bench
+
+      - name: Run workspace Criterion benchmarks
+        run: |
+          set -euo pipefail
+          : > criterion-bench.log
+          for target in \
+            "brouter-codec codec_bench" \
+            "brouter-util util_bench" \
+            "brouter-core core_hot_bench" \
+            "brouter-core nogo_bench" \
+            "brouter-expressions expr_bench" \
+            "brouter-mapaccess mapaccess_bench" \
+            "brouter-mcp mcp_bench" \
+            "brouter-server routing_bench"; do
+            read -r crate bench <<< "${target}"
+            echo "### cargo bench -p ${crate} --bench ${bench}" | tee -a criterion-bench.log
+            cargo bench --locked -p "${crate}" --bench "${bench}" 2>&1 | tee -a criterion-bench.log
+          done
+
+      - name: Write Criterion Markdown summary
+        if: always()
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+
+          root = pathlib.Path("target/criterion")
+          rows = []
+          if root.is_dir():
+              for est in sorted(root.rglob("new/estimates.json")):
+                  entry_dir = est.parent.parent
+                  try:
+                      data = json.loads(est.read_text(encoding="utf-8"))
+                      median_ns = data.get("median", {}).get("point_estimate")
+                  except (OSError, ValueError):
+                      continue
+                  if median_ns is None:
+                      continue
+                  rows.append((str(entry_dir.relative_to(root)), float(median_ns) / 1e6))
+
+          lines = [
+              "## Criterion Microbenchmark Summary",
+              "",
+              f"- Commit: `{os.environ.get('GITHUB_SHA', '')}`",
+              f"- Runner: `{os.environ.get('RUNNER_NAME', '')}`",
+              f"- Benchmarks reported: {len(rows)}",
+              "",
+          ]
+          if rows:
+              lines.extend(["| Benchmark | Median (ms) |", "|---|---:|"])
+              for name, median_ms in rows[:250]:
+                  lines.append(f"| `{name}` | {median_ms:.4f} |")
+              if len(rows) > 250:
+                  lines.append(f"| _… {len(rows) - 250} more in `criterion-bench.log`_ | |")
+          else:
+              lines.append(
+                  "No Criterion `new/estimates.json` files were found under "
+                  "`target/criterion`; inspect `criterion-bench.log` for raw output."
+              )
+          report = "\n".join(lines) + "\n"
+          pathlib.Path("criterion-report.md").write_text(report, encoding="utf-8")
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as fh:
+                  fh.write(report)
+          PY
+
+      - name: Upload Criterion benchmark artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: criterion-benchmark-report
+          path: |
+            criterion-report.md
+            criterion-bench.log
+          if-no-files-found: error
+          retention-days: 30
+
+  map-creator-bench:
+    name: Map-Creator Pipeline Benchmark
+    if: inputs.run_map_creator
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: map-creator-release
+
+      - name: Build bench_pipeline example
+        run: cargo build --release --locked -p brouter-map-creator --example bench_pipeline
+
+      - name: Run Dreieich pipeline benchmark
+        run: |
+          set -euo pipefail
+          ./target/release/examples/bench_pipeline run-dreieich map-creator-out 3 \
+            --json-out map-creator-report.json \
+            --verify-encoding 2>&1 | tee map-creator-bench.log
+
+      - name: Write map-creator Markdown summary
+        if: always()
+        run: |
+          set -euo pipefail
+          {
+            echo "## Map-Creator Pipeline Benchmark (Dreieich)"
+            echo ""
+            echo "- Commit: \`${GITHUB_SHA}\`"
+            echo "- Runner: \`${RUNNER_NAME}\`"
+            echo "- Command: \`bench_pipeline run-dreieich map-creator-out 3 --json-out map-creator-report.json --verify-encoding\`"
+            echo ""
+            echo '```text'
+            if [[ -f map-creator-bench.log ]]; then
+              cat map-creator-bench.log
+            else
+              echo "(no benchmark output)"
+            fi
+            echo '```'
+          } > map-creator-report.md
+          cat map-creator-report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload map-creator benchmark artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: map-creator-benchmark-report
+          path: |
+            map-creator-report.json
+            map-creator-report.md
+            map-creator-bench.log
+          if-no-files-found: error
+          retention-days: 30

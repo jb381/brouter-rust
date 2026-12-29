@@ -13,3 +13,10 @@ workspace = true
 [dependencies]
 brouter-util.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+criterion = "0.5"
+
+[[bench]]
+name = "codec_bench"
+harness = false

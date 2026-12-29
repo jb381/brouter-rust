@@ -1,18 +1,27 @@
 #!/usr/bin/env python3
-"""Deterministic generator for the Central Europe 1,200+ route test & benchmark suite.
+"""Deterministic generator for the Central Europe route test & benchmark suite.
 
 Generates a diverse corpus spanning all 4 tiles (E5_N45, E5_N50, E10_N45, E10_N50),
-all 13 standard activity profiles, micro-to-ultra distances (200m to 600km), 2-to-20
+all 15 standard activity profiles, micro-to-ultra distances (200m to 600km), 2-to-32
 waypoint multi-step routes, same-corridor multi-profile matrices, alternatives,
-circular/polygon/polyline no-gos, profile parameter overrides, turn instruction modes,
-all 4 output formats (GeoJSON/GPX/KML/CSV), roundtrips, and batched GetElev/GetInfo queries.
+circular/polygon/polyline no-gos (including dense stress cases), profile parameter
+overrides, turn instruction modes, all 4 output formats (GeoJSON/GPX/KML/CSV),
+roundtrips, point queries, and deterministic stratified presets (smoke/quick/medium/full).
+
+Auxiliary network profiles (`rail`, `river`) are deliberately *not* part of the
+standard routing-profile matrix (`ALL_PROFILES`): they are map-analysis / network
+profiles rather than travel-mode activity profiles and are exercised separately.
 """
 
 from __future__ import annotations
 
+import argparse
+import copy
+import hashlib
 import json
 import math
 import random
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -32,7 +41,13 @@ ALL_PROFILES = [
     "skating",
     "vm-forum-liegerad-schnell",
     "vm-forum-velomobil-schnell",
+    "tretvieh",
+    "vibepacking",
 ]
+
+# Auxiliary network-analysis profiles: documented here, intentionally excluded from
+# the 15-profile standard routing matrix above.
+AUXILIARY_NETWORK_PROFILES = ["rail", "river"]
 
 ROAD_LONG_PROFILES = [
     "trekking",
@@ -45,6 +60,8 @@ ROAD_LONG_PROFILES = [
     "vm-forum-liegerad-schnell",
     "vm-forum-velomobil-schnell",
     "shortest",
+    "tretvieh",
+    "vibepacking",
 ]
 
 ULTRA_PROFILES = [
@@ -55,7 +72,41 @@ ULTRA_PROFILES = [
     "vm-forum-velomobil-schnell",
     "gravel",
     "moped",
+    "tretvieh",
+    "vibepacking",
 ]
+
+REQUIRED_TILES = ["E5_N45", "E5_N50", "E10_N45", "E10_N50"]
+
+TILE_BOUNDS: dict[str, dict[str, float]] = {
+    "E5_N45": {"min_lon": 5.0, "min_lat": 45.0, "max_lon": 10.0, "max_lat": 50.0},
+    "E5_N50": {"min_lon": 5.0, "min_lat": 50.0, "max_lon": 10.0, "max_lat": 55.0},
+    "E10_N45": {"min_lon": 10.0, "min_lat": 45.0, "max_lon": 15.0, "max_lat": 50.0},
+    "E10_N50": {"min_lon": 10.0, "min_lat": 50.0, "max_lon": 15.0, "max_lat": 55.0},
+}
+
+CATEGORIES = [
+    "micro",
+    "short",
+    "medium",
+    "long",
+    "ultra",
+    "multi_step",
+    "profile_matrix",
+    "alternatives",
+    "nogos",
+    "profile_overrides",
+    "formats_and_hints",
+    "roundtrip",
+    "point_query",
+]
+
+SCHEMA_REVISION = 2
+DEFAULT_SEED = 20261212
+DEFAULT_OUT_PATH = Path("fixtures/route-suite/routes.json")
+MAX_NOGO_CIRCLES = 256
+MAX_NOGO_SHAPES = 256
+MAX_NOGO_SHAPE_VERTICES = 8192
 
 
 @dataclass(frozen=True)
@@ -640,8 +691,145 @@ def offset_point(lon: float, lat: float, dist_m: float, bearing_deg: float) -> t
     return (round(lon + dlon, 5), round(lat + dlat, 5))
 
 
+def interpolate_point(
+    p1: tuple[float, float], p2: tuple[float, float], t: float
+) -> tuple[float, float]:
+    return (
+        round(p1[0] + (p2[0] - p1[0]) * t, 5),
+        round(p1[1] + (p2[1] - p1[1]) * t, 5),
+    )
+
+
+def format_shape(pts: list[tuple[float, float]], weight: float | str | None = None) -> str:
+    parts = [f"{lon:.5f},{lat:.5f}" for lon, lat in pts]
+    if weight is not None:
+        parts.append(str(weight))
+    return ",".join(parts)
+
+
+def polygon_around(
+    cx: float,
+    cy: float,
+    radius_m: float,
+    n_vertices: int,
+    rotation_deg: float = 0.0,
+    weight: float | str | None = None,
+) -> str:
+    pts = [
+        offset_point(cx, cy, radius_m, rotation_deg + (360.0 * i / n_vertices))
+        for i in range(n_vertices)
+    ]
+    return format_shape(pts, weight)
+
+
+def circle_chain(
+    p1: tuple[float, float],
+    p2: tuple[float, float],
+    count: int,
+    radius_m: int,
+    weight: float | str | None = None,
+    jitter_m: int = 0,
+) -> str:
+    """Place `count` circles along a corridor strictly between p1 and p2."""
+    length = haversine_m(p1[0], p1[1], p2[0], p2[1])
+    bearing = math.degrees(
+        math.atan2(
+            (p2[0] - p1[0]) * math.cos(math.radians((p1[1] + p2[1]) * 0.5)),
+            p2[1] - p1[1],
+        )
+    )
+    perp = bearing + 90.0
+    parts: list[str] = []
+    for i in range(count):
+        t = (i + 1.0) / (count + 1.0)
+        lon, lat = interpolate_point(p1, p2, t)
+        if jitter_m:
+            lon, lat = offset_point(lon, lat, jitter_m if i % 2 == 0 else -jitter_m, perp)
+        # Ensure endpoint clearance even for very short corridors.
+        if haversine_m(p1[0], p1[1], lon, lat) <= radius_m + 50:
+            continue
+        if haversine_m(p2[0], p2[1], lon, lat) <= radius_m + 50:
+            continue
+        piece = f"{lon:.5f},{lat:.5f},{radius_m}"
+        if weight is not None:
+            piece += f",{weight}"
+        parts.append(piece)
+    if not parts:
+        # Guarantee at least one valid circle around the exact midpoint.
+        mx, my = interpolate_point(p1, p2, 0.5)
+        piece = f"{mx:.5f},{my:.5f},{radius_m}"
+        if weight is not None:
+            piece += f",{weight}"
+        parts.append(piece)
+    return "|".join(parts)
+
+
+def tile_city_chain(tile: str, count: int, start_slug: str) -> list[tuple[float, float]]:
+    """Real city chain of `count` PLACES strictly within one required tile."""
+    start = PLACE_BY_SLUG[start_slug]
+    if tile_name(start.lon, start.lat) != tile:
+        raise ValueError(f"start {start_slug} is not in tile {tile}")
+    pool = [
+        p
+        for p in PLACES
+        if tile_name(p.lon, p.lat) == tile and p.slug != start_slug
+    ]
+    if len(pool) + 1 < count:
+        raise ValueError(f"tile {tile} has insufficient places for {count} waypoints")
+    chain = [start]
+    used = {start_slug}
+    while len(chain) < count:
+        last = chain[-1]
+        nxt = min(
+            (p for p in pool if p.slug not in used),
+            key=lambda p: (
+                haversine_m(last.lon, last.lat, p.lon, p.lat),
+                p.slug,
+            ),
+        )
+        chain.append(nxt)
+        used.add(nxt.slug)
+    return [(p.lon, p.lat) for p in chain]
+
+
+def stable_hash_int(seed: int, preset: str, route_id: str) -> int:
+    """Deterministic 64-bit hash; never uses Python's randomized built-in hash()."""
+    digest = hashlib.sha256(f"{seed}:{preset}:{route_id}".encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big")
+
+
+def engine_mode_name(params: dict[str, str]) -> str:
+    raw = params.get("engineMode", "0").strip()
+    if raw == "4":
+        return "roundtrip"
+    if raw == "2":
+        return "get_elev"
+    if raw == "3":
+        return "get_info"
+    return "routing"
+
+
+def route_features(params: dict[str, str], engine_mode: str) -> dict[str, Any]:
+    overrides = {
+        k[len("profile:") :]: v
+        for k, v in params.items()
+        if k.startswith("profile:") and len(k) > len("profile:")
+    }
+    timode_raw = params.get("timode")
+    alt_raw = params.get("alternativeidx")
+    return {
+        "nogo": any(bool(params.get(k)) for k in ("nogos", "polygons", "polylines")),
+        "roundtrip": engine_mode == "roundtrip",
+        "alternative_index": int(alt_raw) if alt_raw is not None else None,
+        "timode": int(timode_raw) if timode_raw is not None else None,
+        "overrides": dict(sorted(overrides.items())),
+        "point_query": engine_mode in ("get_elev", "get_info"),
+    }
+
+
 class SuiteBuilder:
-    def __init__(self) -> None:
+    def __init__(self, seed: int = DEFAULT_SEED) -> None:
+        self.seed = seed
         self.routes: list[dict[str, Any]] = []
         self.seen_sigs: set[tuple[str, str, tuple[tuple[str, str], ...]]] = set()
         self.seen_ids: set[str] = set()
@@ -678,16 +866,28 @@ class SuiteBuilder:
         self.seen_ids.add(rid)
 
         tiles = tiles_for_points(pts)
-        tags = list(extra_tags or [])
+        # Clean metadata tags that are recomputed strictly from the route geometry.
+        recomputed_prefixes = ("tile:", "format:", "wpts:")
+        recomputed_exact = {"cross_tile", "multi_tile", "seam_4tile"}
+        tags = [
+            t
+            for t in (extra_tags or [])
+            if not t.startswith(recomputed_prefixes) and t not in recomputed_exact
+        ]
         for t in tiles:
             tags.append(f"tile:{t}")
         if len(tiles) >= 2:
             tags.append("cross_tile")
         if len(tiles) >= 3:
             tags.append("multi_tile")
+        if len(tiles) >= 4:
+            tags.append("seam_4tile")
         if profile in ("car-vario", "car-vario-nocost"):
             tags.append("kinematic")
-        tags.append(f"format:{pdict.get('format', 'geojson')}")
+        mode = engine_mode_name(pdict)
+        fmt = pdict.get("format", "geojson").lower()
+        pdict["format"] = fmt
+        tags.append(f"format:{fmt}")
         tags.append(f"wpts:{len(pts)}")
         # deduplicate preserving order
         tags = list(dict.fromkeys(tags))
@@ -707,6 +907,11 @@ class SuiteBuilder:
             "tags": tags,
             "waypoints": len(pts),
             "beeline_m": beeline_override if beeline_override is not None else path_beeline(pts),
+            "tiles": tiles,
+            "engine_mode": mode,
+            "format": fmt,
+            "presets": [],
+            "features": route_features(pdict, mode),
         }
         if expected:
             entry["expected"] = expected
@@ -714,12 +919,45 @@ class SuiteBuilder:
         return True
 
 
-def build_suite() -> dict[str, Any]:
-    rng = random.Random(20261212)
-    b = SuiteBuilder()
+def build_suite(seed: int = DEFAULT_SEED) -> dict[str, Any]:
+    rng = random.Random(seed)
+    b = SuiteBuilder(seed=seed)
 
     # =========================================================================
-    # 1. MICRO ROUTES (0.2 - 2.0 km) across 25 cities & all 13 profiles (~115)
+    # 0. SAME-CORRIDOR MULTI-PROFILE MATRIX (12 corridors x 15 profiles = 180)
+    # Built first so every matrix cell is guaranteed to survive signature dedup
+    # instead of colliding with generic micro/short/medium tiers.
+    # =========================================================================
+    matrix_corridors: list[tuple[str, str, str, list[tuple[float, float]]]] = [
+        ("frankfurt_hanau", "rhine_main", "flat", [(8.6821, 50.1109), (8.9169, 50.1328)]),
+        ("munich_starnberg", "bavaria", "hilly", [(11.5755, 48.1372), (11.3404, 47.9972)]),
+        ("zurich_winterthur", "swiss_alps", "hilly", [(8.5417, 47.3769), (8.7241, 47.4988)]),
+        ("freiburg_titisee", "black_forest", "mountain", [(7.8421, 47.9990), (8.1558, 47.9022)]),
+        ("cologne_bonn", "rhine_ruhr", "flat", [(6.9570, 50.9375), (7.0982, 50.7374)]),
+        ("berlin_potsdam", "berlin_brandenburg", "flat", [(13.4050, 52.5200), (13.0645, 52.3906)]),
+        ("hamburg_lueneburg", "north_germany", "flat", [(9.9937, 53.5511), (10.4115, 53.2464)]),
+        ("heidelberg_mannheim", "swabia_franconia", "flat", [(8.6724, 49.3988), (8.4660, 49.4875)]),
+        ("innsbruck_seefeld", "austrian_alps", "alpine", [(11.3928, 47.2692), (11.1890, 47.3292)]),
+        ("bolzano_merano", "northern_italy", "alpine", [(11.3548, 46.4983), (11.1594, 46.6713)]),
+        ("erfurt_weimar", "saxony_bohemia", "hilly", [(11.0299, 50.9848), (11.3235, 50.9795)]),
+        ("wuerzburg_schweinfurt_seam", "swabia_franconia", "hilly", [(9.9534, 49.7913), (10.2217, 50.0492)]),
+    ]
+    for cname, reg, terrain, pts in matrix_corridors:
+        for prof in ALL_PROFILES:
+            added = b.add(
+                "profile_matrix",
+                f"{cname}_{prof.replace('-', '_')}",
+                reg,
+                terrain,
+                prof,
+                pts,
+                extra_tags=[f"matrix:{cname}", terrain],
+            )
+            if not added:
+                raise RuntimeError(f"profile_matrix cell dropped: {cname} / {prof}")
+
+    # =========================================================================
+    # 1. MICRO ROUTES (0.2 - 2.0 km) across 25 cities & all 15 profiles (~115)
     # =========================================================================
     micro_pairs: list[tuple[str, str, tuple[float, float], tuple[float, float], str]] = []
     for city, (region, pts) in CITY_POINTS.items():
@@ -797,7 +1035,18 @@ def build_suite() -> dict[str, Any]:
 
     for k, (a, c, d) in enumerate(selected_med):
         if a.terrain == "alpine" or c.terrain == "alpine":
-            profs = ["trekking", "fastbike", "mtb", "gravel", "car-vario", "car-vario-nocost", "hiking-mountain", "moped"]
+            profs = [
+                "trekking",
+                "fastbike",
+                "mtb",
+                "gravel",
+                "car-vario",
+                "car-vario-nocost",
+                "hiking-mountain",
+                "moped",
+                "tretvieh",
+                "vibepacking",
+            ]
             prof = profs[k % len(profs)]
         elif d > 38000:
             # Avoid super slow hiking-mountain on 45-60km routes
@@ -896,6 +1145,18 @@ def build_suite() -> dict[str, Any]:
         ("padua", "udine", "fastbike", "veneto_flat"),
         ("prague", "plzen", "trekking", "bohemia"),
         ("prague", "karlovy_vary", "car-vario", "bohemia"),
+        # Custom ultra-distance profiles on long corridors
+        ("frankfurt", "stuttgart", "tretvieh", "seam_n50"),
+        ("frankfurt", "nuremberg", "tretvieh", "seam_4tile"),
+        ("wuerzburg", "erfurt", "tretvieh", "seam_4tile"),
+        ("hamburg", "hannover", "tretvieh", "north_south"),
+        ("munich", "salzburg", "tretvieh", "alpine_pass"),
+        ("freiburg", "titisee", "vibepacking", "black_forest"),
+        ("munich", "garmisch", "vibepacking", "alpine_pass"),
+        ("innsbruck", "bolzano", "vibepacking", "alpine_pass"),
+        ("goslar", "wernigerode", "vibepacking", "harz_central"),
+        ("leipzig", "dresden", "vibepacking", "saxony"),
+        ("frankfurt", "heidelberg", "vibepacking", "bergstrasse"),
     ]
     for s1, s2, prof, tag in curated_long:
         a, c = PLACE_BY_SLUG[s1], PLACE_BY_SLUG[s2]
@@ -989,17 +1250,44 @@ def build_suite() -> dict[str, Any]:
         ("kiel", "berlin", "fastbike"),
         ("utrecht", "luxembourg", "fastbike"),
         ("turin", "mestre", "car-vario"),
+        # Custom ultra-distance profiles (220-360 km corridors well within 60s timeout)
+        ("frankfurt", "basel", "tretvieh"),
+        ("munich", "zurich", "tretvieh"),
+        ("dresden", "nuremberg", "tretvieh"),
+        ("bremen", "cologne", "tretvieh"),
+        ("bremen", "cologne", "vibepacking"),
+        ("basel", "munich", "vibepacking"),
+        ("stuttgart", "innsbruck", "vibepacking"),
+        ("zurich", "frankfurt", "vibepacking"),
     ]
     for s1, s2, prof in curated_ultra:
         a, c = PLACE_BY_SLUG[s1], PLACE_BY_SLUG[s2]
+        dist = haversine_m(a.lon, a.lat, c.lon, c.lat)
+        if not (200000 <= dist <= 600000):
+            continue
+        tiles = tiles_for_points([(a.lon, a.lat), (c.lon, c.lat)])
+        if a.region == c.region:
+            region = a.region
+        elif len(tiles) >= 3:
+            region = "cross_tile"
+        else:
+            region = "cross_region"
+        if "alpine" in (a.terrain, c.terrain):
+            terrain = "alpine"
+        elif "mountain" in (a.terrain, c.terrain):
+            terrain = "mountain"
+        elif a.terrain == c.terrain:
+            terrain = a.terrain
+        else:
+            terrain = "mixed"
         b.add(
             "ultra",
             f"{s1}_{s2}_{prof.replace('-', '_')}",
-            "cross_tile",
-            "mixed",
+            region,
+            terrain,
             prof,
             [(a.lon, a.lat), (c.lon, c.lat)],
-            extra_tags=["ultra_long"],
+            extra_tags=["ultra_long", f"tier:ultra"],
         )
 
     # =========================================================================
@@ -1219,37 +1507,114 @@ def build_suite() -> dict[str, Any]:
         prof = ALL_PROFILES[idx % len(ALL_PROFILES)]
         b.add("multi_step", f"manual_loop_{city}", region, "urban", prof, pts, extra_tags=["closed_loop"])
 
-    # =========================================================================
-    # 7. SAME-CORRIDOR MULTI-PROFILE MATRIX (12 corridors x 13 profiles = 156)
-    # =========================================================================
-    matrix_corridors: list[tuple[str, str, str, list[tuple[float, float]]]] = [
-        ("frankfurt_hanau", "rhine_main", "flat", [(8.6821, 50.1109), (8.9169, 50.1328)]),
-        ("munich_starnberg", "bavaria", "hilly", [(11.5755, 48.1372), (11.3404, 47.9972)]),
-        ("zurich_winterthur", "swiss_alps", "hilly", [(8.5417, 47.3769), (8.7241, 47.4988)]),
-        ("freiburg_titisee", "black_forest", "mountain", [(7.8421, 47.9990), (8.1558, 47.9022)]),
-        ("cologne_bonn", "rhine_ruhr", "flat", [(6.9570, 50.9375), (7.0982, 50.7374)]),
-        ("berlin_potsdam", "berlin_brandenburg", "flat", [(13.4050, 52.5200), (13.0645, 52.3906)]),
-        ("hamburg_lueneburg", "north_germany", "flat", [(9.9937, 53.5511), (10.4115, 53.2464)]),
-        ("heidelberg_mannheim", "swabia_franconia", "flat", [(8.6724, 49.3988), (8.4660, 49.4875)]),
-        ("innsbruck_seefeld", "austrian_alps", "alpine", [(11.3928, 47.2692), (11.1890, 47.3292)]),
-        ("bolzano_merano", "northern_italy", "alpine", [(11.3548, 46.4983), (11.1594, 46.6713)]),
-        ("erfurt_weimar", "saxony_bohemia", "hilly", [(11.0299, 50.9848), (11.3235, 50.9795)]),
-        ("wuerzburg_schweinfurt_seam", "swabia_franconia", "hilly", [(9.9534, 49.7913), (10.2217, 50.0492)]),
-    ]
-    for cname, reg, terrain, pts in matrix_corridors:
-        for prof in ALL_PROFILES:
+    # 6f. 10-, 11-, 24-, and 32-waypoint real-city corridors within each tile
+    tile_hubs = {
+        "E5_N45": "freiburg",
+        "E5_N50": "frankfurt",
+        "E10_N45": "munich",
+        "E10_N50": "berlin",
+    }
+    chain_profiles = ["tretvieh", "vibepacking", "trekking", "fastbike"]
+    for t_idx, (tile, hub) in enumerate(tile_hubs.items()):
+        for n_idx, n_wpts in enumerate((10, 11, 24, 32)):
+            pts = tile_city_chain(tile, n_wpts, hub)
+            prof = chain_profiles[(t_idx + n_idx) % len(chain_profiles)]
             b.add(
-                "profile_matrix",
-                f"{cname}_{prof.replace('-', '_')}",
-                reg,
-                terrain,
+                "multi_step",
+                f"real_city_chain_{n_wpts}pt_{tile.lower()}_{prof.replace('-', '_')}",
+                PLACE_BY_SLUG[hub].region,
+                "mixed",
                 prof,
                 pts,
-                extra_tags=[f"matrix:{cname}", terrain],
+                extra_tags=["real_city_corridor", f"via_{n_wpts}pts"],
             )
 
+    # 6g. Multi-step + nogo combinations
+    ms_nogo_specs: list[tuple[str, str, str, list[tuple[float, float]]]] = [
+        (
+            "ms_nogo_frankfurt_wuerzburg",
+            "rhine_main",
+            "tretvieh",
+            [(8.6821, 50.1109), (8.9169, 50.1328), (9.1521, 49.9770), (9.9534, 49.7913)],
+        ),
+        (
+            "ms_nogo_cologne_dortmund",
+            "rhine_ruhr",
+            "vibepacking",
+            [(6.9570, 50.9375), (6.7735, 51.2277), (7.0116, 51.4556), (7.4653, 51.5136)],
+        ),
+        (
+            "ms_nogo_stuttgart_ulm",
+            "swabia_franconia",
+            "trekking",
+            [(9.1829, 48.7758), (9.2165, 49.1427), (9.9876, 48.4011), (10.8978, 48.3705)],
+        ),
+        (
+            "ms_nogo_berlin_leipzig",
+            "berlin_brandenburg",
+            "gravel",
+            [(13.4050, 52.5200), (13.0645, 52.3906), (12.5631, 52.4125), (12.3731, 51.3397)],
+        ),
+    ]
+    for slug, reg, prof, pts in ms_nogo_specs:
+        mid1 = interpolate_point(pts[0], pts[1], 0.5)
+        mid2 = interpolate_point(pts[-2], pts[-1], 0.5)
+        b.add(
+            "multi_step",
+            slug,
+            reg,
+            "mixed",
+            prof,
+            pts,
+            params={
+                "nogos": f"{mid1[0]:.5f},{mid1[1]:.5f},250,10",
+                "polygons": polygon_around(mid2[0], mid2[1], 220, 8, 15, 25),
+            },
+            extra_tags=["multi_step_nogo", "nogo_combo"],
+        )
+
+    # 6h. Multi-step GPX / KML / CSV exports
+    ms_fmt_specs = [
+        ("gpx", "tretvieh", "rhine_main", [(8.6821, 50.1109), (8.9169, 50.1328), (9.1521, 49.9770), (9.9534, 49.7913)]),
+        ("kml", "vibepacking", "bavaria", [(11.5755, 48.1372), (11.3404, 47.9972), (11.0955, 47.4917), (11.3928, 47.2692)]),
+        ("csv", "trekking", "berlin_brandenburg", [(13.4050, 52.5200), (13.0645, 52.3906), (12.5631, 52.4125), (12.3731, 51.3397), (11.9690, 51.4828)]),
+        ("gpx", "fastbike", "swiss_alps", [(8.5417, 47.3769), (8.7241, 47.4988), (9.3767, 47.4245), (9.7471, 47.5031)]),
+        ("kml", "gravel", "north_germany", [(9.9937, 53.5511), (10.4115, 53.2464), (10.0805, 52.6241), (9.7320, 52.3759)]),
+        ("csv", "mtb", "harz_central", [(10.4290, 51.9060), (10.5620, 51.8806), (10.7853, 51.8350), (10.6105, 51.7259)]),
+    ]
+    for fmt, prof, reg, pts in ms_fmt_specs:
+        b.add(
+            "multi_step",
+            f"multistep_{fmt}_{reg}_{prof.replace('-', '_')}",
+            reg,
+            "mixed",
+            prof,
+            pts,
+            params={"format": fmt},
+            extra_tags=["multi_step_format"],
+        )
+
+    # Genuine four-tile long corridors (waypoints visit all 4 required tiles)
+    four_tile_long = [
+        ("ffm_schweinfurt_wue_nue", "tretvieh", ["frankfurt", "schweinfurt", "wuerzburg", "nuremberg"]),
+        ("ffm_wue_nue_coburg", "vibepacking", ["frankfurt", "wuerzburg", "nuremberg", "coburg"]),
+        ("ffm_wue_nue_halle", "car-vario", ["frankfurt", "wuerzburg", "nuremberg", "halle"]),
+    ]
+    for slug, prof, slugs in four_tile_long:
+        places = [PLACE_BY_SLUG[s] for s in slugs]
+        pts = [(p.lon, p.lat) for p in places]
+        b.add(
+            "long",
+            f"four_tile_{slug}_{prof.replace('-', '_')}",
+            "cross_tile",
+            "mixed",
+            prof,
+            pts,
+            extra_tags=["four_tile_corridor"],
+        )
+
     # =========================================================================
-    # 8. ALTERNATIVE ROUTES (alternativeidx = 1, 2, 3) (~54)
+    # 8. ALTERNATIVE ROUTES (alternativeidx = 1, 2, 3)
     # =========================================================================
     alt_corridors = [
         ("frankfurt_west", "rhine_main", "trekking", [(8.6821, 50.1109), (8.5600, 50.1100)]),
@@ -1270,6 +1635,13 @@ def build_suite() -> dict[str, Any]:
         ("nuremberg_erlangen", "swabia_franconia", "trekking", [(11.0767, 49.4521), (11.0078, 49.5897)]),
         ("basel_loerrach", "alsace", "trekking", [(7.5886, 47.5596), (7.6615, 47.6156)]),
         ("salzburg_hellbrunn", "austrian_alps", "gravel", [(13.0450, 47.8008), (13.0610, 47.7620)]),
+        # Cover the remaining standard profiles missing from the original set
+        ("ffm_wiesbaden_vlt", "rhine_main", "fastbike-verylowtraffic", [(8.6821, 50.1109), (8.2398, 50.0782)]),
+        ("cologne_bonn_nocost", "rhine_ruhr", "car-vario-nocost", [(6.9570, 50.9375), (7.0982, 50.7374)]),
+        ("heidelberg_mannheim_shortest", "swabia_franconia", "shortest", [(8.6724, 49.3988), (8.4660, 49.4875)]),
+        ("berlin_potsdam_velomobil", "berlin_brandenburg", "vm-forum-velomobil-schnell", [(13.4050, 52.5200), (13.0645, 52.3906)]),
+        ("frankfurt_hanau_tretvieh", "rhine_main", "tretvieh", [(8.6821, 50.1109), (8.9169, 50.1328)]),
+        ("freiburg_titisee_vibepacking", "black_forest", "vibepacking", [(7.8421, 47.9990), (8.1558, 47.9022)]),
     ]
     for slug, reg, prof, pts in alt_corridors:
         for alt_idx in (1, 2, 3):
@@ -1282,6 +1654,67 @@ def build_suite() -> dict[str, Any]:
                 pts,
                 params={"alternativeidx": str(alt_idx)},
                 extra_tags=[f"alt:{alt_idx}"],
+            )
+
+    # Multi-step alternatives (3-4 waypoints)
+    alt_multistep_specs = [
+        ("alt_ms_rhine", "rhine_main", "tretvieh", [(8.6821, 50.1109), (8.9169, 50.1328), (9.1521, 49.9770), (9.9534, 49.7913)]),
+        ("alt_ms_alps", "bavaria", "vibepacking", [(11.5755, 48.1372), (11.3404, 47.9972), (11.0955, 47.4917), (11.3928, 47.2692)]),
+        ("alt_ms_north", "north_germany", "fastbike", [(9.9937, 53.5511), (10.4115, 53.2464), (10.0805, 52.6241), (9.7320, 52.3759)]),
+    ]
+    for slug, reg, prof, pts in alt_multistep_specs:
+        for alt_idx in (1, 2):
+            b.add(
+                "alternatives",
+                f"{slug}_alt{alt_idx}",
+                reg,
+                "mixed",
+                prof,
+                pts,
+                params={"alternativeidx": str(alt_idx)},
+                extra_tags=["multi_step_alt", f"alt:{alt_idx}"],
+            )
+
+    # Non-GeoJSON alternatives
+    alt_fmt_specs = [
+        ("gpx", "rhine_main", "tretvieh", [(8.6821, 50.1109), (8.5600, 50.1100)]),
+        ("kml", "bavaria", "vibepacking", [(11.5755, 48.1372), (11.5518, 48.1755)]),
+        ("csv", "berlin_brandenburg", "car-vario-nocost", [(13.4540, 52.5155), (13.3040, 52.5165)]),
+        ("gpx", "swiss_alps", "shortest", [(8.5417, 47.3769), (8.4880, 47.3910)]),
+        ("kml", "northern_italy", "gravel", [(9.1900, 45.4642), (9.2370, 45.4840)]),
+        ("csv", "north_germany", "vm-forum-velomobil-schnell", [(9.9924, 53.5503), (10.0440, 53.5860)]),
+    ]
+    for fmt, reg, prof, pts in alt_fmt_specs:
+        for alt_idx in (1, 2):
+            b.add(
+                "alternatives",
+                f"alt_{fmt}_{reg}_{prof.replace('-', '_')}_a{alt_idx}",
+                reg,
+                "urban",
+                prof,
+                pts,
+                params={"alternativeidx": str(alt_idx), "format": fmt},
+                extra_tags=["non_geojson_alt", f"alt:{alt_idx}"],
+            )
+
+    # Long-distance alternatives
+    alt_long_specs = [
+        ("alt_long_ffm_wue", "rhine_main", "tretvieh", [(8.6821, 50.1109), (9.9534, 49.7913)]),
+        ("alt_long_muc_salz", "bavaria", "vibepacking", [(11.5755, 48.1372), (13.0550, 47.8095)]),
+        ("alt_long_ber_lei", "berlin_brandenburg", "fastbike", [(13.4050, 52.5200), (12.3731, 51.3397)]),
+        ("alt_long_cgn_ffm", "rhine_ruhr", "vm-forum-velomobil-schnell", [(6.9570, 50.9375), (8.6821, 50.1109)]),
+    ]
+    for slug, reg, prof, pts in alt_long_specs:
+        for alt_idx in (1, 2):
+            b.add(
+                "alternatives",
+                f"{slug}_a{alt_idx}",
+                reg,
+                "mixed",
+                prof,
+                pts,
+                params={"alternativeidx": str(alt_idx)},
+                extra_tags=["long_alt", f"alt:{alt_idx}"],
             )
 
     # =========================================================================
@@ -1304,7 +1737,7 @@ def build_suite() -> dict[str, Any]:
     for idx, (city, reg, p1, p2) in enumerate(nogo_bases):
         mx = round((p1[0] + p2[0]) * 0.5, 5)
         my = round((p1[1] + p2[1]) * 0.5, 5)
-        prof = ["trekking", "fastbike", "car-vario", "gravel", "mtb", "hiking-mountain"][idx % 6]
+        prof = ["trekking", "fastbike", "car-vario", "gravel", "mtb", "hiking-mountain", "tretvieh", "vibepacking"][idx % 8]
 
         # Hard circle
         b.add(
@@ -1378,8 +1811,239 @@ def build_suite() -> dict[str, Any]:
                 extra_tags=["nogo_combo"],
             )
 
+    # 9b. DENSE / COMPLEX NOGO STRESS CASES
+    stress_bases: list[tuple[str, str, str, tuple[float, float], tuple[float, float]]] = [
+        ("frankfurt_hanau", "rhine_main", "tretvieh", (8.6821, 50.1109), (8.9169, 50.1328)),
+        ("munich_starnberg", "bavaria", "vibepacking", (11.5755, 48.1372), (11.3404, 47.9972)),
+        ("berlin_potsdam", "berlin_brandenburg", "trekking", (13.4050, 52.5200), (13.0645, 52.3906)),
+        ("cologne_bonn", "rhine_ruhr", "gravel", (6.9570, 50.9375), (7.0982, 50.7374)),
+        ("hamburg_lueneburg", "north_germany", "fastbike", (9.9937, 53.5511), (10.4115, 53.2464)),
+        ("heidelberg_mannheim", "swabia_franconia", "car-vario", (8.6724, 49.3988), (8.4660, 49.4875)),
+    ]
+
+    # Large polygons: 32-, 64-, and 128-vertex polygons around corridor midpoints
+    for s_idx, (bname, reg, prof, p1, p2) in enumerate(stress_bases):
+        mx, my = interpolate_point(p1, p2, 0.5)
+        for n_vertices, weight in ((32, None), (64, 5), (128, None)):
+            rot = (s_idx * 37 + n_vertices) % 360
+            poly = polygon_around(mx, my, 420, n_vertices, rot, weight)
+            b.add(
+                "nogos",
+                f"stress_polygon_{n_vertices}v_{bname}",
+                reg,
+                "mixed",
+                prof,
+                [p1, p2],
+                params={"polygons": poly},
+                extra_tags=[
+                    "nogo_stress",
+                    "nogo_polygon",
+                    f"nogo_polygon_{n_vertices}v",
+                    "nogo_hard" if weight is None else "nogo_soft",
+                ],
+            )
+
+    # Multiple overlapping polygons: 4 and 8 shapes around midpoint (| separated)
+    for s_idx, (bname, reg, prof, p1, p2) in enumerate(stress_bases[:4]):
+        mx, my = interpolate_point(p1, p2, 0.5)
+        for n_polys, weight in ((4, None), (8, 10)):
+            pieces = []
+            for j in range(n_polys):
+                ang = 2 * math.pi * j / n_polys
+                cx, cy = offset_point(mx, my, 110 + (j % 3) * 35, math.degrees(ang))
+                pieces.append(polygon_around(cx, cy, 240, 8, ang * 57.3 + s_idx * 11, weight))
+            b.add(
+                "nogos",
+                f"stress_overlap_{n_polys}poly_{bname}",
+                reg,
+                "mixed",
+                prof,
+                [p1, p2],
+                params={"polygons": "|".join(pieces)},
+                extra_tags=[
+                    "nogo_stress",
+                    "nogo_polygon",
+                    "nogo_overlap",
+                    f"nogo_overlap_{n_polys}",
+                    "nogo_hard" if weight is None else "nogo_soft",
+                ],
+            )
+
+    # Dense circle barriers: 16, 32, and 64 circles along/near the corridor
+    for s_idx, (bname, reg, prof, p1, p2) in enumerate(stress_bases[:4]):
+        for n_circles, radius_m, weight in ((16, 120, None), (32, 90, 5), (64, 60, None)):
+            circles = circle_chain(p1, p2, n_circles, radius_m, weight, jitter_m=(s_idx % 2) * 45)
+            b.add(
+                "nogos",
+                f"stress_circles_{n_circles}_{bname}",
+                reg,
+                "mixed",
+                prof,
+                [p1, p2],
+                params={"nogos": circles},
+                extra_tags=[
+                    "nogo_stress",
+                    "nogo_circle",
+                    f"nogo_circles_{n_circles}",
+                    "nogo_hard" if weight is None else "nogo_soft",
+                ],
+            )
+
+    # Combined polygon + polyline + circle combos across wide soft weights
+    soft_weights = ["0.5", "2", "10", "50", "200", "500"]
+    for w_idx, weight in enumerate(soft_weights):
+        bname, reg, prof, p1, p2 = stress_bases[w_idx % len(stress_bases)]
+        c_lon, c_lat = interpolate_point(p1, p2, 0.32)
+        mx, my = interpolate_point(p1, p2, 0.5)
+        l_lon, l_lat = interpolate_point(p1, p2, 0.68)
+        bearing = math.degrees(
+            math.atan2(
+                (p2[0] - p1[0]) * math.cos(math.radians((p1[1] + p2[1]) * 0.5)),
+                p2[1] - p1[1],
+            )
+        )
+        l1 = offset_point(l_lon, l_lat, 420, bearing + 90)
+        l2 = offset_point(l_lon, l_lat, 420, bearing - 90)
+        b.add(
+            "nogos",
+            f"stress_combo_w{weight}_{bname}",
+            reg,
+            "mixed",
+            prof,
+            [p1, p2],
+            params={
+                "nogos": f"{c_lon:.5f},{c_lat:.5f},150,{weight}",
+                "polygons": polygon_around(mx, my, 230, 10, 25, weight),
+                "polylines": format_shape([l1, l2], weight),
+            },
+            extra_tags=[
+                "nogo_stress",
+                "nogo_combo",
+                "nogo_combo_soft",
+                f"nogo_weight:{weight}",
+            ],
+        )
+
+    # Cross-feature nogo cases: multi-step + nogo
+    nogo_ms_specs = [
+        ("nogo_ms_rhine", "rhine_main", "tretvieh", [(8.6821, 50.1109), (8.9169, 50.1328), (9.1521, 49.9770), (9.9534, 49.7913)]),
+        ("nogo_ms_alps", "bavaria", "vibepacking", [(11.5755, 48.1372), (11.3404, 47.9972), (11.0955, 47.4917), (11.3928, 47.2692)]),
+        ("nogo_ms_north", "north_germany", "fastbike", [(9.9937, 53.5511), (10.4115, 53.2464), (10.0805, 52.6241), (9.7320, 52.3759)]),
+        ("nogo_ms_swiss", "swiss_alps", "trekking", [(8.5417, 47.3769), (8.7241, 47.4988), (9.3767, 47.4245), (9.7471, 47.5031)]),
+    ]
+    for slug, reg, prof, pts in nogo_ms_specs:
+        mid1 = interpolate_point(pts[0], pts[1], 0.5)
+        mid2 = interpolate_point(pts[2], pts[3], 0.5)
+        b.add(
+            "nogos",
+            slug,
+            reg,
+            "mixed",
+            prof,
+            pts,
+            params={
+                "nogos": f"{mid1[0]:.5f},{mid1[1]:.5f},260,10|{mid2[0]:.5f},{mid2[1]:.5f},200",
+                "polygons": polygon_around(mid2[0], mid2[1], 180, 6, 45, 20),
+            },
+            extra_tags=["nogo_stress", "nogo_combo", "multi_step_nogo"],
+        )
+
+    # Cross-feature nogo cases: roundtrip + nogo
+    nogo_rt_specs = [
+        ("frankfurt_rt_nogo", "rhine_main", "tretvieh", (8.6821, 50.1109), 2500, 45, 4),
+        ("munich_rt_nogo", "bavaria", "vibepacking", (11.5755, 48.1372), 3000, 120, 5),
+        ("berlin_rt_nogo", "berlin_brandenburg", "trekking", (13.4050, 52.5200), 4000, 210, 4),
+    ]
+    for slug, reg, prof, pt, radius, direction, rpts in nogo_rt_specs:
+        c_lon, c_lat = offset_point(pt[0], pt[1], 900, direction + 180)
+        b.add(
+            "nogos",
+            slug,
+            reg,
+            "urban",
+            prof,
+            [pt],
+            params={
+                "engineMode": "4",
+                "roundtripDistance": str(radius),
+                "roundtripDirection": str(direction),
+                "roundtripPoints": str(rpts),
+                "allowSameway": "0",
+                "nogos": f"{c_lon},{c_lat},180,10",
+            },
+            extra_tags=["nogo_stress", "roundtrip_nogo", "nogo_combo"],
+            beeline_override=int(round(2 * math.pi * radius)),
+        )
+
+    # Cross-feature nogo cases: alternative + nogo
+    nogo_alt_specs = [
+        ("alt_nogo_rhine", "rhine_main", "tretvieh", [(8.6821, 50.1109), (8.9169, 50.1328)], 1),
+        ("alt_nogo_alps", "bavaria", "vibepacking", [(11.5755, 48.1372), (11.3404, 47.9972)], 2),
+        ("alt_nogo_north", "north_germany", "fastbike", [(9.9937, 53.5511), (10.4115, 53.2464)], 3),
+    ]
+    for slug, reg, prof, pts, alt_idx in nogo_alt_specs:
+        mx, my = interpolate_point(pts[0], pts[1], 0.5)
+        b.add(
+            "nogos",
+            slug,
+            reg,
+            "mixed",
+            prof,
+            pts,
+            params={
+                "alternativeidx": str(alt_idx),
+                "nogos": f"{mx:.5f},{my:.5f},300,10",
+            },
+            extra_tags=["nogo_stress", "nogo_combo", "alternative_nogo", f"alt:{alt_idx}"],
+        )
+
+    # Cross-feature nogo cases: nogo + GPX / KML / CSV outputs
+    nogo_fmt_specs = [
+        ("gpx", "north_germany", "tretvieh", (9.9937, 53.5511), (10.4115, 53.2464)),
+        ("kml", "swiss_alps", "vibepacking", (8.5417, 47.3769), (8.7241, 47.4988)),
+        ("csv", "saxony_bohemia", "trekking", (11.0299, 50.9848), (11.3235, 50.9795)),
+    ]
+    for fmt, reg, prof, p1, p2 in nogo_fmt_specs:
+        mx, my = interpolate_point(p1, p2, 0.5)
+        b.add(
+            "nogos",
+            f"nogo_{fmt}_{prof.replace('-', '_')}",
+            reg,
+            "mixed",
+            prof,
+            [p1, p2],
+            params={
+                "format": fmt,
+                "nogos": f"{mx:.5f},{my:.5f},220",
+                "polygons": polygon_around(mx, my, 160, 6, 30, 10),
+            },
+            extra_tags=["nogo_stress", "nogo_format", "nogo_combo"],
+        )
+
+    # Cross-feature nogo cases: nogo on long routes
+    nogo_long_specs = [
+        ("long_nogo_ffm_wue", "rhine_main", "tretvieh", [(8.6821, 50.1109), (9.9534, 49.7913)]),
+        ("long_nogo_muc_salz", "bavaria", "vibepacking", [(11.5755, 48.1372), (13.0550, 47.8095)]),
+        ("long_nogo_ber_lei", "berlin_brandenburg", "fastbike", [(13.4050, 52.5200), (12.3731, 51.3397)]),
+    ]
+    for slug, reg, prof, pts in nogo_long_specs:
+        mx, my = interpolate_point(pts[0], pts[1], 0.5)
+        b.add(
+            "nogos",
+            slug,
+            reg,
+            "mixed",
+            prof,
+            pts,
+            params={
+                "nogos": f"{mx:.5f},{my:.5f},600,25",
+                "polygons": polygon_around(mx, my, 450, 12, 0, 15),
+            },
+            extra_tags=["nogo_stress", "nogo_combo", "long_nogo"],
+        )
+
     # =========================================================================
-    # 10. PROFILE PARAMETER OVERRIDES (~50)
+    # 10. PROFILE PARAMETER OVERRIDES
     # =========================================================================
     override_specs: list[tuple[str, str, str, list[tuple[float, float]], dict[str, str]]] = [
         ("trek_avoid_unsafe_ffm", "rhine_main", "trekking", [(8.6821, 50.1109), (8.5600, 50.1100)], {"profile:avoid_unsafe": "1"}),
@@ -1430,6 +2094,28 @@ def build_suite() -> dict[str, Any]:
         ("car_override_stuttgart_ulm", "swabia_franconia", "car-vario", [(9.1829, 48.7758), (9.9876, 48.4011)], {"profile:avoid_motorways": "1", "profile:avoid_unpaved": "1"}),
         ("trek_override_hannover_celle", "north_germany", "trekking", [(9.7320, 52.3759), (10.0805, 52.6241)], {"profile:stick_to_cycleroutes": "1"}),
         ("trek_override_strasbourg_colmar", "alsace", "trekking", [(7.7521, 48.5734), (7.3585, 48.0794)], {"profile:avoid_unsafe": "1"}),
+        # tretvieh custom long-distance profile overrides
+        ("tretvieh_gravel_bike_blackforest", "black_forest", "tretvieh", [(7.8421, 47.9990), (8.1558, 47.9022)], {"profile:gravel_bike": "1"}),
+        ("tretvieh_wet_munich_starnberg", "bavaria", "tretvieh", [(11.5755, 48.1372), (11.3404, 47.9972)], {"profile:assume_wet_conditions": "1"}),
+        ("tretvieh_direct_uphill_alps", "austrian_alps", "tretvieh", [(11.0955, 47.4917), (11.3928, 47.2692)], {"profile:uphillcost": "52", "profile:uphillcutoff": "0.8"}),
+        ("tretvieh_multiday_uphill_ffm_wue", "rhine_main", "tretvieh", [(8.6821, 50.1109), (9.9534, 49.7913)], {"profile:uphillcost": "30", "profile:uphillcutoff": "1.1"}),
+        ("tretvieh_dayride_uphill_stuttgart_ulm", "swabia_franconia", "tretvieh", [(9.1829, 48.7758), (9.9876, 48.4011)], {"profile:uphillcost": "18", "profile:uphillcutoff": "1.3"}),
+        ("tretvieh_traffic3_ffm_hanau", "rhine_main", "tretvieh", [(8.6821, 50.1109), (8.9169, 50.1328)], {"profile:consider_traffic": "3"}),
+        ("tretvieh_traffic0_berlin_potsdam", "berlin_brandenburg", "tretvieh", [(13.4050, 52.5200), (13.0645, 52.3906)], {"profile:consider_traffic": "0"}),
+        ("tretvieh_allow_motorways_munich_innsbruck", "bavaria", "tretvieh", [(11.5755, 48.1372), (11.3928, 47.2692)], {"profile:allow_motorways": "1"}),
+        ("tretvieh_mass_power_alps", "swiss_alps", "tretvieh", [(7.8632, 46.6863), (8.0414, 46.6242)], {"profile:totalMass": "115", "profile:bikerPower": "165"}),
+        ("tretvieh_combo_harz", "harz_central", "tretvieh", [(10.4290, 51.9060), (10.7853, 51.8350)], {"profile:gravel_bike": "1", "profile:assume_wet_conditions": "1", "profile:consider_traffic": "3"}),
+        # vibepacking gravel/bikepacking overrides
+        ("vibepacking_intensity0_freiburg_titisee", "black_forest", "vibepacking", [(7.8421, 47.9990), (8.1558, 47.9022)], {"profile:gravel_intensity": "0"}),
+        ("vibepacking_intensity1_munich_starnberg", "bavaria", "vibepacking", [(11.5755, 48.1372), (11.3404, 47.9972)], {"profile:gravel_intensity": "1"}),
+        ("vibepacking_intensity2_harz", "harz_central", "vibepacking", [(10.4290, 51.9060), (10.7853, 51.8350)], {"profile:gravel_intensity": "2"}),
+        ("vibepacking_loaded_alps", "austrian_alps", "vibepacking", [(11.0955, 47.4917), (11.3928, 47.2692)], {"profile:bikepacking_loaded": "1"}),
+        ("vibepacking_wet_blackforest", "black_forest", "vibepacking", [(7.8421, 47.9990), (8.1558, 47.9022)], {"profile:assume_wet_conditions": "1"}),
+        ("vibepacking_rivers_rhine", "rhine_main", "vibepacking", [(8.2398, 50.0782), (8.2473, 49.9929)], {"profile:prefer_rivers": "1"}),
+        ("vibepacking_avoid_towns_ffm", "rhine_main", "vibepacking", [(8.6821, 50.1109), (8.9169, 50.1328)], {"profile:avoid_towns": "1"}),
+        ("vibepacking_uphill_swiss", "swiss_alps", "vibepacking", [(8.5417, 47.3769), (8.7241, 47.4988)], {"profile:base_uphillcost": "40", "profile:base_uphillcutoff": "1.0"}),
+        ("vibepacking_combo_loaded_wet", "saxony_bohemia", "vibepacking", [(13.7373, 51.0504), (13.9410, 50.9624)], {"profile:gravel_intensity": "2", "profile:bikepacking_loaded": "1", "profile:assume_wet_conditions": "1", "profile:avoid_towns": "1"}),
+        ("vibepacking_combo_river_uphill", "rhine_ruhr", "vibepacking", [(7.5890, 50.3569), (6.9570, 50.9375)], {"profile:prefer_rivers": "1", "profile:base_uphillcost": "60", "profile:base_uphillcutoff": "0.8"}),
     ]
     for slug, reg, prof, pts, ov in override_specs:
         b.add("profile_overrides", slug, reg, "mixed", prof, pts, params=ov, extra_tags=["profile_override"])
@@ -1450,8 +2136,15 @@ def build_suite() -> dict[str, Any]:
         ("dre_mei", "saxony_bohemia", "fastbike", [(13.7373, 51.0504), (13.4712, 51.1636)]),
         ("inn_hall", "austrian_alps", "trekking", [(11.3933, 47.2686), (11.5060, 47.2810)]),
         ("ffm_via3", "rhine_main", "trekking", [(8.6821, 50.1109), (8.6650, 50.1200), (8.6512, 50.1155)]),
+        ("ffm_vlt", "rhine_main", "fastbike-verylowtraffic", [(8.6821, 50.1109), (8.7712, 50.1330)]),
+        ("cgn_nocost", "rhine_ruhr", "car-vario-nocost", [(6.9570, 50.9375), (7.0040, 50.9620)]),
+        ("hd_shortest", "swabia_franconia", "shortest", [(8.7060, 49.4122), (8.6930, 49.4180)]),
+        ("utrecht_liegerad", "benelux", "vm-forum-liegerad-schnell", [(5.1214, 52.0907), (5.0980, 52.0930)]),
+        ("berlin_velomobil", "berlin_brandenburg", "vm-forum-velomobil-schnell", [(13.4132, 52.5219), (13.3777, 52.5163)]),
+        ("ffm_tretvieh", "rhine_main", "tretvieh", [(8.6821, 50.1109), (8.9169, 50.1328)]),
+        ("ffm_vibepacking", "rhine_main", "vibepacking", [(8.6821, 50.1109), (8.9169, 50.1328)]),
     ]
-    # GPX, KML, CSV across all 12 corridors (36 routes)
+    # GPX, KML, CSV across all format corridors
     for idx, (slug, reg, prof, pts) in enumerate(fmt_corridors):
         for fmt in ("gpx", "kml", "csv"):
             extra: dict[str, str] = {"format": fmt}
@@ -1522,8 +2215,32 @@ def build_suite() -> dict[str, Any]:
             extra_tags=["pois", "export_waypoints"],
         )
 
+    # Explicit hint/turn cases for the newer custom profiles
+    for idx, (slug, reg, prof, pts) in enumerate(fmt_corridors[17:19]):
+        b.add(
+            "formats_and_hints",
+            f"timode_3_{slug}",
+            reg,
+            "urban",
+            prof,
+            pts,
+            params={"timode": "3", "format": "geojson"},
+            extra_tags=[f"timode:3"],
+            expect_voice_hints=True,
+        )
+        b.add(
+            "formats_and_hints",
+            f"heading_90_{slug}",
+            reg,
+            "urban",
+            prof,
+            pts,
+            params={"heading": "90", "format": "geojson"},
+            extra_tags=["heading"],
+        )
+
     # =========================================================================
-    # 12. ROUNDTRIP MODE (engineMode=4) (~44)
+    # 12. ROUNDTRIP MODE (engineMode=4)
     # =========================================================================
     rt_starts = [
         ("frankfurt", "rhine_main", "urban", (8.6821, 50.1109)),
@@ -1552,19 +2269,24 @@ def build_suite() -> dict[str, Any]:
     rt_configs = [
         ("trekking", 2000, 45, 4, "0"),
         ("fastbike", 5000, 120, 5, "0"),
+        ("fastbike-verylowtraffic", 5500, 135, 4, "0"),
         ("gravel", 4000, 210, 4, "0"),
         ("mtb", 3000, 300, 5, "0"),
         ("hiking-mountain", 1500, 90, 3, "0"),
-        ("skating", 2500, 180, 4, "0"),
         ("car-vario", 8000, 0, 5, "0"),
-        ("trekking", 3500, 270, 6, "0"),
-        ("fastbike", 6000, 225, 4, "1"),  # allowSameway out-and-back
-        ("trekking", 2500, 150, 3, "1"),
-        ("gravel", 7000, 330, 5, "0"),
+        ("car-vario-nocost", 7500, 30, 4, "0"),
+        ("moped", 4500, 60, 4, "0"),
+        ("shortest", 1800, 270, 4, "0"),
+        ("skating", 2500, 180, 4, "0"),
+        ("vm-forum-liegerad-schnell", 6000, 225, 4, "0"),
+        ("vm-forum-velomobil-schnell", 7000, 315, 5, "0"),
+        ("tretvieh", 6000, 120, 5, "0"),
+        ("vibepacking", 4500, 240, 5, "0"),
     ]
     for idx, (city, reg, terrain, pt) in enumerate(rt_starts):
         for variant in (0, 1):
-            prof, radius, direction, rpts, sameway = rt_configs[(idx * 2 + variant) % len(rt_configs)]
+            prof, radius, direction, rpts, _ = rt_configs[(idx * 2 + variant) % len(rt_configs)]
+            sameway = "1" if ((idx * 2 + variant) % 9 == 0) else "0"
             params = {
                 "engineMode": "4",
                 "roundtripDistance": str(radius),
@@ -1586,8 +2308,93 @@ def build_suite() -> dict[str, Any]:
                 beeline_override=est_dist,
             )
 
+    # Roundtrip + nogo
+    rt_nogo_extra = [
+        ("frankfurt", "rhine_main", "urban", "tretvieh", (8.6821, 50.1109), 3000, 45, 4),
+        ("munich", "bavaria", "urban", "vibepacking", (11.5755, 48.1372), 3500, 120, 5),
+        ("gravel_zurich", "swiss_alps", "hilly", "gravel", (8.5417, 47.3769), 2800, 210, 4),
+        ("trekking_leipzig", "saxony_bohemia", "flat", "trekking", (12.3731, 51.3397), 2400, 300, 4),
+    ]
+    for slug, reg, terrain, prof, pt, radius, direction, rpts in rt_nogo_extra:
+        c_lon, c_lat = offset_point(pt[0], pt[1], 1000, direction + 180)
+        b.add(
+            "roundtrip",
+            f"rt_nogo_{slug}_{prof.replace('-', '_')}",
+            reg,
+            terrain,
+            prof,
+            [pt],
+            params={
+                "engineMode": "4",
+                "roundtripDistance": str(radius),
+                "roundtripDirection": str(direction),
+                "roundtripPoints": str(rpts),
+                "allowSameway": "0",
+                "nogos": f"{c_lon},{c_lat},180,10",
+                "format": "geojson",
+            },
+            extra_tags=["roundtrip", "roundtrip_nogo", "nogo_combo"],
+            beeline_override=int(round(2 * math.pi * radius)),
+        )
+
+    # Roundtrip + GPX / KML / CSV
+    rt_fmt_extra = [
+        ("gpx", "frankfurt", "rhine_main", "urban", "tretvieh", (8.6821, 50.1109), 3000, 60, 4),
+        ("kml", "munich", "bavaria", "urban", "vibepacking", (11.5755, 48.1372), 3500, 150, 5),
+        ("csv", "hamburg", "north_germany", "flat", "fastbike", (9.9937, 53.5511), 5000, 240, 4),
+    ]
+    for fmt, slug, reg, terrain, prof, pt, radius, direction, rpts in rt_fmt_extra:
+        b.add(
+            "roundtrip",
+            f"rt_{fmt}_{slug}_{prof.replace('-', '_')}",
+            reg,
+            terrain,
+            prof,
+            [pt],
+            params={
+                "engineMode": "4",
+                "roundtripDistance": str(radius),
+                "roundtripDirection": str(direction),
+                "roundtripPoints": str(rpts),
+                "allowSameway": "0",
+                "format": fmt,
+            },
+            extra_tags=["roundtrip", "roundtrip_format"],
+            beeline_override=int(round(2 * math.pi * radius)),
+        )
+
+    # Roundtrip + profile overrides
+    rt_override_extra = [
+        ("frankfurt", "rhine_main", "tretvieh", (8.6821, 50.1109), 3200, 75, 5, {"profile:gravel_bike": "1", "profile:consider_traffic": "3"}),
+        ("freiburg", "black_forest", "vibepacking", (7.8421, 47.9990), 2600, 200, 4, {"profile:gravel_intensity": "2", "profile:bikepacking_loaded": "1"}),
+        ("cologne", "rhine_ruhr", "gravel", (6.9570, 50.9375), 3500, 120, 4, {"profile:assume_wet_conditions": "1"}),
+        ("stuttgart", "swabia_franconia", "trekking", (9.1829, 48.7758), 2400, 240, 4, {"profile:avoid_unsafe": "1"}),
+        ("innsbruck", "austrian_alps", "mtb", (11.3928, 47.2692), 1800, 300, 4, {"profile:use_proposed_cycleroutes": "1"}),
+    ]
+    for slug, reg, prof, pt, radius, direction, rpts, ov in rt_override_extra:
+        params = {
+            "engineMode": "4",
+            "roundtripDistance": str(radius),
+            "roundtripDirection": str(direction),
+            "roundtripPoints": str(rpts),
+            "allowSameway": "0",
+            "format": "geojson",
+        }
+        params.update(ov)
+        b.add(
+            "roundtrip",
+            f"rt_override_{slug}_{prof.replace('-', '_')}",
+            reg,
+            "mixed",
+            prof,
+            [pt],
+            params=params,
+            extra_tags=["roundtrip", "profile_override", "roundtrip_override"],
+            beeline_override=int(round(2 * math.pi * radius)),
+        )
+
     # =========================================================================
-    # 13. POINT QUERIES: GetElev (engineMode=2) & GetInfo (engineMode=3) (~40)
+    # 13. POINT QUERIES: GetElev (engineMode=2) & GetInfo (engineMode=3)
     # =========================================================================
     pq_batches = [
         ("single_ffm", "rhine_main", "urban", [PLACE_BY_SLUG["frankfurt"]]),
@@ -1633,49 +2440,679 @@ def build_suite() -> dict[str, Any]:
             beeline_override=0,
         )
 
-    # Extra 8 single-point urban GetElev/GetInfo queries with varied profiles
-    for idx, city in enumerate(["hannover", "duesseldorf", "utrecht", "bern"]):
+    # Extra single-point urban GetElev/GetInfo queries with varied profiles
+    extra_pq = [
+        ("hannover", "skating"),
+        ("duesseldorf", "moped"),
+        ("utrecht", "vm-forum-velomobil-schnell"),
+        ("bern", "shortest"),
+        ("cologne", "tretvieh"),
+        ("prague", "vibepacking"),
+    ]
+    for city, prof in extra_pq:
         reg, cpts = CITY_POINTS[city]
         pt = (cpts[0][1], cpts[0][2])
-        prof = ["skating", "moped", "vm-forum-velomobil-schnell", "shortest"][idx]
         b.add("point_query", f"get_elev_{city}", reg, "urban", prof, [pt], params={"engineMode": "2", "format": "geojson"}, extra_tags=["get_elev"], beeline_override=0)
         b.add("point_query", f"get_info_{city}", reg, "urban", prof, [pt], params={"engineMode": "3", "format": "geojson"}, extra_tags=["get_info"], beeline_override=0)
 
-    return {
+    suite: dict[str, Any] = {
         "schema_version": 1,
+        "schema_revision": SCHEMA_REVISION,
         "name": "central-europe-1200",
         "description": (
-            "Comprehensive functional test & performance benchmark corpus of 1,200+ distinct routes "
-            "across Central Europe (E5_N45, E5_N50, E10_N45, E10_N50) covering all 13 activity profiles, "
-            "micro-to-ultra distances, 2-to-20 waypoint multi-step tours, same-corridor multi-profile "
-            "matrices, alternatives, circular/polygon/polyline no-gos, profile parameter overrides, "
-            "all output formats (GeoJSON/GPX/KML/CSV), turn instruction modes (0..9), roundtrips, "
-            "and batched GetElev/GetInfo queries."
+            "Comprehensive functional test & performance benchmark corpus of 1,400+ distinct routes "
+            "across Central Europe (E5_N45, E5_N50, E10_N45, E10_N50) covering all 15 standard activity "
+            "profiles (including tretvieh and vibepacking; rail/river are auxiliary network profiles), "
+            "micro-to-ultra distances, 2-to-32 waypoint multi-step tours, same-corridor multi-profile "
+            "matrices, alternatives, circular/polygon/polyline no-gos including dense stress cases, "
+            "profile parameter overrides, all output formats (GeoJSON/GPX/KML/CSV), turn instruction "
+            "modes (0..9), roundtrips, batched GetElev/GetInfo queries, and deterministic stratified "
+            "presets (smoke/quick/medium/full)."
         ),
-        "required_tiles": ["E5_N45", "E5_N50", "E10_N45", "E10_N50"],
+        "required_tiles": list(REQUIRED_TILES),
+        "tiles": {name: dict(bounds) for name, bounds in TILE_BOUNDS.items()},
+        "profiles": list(ALL_PROFILES),
+        "generator": {
+            "script": "scripts/generate_route_suite.py",
+            "revision": SCHEMA_REVISION,
+            "seed": seed,
+        },
         "routes": b.routes,
+    }
+    suite["presets"] = build_presets(suite["routes"], seed)
+    suite["metadata"] = build_metadata(suite["routes"], suite["presets"])
+    return suite
+
+
+DISTANCE_TIERS = ("micro", "short", "medium", "long", "ultra")
+ALL_FORMATS = ("geojson", "gpx", "kml", "csv")
+ALL_ENGINE_MODES = ("routing", "roundtrip", "get_elev", "get_info")
+
+
+def _route_sort_key(seed: int, preset: str, route: dict[str, Any]) -> tuple[int, str]:
+    return (stable_hash_int(seed, preset, route["id"]), route["id"])
+
+
+def _coverage_labels(route: dict[str, Any]) -> set[tuple[str, str]]:
+    labels: set[tuple[str, str]] = {
+        ("category", route["category"]),
+        ("profile", route["profile"]),
+        ("engine_mode", route["engine_mode"]),
+        ("format", route["format"]),
+    }
+    for tile in route["tiles"]:
+        labels.add(("tile", tile))
+    for tag in route["tags"]:
+        if tag in ("nogo_stress", "mix", "cross_tile", "multi_step", "roundtrip"):
+            labels.add(("tag", tag))
+    return labels
+
+
+def _required_labels(include_features: bool) -> list[tuple[str, str]]:
+    labels: list[tuple[str, str]] = []
+    labels.extend(("category", c) for c in CATEGORIES)
+    labels.extend(("profile", p) for p in ALL_PROFILES)
+    labels.extend(("tile", t) for t in REQUIRED_TILES)
+    labels.extend(("engine_mode", m) for m in ALL_ENGINE_MODES)
+    labels.extend(("format", f) for f in ALL_FORMATS)
+    if include_features:
+        labels.append(("tag", "nogo_stress"))
+    return labels
+
+
+def _select_covering(
+    routes: list[dict[str, Any]],
+    required: list[tuple[str, str]],
+    preset: str,
+    seed: int,
+    already: set[str] | None = None,
+) -> list[str]:
+    selected = set(already or set())
+    label_map = {r["id"]: _coverage_labels(r) for r in routes}
+    covered: set[tuple[str, str]] = set()
+    for rid in selected:
+        covered |= label_map[rid]
+    uncovered = set(required) - covered
+    picked: list[str] = []
+    order_index = {r["id"]: i for i, r in enumerate(routes)}
+    while uncovered:
+        best_id: str | None = None
+        best_key: tuple[int, int, int] | None = None
+        for r in routes:
+            rid = r["id"]
+            if rid in selected:
+                continue
+            score = len(label_map[rid] & uncovered)
+            if score == 0:
+                continue
+            key = (
+                -score,
+                stable_hash_int(seed, preset, rid),
+                order_index[rid],
+            )
+            if best_key is None or key < best_key:
+                best_key = key
+                best_id = rid
+        if best_id is None:
+            break
+        selected.add(best_id)
+        picked.append(best_id)
+        uncovered -= label_map[best_id]
+    return picked
+
+
+def _round_robin_fill(
+    routes: list[dict[str, Any]],
+    selected: set[str],
+    target: int,
+    preset: str,
+    seed: int,
+) -> None:
+    by_cat: dict[str, list[dict[str, Any]]] = {c: [] for c in CATEGORIES}
+    for r in routes:
+        if r["id"] not in selected:
+            by_cat.setdefault(r["category"], []).append(r)
+    for cat in by_cat:
+        by_cat[cat].sort(key=lambda r: _route_sort_key(seed, preset, r))
+    cursors = {cat: 0 for cat in by_cat}
+    cats = sorted(by_cat)
+    idx = 0
+    while len(selected) < target:
+        progressed = False
+        for _ in range(len(cats)):
+            cat = cats[idx % len(cats)]
+            idx += 1
+            arr = by_cat[cat]
+            cur = cursors[cat]
+            while cur < len(arr) and arr[cur]["id"] in selected:
+                cur += 1
+            if cur < len(arr):
+                selected.add(arr[cur]["id"])
+                cursors[cat] = cur + 1
+                progressed = True
+                if len(selected) >= target:
+                    break
+        if not progressed:
+            break
+
+
+def _medium_stratum(route: dict[str, Any]) -> tuple[str, str, str]:
+    if route["category"] in DISTANCE_TIERS:
+        return (route["profile"], route["category"], "base")
+    return (route["profile"], "feature", route["category"])
+
+
+def _select_medium(routes: list[dict[str, Any]], seed: int, target: int = 300) -> set[str]:
+    preset = "medium"
+    selected: set[str] = set()
+    selected.update(_select_covering(routes, _required_labels(include_features=True), preset, seed))
+
+    groups: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    for r in routes:
+        groups.setdefault(_medium_stratum(r), []).append(r)
+    for key in list(groups):
+        groups[key].sort(key=lambda r: _route_sort_key(seed, preset, r))
+
+    quotas = {key: 1 for key in groups}
+    remaining = max(0, target - len(groups))
+    while remaining > 0:
+        best_key = max(
+            groups,
+            key=lambda k: (
+                len(groups[k]) / quotas[k],
+                -stable_hash_int(seed, f"medium-stratum:{k}", k[0] + ":" + k[1] + ":" + k[2]),
+            ),
+        )
+        quotas[best_key] += 1
+        remaining -= 1
+
+    for key, group in groups.items():
+        for r in group[: quotas[key]]:
+            selected.add(r["id"])
+
+    selected.update(
+        _select_covering(routes, _required_labels(include_features=True), preset, seed, selected)
+    )
+    return selected
+
+
+def _preset_coverage(routes: list[dict[str, Any]], ids: set[str]) -> dict[str, list[str]]:
+    chosen = [r for r in routes if r["id"] in ids]
+    return {
+        "categories": sorted({r["category"] for r in chosen}),
+        "profiles": sorted({r["profile"] for r in chosen}),
+        "tiles": sorted({t for r in chosen for t in r["tiles"]}),
+        "formats": sorted({r["format"] for r in chosen}),
+        "engine_modes": sorted({r["engine_mode"] for r in chosen}),
     }
 
 
-def main() -> None:
-    out_path = Path("fixtures/route-suite/routes.json")
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    suite = build_suite()
-    out_path.write_text(json.dumps(suite, indent=2) + "\n", encoding="utf-8")
+def _is_fast_preset_candidate(route: dict[str, Any]) -> bool:
+    """Exclude multi-decade-second outliers from fast smoke/quick presets.
 
-    by_cat: dict[str, int] = {}
-    by_prof: dict[str, int] = {}
-    for r in suite["routes"]:
-        by_cat[r["category"]] = by_cat.get(r["category"], 0) + 1
-        by_prof[r["profile"]] = by_prof.get(r["profile"], 0) + 1
+    The heavy >280 km complex-profile ultras, 20-32 waypoint chains, and
+    200+ km multi-alternative corridors remain fully covered by `medium` and `full`.
+    """
+    cat = route["category"]
+    prof = route["profile"]
+    beeline = route.get("beeline_m", 0)
+    if cat == "ultra":
+        if beeline > 280_000:
+            return False
+        if prof in ("vibepacking", "tretvieh", "vm-forum-velomobil-schnell"):
+            return False
+    if cat == "multi_step" and route.get("waypoints", 0) > 12:
+        return False
+    if cat == "alternatives" and beeline > 80_000:
+        return False
+    if cat == "long" and prof in ("vibepacking", "tretvieh") and beeline > 140_000:
+        return False
+    return True
 
-    print(f"Generated {len(suite['routes'])} unique routes -> {out_path}")
+
+def build_presets(routes: list[dict[str, Any]], seed: int) -> dict[str, Any]:
+    smoke_target = 32
+    quick_target = 84
+    required_basic = _required_labels(include_features=True)
+    fast_pool = [r for r in routes if _is_fast_preset_candidate(r)]
+
+    smoke_selected: set[str] = set(_select_covering(fast_pool, required_basic, "smoke", seed))
+    _round_robin_fill(fast_pool, smoke_selected, smoke_target, "smoke", seed)
+
+    quick_selected: set[str] = set(_select_covering(fast_pool, required_basic, "quick", seed))
+    _round_robin_fill(fast_pool, quick_selected, quick_target, "quick", seed)
+
+    medium_selected = _select_medium(routes, seed, target=300)
+    full_ids = {r["id"] for r in routes}
+    preset_sets = {
+        "smoke": smoke_selected,
+        "quick": quick_selected,
+        "medium": medium_selected,
+        "full": full_ids,
+    }
+
+    descriptions = {
+        "smoke": "Fast ~32-route sanity preset covering every category, profile, tile, engine mode, format, and nogo stress.",
+        "quick": "Stratified ~84-route fast regression preset (alias: fast) across all categories, profiles, tiles, formats, and features.",
+        "medium": "~300-route proportional stratified sample covering every profile x tier x feature stratum.",
+        "full": "Complete generated corpus (all routes).",
+    }
+
+    presets: dict[str, Any] = {}
+    for name in ("smoke", "quick", "medium", "full"):
+        ids = preset_sets[name]
+        ordered_ids = [r["id"] for r in routes if r["id"] in ids]
+        presets[name] = {
+            "description": descriptions[name],
+            "aliases": ["fast"] if name == "quick" else [],
+            "all": name == "full",
+            "count": len(ordered_ids),
+            "route_ids": ordered_ids,
+            "coverage": _preset_coverage(routes, ids),
+        }
+
+    for r in routes:
+        r["presets"] = [
+            name for name in ("smoke", "quick", "medium", "full") if r["id"] in preset_sets[name]
+        ]
+    return presets
+
+
+def build_metadata(routes: list[dict[str, Any]], presets: dict[str, Any]) -> dict[str, Any]:
+    category_counts: dict[str, int] = {c: 0 for c in CATEGORIES}
+    profile_counts: dict[str, int] = {p: 0 for p in ALL_PROFILES}
+    tile_counts: dict[str, int] = {t: 0 for t in REQUIRED_TILES}
+    format_counts: dict[str, int] = {f: 0 for f in ALL_FORMATS}
+    feature_counts: dict[str, int] = {
+        "alternative": 0,
+        "cross_tile": 0,
+        "four_tile": 0,
+        "multi_step": 0,
+        "nogo": 0,
+        "nogo_stress": 0,
+        "overrides": 0,
+        "point_query": 0,
+        "roundtrip": 0,
+        "timode": 0,
+    }
+    for r in routes:
+        category_counts[r["category"]] = category_counts.get(r["category"], 0) + 1
+        profile_counts[r["profile"]] = profile_counts.get(r["profile"], 0) + 1
+        for t in r["tiles"]:
+            tile_counts[t] = tile_counts.get(t, 0) + 1
+        format_counts[r["format"]] = format_counts.get(r["format"], 0) + 1
+        feat = r["features"]
+        if feat["nogo"]:
+            feature_counts["nogo"] += 1
+        if feat["roundtrip"]:
+            feature_counts["roundtrip"] += 1
+        if feat["alternative_index"] is not None:
+            feature_counts["alternative"] += 1
+        if feat["timode"] is not None:
+            feature_counts["timode"] += 1
+        if feat["overrides"]:
+            feature_counts["overrides"] += 1
+        if feat["point_query"]:
+            feature_counts["point_query"] += 1
+        if "nogo_stress" in r["tags"]:
+            feature_counts["nogo_stress"] += 1
+        if r["category"] == "multi_step":
+            feature_counts["multi_step"] += 1
+        if "cross_tile" in r["tags"]:
+            feature_counts["cross_tile"] += 1
+        if len(r["tiles"]) >= 4:
+            feature_counts["four_tile"] += 1
+    return {
+        "total_routes": len(routes),
+        "category_counts": dict(sorted(category_counts.items())),
+        "profile_counts": dict(sorted(profile_counts.items())),
+        "tile_counts": dict(sorted(tile_counts.items())),
+        "format_counts": dict(sorted(format_counts.items())),
+        "feature_counts": dict(sorted(feature_counts.items())),
+        "preset_counts": {name: presets[name]["count"] for name in sorted(presets)},
+    }
+
+
+def _parse_coord_string(lonlats: str) -> list[tuple[float, float]]:
+    coords: list[tuple[float, float]] = []
+    for part in lonlats.split("|"):
+        fields = part.split(",")
+        if len(fields) < 2:
+            raise ValueError(f"malformed waypoint `{part}`")
+        coords.append((float(fields[0]), float(fields[1])))
+    return coords
+
+
+def validate_suite(suite: dict[str, Any]) -> None:
+    errors: list[str] = []
+    routes = suite["routes"]
+    if suite.get("schema_version") != 1:
+        errors.append("schema_version must remain 1")
+    if suite.get("schema_revision") != SCHEMA_REVISION:
+        errors.append(f"schema_revision must be {SCHEMA_REVISION}")
+    if suite.get("required_tiles") != REQUIRED_TILES:
+        errors.append("required_tiles mismatch")
+    if suite.get("profiles") != ALL_PROFILES:
+        errors.append("profiles list must match ALL_PROFILES")
+    if len(ALL_PROFILES) != 15:
+        errors.append(f"expected 15 standard profiles, got {len(ALL_PROFILES)}")
+
+    seen_ids: set[str] = set()
+    seen_sigs: set[tuple[str, str, tuple[tuple[str, str], ...]]] = set()
+    seen_categories: set[str] = set()
+    seen_profiles: set[str] = set()
+    nogo_stress_count = 0
+
+    for r in routes:
+        rid = r["id"]
+        if rid in seen_ids:
+            errors.append(f"duplicate id: {rid}")
+        seen_ids.add(rid)
+        seen_categories.add(r["category"])
+        seen_profiles.add(r["profile"])
+        if r["profile"] not in ALL_PROFILES:
+            errors.append(f"{rid}: unknown profile {r['profile']}")
+        sig = (r["lonlats"], r["profile"], tuple(sorted(r["params"].items())))
+        if sig in seen_sigs:
+            errors.append(f"duplicate signature: {rid}")
+        seen_sigs.add(sig)
+        try:
+            coords = _parse_coord_string(r["lonlats"])
+        except Exception as exc:  # noqa: BLE001 - validation error reporting
+            errors.append(f"{rid}: {exc}")
+            continue
+        if r.get("waypoints") != len(coords):
+            errors.append(f"{rid}: waypoint count mismatch")
+        for lon, lat in coords:
+            inside = any(
+                b["min_lon"] <= lon < b["max_lon"] and b["min_lat"] <= lat < b["max_lat"]
+                for b in TILE_BOUNDS.values()
+            )
+            if not inside:
+                errors.append(f"{rid}: coordinate ({lon},{lat}) outside required tiles")
+        expected_tiles = sorted({tile_name(lon, lat) for lon, lat in coords})
+        if r.get("tiles") != expected_tiles:
+            errors.append(f"{rid}: tiles field {r.get('tiles')} != {expected_tiles}")
+        tile_tags = sorted(t[len("tile:") :] for t in r["tags"] if t.startswith("tile:"))
+        if tile_tags != sorted(expected_tiles):
+            errors.append(f"{rid}: tile tags {tile_tags} not synced with route tiles {expected_tiles}")
+        if "seam_4tile" in r["tags"] and len(expected_tiles) < 4:
+            errors.append(f"{rid}: seam_4tile tag on route touching only {len(expected_tiles)} tiles")
+        if r.get("engine_mode") != engine_mode_name(r["params"]):
+            errors.append(f"{rid}: engine_mode mismatch")
+        if r.get("format") != r["params"].get("format", "geojson").lower():
+            errors.append(f"{rid}: format mismatch")
+        if r.get("features") != route_features(r["params"], r["engine_mode"]):
+            errors.append(f"{rid}: features mismatch")
+        if "nogo_stress" in r["tags"]:
+            nogo_stress_count += 1
+            if r["category"] != "nogos":
+                errors.append(f"{rid}: nogo_stress tag outside nogos category")
+            if not r["features"]["nogo"]:
+                errors.append(f"{rid}: nogo_stress route missing nogo params")
+
+        # BRouter parser limits for nogo params
+        circles = [p for p in r["params"].get("nogos", "").split("|") if p.strip()]
+        if len(circles) > MAX_NOGO_CIRCLES:
+            errors.append(f"{rid}: {len(circles)} nogo circles exceeds {MAX_NOGO_CIRCLES}")
+        for c in circles:
+            fields = [f.strip() for f in c.split(",")]
+            if len(fields) not in (3, 4):
+                errors.append(f"{rid}: malformed nogo circle `{c}`")
+                continue
+            radius = float(fields[2])
+            if not (0.0 <= radius <= 500000.0):
+                errors.append(f"{rid}: invalid nogo radius {radius}")
+            weight = float(fields[3]) if len(fields) == 4 else -1.0
+            if weight < 0.0:
+                clon, clat = float(fields[0]), float(fields[1])
+                for index in (0, len(coords) - 1):
+                    if haversine_m(coords[index][0], coords[index][1], clon, clat) <= radius:
+                        errors.append(f"{rid}: endpoint {index} inside hard nogo circle `{c}`")
+        for key in ("polygons", "polylines"):
+            shapes = [p for p in r["params"].get(key, "").split("|") if p.strip()]
+            if len(shapes) > MAX_NOGO_SHAPES:
+                errors.append(f"{rid}: {len(shapes)} {key} exceeds {MAX_NOGO_SHAPES}")
+            total_vertices = 0
+            for shape in shapes:
+                tokens = [t.strip() for t in shape.split(",") if t.strip()]
+                for tok in tokens:
+                    float(tok)
+                if len(tokens) % 2 == 0:
+                    n_pts = len(tokens) // 2
+                else:
+                    n_pts = (len(tokens) - 1) // 2
+                total_vertices += n_pts
+            if total_vertices > MAX_NOGO_SHAPE_VERTICES:
+                errors.append(
+                    f"{rid}: {total_vertices} {key} vertices exceeds {MAX_NOGO_SHAPE_VERTICES}"
+                )
+
+    if seen_categories != set(CATEGORIES):
+        errors.append(f"missing categories: {sorted(set(CATEGORIES) - seen_categories)}")
+    if seen_profiles != set(ALL_PROFILES):
+        errors.append(f"missing profiles: {sorted(set(ALL_PROFILES) - seen_profiles)}")
+    if nogo_stress_count == 0:
+        errors.append("no nogo_stress routes generated")
+
+    presets = suite.get("presets", {})
+    route_ids = {r["id"] for r in routes}
+    route_map = {r["id"]: r for r in routes}
+    for name in ("smoke", "quick", "medium", "full"):
+        if name not in presets:
+            errors.append(f"missing preset {name}")
+            continue
+        entry = presets[name]
+        pids = entry["route_ids"]
+        if len(pids) != entry["count"]:
+            errors.append(f"preset {name}: count mismatch")
+        if len(set(pids)) != len(pids):
+            errors.append(f"preset {name}: duplicate route ids")
+        missing = [pid for pid in pids if pid not in route_ids]
+        if missing:
+            errors.append(f"preset {name}: {len(missing)} unknown route ids")
+            continue
+        cov = _preset_coverage(routes, set(pids))
+        if set(cov["categories"]) != set(CATEGORIES):
+            errors.append(f"preset {name}: missing categories {sorted(set(CATEGORIES) - set(cov['categories']))}")
+        if set(cov["profiles"]) != set(ALL_PROFILES):
+            errors.append(f"preset {name}: missing profiles {sorted(set(ALL_PROFILES) - set(cov['profiles']))}")
+        if set(cov["tiles"]) != set(REQUIRED_TILES):
+            errors.append(f"preset {name}: missing tiles {sorted(set(REQUIRED_TILES) - set(cov['tiles']))}")
+        if set(cov["formats"]) != set(ALL_FORMATS):
+            errors.append(f"preset {name}: missing formats {sorted(set(ALL_FORMATS) - set(cov['formats']))}")
+        if set(cov["engine_modes"]) != set(ALL_ENGINE_MODES):
+            errors.append(f"preset {name}: missing engine modes {sorted(set(ALL_ENGINE_MODES) - set(cov['engine_modes']))}")
+        if name in ("smoke", "quick"):
+            if not any("nogo_stress" in route_map[pid]["tags"] for pid in pids):
+                errors.append(f"preset {name}: missing nogo_stress coverage")
+    for r in routes:
+        if not isinstance(r.get("presets"), list):
+            errors.append(f"{r['id']}: presets must be a list")
+        else:
+            for pname in r["presets"]:
+                if pname not in presets or r["id"] not in presets[pname]["route_ids"]:
+                    errors.append(f"{r['id']}: presets field mismatch for {pname}")
+
+    if errors:
+        raise ValueError("suite validation failed:\n  " + "\n  ".join(errors[:100]))
+
+
+def _strip_calibrated(suite: dict[str, Any]) -> dict[str, Any]:
+    stripped = copy.deepcopy(suite)
+    for route in stripped.get("routes", []):
+        if isinstance(route, dict):
+            route.pop("expected", None)
+    return stripped
+
+
+def _first_diff(a: Any, b: Any, path: str = "$") -> str | None:
+    if type(a) is not type(b):
+        return f"{path}: type {type(a).__name__} != {type(b).__name__}"
+    if isinstance(a, dict):
+        for key in sorted(set(a) | set(b)):
+            if key not in a:
+                return f"{path}.{key}: only in target"
+            if key not in b:
+                return f"{path}.{key}: only in generated"
+            diff = _first_diff(a[key], b[key], f"{path}.{key}")
+            if diff:
+                return diff
+        return None
+    if isinstance(a, list):
+        if len(a) != len(b):
+            return f"{path}: list length {len(a)} != {len(b)}"
+        for idx, (x, y) in enumerate(zip(a, b, strict=True)):
+            diff = _first_diff(x, y, f"{path}[{idx}]")
+            if diff:
+                return diff
+        return None
+    if a != b:
+        return f"{path}: {a!r} != {b!r}"
+    return None
+
+
+def print_summary(suite: dict[str, Any]) -> None:
+    routes = suite["routes"]
+    meta = suite["metadata"]
+    print(f"Suite: {suite['name']} (schema v{suite['schema_version']} rev {suite['schema_revision']})")
+    print(f"Generator: {suite['generator']}")
+    print(f"Total routes: {meta['total_routes']}")
     print("\nBy category:")
-    for k, v in sorted(by_cat.items()):
+    for k, v in meta["category_counts"].items():
         print(f"  {k:<22} {v:>4}")
     print("\nBy profile:")
-    for k, v in sorted(by_prof.items()):
+    for k, v in meta["profile_counts"].items():
         print(f"  {k:<28} {v:>4}")
+    print("\nBy tile:")
+    for k, v in meta["tile_counts"].items():
+        print(f"  {k:<10} {v:>4}")
+    print("\nBy format:")
+    for k, v in meta["format_counts"].items():
+        print(f"  {k:<10} {v:>4}")
+    print("\nFeature counts:")
+    for k, v in meta["feature_counts"].items():
+        print(f"  {k:<22} {v:>4}")
+    print("\nPresets:")
+    for name, p in suite["presets"].items():
+        cov = p["coverage"]
+        aliases = f" aliases={p['aliases']}" if p.get("aliases") else ""
+        all_flag = " all=true" if p.get("all") else ""
+        print(f"  {name:<8} {p['count']:>4} routes{aliases}{all_flag}")
+        print(
+            "    coverage: "
+            f"categories={len(cov['categories'])}/{len(CATEGORIES)} "
+            f"profiles={len(cov['profiles'])}/{len(ALL_PROFILES)} "
+            f"tiles={len(cov['tiles'])}/{len(REQUIRED_TILES)} "
+            f"formats={len(cov['formats'])}/{len(ALL_FORMATS)} "
+            f"engine_modes={len(cov['engine_modes'])}/{len(ALL_ENGINE_MODES)}"
+        )
+        if name in ("smoke", "quick"):
+            ids = set(p["route_ids"])
+            nogo_stress = sum(
+                1 for r in routes if r["id"] in ids and "nogo_stress" in r["tags"]
+            )
+            print(f"    nogo_stress={nogo_stress}")
+
+
+def apply_preserved_expected(suite: dict[str, Any], source_path: Path) -> int:
+    source = json.loads(source_path.read_text(encoding="utf-8"))
+    expected_by_id = {
+        r["id"]: r["expected"]
+        for r in source.get("routes", [])
+        if isinstance(r, dict) and r.get("id") and isinstance(r.get("expected"), dict)
+    }
+    copied = 0
+    for route in suite["routes"]:
+        if route["id"] in expected_by_id:
+            route["expected"] = copy.deepcopy(expected_by_id[route["id"]])
+            copied += 1
+    return copied
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help=f"Output path (default: {DEFAULT_OUT_PATH})",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=DEFAULT_SEED,
+        help=f"Deterministic seed (default: {DEFAULT_SEED})",
+    )
+    parser.add_argument(
+        "--preserve-expected-from",
+        type=Path,
+        default=None,
+        help="Copy calibrated `expected` bounds from an existing suite for matching route IDs",
+    )
+    parser.add_argument(
+        "--check",
+        type=Path,
+        default=None,
+        help="Verify an existing suite matches generated output on all non-calibrated fields",
+    )
+    parser.add_argument(
+        "--summary",
+        action="store_true",
+        help="Print counts and preset coverage (without writing unless --out is given)",
+    )
+    args = parser.parse_args(argv)
+
+    try:
+        suite = build_suite(seed=args.seed)
+        if args.check is not None:
+            existing = json.loads(args.check.read_text(encoding="utf-8"))
+            diff = _first_diff(_strip_calibrated(existing), _strip_calibrated(suite))
+            if diff is not None:
+                print(f"DRIFT detected vs {args.check}: {diff}", file=sys.stderr)
+                sys.exit(1)
+            print(
+                f"OK: {args.check} matches generated output on all non-calibrated fields "
+                f"({len(suite['routes'])} routes)."
+            )
+            return
+
+        preserve_count = 0
+        if args.preserve_expected_from is not None:
+            preserve_count = apply_preserved_expected(suite, args.preserve_expected_from)
+        validate_suite(suite)
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    out_explicit = args.out is not None
+    out_path = args.out if args.out is not None else DEFAULT_OUT_PATH
+    should_write = out_explicit or not args.summary
+    if should_write:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(suite, indent=2) + "\n", encoding="utf-8")
+        extra = (
+            f" (preserved calibrated expected for {preserve_count} matching route IDs)"
+            if args.preserve_expected_from is not None
+            else ""
+        )
+        print(f"Generated {len(suite['routes'])} unique routes -> {out_path}{extra}")
+
+    if args.summary:
+        if should_write:
+            print()
+        print_summary(suite)
+    elif should_write:
+        meta = suite["metadata"]
+        print("\nBy category:")
+        for k, v in meta["category_counts"].items():
+            print(f"  {k:<22} {v:>4}")
+        print("\nBy profile:")
+        for k, v in meta["profile_counts"].items():
+            print(f"  {k:<28} {v:>4}")
+        print("\nPresets:")
+        for name, preset in suite["presets"].items():
+            print(f"  {name:<8} {preset['count']:>4} routes")
 
 
 if __name__ == "__main__":

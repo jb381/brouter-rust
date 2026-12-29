@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -21,9 +21,42 @@ use brouter_server::http::{AppState, build_router};
 use brouter_server::params::{parse_form_urlencoded, parse_nogo_shapes, parse_nogos};
 use brouter_server::profiles::ProfileStore;
 use brouter_util::RawCoord;
-use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
+use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
 use tokio::sync::Semaphore;
 use tower::ServiceExt;
+
+/// RAII temp directory guard so panics or early returns never leak files under `/tmp`.
+struct TempDir {
+    path: PathBuf,
+}
+
+impl std::fmt::Debug for TempDir {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TempDir").field("path", &self.path).finish()
+    }
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("{prefix}_{}_{nonce}", std::process::id()));
+        fs::create_dir_all(&path).expect("create benchmark temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
 
 fn encode_node_sample(lookups: &LookupMetadata, tags: &[(&str, &str)]) -> Vec<u8> {
     let mut ld = lookups.node.new_lookup_data();
@@ -74,10 +107,13 @@ fn bench_node_eval_and_crossing(c: &mut Criterion) {
     let mut way_outputs = vec![0.0f32; car_vario.way.output_var_indices.len()];
     way_outputs[car_vario.node.foreign_var_indices[0]] = 25.0;
 
+    let mut group = c.benchmark_group("node_eval");
+    group.throughput(Throughput::Elements(samples.len() as u64));
+
     // 1. Trekking node evaluation (pure context: !uses_foreign_vars)
     {
         let mut eval = NodeEvaluator::new(Arc::clone(&trekking));
-        c.bench_function("node_eval_trekking_uncached_batch8", |b| {
+        group.bench_function("trekking_uncached_batch8", |b| {
             b.iter(|| {
                 let mut acc = 0.0f32;
                 for (i, ab) in samples.iter().enumerate() {
@@ -92,7 +128,7 @@ fn bench_node_eval_and_crossing(c: &mut Criterion) {
         for (i, ab) in samples.iter().enumerate() {
             eval_bytes.evaluate(i & 1 == 1, ab, None);
         }
-        c.bench_function("node_eval_trekking_cached_bytes_batch8", |b| {
+        group.bench_function("trekking_cached_bytes_batch8", |b| {
             b.iter(|| {
                 let mut acc = 0.0f32;
                 for (i, ab) in samples.iter().enumerate() {
@@ -107,7 +143,7 @@ fn bench_node_eval_and_crossing(c: &mut Criterion) {
         for (i, ab) in samples.iter().enumerate() {
             eval_id.evaluate_by_id(i & 1 == 1, 1, Some(i as u32), ab, None);
         }
-        c.bench_function("node_eval_trekking_cached_by_id_batch8", |b| {
+        group.bench_function("trekking_cached_by_id_batch8", |b| {
             b.iter(|| {
                 let mut acc = 0.0f32;
                 for (i, ab) in samples.iter().enumerate() {
@@ -122,7 +158,7 @@ fn bench_node_eval_and_crossing(c: &mut Criterion) {
     // 2. Car-vario node evaluation (foreign var context: way:priorityclassifier)
     {
         let mut eval = NodeEvaluator::new(Arc::clone(&car_vario));
-        c.bench_function("node_eval_car_vario_uncached_batch8", |b| {
+        group.bench_function("car_vario_uncached_batch8", |b| {
             b.iter(|| {
                 let mut acc = 0.0f32;
                 for ab in &samples {
@@ -137,7 +173,7 @@ fn bench_node_eval_and_crossing(c: &mut Criterion) {
         for (i, ab) in samples.iter().enumerate() {
             eval_id.evaluate_by_id(false, 1, Some(i as u32), ab, Some(&way_outputs));
         }
-        c.bench_function("node_eval_car_vario_cached_by_id_batch8", |b| {
+        group.bench_function("car_vario_cached_by_id_batch8", |b| {
             b.iter(|| {
                 let mut acc = 0.0f32;
                 for (i, ab) in samples.iter().enumerate() {
@@ -149,6 +185,7 @@ fn bench_node_eval_and_crossing(c: &mut Criterion) {
             });
         });
     }
+    group.finish();
 
     // 3. Bike crossing class lookup: legacy string alloc vs zero-alloc varbits scan
     {
@@ -156,7 +193,9 @@ fn bench_node_eval_and_crossing(c: &mut Criterion) {
             .node
             .resolve_crossing_class_lookup()
             .expect("crossing lookup");
-        c.bench_function("crossing_lookup_legacy_string_batch8", |b| {
+        let mut group = c.benchmark_group("crossing_lookup");
+        group.throughput(Throughput::Elements(samples.len() as u64));
+        group.bench_function("legacy_string_batch8", |b| {
             b.iter(|| {
                 let mut sum = 0usize;
                 for ab in &samples {
@@ -172,7 +211,7 @@ fn bench_node_eval_and_crossing(c: &mut Criterion) {
                 std::hint::black_box(sum)
             });
         });
-        c.bench_function("crossing_lookup_zero_alloc_batch8", |b| {
+        group.bench_function("zero_alloc_batch8", |b| {
             b.iter(|| {
                 let mut sum = 0usize;
                 for ab in &samples {
@@ -183,6 +222,7 @@ fn bench_node_eval_and_crossing(c: &mut Criterion) {
                 std::hint::black_box(sum)
             });
         });
+        group.finish();
     }
 }
 
@@ -255,16 +295,13 @@ fn urban_grid(lookups: &LookupMetadata) -> (MemorySegmentSource, RoutingRequest)
         WaypointInput::from_coord("to", coord((SIZE - 1) * STEP, (SIZE - 2) * STEP + STEP / 2)),
     ]);
     request.format = OutputFormat::GeoJson;
+    request.skip_format = true;
     (source, request)
 }
 
 fn bench_routing(c: &mut Criterion) {
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let tmp = std::env::temp_dir().join(format!("brouter_bench_{nonce}"));
-    let seg_dir = tmp.join("segments");
+    let tmp = TempDir::new("brouter_bench");
+    let seg_dir = tmp.path().join("segments");
 
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let root = manifest.parent().unwrap().parent().unwrap();
@@ -307,66 +344,99 @@ fn bench_routing(c: &mut Criterion) {
     let uncached_source = Arc::new(FileSegmentSource::new(&seg_dir).with_tile_cache_bytes(0))
         as Arc<dyn SegmentSource>;
 
+    // Hoist engine construction outside timed closures.
+    let engine_cached_trekking =
+        RoutingEngine::new(Arc::clone(&cached_source), Arc::clone(&trekking));
+    let engine_uncached_trekking =
+        RoutingEngine::new(Arc::clone(&uncached_source), Arc::clone(&trekking));
+    let engine_cached_car_vario =
+        RoutingEngine::new(Arc::clone(&cached_source), Arc::clone(&car_vario));
+
+    // Pure routing request: skip GPX/GeoJSON serialization for routing-only benchmarks.
     let mut req = RoutingRequest::new(vec![
         WaypointInput::from_lon_lat("from", 8.720897, 50.002515),
         WaypointInput::from_lon_lat("to", 8.723658, 49.997510),
     ]);
     req.format = OutputFormat::GeoJson;
+    req.skip_format = true;
 
-    c.bench_function("route_dreieich_trekking_cached_tiles", |b| {
+    let mut group = c.benchmark_group("routing");
+    group.throughput(Throughput::Elements(1));
+
+    group.bench_function("dreieich_trekking_cached_tiles_unformatted", |b| {
         b.iter(|| {
-            let engine = RoutingEngine::new(Arc::clone(&cached_source), Arc::clone(&trekking));
-            let out = engine.route(&req).expect("route ok");
+            let out = engine_cached_trekking.route(&req).expect("route ok");
             std::hint::black_box(out.track.unwrap().distance)
         });
     });
 
-    c.bench_function("route_dreieich_trekking_uncached_tiles", |b| {
+    group.bench_function("dreieich_trekking_uncached_tiles_unformatted", |b| {
         b.iter(|| {
-            let engine = RoutingEngine::new(Arc::clone(&uncached_source), Arc::clone(&trekking));
-            let out = engine.route(&req).expect("route ok");
+            let out = engine_uncached_trekking.route(&req).expect("route ok");
             std::hint::black_box(out.track.unwrap().distance)
         });
     });
 
-    c.bench_function("route_dreieich_car_vario_cached", |b| {
+    group.bench_function("dreieich_car_vario_cached_unformatted", |b| {
         b.iter(|| {
-            let engine = RoutingEngine::new(Arc::clone(&cached_source), Arc::clone(&car_vario));
-            let out = engine.route(&req).expect("route ok");
+            let out = engine_cached_car_vario.route(&req).expect("route ok");
             std::hint::black_box(out.track.unwrap().distance)
         });
     });
 
+    // Dedicated formatting benchmarks (skip_format = false).
     let mut alt_gpx_req = req.clone();
     alt_gpx_req.alternative_idx = 1;
     alt_gpx_req.format = OutputFormat::Gpx;
-    c.bench_function("route_dreieich_trekking_alt1_gpx", |b| {
+    alt_gpx_req.skip_format = false;
+    let gpx_len = engine_cached_trekking
+        .route(&alt_gpx_req)
+        .expect("alt gpx route")
+        .formatted
+        .len();
+    group.throughput(Throughput::Bytes(gpx_len as u64));
+    group.bench_function("dreieich_trekking_alt1_formatted_gpx", |b| {
         b.iter(|| {
-            let engine = RoutingEngine::new(Arc::clone(&cached_source), Arc::clone(&trekking));
-            let out = engine.route(&alt_gpx_req).expect("alt route ok");
+            let out = engine_cached_trekking
+                .route(&alt_gpx_req)
+                .expect("alt route ok");
             std::hint::black_box(out.formatted.len())
         });
     });
 
-    let expected_distance = {
-        let engine = RoutingEngine::new(Arc::clone(&cached_source), Arc::clone(&trekking));
-        engine
-            .route(&req)
-            .expect("baseline route ok")
-            .track
-            .unwrap()
-            .distance
-    };
-    c.bench_function("route_dreieich_trekking_4way_concurrent", |b| {
+    let mut formatted_geojson_req = req.clone();
+    formatted_geojson_req.skip_format = false;
+    formatted_geojson_req.format = OutputFormat::GeoJson;
+    let geojson_len = engine_cached_trekking
+        .route(&formatted_geojson_req)
+        .expect("formatted geojson route")
+        .formatted
+        .len();
+    group.throughput(Throughput::Bytes(geojson_len as u64));
+    group.bench_function("dreieich_trekking_formatted_geojson", |b| {
+        b.iter(|| {
+            let out = engine_cached_trekking
+                .route(&formatted_geojson_req)
+                .expect("route ok");
+            std::hint::black_box(out.formatted.len())
+        });
+    });
+
+    let expected_distance = engine_cached_trekking
+        .route(&req)
+        .expect("baseline route ok")
+        .track
+        .unwrap()
+        .distance;
+    group.throughput(Throughput::Elements(4));
+    group.bench_function("dreieich_trekking_4way_concurrent_unformatted", |b| {
         b.iter(|| {
             std::thread::scope(|s| {
                 let mut handles = Vec::with_capacity(4);
                 for _ in 0..4 {
-                    let src = Arc::clone(&cached_source);
-                    let prof = Arc::clone(&trekking);
+                    let engine = &engine_cached_trekking;
                     let r = &req;
                     handles.push(s.spawn(move || {
-                        let engine = RoutingEngine::new(src, prof);
                         engine
                             .route(r)
                             .expect("concurrent route ok")
@@ -409,69 +479,69 @@ fn bench_routing(c: &mut Criterion) {
         )
         .expect("trekking crossing profile"),
     );
-    let route_urban = |profile: &Arc<CompiledProfile>| {
-        RoutingEngine::new(Arc::clone(&urban_source), Arc::clone(profile))
-            .route(&urban_req)
-            .expect("urban route")
-            .track
-            .expect("urban track")
-    };
-    assert!(route_urban(&trekking_crossing).cost > route_urban(&trekking).cost);
-    c.bench_function("route_urban_trekking_crossing", |b| {
-        b.iter(|| std::hint::black_box(route_urban(&trekking_crossing).distance));
+    let engine_urban_trekking = RoutingEngine::new(Arc::clone(&urban_source), Arc::clone(&trekking));
+    let engine_urban_crossing =
+        RoutingEngine::new(Arc::clone(&urban_source), Arc::clone(&trekking_crossing));
+    let urban_base = engine_urban_trekking
+        .route_track(&urban_req)
+        .expect("urban baseline route");
+    let urban_crossing = engine_urban_crossing
+        .route_track(&urban_req)
+        .expect("urban crossing route");
+    assert!(urban_crossing.cost > urban_base.cost);
+    group.throughput(Throughput::Elements(1));
+    group.bench_function("urban_trekking_crossing_unformatted", |b| {
+        b.iter(|| {
+            std::hint::black_box(
+                engine_urban_crossing
+                    .route_track(&urban_req)
+                    .expect("urban route")
+                    .distance,
+            )
+        });
     });
 
     for alt_idx in 1u8..=3 {
         let mut alt_req = req.clone();
         alt_req.alternative_idx = alt_idx;
 
-        c.bench_function(
-            &format!("route_dreieich_trekking_alt{alt_idx}_cached_tiles"),
+        group.bench_function(
+            format!("dreieich_trekking_alt{alt_idx}_cached_tiles_unformatted"),
             |b| {
                 b.iter(|| {
-                    let engine =
-                        RoutingEngine::new(Arc::clone(&cached_source), Arc::clone(&trekking));
-                    let out = engine.route(&alt_req).expect("route ok");
+                    let out = engine_cached_trekking.route(&alt_req).expect("route ok");
                     std::hint::black_box(out.track.unwrap().distance)
                 });
             },
         );
 
-        c.bench_function(
-            &format!("route_dreieich_trekking_alt{alt_idx}_uncached_tiles"),
+        group.bench_function(
+            format!("dreieich_trekking_alt{alt_idx}_uncached_tiles_unformatted"),
             |b| {
                 b.iter(|| {
-                    let engine =
-                        RoutingEngine::new(Arc::clone(&uncached_source), Arc::clone(&trekking));
-                    let out = engine.route(&alt_req).expect("route ok");
+                    let out = engine_uncached_trekking.route(&alt_req).expect("route ok");
                     std::hint::black_box(out.track.unwrap().distance)
                 });
             },
         );
 
-        c.bench_function(
-            &format!("route_dreieich_car_vario_alt{alt_idx}_cached"),
+        group.bench_function(
+            format!("dreieich_car_vario_alt{alt_idx}_cached_unformatted"),
             |b| {
                 b.iter(|| {
-                    let engine =
-                        RoutingEngine::new(Arc::clone(&cached_source), Arc::clone(&car_vario));
-                    let out = engine.route(&alt_req).expect("route ok");
+                    let out = engine_cached_car_vario.route(&alt_req).expect("route ok");
                     std::hint::black_box(out.track.unwrap().distance)
                 });
             },
         );
     }
 
-    let _ = fs::remove_dir_all(&tmp);
+    group.finish();
 }
 
 fn bench_server_io_and_cache(c: &mut Criterion) {
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let tmp = std::env::temp_dir().join(format!("brouter_server_bench_{nonce}"));
-    let seg_dir = tmp.join("segments");
+    let tmp = TempDir::new("brouter_server_bench");
+    let seg_dir = tmp.path().join("segments");
     fs::create_dir_all(&seg_dir).unwrap();
 
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -498,11 +568,16 @@ fn bench_server_io_and_cache(c: &mut Criterion) {
         fs::write(seg_dir.join(name), &synthetic_rd5[..512]).unwrap();
     }
 
-    c.bench_function("verify_rd5_file_strict_6400_blocks", |b| {
-        b.iter(|| {
-            verify_rd5_file_strict(&rd5_path, "E5_N50").expect("strict verify ok");
+    {
+        let mut group = c.benchmark_group("verify_rd5");
+        group.throughput(Throughput::Bytes(synthetic_rd5.len() as u64));
+        group.bench_function("verify_file_strict_6400_blocks", |b| {
+            b.iter(|| {
+                verify_rd5_file_strict(&rd5_path, "E5_N50").expect("strict verify ok");
+            });
         });
-    });
+        group.finish();
+    }
 
     // 2. ProfileStore base hit, concurrent hit, unknown-override isolation, and cold singleflight
     let store = Arc::new(
@@ -513,78 +588,31 @@ fn bench_server_io_and_cache(c: &mut Criterion) {
         .get_compiled("trekking", &empty)
         .expect("warm trekking");
 
-    c.bench_function("profile_store_base_hit_single", |b| {
-        b.iter(|| {
-            let p = store.get_compiled("trekking", &empty).expect("hit");
-            std::hint::black_box(p.way.total_vars)
+    {
+        let mut group = c.benchmark_group("profile_store");
+        group.throughput(Throughput::Elements(1));
+        group.bench_function("base_hit_single", |b| {
+            b.iter(|| {
+                let p = store.get_compiled("trekking", &empty).expect("hit");
+                std::hint::black_box(p.way.total_vars)
+            });
         });
-    });
 
-    c.bench_function("profile_store_base_hit_8t_concurrent", |b| {
-        b.iter(|| {
-            std::thread::scope(|s| {
-                let mut handles = Vec::with_capacity(8);
-                for _ in 0..8 {
-                    let st = Arc::clone(&store);
-                    handles.push(s.spawn(move || {
-                        let empty_local = HashMap::new();
-                        let mut acc = 0usize;
-                        for _ in 0..8 {
-                            let p = st.get_compiled("trekking", &empty_local).expect("hit");
-                            acc += p.way.total_vars;
-                        }
-                        acc
-                    }));
-                }
-                let mut total = 0usize;
-                for h in handles {
-                    total += h.join().unwrap();
-                }
-                std::hint::black_box(total)
-            })
-        });
-    });
-
-    let mut unknown_counter = 0u64;
-    c.bench_function("profile_store_unknown_override_thrash", |b| {
-        b.iter(|| {
-            unknown_counter = unknown_counter.wrapping_add(1);
-            let mut ov = HashMap::with_capacity(1);
-            ov.insert(
-                format!("unknown_cachebust_{unknown_counter}"),
-                "1".to_owned(),
-            );
-            let p = store.get_compiled("trekking", &ov).expect("compiled");
-            assert!(
-                Arc::ptr_eq(&p, &trekking_base),
-                "unknown overrides must reuse the cached base profile Arc"
-            );
-            std::hint::black_box(p.way.total_vars)
-        });
-    });
-
-    c.bench_function("profile_store_cold_compile_8t_stampede", |b| {
-        b.iter_batched(
-            || {
-                Arc::new(
-                    ProfileStore::new(&lookups_path, &profiles_dir, None, None)
-                        .expect("fresh store"),
-                )
-            },
-            |fresh_store| {
+        group.throughput(Throughput::Elements(64));
+        group.bench_function("base_hit_8t_concurrent_64_calls", |b| {
+            b.iter(|| {
                 std::thread::scope(|s| {
-                    let barrier = Arc::new(std::sync::Barrier::new(8));
                     let mut handles = Vec::with_capacity(8);
                     for _ in 0..8 {
-                        let st = Arc::clone(&fresh_store);
-                        let bar = Arc::clone(&barrier);
+                        let st = Arc::clone(&store);
                         handles.push(s.spawn(move || {
                             let empty_local = HashMap::new();
-                            bar.wait();
-                            st.get_compiled("trekking", &empty_local)
-                                .expect("cold compile")
-                                .way
-                                .total_vars
+                            let mut acc = 0usize;
+                            for _ in 0..8 {
+                                let p = st.get_compiled("trekking", &empty_local).expect("hit");
+                                acc += p.way.total_vars;
+                            }
+                            acc
                         }));
                     }
                     let mut total = 0usize;
@@ -593,10 +621,73 @@ fn bench_server_io_and_cache(c: &mut Criterion) {
                     }
                     std::hint::black_box(total)
                 })
-            },
-            BatchSize::SmallInput,
-        );
-    });
+            });
+        });
+
+        // Prebuild one-entry override maps and verify unknown overrides reuse the cached base
+        // profile outside the timed region so the hot loop has no allocations or asserts.
+        let override_maps: Vec<HashMap<String, String>> = (0..1024)
+            .map(|i| {
+                let mut ov = HashMap::with_capacity(1);
+                ov.insert(format!("unknown_cachebust_{i}"), "1".to_owned());
+                ov
+            })
+            .collect();
+        for ov in override_maps.iter().take(16) {
+            let p = store.get_compiled("trekking", ov).expect("compiled");
+            assert!(
+                Arc::ptr_eq(&p, &trekking_base),
+                "unknown overrides must reuse the cached base profile Arc"
+            );
+        }
+        let mut unknown_index = 0usize;
+        group.throughput(Throughput::Elements(1));
+        group.bench_function("unknown_override_thrash", |b| {
+            b.iter(|| {
+                let ov = &override_maps[unknown_index % override_maps.len()];
+                unknown_index = unknown_index.wrapping_add(1);
+                let p = store.get_compiled("trekking", ov).expect("compiled");
+                std::hint::black_box(p.way.total_vars)
+            });
+        });
+
+        group.throughput(Throughput::Elements(8));
+        group.bench_function("cold_compile_8t_stampede", |b| {
+            b.iter_batched(
+                || {
+                    Arc::new(
+                        ProfileStore::new(&lookups_path, &profiles_dir, None, None)
+                            .expect("fresh store"),
+                    )
+                },
+                |fresh_store| {
+                    std::thread::scope(|s| {
+                        let barrier = Arc::new(std::sync::Barrier::new(8));
+                        let mut handles = Vec::with_capacity(8);
+                        for _ in 0..8 {
+                            let st = Arc::clone(&fresh_store);
+                            let bar = Arc::clone(&barrier);
+                            handles.push(s.spawn(move || {
+                                let empty_local = HashMap::new();
+                                bar.wait();
+                                st.get_compiled("trekking", &empty_local)
+                                    .expect("cold compile")
+                                    .way
+                                    .total_vars
+                            }));
+                        }
+                        let mut total = 0usize;
+                        for h in handles {
+                            total += h.join().unwrap();
+                        }
+                        std::hint::black_box(total)
+                    })
+                },
+                BatchSize::SmallInput,
+            );
+        });
+        group.finish();
+    }
 
     // 3. HTTP /api/profiles & /api/segments throughput
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -628,41 +719,46 @@ fn bench_server_io_and_cache(c: &mut Criterion) {
         assert_eq!(r2.status(), StatusCode::OK);
     });
 
-    c.bench_function("http_get_api_profiles", |b| {
-        b.iter(|| {
-            rt.block_on(async {
-                let resp = app
-                    .clone()
-                    .oneshot(Request::get("/api/profiles").body(Body::empty()).unwrap())
-                    .await
-                    .unwrap();
-                assert_eq!(resp.status(), StatusCode::OK);
-                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-                    .await
-                    .unwrap();
-                std::hint::black_box(bytes.len())
-            })
+    {
+        let mut group = c.benchmark_group("http_api");
+        group.throughput(Throughput::Elements(1));
+        group.bench_function("get_profiles", |b| {
+            b.iter(|| {
+                rt.block_on(async {
+                    let resp = app
+                        .clone()
+                        .oneshot(Request::get("/api/profiles").body(Body::empty()).unwrap())
+                        .await
+                        .unwrap();
+                    assert_eq!(resp.status(), StatusCode::OK);
+                    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                        .await
+                        .unwrap();
+                    std::hint::black_box(bytes.len())
+                })
+            });
         });
-    });
 
-    c.bench_function("http_get_api_segments", |b| {
-        b.iter(|| {
-            rt.block_on(async {
-                let resp = app
-                    .clone()
-                    .oneshot(Request::get("/api/segments").body(Body::empty()).unwrap())
-                    .await
-                    .unwrap();
-                assert_eq!(resp.status(), StatusCode::OK);
-                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-                    .await
-                    .unwrap();
-                std::hint::black_box(bytes.len())
-            })
+        group.bench_function("get_segments", |b| {
+            b.iter(|| {
+                rt.block_on(async {
+                    let resp = app
+                        .clone()
+                        .oneshot(Request::get("/api/segments").body(Body::empty()).unwrap())
+                        .await
+                        .unwrap();
+                    assert_eq!(resp.status(), StatusCode::OK);
+                    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                        .await
+                        .unwrap();
+                    std::hint::black_box(bytes.len())
+                })
+            });
         });
-    });
+        group.finish();
+    }
 
-    // 4. Request param parsing (nogos, nogo shapes, form_urlencoded)
+    // 4. Request param parsing (nogos, nogo shapes, form_urlencoded) split into sub-benchmarks
     let nogos_raw = (0..64)
         .map(|i| {
             format!(
@@ -688,16 +784,31 @@ fn bench_server_io_and_cache(c: &mut Criterion) {
         .join("|");
     let form_raw = "lonlats=8.720897%2C50.002515%7C8.723658%2C49.997510&profile=trekking&alternativeidx=0&format=geojson&timode=3&trackname=Morning+Ride+2026&profile%3Aavoid_unsafe=1";
 
-    c.bench_function("params_parse_nogos_shapes_form", |b| {
-        b.iter(|| {
-            let m = parse_form_urlencoded(std::hint::black_box(form_raw));
-            let n = parse_nogos(std::hint::black_box(&nogos_raw)).unwrap();
-            let s = parse_nogo_shapes(std::hint::black_box(&shapes_raw), true).unwrap();
-            std::hint::black_box((m.len(), n.len(), s.len()))
+    {
+        let mut group = c.benchmark_group("params_parse");
+        group.throughput(Throughput::Elements(1));
+        group.bench_function("form_urlencoded", |b| {
+            b.iter(|| {
+                let m = parse_form_urlencoded(std::hint::black_box(form_raw));
+                std::hint::black_box(m.len())
+            });
         });
-    });
-
-    let _ = fs::remove_dir_all(&tmp);
+        group.throughput(Throughput::Elements(64));
+        group.bench_function("nogos_64", |b| {
+            b.iter(|| {
+                let n = parse_nogos(std::hint::black_box(&nogos_raw)).unwrap();
+                std::hint::black_box(n.len())
+            });
+        });
+        group.throughput(Throughput::Elements(16));
+        group.bench_function("nogo_shapes_16", |b| {
+            b.iter(|| {
+                let s = parse_nogo_shapes(std::hint::black_box(&shapes_raw), true).unwrap();
+                std::hint::black_box(s.len())
+            });
+        });
+        group.finish();
+    }
 }
 
 criterion_group!(

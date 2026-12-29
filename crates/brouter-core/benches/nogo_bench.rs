@@ -198,19 +198,28 @@ fn make_ctx(profile: &Arc<CompiledProfile>, nogos: Vec<NogoArea>) -> SearchConte
     SearchContext::new(Arc::clone(profile), cfg, nogos, None)
 }
 
+fn selected(filter: Option<&str>, name: &str) -> bool {
+    filter.is_none_or(|pat| name.contains(pat))
+}
+
+fn percentile(times: &[Duration], p: f64) -> Duration {
+    let idx = ((times.len().saturating_sub(1) as f64) * p).round() as usize;
+    times[idx.min(times.len().saturating_sub(1))]
+}
+
+fn ensure_profile(
+    slot: &mut Option<(Arc<LookupMetadata>, Arc<CompiledProfile>)>,
+) -> &(Arc<LookupMetadata>, Arc<CompiledProfile>) {
+    slot.get_or_insert_with(load_profile)
+}
+
 fn run_timed<R>(
     name: &str,
-    filter: Option<&str>,
     ops: usize,
     iters: usize,
     mut f: impl FnMut() -> R,
     format_check: impl Fn(&R) -> String,
 ) {
-    if let Some(pat) = filter
-        && !name.contains(pat)
-    {
-        return;
-    }
     // Warmup
     let warm = black_box(f());
     let mut times: Vec<Duration> = Vec::with_capacity(iters);
@@ -221,16 +230,22 @@ fn run_timed<R>(
         times.push(t0.elapsed());
     }
     times.sort_unstable();
-    let med = times[iters / 2];
+    let med = percentile(&times, 0.5);
+    let p25 = percentile(&times, 0.25);
+    let p75 = percentile(&times, 0.75);
+    let p95 = percentile(&times, 0.95);
     let min = times[0];
-    let max = times[iters - 1];
-    let ns_per_op = med.as_secs_f64() * 1e9 / (ops as f64);
+    let max = times[times.len() - 1];
+    let ns_per_op = med.as_secs_f64() * 1e9 / (ops.max(1) as f64);
     println!(
-        "{name:<32} | med {:>8.3} ms | {:>8.1} ns/op | min..max {:>6.3}..{:>6.3} ms | {}",
+        "{name:<32} | med {:>8.3} ms | IQR {:>8.3}..{:>8.3} ms | p95 {:>8.3} ms | min..max {:>6.3}..{:>6.3} ms | {:>8.1} ns/op | {}",
         med.as_secs_f64() * 1e3,
-        ns_per_op,
+        p25.as_secs_f64() * 1e3,
+        p75.as_secs_f64() * 1e3,
+        p95.as_secs_f64() * 1e3,
         min.as_secs_f64() * 1e3,
         max.as_secs_f64() * 1e3,
+        ns_per_op,
         format_check(&last),
     );
 }
@@ -346,101 +361,127 @@ fn build_grid_rd5(
 fn main() {
     let filter = std::env::args().skip(1).find(|a| !a.starts_with('-'));
     let filter_ref = filter.as_deref();
-    let (lookups, profile) = load_profile();
+    let mut loaded_profile: Option<(Arc<LookupMetadata>, Arc<CompiledProfile>)> = None;
 
     println!("=== brouter-core nogo benchmarks ===");
+    println!(
+        "Columns: median, IQR (p25..p75), p95, min..max, throughput; times in milliseconds unless noted"
+    );
 
     // 1. Circle workloads (10, 50, 200)
     for &n in &[10usize, 50, 200] {
-        let mut rng = Rng::new(0x1000 + n as u64);
-        let nogos = make_circles(&mut rng, n, 120_000, 50.0, 300.0, false);
-        let segs = make_segments(&mut rng, 10_000, 120_000, 200, 2_500);
-        let mut ctx = make_ctx(&profile, nogos);
         let name = format!("circles_{n}_hard_miss");
-        run_timed(
-            &name,
-            filter_ref,
-            segs.len(),
-            7,
-            || eval_segments(&mut ctx, &segs),
-            |&(sum, hard)| format!("hard={hard} sum={sum:.2}"),
-        );
+        if selected(filter_ref, &name) {
+            let mut rng = Rng::new(0x1000 + n as u64);
+            let nogos = make_circles(&mut rng, n, 120_000, 50.0, 300.0, false);
+            let segs = make_segments(&mut rng, 10_000, 120_000, 200, 2_500);
+            let (_, profile) = ensure_profile(&mut loaded_profile);
+            let mut ctx = make_ctx(profile, nogos);
+            run_timed(
+                &name,
+                segs.len(),
+                21,
+                || eval_segments(&mut ctx, &segs),
+                |&(sum, hard)| format!("hard={hard} sum={sum:.2}"),
+            );
+        }
 
-        let mut rng2 = Rng::new(0x2000 + n as u64);
-        let nogos2 = make_circles(&mut rng2, n, 25_000, 150.0, 600.0, true);
-        let segs2 = make_segments(&mut rng2, 10_000, 25_000, 500, 5_000);
-        let mut ctx2 = make_ctx(&profile, nogos2);
         let name2 = format!("circles_{n}_soft_mixed");
-        run_timed(
-            &name2,
-            filter_ref,
-            segs2.len(),
-            7,
-            || eval_segments(&mut ctx2, &segs2),
-            |&(sum, hard)| format!("hard={hard} sum={sum:.2}"),
-        );
+        if selected(filter_ref, &name2) {
+            let mut rng2 = Rng::new(0x2000 + n as u64);
+            let nogos2 = make_circles(&mut rng2, n, 25_000, 150.0, 600.0, true);
+            let segs2 = make_segments(&mut rng2, 10_000, 25_000, 500, 5_000);
+            let (_, profile) = ensure_profile(&mut loaded_profile);
+            let mut ctx2 = make_ctx(profile, nogos2);
+            run_timed(
+                &name2,
+                segs2.len(),
+                21,
+                || eval_segments(&mut ctx2, &segs2),
+                |&(sum, hard)| format!("hard={hard} sum={sum:.2}"),
+            );
+        }
     }
 
     // 2. Complex concave polygon workloads (10, 50; 32 verts & 64 verts)
     for &n in &[10usize, 50] {
-        let mut rng = Rng::new(0x3000 + n as u64);
-        let nogos = make_polygons(&mut rng, n, 32, 120_000, 2_000.0, 7_000.0, true);
-        let segs_miss = make_segments(&mut rng, 10_000, 120_000, 200, 2_500);
-        let segs_hit = make_polygon_crossing_segments(&mut rng, &nogos, 5_000);
-        let mut ctx = make_ctx(&profile, nogos);
+        let miss_name = format!("poly_{n}_v32_soft_miss");
+        let hit_name = format!("poly_{n}_v32_soft_hit");
+        let hard_name = format!("poly_{n}_v64_hard_mixed");
+        let need_v32 = selected(filter_ref, &miss_name) || selected(filter_ref, &hit_name);
+        let need_v64 = selected(filter_ref, &hard_name);
+        if !need_v32 && !need_v64 {
+            continue;
+        }
 
-        run_timed(
-            &format!("poly_{n}_v32_soft_miss"),
-            filter_ref,
-            segs_miss.len(),
-            7,
-            || eval_segments(&mut ctx, &segs_miss),
-            |&(sum, hard)| format!("hard={hard} sum={sum:.2}"),
-        );
-        run_timed(
-            &format!("poly_{n}_v32_soft_hit"),
-            filter_ref,
-            segs_hit.len(),
-            7,
-            || eval_segments(&mut ctx, &segs_hit),
-            |&(sum, hard)| format!("hard={hard} sum={sum:.2}"),
-        );
+        if need_v32 {
+            let mut rng = Rng::new(0x3000 + n as u64);
+            let nogos = make_polygons(&mut rng, n, 32, 120_000, 2_000.0, 7_000.0, true);
+            let segs_miss = make_segments(&mut rng, 10_000, 120_000, 200, 2_500);
+            let segs_hit = make_polygon_crossing_segments(&mut rng, &nogos, 5_000);
+            let (_, profile) = ensure_profile(&mut loaded_profile);
+            let mut ctx = make_ctx(profile, nogos);
 
-        let mut rng2 = Rng::new(0x4000 + n as u64);
-        let nogos_h = make_polygons(&mut rng2, n, 64, 30_000, 2_000.0, 6_000.0, false);
-        let segs_h = make_segments(&mut rng2, 10_000, 30_000, 400, 4_000);
-        let mut ctx_h = make_ctx(&profile, nogos_h);
-        run_timed(
-            &format!("poly_{n}_v64_hard_mixed"),
-            filter_ref,
-            segs_h.len(),
-            7,
-            || eval_segments(&mut ctx_h, &segs_h),
-            |&(sum, hard)| format!("hard={hard} sum={sum:.2}"),
-        );
+            if selected(filter_ref, &miss_name) {
+                run_timed(
+                    &miss_name,
+                    segs_miss.len(),
+                    21,
+                    || eval_segments(&mut ctx, &segs_miss),
+                    |&(sum, hard)| format!("hard={hard} sum={sum:.2}"),
+                );
+            }
+            if selected(filter_ref, &hit_name) {
+                run_timed(
+                    &hit_name,
+                    segs_hit.len(),
+                    21,
+                    || eval_segments(&mut ctx, &segs_hit),
+                    |&(sum, hard)| format!("hard={hard} sum={sum:.2}"),
+                );
+            }
+        }
+
+        if need_v64 {
+            let mut rng2 = Rng::new(0x4000 + n as u64);
+            let nogos_h = make_polygons(&mut rng2, n, 64, 30_000, 2_000.0, 6_000.0, false);
+            let segs_h = make_segments(&mut rng2, 10_000, 30_000, 400, 4_000);
+            let (_, profile) = ensure_profile(&mut loaded_profile);
+            let mut ctx_h = make_ctx(profile, nogos_h);
+            run_timed(
+                &hard_name,
+                segs_h.len(),
+                21,
+                || eval_segments(&mut ctx_h, &segs_h),
+                |&(sum, hard)| format!("hard={hard} sum={sum:.2}"),
+            );
+        }
     }
 
     // 3. Mixed workload: 100 circles + 20 soft 32-vert polys + 10 polylines
     for (label, spread) in [("mixed_130_miss", 120_000), ("mixed_130_dense", 25_000)] {
+        if !selected(filter_ref, label) {
+            continue;
+        }
         let mut rng = Rng::new(0x5000 + spread as u64);
         let mut nogos = make_circles(&mut rng, 50, spread, 80.0, 350.0, false);
         nogos.extend(make_circles(&mut rng, 50, spread, 80.0, 350.0, true));
         nogos.extend(make_polygons(&mut rng, 20, 32, spread, 2_000.0, 6_000.0, true));
         nogos.extend(make_polylines(&mut rng, 10, 16, spread));
         let segs = make_segments(&mut rng, 10_000, spread, 200, 3_000);
-        let mut ctx = make_ctx(&profile, nogos);
+        let (_, profile) = ensure_profile(&mut loaded_profile);
+        let mut ctx = make_ctx(profile, nogos);
         run_timed(
             label,
-            filter_ref,
             segs.len(),
-            7,
+            21,
             || eval_segments(&mut ctx, &segs),
             |&(sum, hard)| format!("hard={hard} sum={sum:.2}"),
         );
     }
 
     // 4. Lifecycle: clean_nogo_list + probes + restore_nogo_list over 100 legs
-    {
+    if selected(filter_ref, "lifecycle_100nogos_100legs") {
         let mut rng = Rng::new(0x6000);
         let mut nogos = make_circles(&mut rng, 50, 50_000, 100.0, 400.0, false);
         nogos.extend(make_polygons(&mut rng, 50, 32, 50_000, 2_000.0, 6_000.0, true));
@@ -462,12 +503,12 @@ fn main() {
             })
             .collect();
         let probes = make_segments(&mut rng, 50, 50_000, 200, 2_000);
-        let mut ctx = make_ctx(&profile, nogos);
+        let (_, profile) = ensure_profile(&mut loaded_profile);
+        let mut ctx = make_ctx(profile, nogos);
         run_timed(
             "lifecycle_100nogos_100legs",
-            filter_ref,
             wps.len(),
-            7,
+            15,
             || {
                 let mut total = 0.0;
                 let mut hard = 0u64;
@@ -485,9 +526,16 @@ fn main() {
     }
 
     // 5. End-to-end RoutingEngine::route on a synthetic 20x20 grid RD5
-    {
-        let (mem, coords) = build_grid_rd5(&lookups, 20);
-        let engine = RoutingEngine::new(Arc::new(mem), Arc::clone(&profile));
+    const E2E_LABELS: [&str; 4] = [
+        "e2e_route_20x20_0nogos",
+        "e2e_route_20x20_100circles",
+        "e2e_route_20x20_50soft_polys",
+        "e2e_route_20x20_mixed_120",
+    ];
+    if E2E_LABELS.iter().any(|label| selected(filter_ref, label)) {
+        let (lookups, profile) = ensure_profile(&mut loaded_profile);
+        let (mem, coords) = build_grid_rd5(lookups, 20);
+        let engine = RoutingEngine::new(Arc::new(mem), Arc::clone(profile));
         let start = coords[0];
         let end = coords[coords.len() - 1];
         let min_lon = start.ilon + 3_000;
@@ -532,16 +580,20 @@ fn main() {
             ("e2e_route_20x20_50soft_polys", e2e_polys),
             ("e2e_route_20x20_mixed_120", e2e_mixed),
         ] {
+            if !selected(filter_ref, label) {
+                continue;
+            }
             let mut req = RoutingRequest::new(vec![
                 WaypointInput::from_coord("from", start),
                 WaypointInput::from_coord("to", end),
             ]);
             req.nogos = nogos;
+            // Routing-only e2e timing: skip GPX/GeoJSON serialization overhead.
+            req.skip_format = true;
             run_timed(
                 label,
-                filter_ref,
                 1,
-                5,
+                11,
                 || {
                     let out = engine.route(&req).expect("route succeeds");
                     let t = out.track.expect("track present");

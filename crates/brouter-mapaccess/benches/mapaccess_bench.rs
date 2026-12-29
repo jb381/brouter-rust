@@ -1,20 +1,59 @@
 //! Benchmarks for `brouter-mapaccess`:
 //! - Multi-threaded `FileSegmentSource` tile cache contention & empty-tile fast path
-//! - `WaypointMatcherImpl` segment scanning & snapping latency
+//! - Single-threaded `FileSegmentSource::read_verified_sub_tile` hot/empty paths
+//! - `NodesCache::load_tile_for` cold weave and already-woven fast path
+//! - `WaypointMatcherImpl` segment scanning & snapping latency (sparse/dense/island-reject)
 //! - `rd5_diff` (`write_rd5_container_with_minor`, `diff_rd5`, `apply_rd5_diff`)
 
+use std::collections::HashMap;
+use std::hint::black_box;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use brouter_codec::{MicroCacheBuilder, WaypointMatcher};
+use brouter_expressions::{CompiledProfile, LookupMetadata, WayEvaluator};
 use brouter_mapaccess::rd5_diff::{apply_rd5_diff, diff_rd5, write_rd5_container_with_minor};
 use brouter_mapaccess::source::MemorySegmentReader;
 use brouter_mapaccess::{
-    FileSegmentSource, MatchedWaypoint, NodePairSet, SegmentReader, SegmentSource,
-    WaypointMatcherImpl,
+    FileSegmentSource, MatchedWaypoint, MemorySegmentSource, NodePairSet, NodesCache,
+    SegmentReader, SegmentSource, WaypointMatcherImpl,
 };
 use brouter_util::{BitWriter, RawCoord};
-use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+
+/// RAII temp directory guard so panics or early returns never leak files under `/tmp`.
+struct TempDir {
+    path: PathBuf,
+}
+
+impl std::fmt::Debug for TempDir {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TempDir").field("path", &self.path).finish()
+    }
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("{prefix}_{}_{nonce}", std::process::id()));
+        std::fs::create_dir_all(&path).expect("create benchmark temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
 
 fn make_way_tags(seed: u32) -> Vec<u8> {
     let mut w = BitWriter::new();
@@ -24,7 +63,12 @@ fn make_way_tags(seed: u32) -> Vec<u8> {
     w.finish()
 }
 
-fn build_micro_cache_bytes(lon_idx: i32, lat_idx: i32, elev: i16, seed: u32) -> Vec<u8> {
+fn build_micro_cache_with_tags(
+    lon_idx: i32,
+    lat_idx: i32,
+    elev: i16,
+    way: &[u8],
+) -> Vec<u8> {
     let divisor = 32;
     let cell_size = 1_000_000 / divisor;
     let base_lon = lon_idx * cell_size;
@@ -34,7 +78,6 @@ fn build_micro_cache_bytes(lon_idx: i32, lat_idx: i32, elev: i16, seed: u32) -> 
     let n0 = RawCoord::new(base_lon + 200, base_lat + 200);
     let n1 = RawCoord::new(base_lon + 1200, base_lat + 1500);
     let n2 = RawCoord::new(base_lon + 3500, base_lat + 2200);
-    let way = make_way_tags(seed);
 
     {
         let w = b.writer_mut();
@@ -44,7 +87,7 @@ fn build_micro_cache_bytes(lon_idx: i32, lat_idx: i32, elev: i16, seed: u32) -> 
         let ph = w.write_size_placeholder();
         w.write_var_i32(n1.ilon - n0.ilon);
         w.write_var_i32(n1.ilat - n0.ilat);
-        w.write_mode_and_desc(false, Some(&way));
+        w.write_mode_and_desc(false, Some(way));
         w.inject_size(ph);
     }
     b.finish_node(n0.pack_id());
@@ -62,7 +105,7 @@ fn build_micro_cache_bytes(lon_idx: i32, lat_idx: i32, elev: i16, seed: u32) -> 
         let ph2 = w.write_size_placeholder();
         w.write_var_i32(n2.ilon - n1.ilon);
         w.write_var_i32(n2.ilat - n1.ilat);
-        w.write_mode_and_desc(false, Some(&way));
+        w.write_mode_and_desc(false, Some(way));
         w.inject_size(ph2);
     }
     b.finish_node(n1.pack_id());
@@ -83,13 +126,14 @@ fn build_micro_cache_bytes(lon_idx: i32, lat_idx: i32, elev: i16, seed: u32) -> 
     b.finish().encode().unwrap()
 }
 
+fn build_micro_cache_bytes(lon_idx: i32, lat_idx: i32, elev: i16, seed: u32) -> Vec<u8> {
+    let way = make_way_tags(seed);
+    build_micro_cache_with_tags(lon_idx, lat_idx, elev, &way)
+}
+
 fn bench_tile_cache_contention(c: &mut Criterion) {
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let tmp = std::env::temp_dir().join(format!("brouter_mapaccess_bench_{nonce}"));
-    let seg_dir = tmp.join("segments");
+    let tmp = TempDir::new("brouter_mapaccess_bench");
+    let seg_dir = tmp.path().join("segments");
     std::fs::create_dir_all(&seg_dir).unwrap();
 
     const POPULATED: usize = 256;
@@ -253,11 +297,43 @@ fn bench_tile_cache_contention(c: &mut Criterion) {
     }
 
     group.finish();
-    let _ = std::fs::remove_dir_all(&tmp);
+
+    // Single-thread hot hit and empty fast path for FileSegmentSource::read_verified_sub_tile
+    {
+        let src = FileSegmentSource::new(&seg_dir);
+        let osmf = src.open_osm_file(180, 90, None).unwrap().unwrap();
+        let warm = src.read_verified_sub_tile(&osmf, 0).unwrap().unwrap();
+        assert_eq!(warm.len(), PAYLOAD_LEN);
+        assert!(src.read_verified_sub_tile(&osmf, 1023).unwrap().is_none());
+
+        let mut group = c.benchmark_group("file_segment_verified_sub_tile");
+        group.throughput(Throughput::Bytes(PAYLOAD_LEN as u64));
+        group.bench_function("hit_single", |b| {
+            b.iter(|| {
+                let payload = src
+                    .read_verified_sub_tile(black_box(&osmf), black_box(17))
+                    .expect("read sub tile")
+                    .expect("non-empty tile");
+                black_box(payload.len())
+            });
+        });
+        group.throughput(Throughput::Elements(1));
+        group.bench_function("empty_fastpath_single", |b| {
+            b.iter(|| {
+                let payload = src
+                    .read_verified_sub_tile(black_box(&osmf), black_box(1023))
+                    .expect("read empty sub tile");
+                black_box(payload.is_none())
+            });
+        });
+        group.finish();
+    }
 }
 
+type Segment6 = (i32, i32, i32, i32, i32, i32);
+
 fn bench_waypoint_snapping(c: &mut Criterion) {
-    // 10 waypoints spread over ~5 km near 8.7E, 50.0N
+    // 10 waypoints near 8.7E, 50.0N spread across ~0.005 degrees (~350 m).
     let base_waypoints: Vec<MatchedWaypoint> = (0..10)
         .map(|i| {
             MatchedWaypoint::new(
@@ -267,8 +343,8 @@ fn bench_waypoint_snapping(c: &mut Criterion) {
         })
         .collect();
 
-    // 4,000 road segments across the surrounding 1/32° tiles (most far from any waypoint)
-    let segments: Vec<(i32, i32, i32, i32, i32, i32)> = (0..4_000i32)
+    // 4,000 sparse road segments across the surrounding 1/32° tiles (most far from any waypoint).
+    let sparse_segments: Vec<Segment6> = (0..4_000i32)
         .map(|i| {
             let gx = (i % 80) * 1_200;
             let gy = (i / 80) * 1_200;
@@ -282,26 +358,65 @@ fn bench_waypoint_snapping(c: &mut Criterion) {
         })
         .collect();
 
-    let island_pairs = NodePairSet::new();
+    // 4,000 dense segments clustered within the 250 m snap radius of the 10 waypoints.
+    let dense_segments: Vec<Segment6> = (0..4_000i32)
+        .map(|i| {
+            let wp = base_waypoints[(i % 10) as usize].waypoint;
+            let dx = ((i * 37) % 1_600) - 800;
+            let dy = ((i * 53) % 1_600) - 800;
+            let lon1 = wp.ilon + dx;
+            let lat1 = wp.ilat + dy;
+            let lon2 = lon1 + 400;
+            let lat2 = lat1 + 300;
+            (lon1, lat1, lon1 + 200, lat1 + 150, lon2, lat2)
+        })
+        .collect();
+
+    // Island-reject case: every segment is registered as a forbidden island pair, so `start()`
+    // rejects it before any geometry work.
+    let mut island_pairs = NodePairSet::new();
+    for &(lon1, lat1, _, _, lon2, lat2) in &sparse_segments {
+        island_pairs.add_temp_pair(
+            RawCoord::new(lon1, lat1).pack_id(),
+            RawCoord::new(lon2, lat2).pack_id(),
+        );
+    }
+    island_pairs.freeze_temp_pairs();
 
     let mut group = c.benchmark_group("waypoint_matcher");
     group.warm_up_time(Duration::from_millis(400));
     group.measurement_time(Duration::from_secs(2));
-    group.throughput(Throughput::Elements((segments.len() * 2) as u64));
+    group.throughput(Throughput::Elements((sparse_segments.len() * 2) as u64));
 
-    group.bench_function("scan_4000_ways_10_waypoints", |b| {
-        b.iter(|| {
-            let mut wps = base_waypoints.clone();
-            let mut matcher = WaypointMatcherImpl::new(&mut wps, 250.0, &island_pairs);
-            for &(lon1, lat1, lon_m, lat_m, lon2, lat2) in &segments {
-                if matcher.start(lon1, lat1, lon2, lat2, true) {
-                    matcher.transfer_node(lon_m, lat_m);
-                    matcher.end();
+    let empty_pairs = NodePairSet::new();
+    let cases: [(&str, &[Segment6], &NodePairSet); 3] = [
+        ("scan_4000_sparse_10wp", &sparse_segments, &empty_pairs),
+        ("scan_4000_dense_10wp", &dense_segments, &empty_pairs),
+        ("scan_4000_island_reject", &sparse_segments, &island_pairs),
+    ];
+
+    for (name, segments, pairs) in cases {
+        group.bench_function(name, |b| {
+            b.iter_custom(|iters| {
+                let mut total = Duration::ZERO;
+                for _ in 0..iters {
+                    // Clone waypoints and construct the matcher outside the timed region.
+                    let mut wps = base_waypoints.clone();
+                    let mut matcher = WaypointMatcherImpl::new(&mut wps, 250.0, pairs);
+                    let start = Instant::now();
+                    for &(lon1, lat1, lon_m, lat_m, lon2, lat2) in segments {
+                        if matcher.start(lon1, lat1, lon2, lat2, true) {
+                            matcher.transfer_node(lon_m, lat_m);
+                            matcher.end();
+                        }
+                    }
+                    total += start.elapsed();
+                    std::hint::black_box((wps[0].radius, wps[0].crosspoint));
                 }
-            }
-            std::hint::black_box(wps[0].radius)
+                total
+            });
         });
-    });
+    }
 
     group.finish();
 }
@@ -353,11 +468,14 @@ fn bench_rd5_diff(c: &mut Criterion) {
     let base_bytes = write_rd5_container_with_minor(11, 0, 1_700_000_000, 3, &base_tiles);
     let upd_bytes = write_rd5_container_with_minor(11, 1, 1_700_000_100, 3, &upd_tiles);
 
+    let base_len = base_bytes.len() as u64;
+    let upd_len = upd_bytes.len() as u64;
     let base_reader: Arc<dyn SegmentReader> =
-        Arc::new(MemorySegmentReader::new("base.rd5", base_bytes.clone()));
+        Arc::new(MemorySegmentReader::new("base.rd5", base_bytes));
     let upd_reader: Arc<dyn SegmentReader> =
         Arc::new(MemorySegmentReader::new("upd.rd5", upd_bytes));
     let delta_bytes = diff_rd5(Arc::clone(&base_reader), Arc::clone(&upd_reader)).unwrap();
+    let delta_len = delta_bytes.len() as u64;
     let delta_reader: Arc<dyn SegmentReader> =
         Arc::new(MemorySegmentReader::new("delta.df5", delta_bytes));
 
@@ -365,8 +483,8 @@ fn bench_rd5_diff(c: &mut Criterion) {
     group.sample_size(20);
     group.warm_up_time(Duration::from_millis(400));
     group.measurement_time(Duration::from_secs(2));
-    group.throughput(Throughput::Bytes(base_bytes.len() as u64));
 
+    group.throughput(Throughput::Bytes(base_len));
     group.bench_function("write_container_25_tiles", |b| {
         b.iter(|| {
             let out = write_rd5_container_with_minor(11, 0, 1_700_000_000, 3, &base_tiles);
@@ -374,6 +492,7 @@ fn bench_rd5_diff(c: &mut Criterion) {
         });
     });
 
+    group.throughput(Throughput::Bytes(base_len + upd_len));
     group.bench_function("diff_5pct_changed", |b| {
         b.iter(|| {
             let out = diff_rd5(Arc::clone(&base_reader), Arc::clone(&upd_reader)).unwrap();
@@ -381,6 +500,7 @@ fn bench_rd5_diff(c: &mut Criterion) {
         });
     });
 
+    group.throughput(Throughput::Bytes(base_len + delta_len));
     group.bench_function("apply_5pct_delta", |b| {
         b.iter(|| {
             let out = apply_rd5_diff(Arc::clone(&base_reader), Arc::clone(&delta_reader)).unwrap();
@@ -391,10 +511,123 @@ fn bench_rd5_diff(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_nodes_cache_load_tile(c: &mut Criterion) {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest.parent().unwrap().parent().unwrap();
+    let lookups = Arc::new(
+        LookupMetadata::from_file(root.join("fixtures/profiles2/lookups.dat")).expect("lookups"),
+    );
+    let profile = Arc::new(
+        CompiledProfile::from_file(
+            root.join("fixtures/profiles2/trekking.brf"),
+            Arc::clone(&lookups),
+            &HashMap::new(),
+        )
+        .expect("trekking profile"),
+    );
+
+    let mut ld = lookups.way.new_lookup_data();
+    lookups.way.add_tag_to_data("highway", "cycleway", &mut ld);
+    lookups.way.add_tag_to_data("surface", "asphalt", &mut ld);
+    let way_tags = lookups.way.encode(&ld).expect("encode way tags");
+
+    let lon_degree = 188i32;
+    let lat_degree = 140i32;
+    let divisor = 32i32;
+    let cell_size = 1_000_000 / divisor;
+    let lon_idx = lon_degree * divisor + 24;
+    let lat_idx = lat_degree * divisor;
+    let sub_idx = 24usize;
+    let encoded = build_micro_cache_with_tags(lon_idx, lat_idx, 400, &way_tags);
+
+    let mut subs = vec![None; (divisor * divisor) as usize];
+    subs[sub_idx] = Some(encoded.clone());
+    let mut tiles: [Option<Vec<Option<Vec<u8>>>>; 25] = std::array::from_fn(|_| None);
+    let tile_idx = ((lon_degree.rem_euclid(5)) * 5 + lat_degree.rem_euclid(5)) as usize;
+    tiles[tile_idx] = Some(subs);
+    let rd5_bytes = write_rd5_container_with_minor(
+        lookups.lookup_version,
+        lookups.lookup_minor_version,
+        1_700_000_000,
+        3,
+        &tiles,
+    );
+    let mut mem = MemorySegmentSource::new();
+    mem.insert("E5_N50.rd5", rd5_bytes);
+    let source: Arc<dyn SegmentSource> = Arc::new(mem);
+    let lookup_version = lookups.lookup_version;
+    let coord = RawCoord::new(
+        lon_idx * cell_size + 400,
+        lat_idx * cell_size + 400,
+    );
+
+    // Sanity check cold weave succeeds and populates the arena.
+    {
+        let mut cache = NodesCache::new(Arc::clone(&source), lookup_version, false);
+        let mut way_eval = WayEvaluator::new(Arc::clone(&profile));
+        let loaded = cache
+            .load_tile_for(coord.ilon, coord.ilat, &mut way_eval, None, false)
+            .expect("cold tile weave");
+        assert!(loaded, "synthetic tile should be woven");
+        assert!(cache.arena.node_count() > 0);
+    }
+
+    let mut warm_cache = NodesCache::new(Arc::clone(&source), lookup_version, false);
+    let mut warm_way_eval = WayEvaluator::new(Arc::clone(&profile));
+    assert!(
+        warm_cache
+            .load_tile_for(coord.ilon, coord.ilat, &mut warm_way_eval, None, false)
+            .expect("warm tile weave")
+    );
+
+    let mut group = c.benchmark_group("nodes_cache_load_tile");
+    group.throughput(Throughput::Bytes(encoded.len() as u64));
+    group.bench_function("cold_weave_3node_tile", |b| {
+        b.iter_batched(
+            || {
+                (
+                    NodesCache::new(Arc::clone(&source), lookup_version, false),
+                    WayEvaluator::new(Arc::clone(&profile)),
+                )
+            },
+            |(mut cache, mut way_eval)| {
+                let loaded = cache
+                    .load_tile_for(
+                        black_box(coord.ilon),
+                        black_box(coord.ilat),
+                        &mut way_eval,
+                        None,
+                        false,
+                    )
+                    .expect("cold tile weave");
+                black_box((loaded, cache.arena.node_count(), cache.arena.link_count()))
+            },
+            BatchSize::SmallInput,
+        );
+    });
+    group.throughput(Throughput::Elements(1));
+    group.bench_function("woven_fastpath", |b| {
+        b.iter(|| {
+            let loaded = warm_cache
+                .load_tile_for(
+                    black_box(coord.ilon),
+                    black_box(coord.ilat),
+                    &mut warm_way_eval,
+                    None,
+                    false,
+                )
+                .expect("woven tile fast path");
+            black_box((loaded, warm_cache.arena.node_count()))
+        });
+    });
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_tile_cache_contention,
     bench_waypoint_snapping,
-    bench_rd5_diff
+    bench_rd5_diff,
+    bench_nodes_cache_load_tile
 );
 criterion_main!(benches);

@@ -198,6 +198,7 @@ name = "brouter-codec"
 version = "1.0.0"
 dependencies = [
  "brouter-util",
+ "criterion",
  "thiserror",
 ]
 
@@ -209,6 +210,7 @@ dependencies = [
  "brouter-expressions",
  "brouter-mapaccess",
  "brouter-util",
+ "criterion",
  "serde",
  "serde_json",
  "thiserror",
@@ -237,6 +239,8 @@ dependencies = [
  "brouter-util",
  "flate2",
  "prost",
+ "serde",
+ "serde_json",
  "thiserror",
  "tracing",
 ]
@@ -261,6 +265,7 @@ dependencies = [
  "brouter-expressions",
  "brouter-mapaccess",
  "brouter-util",
+ "criterion",
  "reqwest",
  "rmcp",
  "schemars",
@@ -304,6 +309,7 @@ dependencies = [
 name = "brouter-util"
 version = "1.0.0"
 dependencies = [
+ "criterion",
  "serde",
  "thiserror",
 ]

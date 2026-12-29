@@ -25,7 +25,9 @@ use crate::download::{
     DEFAULT_SEGMENTS_BASE_URL, DownloadOnDemandSegmentSource, DownloadOutcome,
     build_download_client, download_tile, parse_bbox_tiles, validate_tile_name,
 };
-use crate::http::{AppState, McpHttpConfig, OPENAPI_YAML, build_router};
+use crate::http::{
+    AppState, McpHttpConfig, OPENAPI_YAML, RouterOptions, build_router_with_options,
+};
 use crate::params::parse_lonlats;
 use crate::profiles::ProfileStore;
 
@@ -117,6 +119,9 @@ pub enum Commands {
         /// Optional Bearer token required on `/mcp` (`Authorization: Bearer <token>`; also reads `BROUTER_MCP_TOKEN`)
         #[arg(long)]
         mcp_bearer_token: Option<String>,
+        /// Opt in to standard `Server-Timing` response headers on `/brouter` responses
+        #[arg(long, default_value_t = false)]
+        timing_headers: bool,
     },
 
     /// Compute a single route from the command line
@@ -292,6 +297,7 @@ pub async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             mcp_allowed_hosts,
             mcp_allowed_origins,
             mcp_bearer_token,
+            timing_headers,
         } => {
             let RuntimeResources {
                 profiles: store,
@@ -388,13 +394,14 @@ pub async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 ui_dist_dir: ui_dir,
                 mcp,
             };
-            let app = build_router(state);
+            let app = build_router_with_options(state, RouterOptions { timing_headers });
             let listener = tokio::net::TcpListener::bind(bind).await?;
             info!(
                 %bind,
                 mcp = !no_mcp,
                 mcp_stateless,
                 auto_download = runtime.auto_download,
+                timing_headers,
                 "BRouter HTTP server listening"
             );
             axum::serve(listener, app)

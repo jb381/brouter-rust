@@ -99,8 +99,12 @@ fn normalize_query_key(trimmed_query: &str) -> String {
     out
 }
 
+/// Normalized, hashable key identifying one validated geocoding request in [`GeocodeCache`].
+///
+/// Queries are lower-cased with collapsed whitespace, bias coordinates are quantized to
+/// `1e-4` degrees, and language tags are normalized so equivalent requests share a cache entry.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct GeocodeCacheKey {
+pub struct GeocodeCacheKey {
     query: String,
     limit: usize,
     bias: Option<(i32, i32)>,
@@ -110,6 +114,24 @@ struct GeocodeCacheKey {
 }
 
 impl GeocodeCacheKey {
+    /// Builds a normalized cache key from a trimmed query, clamped limit, validated request,
+    /// Photon base URL, and effective Nominatim fallback policy.
+    pub fn from_request(
+        trimmed_query: &str,
+        limit: usize,
+        req: &GeocodeRequest,
+        photon_url: &str,
+        effective_nominatim_fallback: bool,
+    ) -> Self {
+        Self::from_validated(
+            trimmed_query,
+            limit,
+            req,
+            photon_url,
+            effective_nominatim_fallback,
+        )
+    }
+
     fn from_validated(
         trimmed_query: &str,
         limit: usize,
@@ -242,6 +264,28 @@ impl GeocodeCache {
         let entry = inner.map.get_mut(key)?;
         entry.last_used = seq;
         Some(entry.value.clone())
+    }
+
+    /// Stores pre-parsed geocoding hits under `key` using the standard TTL/LRU eviction rules.
+    ///
+    /// Empty `results` are ignored, matching the behavior of live geocoding responses.
+    pub fn store_results(
+        &self,
+        key: GeocodeCacheKey,
+        provider: &'static str,
+        results: Vec<GeocodeHit>,
+    ) {
+        self.insert(key, CachedGeocode { provider, results });
+    }
+
+    /// Looks up a cached entry for `key` and materializes a [`GeocodeResponse`] for
+    /// `caller_trimmed_query`, returning `None` on a miss or expired entry.
+    pub fn lookup_response(
+        &self,
+        key: &GeocodeCacheKey,
+        caller_trimmed_query: &str,
+    ) -> Option<GeocodeResponse> {
+        self.get(key).map(|value| value.into_response(caller_trimmed_query))
     }
 
     fn insert(&self, key: GeocodeCacheKey, value: CachedGeocode) {
@@ -1288,6 +1332,14 @@ impl<'de> Deserialize<'de> for PhotonResponse<'de> {
 
         deserializer.deserialize_any(PhotonResponseVisitor)
     }
+}
+
+/// Parses a Photon GeoJSON response payload into at most `limit` geocoding hits.
+///
+/// This is the pure parser half of the Photon geocoder with no network I/O; malformed
+/// features are skipped leniently and invalid JSON returns an error string.
+pub fn parse_photon_hits(bytes: &[u8], limit: usize) -> Result<Vec<GeocodeHit>, String> {
+    parse_photon_response(bytes, limit).map_err(|e| e.message)
 }
 
 fn parse_photon_response(bytes: &[u8], limit: usize) -> Result<Vec<GeocodeHit>, GeocodeError> {

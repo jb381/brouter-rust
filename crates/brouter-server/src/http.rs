@@ -348,10 +348,33 @@ pub struct AppState {
     pub mcp: Option<McpHttpConfig>,
 }
 
+/// Optional server behavior toggles supplied to [`build_router_with_options`].
+#[derive(Debug, Clone, Default)]
+pub struct RouterOptions {
+    /// When `true`, successful `/brouter` responses include an opt-in standard
+    /// `Server-Timing` header (`parse`, `queue`, `profile`, `route`, `total`) and CORS
+    /// exposes it to browsers.
+    pub timing_headers: bool,
+}
+
 #[derive(Debug, Clone)]
 struct RouterState {
     app: AppState,
+    options: RouterOptions,
     segments_json_cache: Arc<RwLock<Option<(u64, Bytes)>>>,
+}
+
+const SERVER_TIMING_HEADER: HeaderName = HeaderName::from_static("server-timing");
+
+struct BlockingRouteOutcome {
+    result: Result<brouter_core::RouteOutput, ExecuteRouteError>,
+    profile_ms: f64,
+    route_ms: f64,
+}
+
+enum ExecuteRouteError {
+    ProfileIo,
+    Route(RoutingError),
 }
 
 /// Build-time version metadata exposed by `GET /api/version`.
@@ -382,15 +405,22 @@ fn current_version_info() -> VersionInfoJson {
 
 /// Builds the complete Axum router with CORS, gzip compression, optional `/mcp`, `/api/docs`, and optional static UI.
 pub fn build_router(state: AppState) -> Router {
+    build_router_with_options(state, RouterOptions::default())
+}
+
+/// Builds the complete Axum router with optional behavior toggles such as `Server-Timing` headers.
+pub fn build_router_with_options(state: AppState, options: RouterOptions) -> Router {
     let ui_dir = state.ui_dist_dir.clone();
     let mcp_cfg = state.mcp.clone();
     let shared_segments = Arc::clone(&state.segments);
     let shared_profiles = Arc::clone(&state.profiles);
     let shared_concurrency = Arc::clone(&state.concurrency);
     let max_running_time = state.max_running_time;
+    let timing_headers = options.timing_headers;
 
     let router_state = RouterState {
         app: state,
+        options,
         segments_json_cache: Arc::new(RwLock::new(None)),
     };
 
@@ -431,9 +461,14 @@ pub fn build_router(state: AppState) -> Router {
     }
 
     // Apply fast gzip compression and permissive CORS ONLY to standard API/static routes
+    let api_cors = if timing_headers {
+        CorsLayer::permissive().expose_headers([SERVER_TIMING_HEADER])
+    } else {
+        CorsLayer::permissive()
+    };
     let mut app = Router::new().merge(
         api.layer(CompressionLayer::new().quality(CompressionLevel::Fastest))
-            .layer(CorsLayer::permissive()),
+            .layer(api_cors),
     );
 
     if let Some(cfg) = mcp_cfg {
@@ -576,7 +611,8 @@ async fn handle_route_get(
     State(state): State<RouterState>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    execute_route(state.app, query).await
+    let timing_headers = state.options.timing_headers;
+    execute_route(state.app, query, timing_headers).await
 }
 
 async fn handle_route_body(
@@ -586,10 +622,15 @@ async fn handle_route_body(
 ) -> Response {
     let text = String::from_utf8_lossy(&body);
     parse_form_urlencoded_into(&text, &mut query);
-    execute_route(state.app, query).await
+    let timing_headers = state.options.timing_headers;
+    execute_route(state.app, query, timing_headers).await
 }
 
-async fn execute_route(state: AppState, raw_params: HashMap<String, String>) -> Response {
+async fn execute_route(
+    state: AppState,
+    raw_params: HashMap<String, String>,
+    timing_headers: bool,
+) -> Response {
     let started = Instant::now();
     let parsed = match parse_route_params(&raw_params) {
         Ok(p) => p,
@@ -598,11 +639,13 @@ async fn execute_route(state: AppState, raw_params: HashMap<String, String>) -> 
             return (StatusCode::BAD_REQUEST, format!("{e}\n")).into_response();
         }
     };
+    let parse_ms = started.elapsed().as_secs_f64() * 1000.0;
     let log_profile = parsed.profile.clone();
     let log_wpts = parsed.request.waypoints.len();
     let log_nogos = parsed.request.nogos.len();
     let log_alt = parsed.request.alternative_idx;
 
+    let queue_started = Instant::now();
     let permit = match tokio::time::timeout(
         queue_wait_timeout(state.max_running_time),
         state.concurrency.clone().acquire_owned(),
@@ -621,6 +664,7 @@ async fn execute_route(state: AppState, raw_params: HashMap<String, String>) -> 
                 .into_response();
         }
     };
+    let queue_ms = queue_started.elapsed().as_secs_f64() * 1000.0;
 
     let cancel = Arc::new(AtomicBool::new(false));
     let _cancel_guard = CancelOnDrop::new(Arc::clone(&cancel));
@@ -638,11 +682,6 @@ async fn execute_route(state: AppState, raw_params: HashMap<String, String>) -> 
     let use_rfc_mime = state.use_rfc_mime_type;
     let explicit_format = parsed.explicit_format;
 
-    enum ExecuteRouteError {
-        ProfileIo,
-        Route(RoutingError),
-    }
-
     let mut handle = tokio::task::spawn_blocking(move || {
         // Hold permit until blocking work completes (temporarily yielded only while parked
         // on idle on-demand .rd5 download waits, honoring cancellation & deadline).
@@ -652,30 +691,54 @@ async fn execute_route(state: AppState, raw_params: HashMap<String, String>) -> 
             Some(deadline),
             Some(Box::new(yielder)),
         );
-        let profile = match profiles.get_compiled(&profile_name, &overrides) {
+        let profile_started = Instant::now();
+        let profile_res = profiles.get_compiled(&profile_name, &overrides);
+        let profile_ms = profile_started.elapsed().as_secs_f64() * 1000.0;
+        let profile = match profile_res {
             Ok(p) => p,
             Err(ProfileStoreError::NotFound(name)) => {
-                return Err(ExecuteRouteError::Route(RoutingError::InvalidRequest(
-                    format!("profile {name} not found"),
-                )));
+                return BlockingRouteOutcome {
+                    result: Err(ExecuteRouteError::Route(RoutingError::InvalidRequest(
+                        format!("profile {name} not found"),
+                    ))),
+                    profile_ms,
+                    route_ms: 0.0,
+                };
             }
             Err(ProfileStoreError::Io(e)) => {
                 tracing::error!(profile = %profile_name, error = %e, "I/O error loading profile");
-                return Err(ExecuteRouteError::ProfileIo);
+                return BlockingRouteOutcome {
+                    result: Err(ExecuteRouteError::ProfileIo),
+                    profile_ms,
+                    route_ms: 0.0,
+                };
             }
             Err(e) => {
-                return Err(ExecuteRouteError::Route(RoutingError::InvalidRequest(
-                    e.to_string(),
-                )));
+                return BlockingRouteOutcome {
+                    result: Err(ExecuteRouteError::Route(RoutingError::InvalidRequest(
+                        e.to_string(),
+                    ))),
+                    profile_ms,
+                    route_ms: 0.0,
+                };
             }
         };
         if worker_cancel.load(Ordering::Relaxed) {
-            return Err(ExecuteRouteError::Route(RoutingError::Cancelled));
+            return BlockingRouteOutcome {
+                result: Err(ExecuteRouteError::Route(RoutingError::Cancelled)),
+                profile_ms,
+                route_ms: 0.0,
+            };
         }
         let engine = RoutingEngine::new(segments, profile);
-        engine
-            .route_with_cancel(&req, worker_cancel)
-            .map_err(ExecuteRouteError::Route)
+        let route_started = Instant::now();
+        let route_res = engine.route_with_cancel(&req, worker_cancel);
+        let route_ms = route_started.elapsed().as_secs_f64() * 1000.0;
+        BlockingRouteOutcome {
+            result: route_res.map_err(ExecuteRouteError::Route),
+            profile_ms,
+            route_ms,
+        }
     });
 
     let res = tokio::select! {
@@ -687,8 +750,13 @@ async fn execute_route(state: AppState, raw_params: HashMap<String, String>) -> 
     };
 
     match res {
-        Ok(Ok(output)) => {
+        Ok(BlockingRouteOutcome {
+            result: Ok(output),
+            profile_ms,
+            route_ms,
+        }) => {
             let dist_m = output.track.as_ref().map_or(0, |t| t.distance);
+            let total_ms = started.elapsed().as_secs_f64() * 1000.0;
             tracing::info!(
                 profile = %log_profile,
                 waypoints = log_wpts,
@@ -718,18 +786,31 @@ async fn execute_route(state: AppState, raw_params: HashMap<String, String>) -> 
             {
                 headers.insert(CONTENT_DISPOSITION, val);
             }
+            if timing_headers {
+                let timing = format!(
+                    "parse;dur={parse_ms:.3}, queue;dur={queue_ms:.3}, profile;dur={profile_ms:.3}, route;dur={route_ms:.3}, total;dur={total_ms:.3}"
+                );
+                if let Ok(val) = HeaderValue::from_str(&timing) {
+                    headers.insert(SERVER_TIMING_HEADER, val);
+                }
+            }
             (StatusCode::OK, headers, output.formatted).into_response()
         }
-        Ok(Err(ExecuteRouteError::ProfileIo)) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal storage error\n",
-        )
-            .into_response(),
-        Ok(Err(ExecuteRouteError::Route(RoutingError::Cancelled))) => {
+        Ok(BlockingRouteOutcome {
+            result: Err(ExecuteRouteError::ProfileIo),
+            ..
+        }) => (StatusCode::INTERNAL_SERVER_ERROR, "internal storage error\n").into_response(),
+        Ok(BlockingRouteOutcome {
+            result: Err(ExecuteRouteError::Route(RoutingError::Cancelled)),
+            ..
+        }) => {
             tracing::warn!(profile = %log_profile, elapsed_ms = started.elapsed().as_millis() as u64, "routing cancelled");
             (StatusCode::REQUEST_TIMEOUT, "routing cancelled\n").into_response()
         }
-        Ok(Err(ExecuteRouteError::Route(RoutingError::Timeout(ms)))) => {
+        Ok(BlockingRouteOutcome {
+            result: Err(ExecuteRouteError::Route(RoutingError::Timeout(ms))),
+            ..
+        }) => {
             tracing::warn!(profile = %log_profile, timeout_ms = ms, "routing timed out");
             (
                 StatusCode::REQUEST_TIMEOUT,
@@ -737,7 +818,10 @@ async fn execute_route(state: AppState, raw_params: HashMap<String, String>) -> 
             )
                 .into_response()
         }
-        Ok(Err(ExecuteRouteError::Route(RoutingError::MapAccess(e)))) => {
+        Ok(BlockingRouteOutcome {
+            result: Err(ExecuteRouteError::Route(RoutingError::MapAccess(e))),
+            ..
+        }) => {
             tracing::error!(
                 profile = %log_profile,
                 waypoints = log_wpts,
@@ -752,7 +836,10 @@ async fn execute_route(state: AppState, raw_params: HashMap<String, String>) -> 
             )
                 .into_response()
         }
-        Ok(Err(ExecuteRouteError::Route(e))) => {
+        Ok(BlockingRouteOutcome {
+            result: Err(ExecuteRouteError::Route(e)),
+            ..
+        }) => {
             tracing::warn!(
                 profile = %log_profile,
                 waypoints = log_wpts,
@@ -1263,6 +1350,143 @@ mod tests {
         assert_eq!(p2[0]["valid_for_bikes"], false);
         let s2 = get_json("/api/segments").await;
         assert_eq!(s2[0]["size_bytes"], 20);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn server_timing_header_is_opt_in_and_reports_stage_durations() {
+        use brouter_map_creator::{MapCreatorConfig, build_segments};
+        use std::time::{SystemTime, UNIX_EPOCH};
+        use tower::ServiceExt;
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("brouter_http_timing_test_{nonce}"));
+        let seg_dir = tmp.join("segments");
+        build_segments(&MapCreatorConfig {
+            pbf_path: PathBuf::from("../../fixtures/map-creator/dreieich.pbf"),
+            lookups_path: PathBuf::from("../../fixtures/profiles2/lookups.dat"),
+            filter_profile_path: PathBuf::from("../../fixtures/profiles2/all.brf"),
+            report_profile_path: Some(PathBuf::from("../../fixtures/profiles2/trekking.brf")),
+            check_profile_path: Some(PathBuf::from("../../fixtures/profiles2/softaccess.brf")),
+            elevation_dir: Some(PathBuf::from("../../fixtures/map-creator")),
+            elevation_fallback_dir: None,
+            output_dir: seg_dir.clone(),
+            skip_encoding_check: true,
+        })
+        .expect("build_segments failed");
+
+        let profiles_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/profiles2");
+        let state = AppState {
+            segments: Arc::new(brouter_mapaccess::FileSegmentSource::new(&seg_dir)),
+            profiles: Arc::new(
+                ProfileStore::new(&profiles_dir.join("lookups.dat"), &profiles_dir, None, None)
+                    .unwrap(),
+            ),
+            concurrency: Arc::new(Semaphore::new(2)),
+            max_running_time: Duration::from_secs(30),
+            use_rfc_mime_type: false,
+            ui_dist_dir: None,
+            mcp: None,
+        };
+        let uri = "/brouter?lonlats=8.720897,50.002515|8.723658,49.997510&profile=trekking&format=geojson&timode=3";
+
+        let default_app = build_router(state.clone());
+        let resp = default_app
+            .oneshot(
+                axum::http::Request::get(uri)
+                    .header("origin", "http://localhost:1234")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            resp.headers().get("server-timing").is_none(),
+            "Server-Timing must be absent unless --timing-headers is enabled"
+        );
+        let default_expose = resp
+            .headers()
+            .get_all("access-control-expose-headers")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(
+            !default_expose.to_ascii_lowercase().contains("server-timing"),
+            "default CORS must not expose Server-Timing, got {default_expose:?}"
+        );
+
+        let timed_app = build_router_with_options(
+            state,
+            RouterOptions {
+                timing_headers: true,
+            },
+        );
+        let resp = timed_app
+            .oneshot(
+                axum::http::Request::get(uri)
+                    .header("origin", "http://localhost:1234")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let header = resp
+            .headers()
+            .get("server-timing")
+            .and_then(|v| v.to_str().ok())
+            .expect("Server-Timing header present when enabled")
+            .to_owned();
+        let expected_names = ["parse", "queue", "profile", "route", "total"];
+        let parts: Vec<&str> = header.split(',').map(str::trim).collect();
+        assert_eq!(
+            parts.len(),
+            expected_names.len(),
+            "unexpected Server-Timing header: {header}"
+        );
+        let mut durations = Vec::new();
+        for (part, expected) in parts.iter().zip(expected_names) {
+            let mut kv = part.split(';');
+            assert_eq!(kv.next().unwrap().trim(), expected, "metric order: {header}");
+            let dur = kv
+                .next()
+                .expect("dur parameter")
+                .trim()
+                .strip_prefix("dur=")
+                .expect("dur= parameter");
+            let value: f64 = dur.parse().expect("numeric duration");
+            assert!(
+                value.is_finite() && value >= 0.0,
+                "duration {expected} must be non-negative finite, got {dur}"
+            );
+            let decimals = dur.split_once('.').map_or(0, |(_, frac)| frac.len());
+            assert_eq!(decimals, 3, "duration must be formatted to 3 decimals: {dur}");
+            durations.push(value);
+        }
+        let total = durations.last().copied().unwrap();
+        let route = durations[3];
+        assert!(
+            total + 0.001 >= route,
+            "total duration {total} must cover route duration {route}"
+        );
+        let expose = resp
+            .headers()
+            .get_all("access-control-expose-headers")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(
+            expose.to_ascii_lowercase().contains("server-timing"),
+            "CORS must expose Server-Timing when enabled, got {expose:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
