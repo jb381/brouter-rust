@@ -88,8 +88,6 @@ pub struct CompiledContext {
     pub expression_node_count: usize,
     /// Sorted, deduplicated indices into foreign context outputs (`way:*`) referenced after constant folding.
     pub foreign_var_indices: Vec<usize>,
-    /// True if this context references at least one foreign variable after constant folding.
-    pub uses_foreign_vars: bool,
     /// True if a variable reads its previous evaluation's value before its first assignment.
     pub(crate) reads_previous_vars: bool,
 }
@@ -802,7 +800,6 @@ fn parse_context_from_global(
     }
     foreign_var_indices.sort_unstable();
     foreign_var_indices.dedup();
-    let uses_foreign_vars = !foreign_var_indices.is_empty();
 
     // The parser introduces a local variable at its first assignment. Only that
     // assignment can read a value left behind by a previous evaluation.
@@ -835,7 +832,6 @@ fn parse_context_from_global(
             max_no_start_key,
             expression_node_count: ctx_state.expression_node_count,
             foreign_var_indices,
-            uses_foreign_vars,
             reads_previous_vars,
         },
         model_class,

@@ -1,6 +1,5 @@
 //! Routing configuration, request parameters, and runtime `RoutingContext`.
 
-use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
@@ -182,7 +181,6 @@ pub struct RoutingRequest {
     pub turn_instruction_mode: Option<TurnInstructionMode>,
     pub heading: Option<i32>,
     pub engine_mode: EngineMode,
-    pub profile_params: HashMap<String, String>,
     pub roundtrip_distance_m: Option<f64>,
     pub roundtrip_direction_deg: Option<f64>,
     pub roundtrip_points: Option<usize>,
@@ -205,7 +203,6 @@ impl RoutingRequest {
             turn_instruction_mode: None,
             heading: None,
             engine_mode: EngineMode::Routing,
-            profile_params: HashMap::new(),
             roundtrip_distance_m: None,
             roundtrip_direction_deg: None,
             roundtrip_points: None,
@@ -229,7 +226,6 @@ pub struct RoutingConfig {
     pub elevation_buffer_reduce: i32,
     pub waypoint_catching_range: f64,
     pub use_dynamic_distance: bool,
-    pub show_speed: bool,
     pub show_speed_profile: bool,
     pub inverse_routing: bool,
     pub show_time: bool,
@@ -287,7 +283,6 @@ impl RoutingConfig {
             elevation_buffer_reduce: (profile.global_var("elevationbufferreduce", 0.0) * 10_000.0) as i32,
             waypoint_catching_range: f64::from(profile.global_var("waypointCatchingRange", 250.0)),
             use_dynamic_distance: profile.global_var("use_dynamic_range", 1.0) == 1.0,
-            show_speed: profile.global_bool("showspeed", false),
             show_speed_profile: profile.global_bool("showSpeedProfile", false),
             inverse_routing: profile.global_bool("inverseRouting", false),
             show_time: profile.global_bool("showtime", false),

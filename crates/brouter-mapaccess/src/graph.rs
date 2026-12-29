@@ -64,11 +64,6 @@ impl BlobRef {
         self.0 != NO_BLOB
     }
 
-    #[inline]
-    pub const fn is_none(self) -> bool {
-        self.0 == NO_BLOB
-    }
-
     /// Returns the dense interned description ID if this handle was created by `push_interned_blob`.
     #[inline]
     pub const fn interned_id(self) -> Option<u32> {
@@ -100,17 +95,6 @@ pub struct OsmNode {
 }
 
 impl OsmNode {
-    pub fn new(coord: RawCoord) -> Self {
-        Self {
-            coord,
-            first_link: NO_LINK,
-            desc: BlobRef::NONE,
-            selev: i16::MIN,
-            visit_id: 0,
-            flags: 0,
-        }
-    }
-
     pub fn new_hollow(coord: RawCoord) -> Self {
         Self {
             coord,
@@ -149,11 +133,6 @@ impl OsmNode {
     #[inline]
     pub fn first_link_id(&self) -> Option<LinkId> {
         (self.first_link != NO_LINK).then_some(LinkId(self.first_link))
-    }
-
-    #[inline]
-    pub fn elev_meters(&self) -> f64 {
-        f64::from(self.selev) / 4.0
     }
 
     /// Returns the dense interned description ID for O(1) evaluator cache lookup, if interned.
@@ -1084,32 +1063,6 @@ impl MicroCacheVisitor for MatchOnlyVisitor<'_> {
     fn on_link_end(&mut self, _: usize, _: usize, _: bool, _: RawCoord, _: Option<&TagValueWrapper>) {}
 }
 
-/// Decodes a statistically compressed `.rd5` micro-cache directly into `GraphArena`
-/// (idiomatic Rust port of `btools.mapaccess.DirectWeaver`).
-pub fn direct_weave(
-    encoded: &[u8],
-    lon_idx: i32,
-    lat_idx: i32,
-    divisor: i32,
-    arena: &mut GraphArena,
-    way_validator: Option<&mut dyn TagValueValidator>,
-    waypoint_matcher: Option<&mut dyn WaypointMatcher>,
-) -> Result<usize> {
-    let mut scratch = WeaveScratch::new();
-    let mut unresolved = Vec::new();
-    direct_weave_with_scratch(
-        encoded,
-        lon_idx,
-        lat_idx,
-        divisor,
-        arena,
-        &mut scratch,
-        &mut unresolved,
-        way_validator,
-        waypoint_matcher,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 fn direct_weave_with_scratch(
     encoded: &[u8],
@@ -1611,9 +1564,6 @@ mod tests {
             self.transfers.push((ilon, ilat));
         }
         fn end(&mut self) {}
-        fn has_match(&self, _: i32, _: i32) -> bool {
-            !self.transfers.is_empty()
-        }
     }
 
     #[test]

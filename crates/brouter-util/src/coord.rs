@@ -11,11 +11,13 @@ pub struct LonLat {
     pub lat: f64,
 }
 
-impl LonLat {
-    #[inline]
-    pub const fn new(lon: f64, lat: f64) -> Self {
-        Self { lon, lat }
-    }
+/// Returns `true` when `(lon, lat)` are finite WGS84 coordinates within `[-180, 180] × [-90, 90]`.
+#[inline]
+pub fn is_valid_lon_lat(lon: f64, lat: f64) -> bool {
+    lon.is_finite()
+        && lat.is_finite()
+        && (-180.0..=180.0).contains(&lon)
+        && (-90.0..=90.0).contains(&lat)
 }
 
 /// BRouter's integer micro-degree coordinate representation.
@@ -50,8 +52,8 @@ impl RawCoord {
     #[inline]
     pub fn to_lon_lat(self) -> LonLat {
         LonLat {
-            lon: (i64::from(self.ilon) - i64::from(Self::LON_OFFSET)) as f64 * 1e-6,
-            lat: (i64::from(self.ilat) - i64::from(Self::LAT_OFFSET)) as f64 * 1e-6,
+            lon: self.lon_deg(),
+            lat: self.lat_deg(),
         }
     }
 
@@ -125,45 +127,48 @@ impl RawCoord {
     pub fn write_lat<W: fmt::Write + ?Sized>(self, out: &mut W) -> fmt::Result {
         Self::write_deg(out, self.ilat, Self::LAT_OFFSET)
     }
-
-    /// Formats `ilon` or `ilat` with exact 6-decimal-place precision matching BRouter GPX/GeoJSON output.
-    pub fn format_deg(raw: i32, offset: i32) -> String {
-        let mut s = String::with_capacity(12);
-        let _ = Self::write_deg(&mut s, raw, offset);
-        s
-    }
-
-    pub fn format_lon(self) -> String {
-        Self::format_deg(self.ilon, Self::LON_OFFSET)
-    }
-
-    pub fn format_lat(self) -> String {
-        Self::format_deg(self.ilat, Self::LAT_OFFSET)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn fmt_deg(raw: i32, offset: i32) -> String {
+        let mut s = String::with_capacity(12);
+        let _ = RawCoord::write_deg(&mut s, raw, offset);
+        s
+    }
+
+    fn fmt_lon(c: RawCoord) -> String {
+        let mut s = String::with_capacity(12);
+        let _ = c.write_lon(&mut s);
+        s
+    }
+
+    fn fmt_lat(c: RawCoord) -> String {
+        let mut s = String::with_capacity(12);
+        let _ = c.write_lat(&mut s);
+        s
+    }
+
     #[test]
     fn coord_round_trip() {
         let c = RawCoord::from_lon_lat(8.720897, 50.002515);
         assert_eq!(c.ilon, 188_720_897);
         assert_eq!(c.ilat, 140_002_515);
-        assert_eq!(c.format_lon(), "8.720897");
-        assert_eq!(c.format_lat(), "50.002515");
+        assert_eq!(fmt_lon(c), "8.720897");
+        assert_eq!(fmt_lat(c), "50.002515");
         assert_eq!(RawCoord::from_packed_id(c.pack_id()), c);
     }
 
     #[test]
     fn negative_coord_formatting() {
         let c = RawCoord::from_lon_lat(-0.123456, -12.000001);
-        assert_eq!(c.format_lon(), "-0.123456");
-        assert_eq!(c.format_lat(), "-12.000001");
-        assert_eq!(RawCoord::format_deg(RawCoord::LON_OFFSET, RawCoord::LON_OFFSET), "0.000000");
-        assert_eq!(RawCoord::format_deg(RawCoord::LON_OFFSET - 1, RawCoord::LON_OFFSET), "-0.000001");
-        assert_eq!(RawCoord::format_deg(RawCoord::LON_OFFSET + 1, RawCoord::LON_OFFSET), "0.000001");
+        assert_eq!(fmt_lon(c), "-0.123456");
+        assert_eq!(fmt_lat(c), "-12.000001");
+        assert_eq!(fmt_deg(RawCoord::LON_OFFSET, RawCoord::LON_OFFSET), "0.000000");
+        assert_eq!(fmt_deg(RawCoord::LON_OFFSET - 1, RawCoord::LON_OFFSET), "-0.000001");
+        assert_eq!(fmt_deg(RawCoord::LON_OFFSET + 1, RawCoord::LON_OFFSET), "0.000001");
     }
 
     #[test]
@@ -174,9 +179,9 @@ mod tests {
         let ll = c.to_lon_lat();
         assert_eq!(ll.lon, c.lon_deg());
         assert_eq!(ll.lat, c.lat_deg());
-        assert_eq!(c.format_lon(), "-2327.483648");
-        assert_eq!(c.format_lat(), "-2237.483648");
-        assert_eq!(RawCoord::format_deg(i32::MIN, i32::MAX), "-4294.967295");
-        assert_eq!(RawCoord::format_deg(i32::MAX, i32::MIN), "4294.967295");
+        assert_eq!(fmt_lon(c), "-2327.483648");
+        assert_eq!(fmt_lat(c), "-2237.483648");
+        assert_eq!(fmt_deg(i32::MIN, i32::MAX), "-4294.967295");
+        assert_eq!(fmt_deg(i32::MAX, i32::MIN), "4294.967295");
     }
 }

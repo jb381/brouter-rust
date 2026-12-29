@@ -9,7 +9,7 @@ use std::sync::Arc;
 use brouter_util::escape_xml10;
 use serde::{Deserialize, Serialize};
 
-use crate::api::{ComputedRoute, WaypointPt, haversine_m, is_valid_lon_lat};
+use crate::api::{ComputedRoute, WaypointPt, compute_geo_bounds, haversine_m, is_valid_lon_lat};
 use crate::enrichment::{PinnedPoi, RouteProjectionIndex};
 
 /// High-contrast jewel/magenta/teal palette for mandatory parcours overlays,
@@ -71,18 +71,7 @@ impl ParcoursSegment {
     }
 
     pub fn geo_bounds(&self) -> Option<(f64, f64, f64, f64)> {
-        if self.points.len() < 2 {
-            return None;
-        }
-        let (mut west, mut east) = (f64::INFINITY, f64::NEG_INFINITY);
-        let (mut south, mut north) = (f64::INFINITY, f64::NEG_INFINITY);
-        for p in self.points.iter() {
-            west = west.min(p.lon);
-            east = east.max(p.lon);
-            south = south.min(p.lat);
-            north = north.max(p.lat);
-        }
-        Some((west, south, east, north))
+        compute_geo_bounds(self.points.iter().map(|p| (p.lon, p.lat)))
     }
 
     pub fn reverse_direction(&mut self) {

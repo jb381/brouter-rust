@@ -106,7 +106,8 @@ impl<'a> BitReader<'a> {
     }
 
     /// Reference slow-path `decodeVarBits2`, bounded to prevent infinite loops on truncated streams.
-    pub fn decode_var_bits_slow(&mut self) -> i32 {
+    #[cfg(test)]
+    fn decode_var_bits_slow(&mut self) -> i32 {
         let mut range = 0u32;
         for _ in 0..31 {
             if self.decode_bit() {
@@ -299,7 +300,8 @@ impl BitWriter {
         }
     }
 
-    pub fn encode_var_bits_slow(&mut self, mut value: u32) {
+    #[cfg(test)]
+    fn encode_var_bits_slow(&mut self, mut value: u32) {
         let mut range = 0u32;
         while value > range {
             self.encode_bit(false);

@@ -24,7 +24,6 @@ tracing.workspace = true
 
 [dev-dependencies]
 criterion = "0.5"
-rmcp = { workspace = true, features = ["client", "transport-io"] }
 
 [[bench]]
 name = "mcp_bench"

@@ -13,14 +13,18 @@ use crate::wasm_engine::{MAX_WASM_TILES_BYTES, WARN_WASM_TILES_BYTES};
 const PAGE_SIZE: usize = 150;
 
 #[component]
-fn LoadMoreBar(visible_count: RwSignal<usize>, total: Signal<usize>) -> impl IntoView {
+pub(crate) fn LoadMoreBar(
+    visible_count: RwSignal<usize>,
+    total: Signal<usize>,
+    #[prop(default = PAGE_SIZE)] page_size: usize,
+) -> impl IntoView {
     move || {
         let total = total.get();
         let limit = visible_count.get().min(total);
         (limit < total).then(|| view! {
             <div class="btn-row" style="margin-top:8px;">
-                <button on:click=move |_| visible_count.update(|n| *n += PAGE_SIZE)>
-                    {format!("Show more (+{})", (total - limit).min(PAGE_SIZE))}
+                <button on:click=move |_| visible_count.update(|n| *n += page_size)>
+                    {format!("Show more (+{})", (total - limit).min(page_size))}
                 </button>
                 <button on:click=move |_| visible_count.set(total)>
                     {format!("Show all ({total})")}

@@ -123,9 +123,6 @@ pub struct VoiceHint {
     pub angle: f32,
     pub lower_bad_way_angle: f32,
     pub higher_bad_way_angle: f32,
-    pub turn_angle_consumed: bool,
-    pub needs_real_turn: bool,
-    pub max_bad_prio: i32,
     pub roundabout_exit: i32,
 }
 
@@ -143,15 +140,8 @@ impl VoiceHint {
             angle: f32::MAX,
             lower_bad_way_angle: -181.0,
             higher_bad_way_angle: 181.0,
-            turn_angle_consumed: false,
-            needs_real_turn: false,
-            max_bad_prio: -1,
             roundabout_exit: 0,
         }
-    }
-
-    pub fn time(&self) -> f32 {
-        self.old_way.as_ref().map_or(0.0, |w| w.time)
     }
 
     pub fn calc_command(&mut self) {
@@ -187,12 +177,6 @@ impl VoiceHint {
             )?;
         }
         Ok(())
-    }
-
-    pub fn format_geometry(&self) -> String {
-        let mut s = String::with_capacity(16 + self.bad_ways.len() * 8);
-        let _ = self.write_geometry(&mut s);
-        s
     }
 }
 
@@ -336,7 +320,6 @@ fn is_180_deg(angle: f32) -> bool {
 #[derive(Debug, Clone, Default)]
 pub struct VoiceHintList {
     pub turn_instruction_mode: TurnInstructionMode,
-    pub transport_mode: u8, // 0=foot, 1=bike, 2=car
     pub list: Vec<VoiceHint>,
 }
 
@@ -359,7 +342,6 @@ pub fn process_voice_hints(
     };
     let mut vhl = VoiceHintList {
         turn_instruction_mode: mode,
-        transport_mode,
         list: Vec::new(),
     };
     // Take ownership of `detour_map` so it is borrowed read-only during the reverse pass
@@ -501,7 +483,6 @@ pub fn process_voice_hints(
                 vh.cmd = cmd;
                 vh.lower_bad_way_angle = lower;
                 vh.higher_bad_way_angle = higher;
-                vh.needs_real_turn = needs_real_turn;
                 vh.distance_to_next = distance;
                 distance = 0.0;
                 results.push(vh);

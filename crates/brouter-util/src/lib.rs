@@ -11,7 +11,7 @@ pub mod xml;
 
 pub use bit_coder::{BitReader, BitWriter};
 pub use byte_io::{ByteReader, ByteWriter, MixReader};
-pub use coord::{LonLat, RawCoord};
+pub use coord::{LonLat, RawCoord, is_valid_lon_lat};
 pub use crc32::{crc32, crc32_update};
 pub use error::{Result, UtilError};
 pub use filter::{ByteArrayUnifier, FastBuildHasher};

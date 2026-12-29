@@ -106,7 +106,6 @@ fn build_track(points: usize, turns: usize) -> OsmTrack {
     }
     track.voice_hints = Some(VoiceHintList {
         turn_instruction_mode: TurnInstructionMode::OsmAndStyle,
-        transport_mode: 1,
         list: hints,
     });
     track

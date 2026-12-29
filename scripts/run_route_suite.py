@@ -34,7 +34,6 @@ import math
 import re
 import shutil
 import socket
-import statistics
 import subprocess
 import sys
 import tempfile
@@ -53,6 +52,7 @@ from bench_common import (
     canonical_geometry_sha256,
     compare_reports,
     deterministic_shuffle,
+    fmt_opt as _fmt_opt,
     latency_stats,
     list_presets,
     parse_server_timing,
@@ -670,29 +670,6 @@ def start_local_server(
 # ---------------------------------------------------------------------------
 # Reporting helpers
 # ---------------------------------------------------------------------------
-
-
-def pct(sorted_vals: list[float], p: float) -> float:
-    """Backward-compatible rounded percentile helper (percentile in 0..100)."""
-    if not sorted_vals:
-        return 0.0
-    from bench_common import quantile
-
-    return round(quantile(sorted_vals, p), 2)
-
-
-def _fmt_opt(value: Any, digits: int = 2, signed: bool = False) -> str:
-    if value is None:
-        return "n/a"
-    try:
-        num = float(value)
-    except (TypeError, ValueError):
-        return "n/a"
-    return f"{num:+.{digits}f}" if signed else f"{num:.{digits}f}"
-
-
-def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    return summarize_latencies(rows)
 
 
 def print_table(title: str, groups: dict[str, dict[str, Any]]) -> None:

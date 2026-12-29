@@ -174,12 +174,6 @@ impl NodePairSet {
     pub fn len(&self) -> usize {
         self.pairs.len()
     }
-
-    pub fn clear(&mut self) {
-        self.pairs.clear();
-        self.temp_pairs.clear();
-        self.freeze_count = 0;
-    }
 }
 
 /// One candidate snapped edge for a waypoint.
@@ -252,7 +246,6 @@ pub struct WaypointMatcherImpl<'a> {
     any_update: bool,
     use_as_start_way: bool,
     max_distance: f64,
-    pub use_dynamic_range: bool,
 }
 
 /// Returns whether waypoint `idx` borders at least one routed leg (or is a non-direct single query)
@@ -270,14 +263,10 @@ pub fn waypoint_needs_snapping(waypoints: &[MatchedWaypoint], idx: usize) -> boo
 impl<'a> WaypointMatcherImpl<'a> {
     pub fn new(
         waypoints: &'a mut [MatchedWaypoint],
-        mut max_distance: f64,
+        max_distance: f64,
         island_pairs: &'a NodePairSet,
     ) -> Self {
-        let mut use_dynamic_range = false;
-        if max_distance < 0.0 {
-            max_distance = -max_distance;
-            use_dynamic_range = true;
-        }
+        let max_distance = max_distance.abs();
 
         let len = waypoints.len();
         for i in 0..len {
@@ -305,25 +294,14 @@ impl<'a> WaypointMatcherImpl<'a> {
             .iter()
             .map(|mwp| make_wp_box(mwp.waypoint, mwp.radius))
             .collect();
-        let mut union_box = WpBox::FULL;
-        let mut has_active_snap = false;
-        for (i, &b) in boxes.iter().enumerate() {
-            if needs_snap[i] {
-                if !has_active_snap {
-                    union_box = b;
-                    has_active_snap = true;
-                } else {
-                    union_box = union_box.union_with(b);
-                }
-            }
-        }
+        let has_active_snap = needs_snap.iter().any(|&v| v);
 
-        Self {
+        let mut matcher = Self {
             waypoints,
             island_pairs,
             needs_snap,
             boxes,
-            union_box,
+            union_box: WpBox::FULL,
             has_active_snap,
             union_dirty: false,
             lon_start: 0,
@@ -335,8 +313,9 @@ impl<'a> WaypointMatcherImpl<'a> {
             any_update: false,
             use_as_start_way: true,
             max_distance,
-            use_dynamic_range,
-        }
+        };
+        matcher.recompute_union();
+        matcher
     }
 
     #[inline]
@@ -605,14 +584,6 @@ impl WaypointMatcher for WaypointMatcherImpl<'_> {
                 }
             }
         }
-    }
-
-    fn has_match(&self, lon: i32, lat: i32) -> bool {
-        self.waypoints.iter().any(|mwp| {
-            mwp.waypoint.ilon == lon
-                && mwp.waypoint.ilat == lat
-                && (mwp.radius < self.max_distance || mwp.crosspoint.is_some())
-        })
     }
 }
 

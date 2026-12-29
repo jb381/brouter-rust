@@ -495,12 +495,6 @@ impl ElevationProvider {
         format!("srtm_{srtm_lon_idx:02}_{srtm_lat_idx:02}")
     }
 
-    pub fn hgt_filename(ilon: i32, ilat: i32) -> (String, i32, i32) {
-        let (lat_deg, lon_deg) = Self::hgt_tile_indices(ilon, ilat);
-        let name = Self::hgt_filename_from_deg(lat_deg, lon_deg);
-        (name, lat_deg, lon_deg)
-    }
-
     fn hgt_filename_from_deg(lat_deg: i32, lon_deg: i32) -> String {
         let lat_pref = if lat_deg < 0 { 'S' } else { 'N' };
         let lon_pref = if lon_deg < 0 { 'W' } else { 'E' };

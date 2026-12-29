@@ -531,7 +531,7 @@ impl MicroCache {
         }
     }
 
-    pub fn empty_non_virgin() -> Self {
+    fn empty_non_virgin() -> Self {
         Self {
             lon_base: 0,
             lat_base: 0,
@@ -553,12 +553,12 @@ impl MicroCache {
     }
 
     #[inline]
-    pub fn expand_id(&self, id32: u32) -> u64 {
+    fn expand_id(&self, id32: u32) -> u64 {
         expand_morton(self.lon_base, self.lat_base, id32).pack_id()
     }
 
     #[inline]
-    pub fn shrink_id(&self, id64: u64) -> u32 {
+    fn shrink_id(&self, id64: u64) -> u32 {
         shrink_morton(self.lon_base, self.lat_base, id64)
     }
 
@@ -964,7 +964,7 @@ impl MicroCacheBuilder {
         )
     }
 
-    pub fn from_frame(lon_base: i32, lat_base: i32, cell_size: i32) -> Self {
+    fn from_frame(lon_base: i32, lat_base: i32, cell_size: i32) -> Self {
         Self {
             lon_base,
             lat_base,

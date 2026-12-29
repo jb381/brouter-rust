@@ -64,18 +64,6 @@ ROAD_LONG_PROFILES = [
     "vibepacking",
 ]
 
-ULTRA_PROFILES = [
-    "fastbike",
-    "trekking",
-    "car-vario",
-    "car-vario-nocost",
-    "vm-forum-velomobil-schnell",
-    "gravel",
-    "moped",
-    "tretvieh",
-    "vibepacking",
-]
-
 REQUIRED_TILES = ["E5_N45", "E5_N50", "E10_N45", "E10_N50"]
 
 TILE_BOUNDS: dict[str, dict[str, float]] = {

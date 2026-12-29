@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use brouter_core::{
     EngineMode, NogoArea, OutputFormat, Poi, RoutingRequest, TurnInstructionMode, WaypointInput,
 };
-use brouter_util::RawCoord;
+use brouter_util::{RawCoord, is_valid_lon_lat};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -136,11 +136,7 @@ fn parse_bool_flag(params: &HashMap<String, String>, key: &str) -> bool {
 }
 
 fn check_lon_lat(name: &'static str, lon: f64, lat: f64) -> Result<(), ParamError> {
-    if !lon.is_finite()
-        || !lat.is_finite()
-        || !(-180.0..=180.0).contains(&lon)
-        || !(-90.0..=90.0).contains(&lat)
-    {
+    if !is_valid_lon_lat(lon, lat) {
         return Err(ParamError::Invalid {
             name,
             message: format!("coordinate out of range: ({lon}, {lat})"),

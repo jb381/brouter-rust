@@ -152,7 +152,7 @@ fn noisy_diff_and_tag_value_two_pass_round_trip() {
             }
         }
         let mut r = StatBitReader::new(&bytes);
-        let dec_tags = TagValueDecoder::from_reader(r.inner_mut(), None);
+        let dec_tags = TagValueDecoder::try_from_reader(r.inner_mut(), None).expect("tag decoder");
         let dec_diff = NoisyDiffDecoder::from_reader(&mut r).expect("diff decoder");
 
         for (i, &expected) in values.iter().enumerate() {
