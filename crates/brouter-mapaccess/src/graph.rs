@@ -4,11 +4,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use brouter_codec::{
-    MicroCacheVisitor, TagValueValidator, TagValueWrapper, WaypointMatcher, decode_micro_cache,
-};
+use brouter_codec::{DecodedTile, TileLink, TileRestriction, TileVisitor, WaypointMatcher};
 use brouter_expressions::WayEvaluator;
-use brouter_util::{ByteWriter, FastBuildHasher, RawCoord};
+use brouter_util::{FastBuildHasher, RawCoord};
 
 use crate::error::{MapAccessError, Result};
 use crate::geometry::{TransferNode, decode_geometry};
@@ -38,6 +36,9 @@ const OVERFLOW_BLOB_BIT: u32 = 0x4000_0000;
 const BLOB_PAYLOAD_MASK: u32 = 0x3fff_ffff;
 /// Maximum byte length encoded inline with a 1- or 2-byte LEB128 length prefix inside `blobs`.
 const MAX_INLINE_BLOB_LEN: usize = 16_383;
+/// Tiles a request keeps at hand itself, so sources without a tile cache (offline routing in the
+/// browser, `--tile-cache-mb 0`) decode them only once.
+const MAX_REUSED_TILES_BYTES: usize = 8 * 1024 * 1024;
 /// Threshold above which `NodesCache::reset_graph` releases arena backing allocations instead of reusing.
 const ARENA_RELEASE_THRESHOLD_BYTES: usize = 4 * 1024 * 1024;
 
@@ -831,41 +832,15 @@ fn match_reverse_link(
     true
 }
 
-/// Reusable per-tile decoding scratch buffers hoisted onto `NodesCache`.
-///
-/// Safety invariant: `way_desc_blobs` and `node_desc_blobs` cache unowned raw pointers
-/// into the active `decode_micro_cache` decoder tree and MUST be cleared before and after
-/// every single tile decode (enforced via `Drop` on both visitors and explicit clears).
-#[derive(Debug)]
+/// Reusable buffers for loading a tile, hoisted onto `NodesCache`.
+#[derive(Debug, Default)]
 struct WeaveScratch {
     direct_node_ids: Vec<NodeId>,
     match_node_ids: Vec<Option<NodeId>>,
-    geom_writer: ByteWriter,
     trans_scratch: Vec<TransferNode>,
-    way_desc_blobs: HashMap<usize, BlobRef, FastBuildHasher>,
-    node_desc_blobs: HashMap<usize, BlobRef, FastBuildHasher>,
-}
-
-impl WeaveScratch {
-    fn new() -> Self {
-        Self {
-            direct_node_ids: Vec::new(),
-            match_node_ids: Vec::new(),
-            geom_writer: ByteWriter::with_capacity(128),
-            trans_scratch: Vec::new(),
-            way_desc_blobs: HashMap::default(),
-            node_desc_blobs: HashMap::default(),
-        }
-    }
-
-    fn clear_decode_state(&mut self) {
-        self.direct_node_ids.clear();
-        self.match_node_ids.clear();
-        self.geom_writer.clear();
-        self.trans_scratch.clear();
-        self.way_desc_blobs.clear();
-        self.node_desc_blobs.clear();
-    }
+    /// Interned descriptions by position in the tile's tag tables.
+    way_desc_blobs: Vec<Option<BlobRef>>,
+    node_desc_blobs: Vec<Option<BlobRef>>,
 }
 
 struct DirectWeaveVisitor<'a> {
@@ -874,16 +849,15 @@ struct DirectWeaveVisitor<'a> {
     unresolved_reverse: &'a mut Vec<RawCoord>,
 }
 
-impl Drop for DirectWeaveVisitor<'_> {
-    fn drop(&mut self) {
-        self.scratch.clear_decode_state();
-    }
-}
-
-impl MicroCacheVisitor for DirectWeaveVisitor<'_> {
-    fn on_header(&mut self, _faid: &[u32], coords: &[RawCoord], _net_data_size: usize) {
-        self.scratch.direct_node_ids.clear();
-        self.scratch.direct_node_ids.reserve(coords.len());
+impl TileVisitor for DirectWeaveVisitor<'_> {
+    fn on_nodes(&mut self, tile: &DecodedTile, coords: &[RawCoord]) {
+        let scratch = &mut *self.scratch;
+        scratch.way_desc_blobs.clear();
+        scratch.way_desc_blobs.resize(tile.way_tag_count(), None);
+        scratch.node_desc_blobs.clear();
+        scratch.node_desc_blobs.resize(tile.node_tag_count(), None);
+        scratch.direct_node_ids.clear();
+        scratch.direct_node_ids.reserve(coords.len());
         for &coord in coords {
             let nid = self.arena.get_or_create_hollow(coord);
             let node = self.arena.node_mut(nid);
@@ -891,87 +865,47 @@ impl MicroCacheVisitor for DirectWeaveVisitor<'_> {
                 node.set_hollow(false);
                 node.visit_id = 1;
             }
-            self.scratch.direct_node_ids.push(nid);
+            scratch.direct_node_ids.push(nid);
         }
     }
 
-    fn on_restriction(
-        &mut self,
-        n: usize,
-        exceptions: i16,
-        is_positive: bool,
-        from_lon: i32,
-        from_lat: i32,
-        to_lon: i32,
-        to_lat: i32,
-    ) {
+    fn on_restriction(&mut self, r: &TileRestriction) {
         self.arena.add_restriction(
-            self.scratch.direct_node_ids[n],
+            self.scratch.direct_node_ids[r.node_idx],
             TurnRestriction {
-                exceptions,
-                is_positive,
-                from_lon,
-                from_lat,
-                to_lon,
-                to_lat,
+                exceptions: r.exceptions,
+                is_positive: r.is_positive,
+                from_lon: r.from.ilon,
+                from_lat: r.from.ilat,
+                to_lon: r.to.ilon,
+                to_lat: r.to.ilat,
             },
         );
     }
 
-    fn on_node_meta(&mut self, n: usize, selev: i16, node_tags: Option<&TagValueWrapper>) {
-        let nid = self.scratch.direct_node_ids[n];
-        let node_blob = match node_tags {
-            Some(w) => *self
-                .scratch
-                .node_desc_blobs
-                .entry(w.data.as_ptr() as usize)
-                .or_insert_with(|| self.arena.push_interned_blob(&w.data)),
+    fn on_node(&mut self, node_idx: usize, selev: i16, tags: Option<(usize, &[u8])>) {
+        let nid = self.scratch.direct_node_ids[node_idx];
+        let node_blob = match tags {
+            Some((tag_idx, data)) => *self.scratch.node_desc_blobs[tag_idx]
+                .get_or_insert_with(|| self.arena.push_interned_blob(data)),
             None => BlobRef::NONE,
         };
         self.arena.node_mut(nid).selev = selev;
         self.arena.set_node_description(nid, node_blob);
     }
 
-    fn on_link_start(
-        &mut self,
-        _n: usize,
-        _target_idx: usize,
-        _is_reverse: bool,
-        _dlon: i32,
-        _dlat: i32,
-        _way_tags: Option<&TagValueWrapper>,
-    ) {
-        self.scratch.geom_writer.clear();
-    }
-
-    fn on_transfer_node(
-        &mut self,
-        dlon: i32,
-        dlat: i32,
-        ele_diff: i32,
-        way_tags: Option<&TagValueWrapper>,
-    ) {
-        if way_tags.is_some() {
-            self.scratch.geom_writer.write_var_i32(dlon);
-            self.scratch.geom_writer.write_var_i32(dlat);
-            self.scratch.geom_writer.write_var_i32(ele_diff);
-        }
-    }
-
     fn on_reverse_match(
         &mut self,
-        n: usize,
-        link_coord: RawCoord,
-        way_tags: &TagValueWrapper,
+        link: &TileLink<'_>,
         use_as_start: bool,
         m: &mut dyn WaypointMatcher,
     ) {
-        let nid = self.scratch.direct_node_ids[n];
+        let nid = self.scratch.direct_node_ids[link.node_idx];
         let _ = match_reverse_link(
             self.arena,
             nid,
-            link_coord,
-            &way_tags.data,
+            link.target,
+            link.tags,
             use_as_start,
             &mut self.scratch.trans_scratch,
             self.unresolved_reverse,
@@ -979,36 +913,24 @@ impl MicroCacheVisitor for DirectWeaveVisitor<'_> {
         );
     }
 
-    fn on_link_end(
-        &mut self,
-        n: usize,
-        target_idx: usize,
-        is_reverse: bool,
-        link_coord: RawCoord,
-        way_tags: Option<&TagValueWrapper>,
-    ) {
-        if let Some(wt) = way_tags {
-            let nid = self.scratch.direct_node_ids[n];
-            let geometry = if !self.scratch.geom_writer.is_empty() {
-                self.arena.push_blob(self.scratch.geom_writer.as_slice())
-            } else {
-                BlobRef::NONE
-            };
-            let desc = *self
-                .scratch
-                .way_desc_blobs
-                .entry(wt.data.as_ptr() as usize)
-                .or_insert_with(|| self.arena.push_interned_blob(&wt.data));
+    fn on_link(&mut self, link: &TileLink<'_>) {
+        let nid = self.scratch.direct_node_ids[link.node_idx];
+        let geometry = if link.geometry.is_empty() {
+            BlobRef::NONE
+        } else {
+            self.arena.push_blob(link.geometry)
+        };
+        let desc = *self.scratch.way_desc_blobs[link.tag_idx]
+            .get_or_insert_with(|| self.arena.push_interned_blob(link.tags));
 
-            if target_idx != n {
-                let target_nid = self.scratch.direct_node_ids[target_idx];
-                self.arena
-                    .push_link_blobs(nid, target_nid, is_reverse, desc, geometry);
-            } else {
-                self.arena
-                    .add_external_link_blobs(nid, link_coord, is_reverse, desc, geometry);
-                self.arena.node_mut(nid).visit_id = 1;
-            }
+        if link.target_idx != link.node_idx {
+            let target_nid = self.scratch.direct_node_ids[link.target_idx];
+            self.arena
+                .push_link_blobs(nid, target_nid, link.is_reverse, desc, geometry);
+        } else {
+            self.arena
+                .add_external_link_blobs(nid, link.target, link.is_reverse, desc, geometry);
+            self.arena.node_mut(nid).visit_id = 1;
         }
     }
 }
@@ -1019,82 +941,35 @@ struct MatchOnlyVisitor<'a> {
     unresolved_reverse: &'a mut Vec<RawCoord>,
 }
 
-impl Drop for MatchOnlyVisitor<'_> {
-    fn drop(&mut self) {
-        self.scratch.clear_decode_state();
-    }
-}
-
-impl MicroCacheVisitor for MatchOnlyVisitor<'_> {
-    fn on_header(&mut self, _: &[u32], coords: &[RawCoord], _: usize) {
+impl TileVisitor for MatchOnlyVisitor<'_> {
+    fn on_nodes(&mut self, _tile: &DecodedTile, coords: &[RawCoord]) {
         self.scratch.match_node_ids.clear();
-        self.scratch.match_node_ids.reserve(coords.len());
-        for &c in coords {
-            self.scratch.match_node_ids.push(self.arena.node_id(c));
-        }
+        self.scratch
+            .match_node_ids
+            .extend(coords.iter().map(|&c| self.arena.node_id(c)));
     }
-    fn on_restriction(&mut self, _: usize, _: i16, _: bool, _: i32, _: i32, _: i32, _: i32) {}
-    fn on_node_meta(&mut self, _: usize, _: i16, _: Option<&TagValueWrapper>) {}
-    fn on_link_start(&mut self, _: usize, _: usize, _: bool, _: i32, _: i32, _: Option<&TagValueWrapper>) {}
-    fn on_transfer_node(&mut self, _: i32, _: i32, _: i32, _: Option<&TagValueWrapper>) {}
+
     fn on_reverse_match(
         &mut self,
-        n: usize,
-        link_coord: RawCoord,
-        way_tags: &TagValueWrapper,
+        link: &TileLink<'_>,
         use_as_start: bool,
         m: &mut dyn WaypointMatcher,
     ) {
-        let Some(nid) = self.scratch.match_node_ids.get(n).copied().flatten() else {
-            self.unresolved_reverse.push(link_coord);
+        let Some(nid) = self.scratch.match_node_ids[link.node_idx] else {
+            self.unresolved_reverse.push(link.target);
             return;
         };
         let _ = match_reverse_link(
             self.arena,
             nid,
-            link_coord,
-            &way_tags.data,
+            link.target,
+            link.tags,
             use_as_start,
             &mut self.scratch.trans_scratch,
             self.unresolved_reverse,
             m,
         );
     }
-    fn on_link_end(&mut self, _: usize, _: usize, _: bool, _: RawCoord, _: Option<&TagValueWrapper>) {}
-}
-
-#[allow(clippy::too_many_arguments)]
-fn direct_weave_with_scratch(
-    encoded: &[u8],
-    lon_idx: i32,
-    lat_idx: i32,
-    divisor: i32,
-    arena: &mut GraphArena,
-    scratch: &mut WeaveScratch,
-    unresolved_reverse: &mut Vec<RawCoord>,
-    way_validator: Option<&mut dyn TagValueValidator>,
-    waypoint_matcher: Option<&mut dyn WaypointMatcher>,
-) -> Result<usize> {
-    scratch.clear_decode_state();
-    unresolved_reverse.clear();
-    if encoded.is_empty() {
-        return Ok(0);
-    }
-    let mut visitor = DirectWeaveVisitor {
-        arena,
-        scratch,
-        unresolved_reverse,
-    };
-    decode_micro_cache(
-        encoded,
-        lon_idx,
-        lat_idx,
-        divisor,
-        way_validator,
-        waypoint_matcher,
-        &mut visitor,
-    )
-    .map_err(Into::into)
 }
 
 #[derive(Debug)]
@@ -1161,6 +1036,10 @@ pub struct NodesCache {
     osm_files: HashMap<(i32, i32), CachedOsmFile, FastBuildHasher>,
     woven_tiles: HashMap<(i32, i32), WovenTileBits, FastBuildHasher>,
     weave_scratch: WeaveScratch,
+    /// Tiles loaded first, which are the ones around the waypoints. Matching and every search
+    /// after [`Self::reset_graph`] load them again.
+    tiles: HashMap<(i32, i32, usize), Arc<DecodedTile>, FastBuildHasher>,
+    tiles_bytes: usize,
     pub arena: GraphArena,
     pub first_file_access_failed: bool,
     pub first_file_access_name: Option<String>,
@@ -1178,7 +1057,9 @@ impl NodesCache {
             lookup_version,
             osm_files: HashMap::default(),
             woven_tiles: HashMap::default(),
-            weave_scratch: WeaveScratch::new(),
+            weave_scratch: WeaveScratch::default(),
+            tiles: HashMap::default(),
+            tiles_bytes: 0,
             arena: GraphArena::new(),
             first_file_access_failed: false,
             first_file_access_name: None,
@@ -1194,11 +1075,10 @@ impl NodesCache {
         if self.arena.memory_stats().total_bytes() > ARENA_RELEASE_THRESHOLD_BYTES {
             self.arena = GraphArena::new();
             self.woven_tiles = HashMap::default();
-            self.weave_scratch = WeaveScratch::new();
+            self.weave_scratch = WeaveScratch::default();
         } else {
             self.arena.clear();
             self.woven_tiles.clear();
-            self.weave_scratch.clear_decode_state();
         }
         self.first_file_access_failed = false;
         self.first_file_access_name = None;
@@ -1250,6 +1130,22 @@ impl NodesCache {
         Ok(entry.file.as_ref())
     }
 
+    fn read_tile(&mut self, osmf: &Arc<OsmFile>, sub_idx: usize) -> Result<Option<Arc<DecodedTile>>> {
+        let key = (osmf.lon_degree, osmf.lat_degree, sub_idx);
+        if let Some(tile) = self.tiles.get(&key) {
+            return Ok(Some(Arc::clone(tile)));
+        }
+        let tile = self.source.read_tile(osmf, sub_idx)?;
+        if let Some(tile) = &tile {
+            let bytes = self.tiles_bytes + tile.memory_bytes();
+            if bytes <= MAX_REUSED_TILES_BYTES {
+                self.tiles_bytes = bytes;
+                self.tiles.insert(key, Arc::clone(tile));
+            }
+        }
+        Ok(tile)
+    }
+
     /// Loads and weaves the 1/32° tile containing `(ilon, ilat)` into `self.arena` if not yet woven.
     pub fn load_tile_for(
         &mut self,
@@ -1295,42 +1191,29 @@ impl NodesCache {
         }
 
         let osmf = Arc::clone(&self.osm_files.get(&(lon_degree, lat_degree)).unwrap().file);
-        let Some(payload) = self.source.read_verified_sub_tile(&osmf, sub_idx)? else {
+        let Some(tile) = self.read_tile(&osmf, sub_idx)? else {
             self.mark_woven(lon_degree, lat_degree, sub_idx, divisor);
             return Ok(true);
         };
 
         way_eval.set_decode_forbidden(self.detailed);
         let mut unresolved_reverse: Vec<RawCoord> = Vec::new();
+        let tile_matcher = matcher.as_mut().map(|m| &mut **m as &mut dyn WaypointMatcher);
         if was_woven {
             // Already woven; run waypoint matcher pass over tile while resolving reverse geometry from arena
-            self.weave_scratch.clear_decode_state();
             let mut visitor = MatchOnlyVisitor {
                 arena: &self.arena,
                 scratch: &mut self.weave_scratch,
                 unresolved_reverse: &mut unresolved_reverse,
             };
-            let _ = decode_micro_cache(
-                &payload,
-                lon_idx,
-                lat_idx,
-                divisor,
-                Some(way_eval as &mut dyn TagValueValidator),
-                matcher.as_mut().map(|m| &mut **m as &mut dyn WaypointMatcher),
-                &mut visitor,
-            )?;
+            tile.replay(way_eval, tile_matcher, &mut visitor)?;
         } else {
-            let _ = direct_weave_with_scratch(
-                &payload,
-                lon_idx,
-                lat_idx,
-                divisor,
-                &mut self.arena,
-                &mut self.weave_scratch,
-                &mut unresolved_reverse,
-                Some(way_eval as &mut dyn TagValueValidator),
-                matcher.as_mut().map(|m| &mut **m as &mut dyn WaypointMatcher),
-            )?;
+            let mut visitor = DirectWeaveVisitor {
+                arena: &mut self.arena,
+                scratch: &mut self.weave_scratch,
+                unresolved_reverse: &mut unresolved_reverse,
+            };
+            tile.replay(way_eval, tile_matcher, &mut visitor)?;
             self.mark_woven(lon_degree, lat_degree, sub_idx, divisor);
         }
 
@@ -1576,7 +1459,7 @@ mod tests {
         let n_target = arena.get_or_create_hollow(c_target);
         let n_other = arena.get_or_create_hollow(c_other);
 
-        let mut gw = ByteWriter::new();
+        let mut gw = brouter_util::ByteWriter::new();
         // Stored forward from n_target -> n0 (so relative to c_target: -500, +250)
         gw.write_var_i32(-500);
         gw.write_var_i32(250);
@@ -1588,15 +1471,20 @@ mod tests {
         arena.push_link_blobs(n0, n_target, true, BlobRef::NONE, geom_blob);
         arena.push_link_blobs(n0, n_other, false, BlobRef::NONE, BlobRef::NONE);
 
-        let mut scratch = WeaveScratch::new();
+        let mut scratch = WeaveScratch::default();
         scratch.direct_node_ids.push(n0);
         let mut unresolved = Vec::new();
         let mut matcher = RecordingMatcher {
             transfers: Vec::new(),
         };
-        let dummy_tags = TagValueWrapper {
-            data: Arc::from([]),
-            access_type: brouter_codec::AccessType::Normal,
+        let reverse_link = |target| TileLink {
+            node_idx: 0,
+            target_idx: 0,
+            target,
+            is_reverse: true,
+            tag_idx: 0,
+            tags: &[],
+            geometry: &[],
         };
         {
             let mut visitor = DirectWeaveVisitor {
@@ -1604,12 +1492,9 @@ mod tests {
                 scratch: &mut scratch,
                 unresolved_reverse: &mut unresolved,
             };
-            visitor.on_reverse_match(0, c_target, &dummy_tags, true, &mut matcher);
+            visitor.on_reverse_match(&reverse_link(c_target), true, &mut matcher);
         }
         assert_eq!(matcher.transfers, vec![(188_000_500, 140_000_250)]);
-        assert!(scratch.way_desc_blobs.is_empty());
-        assert!(scratch.node_desc_blobs.is_empty());
-        assert!(scratch.direct_node_ids.is_empty());
 
         // MatchOnlyVisitor must also resolve reverse transfer nodes on already-woven tiles
         scratch.match_node_ids.push(Some(n0));
@@ -1622,7 +1507,7 @@ mod tests {
                 scratch: &mut scratch,
                 unresolved_reverse: &mut unresolved,
             };
-            rematch.on_reverse_match(0, c_target, &dummy_tags, true, &mut rematch_rec);
+            rematch.on_reverse_match(&reverse_link(c_target), true, &mut rematch_rec);
         }
         assert_eq!(rematch_rec.transfers, vec![(188_000_500, 140_000_250)]);
 
@@ -1630,7 +1515,6 @@ mod tests {
         let c_unloaded = RawCoord::new(188_002_000, 140_000_000);
         let n_unloaded = arena.get_or_create_hollow(c_unloaded);
         arena.push_link_blobs(n0, n_unloaded, true, BlobRef::NONE, BlobRef::NONE);
-        scratch.match_node_ids.push(Some(n0));
         unresolved.clear();
         let mut unresolved_rec = RecordingMatcher {
             transfers: Vec::new(),
@@ -1641,13 +1525,7 @@ mod tests {
                 scratch: &mut scratch,
                 unresolved_reverse: &mut unresolved,
             };
-            rematch_unresolved.on_reverse_match(
-                0,
-                c_unloaded,
-                &dummy_tags,
-                true,
-                &mut unresolved_rec,
-            );
+            rematch_unresolved.on_reverse_match(&reverse_link(c_unloaded), true, &mut unresolved_rec);
         }
         assert!(unresolved_rec.transfers.is_empty());
         assert_eq!(unresolved, vec![c_unloaded]);

@@ -4,9 +4,11 @@
 use std::cell::Cell;
 use std::sync::Arc;
 
-use brouter_expressions::{CompiledProfile, NodeBuiltins, NodeEvaluator, WayBuiltins, WayEvaluator};
+use brouter_expressions::{
+    CompiledProfile, ElevationDivs, NodeBuiltins, NodeEvaluator, WayBuiltins, WayEvaluator,
+};
 use brouter_mapaccess::{GraphArena, LinkId, NodeId, TransferNode, decode_geometry, is_turn_forbidden};
-use brouter_util::{RawCoord, calc_angle, lon_lat_to_meter_scales};
+use brouter_util::{RawCoord, calc_angle, calc_cos_angle, lon_lat_to_meter_scales};
 
 use crate::config::{SearchContext, SegmentTarget};
 use crate::track::{MessageData, OsmTrack, PathElement};
@@ -400,7 +402,7 @@ impl SearchModel for StdSearchModel {
 
     #[inline]
     fn link_precomp(&self, wb: WayBuiltins) -> Option<ModelLinkPrecomp> {
-        Some(ModelLinkPrecomp::Std(StdElevationDivs::from_way(wb)))
+        Some(ModelLinkPrecomp::Std(wb.elevation_divs))
     }
 
     #[inline]
@@ -786,50 +788,6 @@ fn apply_nogo_cost(cost: &mut i32, nogo_cost: f64) -> bool {
     true
 }
 
-/// Precomputed link-invariant integer divisors for `StdModel` elevation hysteresis.
-#[doc(hidden)]
-#[derive(Debug, Clone, Copy)]
-pub struct StdElevationDivs {
-    downhill_cost_div: i32,
-    downhill_max_slope_div: i32,
-    uphill_cost_div: i32,
-    uphill_max_slope_div: i32,
-}
-
-impl StdElevationDivs {
-    #[inline]
-    fn from_way(wb: WayBuiltins) -> Self {
-        let mut downhill_cost_div = wb.downhill_cost as i32;
-        if downhill_cost_div > 0 {
-            downhill_cost_div = 1_000_000 / downhill_cost_div;
-        }
-        let mut downhill_max_slope_div = wb.downhill_max_slope_cost as i32;
-        if downhill_max_slope_div > 0 {
-            downhill_max_slope_div = 1_000_000 / downhill_max_slope_div;
-        } else {
-            downhill_max_slope_div = downhill_cost_div;
-        }
-
-        let mut uphill_cost_div = wb.uphill_cost as i32;
-        if uphill_cost_div > 0 {
-            uphill_cost_div = 1_000_000 / uphill_cost_div;
-        }
-        let mut uphill_max_slope_div = wb.uphill_max_slope_cost as i32;
-        if uphill_max_slope_div > 0 {
-            uphill_max_slope_div = 1_000_000 / uphill_max_slope_div;
-        } else {
-            uphill_max_slope_div = uphill_cost_div;
-        }
-
-        Self {
-            downhill_cost_div,
-            downhill_max_slope_div,
-            uphill_cost_div,
-            uphill_max_slope_div,
-        }
-    }
-}
-
 /// Precomputed link-invariant speed/energy thresholds for `KinematicModel`.
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy)]
@@ -860,7 +818,7 @@ impl KinematicLinkParams {
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy)]
 pub enum ModelLinkPrecomp {
-    Std(StdElevationDivs),
+    Std(ElevationDivs),
     Kinematic(KinematicLinkParams),
 }
 
@@ -1146,7 +1104,8 @@ pub(crate) fn advance_prepared_link<M: SearchModel>(
         && prepared.source_node_desc.is_some()
         && (ctx.config.cost_to_left_from_h.iter().any(|&c| c != 0)
             || ctx.config.cost_to_right_from_h.iter().any(|&c| c != 0));
-    let need_angle_base = model.is_kinematic() || wb.turn_cost != 0.0;
+    let needs_degrees = model.is_kinematic();
+    let need_angle_base = needs_degrees || wb.turn_cost != 0.0;
 
     let n_sections = prepared.sections.len();
     for (nsection, se) in prepared.sections.iter().enumerate() {
@@ -1213,8 +1172,12 @@ pub(crate) fn advance_prepared_link<M: SearchModel>(
                     lat0 = lat1 - (lat2 - lat1);
                 }
             }
-            let ang = calc_angle(lon0, lat0, lon1, lat1, lon2, lat2);
-            (ang.angle_deg, ang.cos_angle)
+            if needs_degrees || (nsection == 0 && crossing_possible) {
+                let ang = calc_angle(lon0, lat0, lon1, lat1, lon2, lat2);
+                (ang.angle_deg, ang.cos_angle)
+            } else {
+                (0.0, calc_cos_angle(lon0, lat0, lon1, lat1, lon2, lat2))
+            }
         } else {
             (0.0, 1.0)
         };
@@ -1505,7 +1468,9 @@ fn advance_link_impl<M: SearchModel, const RECORD_DETAIL: bool>(
         && source_node_desc.is_some()
         && (ctx.config.cost_to_left_from_h.iter().any(|&c| c != 0)
             || ctx.config.cost_to_right_from_h.iter().any(|&c| c != 0));
-    let need_angle_base = RECORD_DETAIL || model.is_kinematic() || wb.turn_cost != 0.0;
+    // `StdModel` only looks at the degrees for messages and crossing costs.
+    let needs_degrees = RECORD_DETAIL || model.is_kinematic();
+    let need_angle_base = needs_degrees || wb.turn_cost != 0.0;
 
     for nsection in 0..n_sections {
         path.origin_lon = lon1;
@@ -1627,8 +1592,12 @@ fn advance_link_impl<M: SearchModel, const RECORD_DETAIL: bool>(
                 }
             }
 
-            let ang = calc_angle(lon0, lat0, lon1, lat1, lon2, lat2);
-            (ang.angle_deg, ang.cos_angle)
+            if needs_degrees || (nsection == 0 && crossing_possible) {
+                let ang = calc_angle(lon0, lat0, lon1, lat1, lon2, lat2);
+                (ang.angle_deg, ang.cos_angle)
+            } else {
+                (0.0, calc_cos_angle(lon0, lat0, lon1, lat1, lon2, lat2))
+            }
         } else {
             (0.0, 1.0)
         };
@@ -1817,7 +1786,7 @@ fn process_std_section<const DETAIL_MODE: bool>(
     profile: &CompiledProfile,
     source_node_desc: Option<&[u8]>,
     wb: WayBuiltins,
-    divs: StdElevationDivs,
+    divs: ElevationDivs,
     dist: i32,
     delta_h: f64,
     angle: f64,

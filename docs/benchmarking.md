@@ -150,7 +150,7 @@ Key options:
   integer `N` warms the first `N` selected routes.
 - `--cache-mode warm|tile-disabled|cold-source` (legacy `--cold-cache` aliases
   `tile-disabled`):
-  - `warm` reuses a shared `FileSegmentSource` with a 64 MiB micro-tile LRU
+  - `warm` reuses a shared `FileSegmentSource` with a 128 MiB decoded micro-tile cache
     (`--tile-cache-mib`).
   - `tile-disabled` disables the micro-tile LRU (`0` MiB cache).
   - `cold-source` creates a fresh `FileSegmentSource` per route.

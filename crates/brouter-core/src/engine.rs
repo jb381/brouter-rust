@@ -1,8 +1,7 @@
 //! 2-pass guided A\* routing engine with alternative routes, roundtrip mode,
 //! beeline segments, island detection, and `GetElev`/`GetInfo`.
 
-use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 #[cfg(not(target_arch = "wasm32"))]
@@ -15,7 +14,7 @@ use brouter_mapaccess::{
 };
 use brouter_util::{
     FastBuildHasher, RawCoord, SegmentGeo, calc_angle, destination, distance,
-    lon_lat_to_meter_scales,
+    lon_lat_to_meter_scales, whole_meters,
 };
 
 use crate::config::{
@@ -30,32 +29,12 @@ use crate::model::{
     PrePath, PreparedLink, SearchModel, SearchModelState, SectionGeoEval, StdModelState,
     StdSearchModel, advance_link, advance_prepared_link,
 };
+use crate::open_queue::OpenQueue;
 use crate::track::{MessageData, OsmTrack, PathElement};
 use crate::voice_hints::process_voice_hints;
 
 const MAX_NODES_ISLAND_CHECK: usize = 500;
 const MAX_DYNAMIC_RANGE: f64 = 60_000.0;
-
-#[derive(Debug, Clone, Copy)]
-struct OpenEntry {
-    /// Packed min-heap sort key: upper 32 bits = sign-flipped `f_cost`, lower 32 bits = `seq`,
-    /// bitwise-inverted so Rust's max-heap `BinaryHeap` pops minimum `(f_cost, seq)` in a single
-    /// `u64` comparison.
-    inv_key: u64,
-    path_idx: u32,
-}
-
-impl OpenEntry {
-    #[inline]
-    fn new(f_cost: i32, seq: u32, path_idx: u32) -> Self {
-        let ordered_f = (f_cost as u32) ^ 0x8000_0000;
-        let key = (u64::from(ordered_f) << 32) | u64::from(seq);
-        Self {
-            inv_key: !key,
-            path_idx,
-        }
-    }
-}
 
 const NO_HOLDER: u32 = u32::MAX;
 
@@ -238,7 +217,7 @@ struct SearchScratch<S: SearchModelState> {
     next_holder: Vec<u32>,
     free_slots: Vec<u32>,
     closed_trace: Vec<SearchTraceNode>,
-    open_set: BinaryHeap<OpenEntry>,
+    open_set: OpenQueue,
     link_heads: LinkHeads,
     closed_links: ClosedBitset,
     buffers: SearchBuffers,
@@ -251,7 +230,7 @@ impl<S: SearchModelState> SearchScratch<S> {
             next_holder: Vec::new(),
             free_slots: Vec::new(),
             closed_trace: Vec::new(),
-            open_set: BinaryHeap::new(),
+            open_set: OpenQueue::default(),
             link_heads: LinkHeads::new(),
             closed_links: ClosedBitset::new(),
             buffers: SearchBuffers::new(),
@@ -285,9 +264,7 @@ impl<S: SearchModelState> SearchScratch<S> {
         if self.closed_trace.capacity() < slot_hint {
             self.closed_trace.reserve(slot_hint);
         }
-        if self.open_set.capacity() < slot_hint {
-            self.open_set.reserve(slot_hint);
-        }
+        self.open_set.ensure_capacity(slot_hint);
     }
 }
 
@@ -456,28 +433,6 @@ fn reverse_search_steps(steps: &mut [SearchStep]) {
     steps.reverse();
     for step in steps.iter_mut() {
         std::mem::swap(&mut step.from, &mut step.to);
-    }
-}
-
-impl PartialEq for OpenEntry {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        self.inv_key == other.inv_key
-    }
-}
-impl Eq for OpenEntry {}
-
-impl PartialOrd for OpenEntry {
-    #[inline]
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for OpenEntry {
-    #[inline]
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.inv_key.cmp(&other.inv_key)
     }
 }
 
@@ -2177,7 +2132,7 @@ impl RoutingEngine {
             let idx = alloc_open_slot(open_slab, next_holder, free_slots, sp, NO_HOLDER);
             let seq = next_seq;
             next_seq = next_seq.wrapping_add(1);
-            open_set.push(OpenEntry::new(f_cost, seq, idx));
+            open_set.push(f_cost, seq, idx);
         }
 
         let max_total_cost: i32 = cost_cutting_guide
@@ -2187,7 +2142,7 @@ impl RoutingEngine {
         let mut match_path: Option<(u32, NodeId, usize)> = None;
         let mut nodes_visited = 0usize;
 
-        while let Some(entry) = open_set.pop() {
+        while let Some(path_idx) = open_set.pop() {
             if (nodes_visited & 1023) == 0 {
                 self.check_cancel_and_timeout(
                     timeout_ms,
@@ -2202,7 +2157,7 @@ impl RoutingEngine {
                 return Ok(AstarOutcome::NodeLimitReached);
             }
 
-            let entry_idx = entry.path_idx as usize;
+            let entry_idx = path_idx as usize;
             let (
                 cur_link,
                 source_node,
@@ -2216,11 +2171,11 @@ impl RoutingEngine {
             ) = {
                 let p = &open_slab[entry_idx];
                 if p.airdistance == -1 {
-                    recycle_open_slot(open_slab, free_slots, entry.path_idx);
+                    recycle_open_slot(open_slab, free_slots, path_idx);
                     continue;
                 }
                 let Some(cl) = p.link_id() else {
-                    recycle_open_slot(open_slab, free_slots, entry.path_idx);
+                    recycle_open_slot(open_slab, free_slots, path_idx);
                     continue;
                 };
                 let sn = cache.arena.link(cl).target(p.target_node);
@@ -2239,7 +2194,7 @@ impl RoutingEngine {
 
             let d_idx = directed_link_idx(&cache.arena, cur_link, current_node);
             if path_depth > 1 && closed_links.get(d_idx) {
-                recycle_open_slot(open_slab, free_slots, entry.path_idx);
+                recycle_open_slot(open_slab, free_slots, path_idx);
                 continue;
             }
 
@@ -2285,7 +2240,7 @@ impl RoutingEngine {
                 closed_links.set(d_idx);
             } else {
                 open_slab[entry_idx].airdistance = -1;
-                holder_buf.push((entry.path_idx, NO_PARENT));
+                holder_buf.push((path_idx, NO_PARENT));
             }
 
             // Heuristic splice candidate onto Pass 1 guide (exact directed-link match, excluding
@@ -2321,12 +2276,12 @@ impl RoutingEngine {
             }
 
             if i64::from(path_cost) + i64::from(path_airdist) > i64::from(max_total_cost) + 100 {
-                recycle_open_slot(open_slab, free_slots, entry.path_idx);
+                recycle_open_slot(open_slab, free_slots, path_idx);
                 continue;
             }
 
             for (hi, trace_slot) in holder_buf.iter_mut() {
-                if *hi == entry.path_idx && entry_trace_idx != NO_PARENT {
+                if *hi == path_idx && entry_trace_idx != NO_PARENT {
                     *trace_slot = entry_trace_idx;
                 } else {
                     let p = &open_slab[*hi as usize];
@@ -2468,9 +2423,12 @@ impl RoutingEngine {
                     best.airdistance = if is_final_link {
                         0
                     } else {
-                        distance(next_coord.ilon, next_coord.ilat, end_cp.ilon, end_cp.ilat)
-                            .round()
-                            .max(1.0) as i32
+                        whole_meters(distance(
+                            next_coord.ilon,
+                            next_coord.ilat,
+                            end_cp.ilon,
+                            end_cp.ilat,
+                        ))
                     };
 
                     if !is_final_link
@@ -2504,13 +2462,13 @@ impl RoutingEngine {
                     link_heads.set(next_d_idx, idx);
                     let seq = next_seq;
                     next_seq = next_seq.wrapping_add(1);
-                    open_set.push(OpenEntry::new(f_cost, seq, idx));
+                    open_set.push(f_cost, seq, idx);
                 }
             }
 
             // Recycle the popped slot. Other holders on `d_idx` stay marked `airdistance == -1`
-            // and are recycled once their stale `OpenEntry` pops from `open_set` (preventing ABA reuse).
-            recycle_open_slot(open_slab, free_slots, entry.path_idx);
+            // and are recycled once their stale entry pops from `open_set` (preventing ABA reuse).
+            recycle_open_slot(open_slab, free_slots, path_idx);
         }
 
         // If cost-cutting pruned the suffix, splice best matching prefix onto `cost_cutting_guide`
@@ -2927,37 +2885,6 @@ fn build_beeline_segment(start_wp: &MatchedWaypoint, end_wp: &MatchedWaypoint, s
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn open_entry_packed_key_matches_min_heap_f_cost_seq_order() {
-        let cases = [
-            (i32::MIN, 0u32),
-            (i32::MIN, 1),
-            (i32::MIN, u32::MAX),
-            (-1000, 0),
-            (-1, 5),
-            (-1, 6),
-            (0, 0),
-            (0, 1),
-            (0, u32::MAX),
-            (1, 0),
-            (42, 10),
-            (42, 11),
-            (i32::MAX, 0),
-            (i32::MAX, u32::MAX),
-        ];
-
-        let mut heap = BinaryHeap::new();
-        for (i, &(f_cost, seq)) in cases.iter().enumerate().rev() {
-            heap.push(OpenEntry::new(f_cost, seq, i as u32));
-        }
-
-        let mut popped = Vec::with_capacity(cases.len());
-        while let Some(e) = heap.pop() {
-            popped.push(cases[e.path_idx as usize]);
-        }
-        assert_eq!(popped, cases);
-    }
 
     #[test]
     fn sparse_link_heads_and_closed_bitset_reset_cleanly_across_searches() {

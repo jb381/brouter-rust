@@ -8,6 +8,7 @@ pub mod error;
 pub mod format;
 pub mod model;
 pub mod nogo;
+mod open_queue;
 pub mod track;
 pub mod voice_hints;
 

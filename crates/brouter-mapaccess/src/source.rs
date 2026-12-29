@@ -2,67 +2,16 @@
 //! native filesystem and WASM-compatible in-memory implementations.
 
 use std::collections::HashMap;
-use std::ops::Deref;
 use std::sync::Arc;
 
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
+use brouter_codec::DecodedTile;
+
 use crate::error::{MapAccessError, Result};
 use crate::osm_file::OsmFile;
 use crate::physical_file::PhysicalFile;
-
-/// Zero-copy owned wrapper around a CRC32-verified micro-tile payload buffer.
-///
-/// Reuses the single `Vec<u8>` read from disk (with the 4-byte CRC trailer truncated
-/// in place) instead of allocating and copying into a second `Arc<[u8]>`.
-pub struct SubTileBytes(Vec<u8>);
-
-impl SubTileBytes {
-    #[inline]
-    pub fn new(bytes: Vec<u8>) -> Self {
-        Self(bytes)
-    }
-
-    #[inline]
-    pub fn as_slice(&self) -> &[u8] {
-        &self.0
-    }
-
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-}
-
-impl Deref for SubTileBytes {
-    type Target = [u8];
-
-    #[inline]
-    fn deref(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-impl AsRef<[u8]> for SubTileBytes {
-    #[inline]
-    fn as_ref(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-impl std::fmt::Debug for SubTileBytes {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SubTileBytes")
-            .field("len", &self.0.len())
-            .finish()
-    }
-}
 
 /// Geographic bounds of an installed 5°×5° `.rd5` segment file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -214,14 +163,10 @@ pub trait SegmentSource: Send + Sync + std::fmt::Debug {
         }
     }
 
-    /// Reads and CRC32-verifies the 1/32° micro-tile payload for `sub_idx` inside `osmf`.
-    /// Implementations may cache verified payloads across routing requests.
-    fn read_verified_sub_tile(
-        &self,
-        osmf: &Arc<OsmFile>,
-        sub_idx: usize,
-    ) -> Result<Option<Arc<SubTileBytes>>> {
-        Ok(osmf.read_verified_sub_tile_bytes(sub_idx)?.map(Arc::new))
+    /// Reads and decodes the 1/32° micro-tile `sub_idx` inside `osmf`. Implementations may cache
+    /// decoded tiles across routing requests.
+    fn read_tile(&self, osmf: &Arc<OsmFile>, sub_idx: usize) -> Result<Option<Arc<DecodedTile>>> {
+        Ok(osmf.read_tile(sub_idx)?.map(Arc::new))
     }
 }
 
@@ -374,12 +319,12 @@ mod native {
 
     use crate::osm_file::next_instance_id;
 
-    /// Default bounded memory budget (64 MiB) for cross-request verified 1/32° micro-tile payloads.
-    const DEFAULT_TILE_CACHE_BYTES: usize = 64 * 1024 * 1024;
+    /// Default memory budget for decoded 1/32° micro-tiles shared between requests.
+    const DEFAULT_TILE_CACHE_BYTES: usize = 128 * 1024 * 1024;
     /// Maximum number of independent CLOCK shards (power of two).
-    const DEFAULT_SHARDS: usize = 32;
-    /// Minimum per-shard budget so dense micro-tiles still fit when small cache sizes are configured.
-    const MIN_SHARD_BUDGET_BYTES: usize = 256 * 1024;
+    const DEFAULT_SHARDS: usize = 8;
+    /// Minimum per-shard budget, as dense city tiles take several hundred KiB decoded.
+    const MIN_SHARD_BUDGET_BYTES: usize = 2 * 1024 * 1024;
     /// Fixed per-slot accounting overhead matching previous LRU budgeting.
     const TILE_SLOT_OVERHEAD: usize = 64;
 
@@ -507,7 +452,7 @@ mod native {
     struct TileSlot {
         key: PackedTileKey,
         owner_id: u64,
-        payload: Arc<SubTileBytes>,
+        tile: Arc<DecodedTile>,
         bytes: usize,
         referenced: bool,
     }
@@ -535,14 +480,14 @@ mod native {
         }
 
         #[inline]
-        fn get(&mut self, key: PackedTileKey, owner_id: u64) -> Option<Arc<SubTileBytes>> {
+        fn get(&mut self, key: PackedTileKey, owner_id: u64) -> Option<Arc<DecodedTile>> {
             let &idx = self.index.get(&key)?;
             let slot = self.slots[idx].as_mut()?;
             if slot.owner_id != owner_id {
                 return None;
             }
             slot.referenced = true;
-            Some(Arc::clone(&slot.payload))
+            Some(Arc::clone(&slot.tile))
         }
 
         fn evict_one(&mut self) -> bool {
@@ -576,8 +521,8 @@ mod native {
             false
         }
 
-        fn insert(&mut self, key: PackedTileKey, owner_id: u64, payload: Arc<SubTileBytes>) {
-            let bytes = payload.len().saturating_add(TILE_SLOT_OVERHEAD);
+        fn insert(&mut self, key: PackedTileKey, owner_id: u64, tile: Arc<DecodedTile>) {
+            let bytes = tile.memory_bytes().saturating_add(TILE_SLOT_OVERHEAD);
             if self.max_bytes == 0 || bytes > self.max_bytes {
                 return;
             }
@@ -605,7 +550,7 @@ mod native {
             let slot = TileSlot {
                 key,
                 owner_id,
-                payload,
+                tile,
                 bytes,
                 referenced: true,
             };
@@ -662,7 +607,7 @@ mod native {
         }
 
         #[inline]
-        fn get(&self, key: PackedTileKey, owner_id: u64) -> Option<Arc<SubTileBytes>> {
+        fn get(&self, key: PackedTileKey, owner_id: u64) -> Option<Arc<DecodedTile>> {
             let mut shard = self.shard_for(key).lock().ok()?;
             shard.get(key, owner_id)
         }
@@ -673,14 +618,14 @@ mod native {
             key: PackedTileKey,
             file: &OsmFile,
             cache_id: u64,
-            payload: Arc<SubTileBytes>,
+            tile: Arc<DecodedTile>,
         ) {
             // Check under the shard lock so a miss from a retired header cannot evict
             // entries inserted by its replacement while that miss was reading from disk.
             if let Ok(mut shard) = self.shard_for(key).lock()
                 && file.tile_cache_owner.load(Ordering::Acquire) == cache_id
             {
-                shard.insert(key, file.instance_id(), payload);
+                shard.insert(key, file.instance_id(), tile);
             }
         }
 
@@ -748,7 +693,7 @@ mod native {
 
     /// Native filesystem `.rd5` segment source supporting metadata-validated cross-request
     /// caching of parsed `.rd5` headers, 1°×1° sub-indices, and a sharded CLOCK cache of
-    /// CRC32-verified 1/32° micro-tile payloads.
+    /// decoded 1/32° micro-tiles.
     #[derive(Debug, Clone)]
     pub struct FileSegmentSource {
         primary_dir: PathBuf,
@@ -1049,31 +994,29 @@ mod native {
             Ok(Some(osmf))
         }
 
-        fn read_verified_sub_tile(
+        fn read_tile(
             &self,
             osmf: &Arc<OsmFile>,
             sub_idx: usize,
-        ) -> Result<Option<Arc<SubTileBytes>>> {
-            // Fast-path empty sub-tiles immediately without touching the tile cache.
+        ) -> Result<Option<Arc<DecodedTile>>> {
+            // Skip empty tiles without touching the cache.
             if !osmf.has_sub_tile(sub_idx)? {
                 return Ok(None);
             }
-            let Some(tile_cache) = &self.tile_cache else {
-                return Ok(osmf.read_verified_sub_tile_bytes(sub_idx)?.map(Arc::new));
-            };
-            let Some(key) = pack_tile_key(osmf.lon_degree, osmf.lat_degree, sub_idx) else {
-                return Ok(osmf.read_verified_sub_tile_bytes(sub_idx)?.map(Arc::new));
-            };
-            let owner_id = osmf.instance_id();
-            if let Some(hit) = tile_cache.get(key, owner_id) {
+            let slot = self
+                .tile_cache
+                .as_ref()
+                .zip(pack_tile_key(osmf.lon_degree, osmf.lat_degree, sub_idx));
+            if let Some((cache, key)) = slot
+                && let Some(hit) = cache.get(key, osmf.instance_id())
+            {
                 return Ok(Some(hit));
             }
-            let Some(bytes) = osmf.read_verified_sub_tile_bytes(sub_idx)? else {
-                return Ok(None);
-            };
-            let payload = Arc::new(bytes);
-            tile_cache.insert(key, osmf, self.cache_id, Arc::clone(&payload));
-            Ok(Some(payload))
+            let tile = osmf.read_tile(sub_idx)?.map(Arc::new);
+            if let (Some((cache, key)), Some(tile)) = (slot, &tile) {
+                cache.insert(key, osmf, self.cache_id, Arc::clone(tile));
+            }
+            Ok(tile)
         }
 
         fn list_segments(&self) -> Vec<SegmentBounds> {
@@ -1225,9 +1168,9 @@ mod tests {
             "second call should reuse cached Arc<OsmFile>"
         );
 
-        // Verify verified micro-tile CLOCK cache reuses Arc<SubTileBytes> payload on repeat read
-        let t1 = src.read_verified_sub_tile(&a, 0).unwrap();
-        let t2 = src.read_verified_sub_tile(&a, 0).unwrap();
+        // A repeated read must return the cached tile
+        let t1 = src.read_tile(&a, 0).unwrap();
+        let t2 = src.read_tile(&a, 0).unwrap();
         if let (Some(p1), Some(p2)) = (t1, t2) {
             assert!(
                 Arc::ptr_eq(&p1, &p2),
@@ -1240,6 +1183,7 @@ mod tests {
     #[test]
     fn empty_sub_tile_skips_cache_and_stamp_reload_prevents_stale_overwrite() {
         use crate::rd5_diff::write_rd5_container_with_minor;
+        use brouter_util::RawCoord;
         use std::time::{SystemTime, UNIX_EPOCH};
 
         let nonce = SystemTime::now()
@@ -1249,28 +1193,38 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("brouter_source_test_{nonce}"));
         std::fs::create_dir_all(&dir).unwrap();
 
-        let build_rd5 = |version, byte: u8, payload_len: usize| {
+        // Sub-tile `i` holds `first_len + i` nodes so every tile is recognizable.
+        let build_rd5 = |version, first_len: i32| {
+            let degree = |lat_degree: i32| {
+                let mut subs = vec![None; 1024];
+                for (i, slot) in subs.iter_mut().enumerate().take(16) {
+                    let (lon_idx, lat_idx) = (180 * 32 + i as i32, lat_degree * 32);
+                    let mut tile = brouter_codec::MicroCacheBuilder::new(lon_idx, lat_idx, 32);
+                    for n in 0..first_len + i as i32 {
+                        let node = RawCoord::new(lon_idx * 31_250 + n, lat_idx * 31_250);
+                        tile.finish_node(node.pack_id());
+                    }
+                    *slot = Some(tile.finish().encode().unwrap());
+                }
+                subs
+            };
             let mut tiles: [Option<Vec<Option<Vec<u8>>>>; 25] = std::array::from_fn(|_| None);
-            let mut subs = vec![None; 1024];
-            for (i, slot) in subs.iter_mut().enumerate().take(16) {
-                *slot = Some(vec![byte.wrapping_add(i as u8); payload_len]);
-            }
-            tiles[0] = Some(subs.clone());
-            tiles[1] = Some(subs);
+            tiles[0] = Some(degree(90));
+            tiles[1] = Some(degree(91));
             write_rd5_container_with_minor(version, 0, 1_700_000_000, 3, &tiles)
         };
 
         let seg_path = dir.join("E0_N0.rd5");
-        std::fs::write(&seg_path, build_rd5(11, 0x10, 128)).unwrap();
+        std::fs::write(&seg_path, build_rd5(11, 1)).unwrap();
 
-        // Small budget forces CLOCK eviction without rejecting 128B payloads (+64B overhead = 192B)
+        // Small budget forces CLOCK eviction without rejecting single tiles
         let src = FileSegmentSource::new(&dir).with_tile_cache_bytes(1024);
         let old_osmf = src.open_osm_file(180, 90, None).unwrap().unwrap();
         let old_neighbor = src.open_osm_file(180, 91, None).unwrap().unwrap();
 
         // Empty sub-tile must return None without inserting any cache entry
         assert!(
-            src.read_verified_sub_tile(&old_osmf, 1023)
+            src.read_tile(&old_osmf, 1023)
                 .unwrap()
                 .is_none()
         );
@@ -1278,24 +1232,21 @@ mod tests {
 
         // Out-of-bounds sub-tile must still return CorruptFile error
         assert!(matches!(
-            src.read_verified_sub_tile(&old_osmf, 1024),
+            src.read_tile(&old_osmf, 1024),
             Err(MapAccessError::CorruptFile { .. })
         ));
 
         // Populate several tiles and verify budget enforcement (<= 1024 bytes)
         for sub in 0..16 {
-            let p = src.read_verified_sub_tile(&old_osmf, sub).unwrap().unwrap();
-            assert_eq!(
-                p.as_slice(),
-                vec![0x10u8.wrapping_add(sub as u8); 128].as_slice()
-            );
+            let p = src.read_tile(&old_osmf, sub).unwrap().unwrap();
+            assert_eq!(p.node_count(), 1 + sub);
         }
         let (entries, used) = src.tile_cache_stats();
         assert!(entries > 0 && used <= 1024, "entries={entries} used={used}");
 
         // Atomically replace segment file on disk with different length/content
         let tmp_path = dir.join("E0_N0.rd5.tmp");
-        std::fs::write(&tmp_path, build_rd5(12, 0x80, 160)).unwrap();
+        std::fs::write(&tmp_path, build_rd5(12, 40)).unwrap();
         std::fs::rename(&tmp_path, &seg_path).unwrap();
 
         let new_osmf = src.open_osm_file(180, 90, None).unwrap().unwrap();
@@ -1307,25 +1258,25 @@ mod tests {
         ));
 
         // New reader gets new payload and caches it under new owner_id
-        let new_p1 = src.read_verified_sub_tile(&new_osmf, 0).unwrap().unwrap();
-        assert_eq!(new_p1.as_slice(), vec![0x80u8; 160].as_slice());
+        let new_p1 = src.read_tile(&new_osmf, 0).unwrap().unwrap();
+        assert_eq!(new_p1.node_count(), 40);
 
         // Stale reader holding old_osmf still reads coherent old data, and MUST NOT overwrite new_osmf's entry
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 for sub in 0..16 {
-                    let old_p = src.read_verified_sub_tile(&old_osmf, sub).unwrap().unwrap();
-                    assert_eq!(old_p.as_slice(), &[0x10u8 + sub as u8; 128]);
+                    let old_p = src.read_tile(&old_osmf, sub).unwrap().unwrap();
+                    assert_eq!(old_p.node_count(), 1 + sub);
                     let neighbor = src
-                        .read_verified_sub_tile(&old_neighbor, sub)
+                        .read_tile(&old_neighbor, sub)
                         .unwrap()
                         .unwrap();
-                    assert_eq!(neighbor.as_slice(), old_p.as_slice());
+                    assert_eq!(neighbor.node_count(), 1 + sub);
                 }
             });
         });
 
-        let new_p2 = src.read_verified_sub_tile(&new_osmf, 0).unwrap().unwrap();
+        let new_p2 = src.read_tile(&new_osmf, 0).unwrap().unwrap();
         assert!(
             Arc::ptr_eq(&new_p1, &new_p2),
             "stale OsmFile read must not evict or overwrite newer OsmFile cache entry"

@@ -15,8 +15,9 @@ use brouter_mapaccess::io_context::{
     current_request_expired, signal_request_cancelled, with_yielded_permit,
 };
 use brouter_mapaccess::{
+    DecodedTile,
     FileSegmentSource, OsmFile, PhysicalFile, SegmentBounds, SegmentReader, SegmentSource,
-    SubTileBytes, parse_canonical_segment_name, segment_base_name,
+    parse_canonical_segment_name, segment_base_name,
 };
 use brouter_service::TempFileGuard;
 use brouter_util::{crc32, crc32_update};
@@ -825,12 +826,12 @@ impl SegmentSource for DownloadOnDemandSegmentSource {
             .open_osm_file(lon_degree, lat_degree, expected_lookup_version)
     }
 
-    fn read_verified_sub_tile(
+    fn read_tile(
         &self,
         osmf: &Arc<OsmFile>,
         sub_idx: usize,
-    ) -> brouter_mapaccess::Result<Option<Arc<SubTileBytes>>> {
-        self.inner.read_verified_sub_tile(osmf, sub_idx)
+    ) -> brouter_mapaccess::Result<Option<Arc<DecodedTile>>> {
+        self.inner.read_tile(osmf, sub_idx)
     }
 }
 

@@ -48,6 +48,17 @@ pub fn distance(ilon1: i32, ilat1: i32, ilon2: i32, ilat2: i32) -> f64 {
     (dlat * dlat + dlon * dlon).sqrt()
 }
 
+/// Rounds a length to whole meters, but at least 1 m.
+///
+/// Same result as `d.round().max(1.0) as i32` without the library call that `f64::round`
+/// compiles to on targets lacking a matching rounding instruction (baseline x86-64, wasm32).
+#[inline]
+pub fn whole_meters(d: f64) -> i32 {
+    let floor = d as i32;
+    let up = i32::from(d - f64::from(floor) >= 0.5);
+    floor.saturating_add(up).max(1)
+}
+
 /// Computes the destination integer coordinate `(ilon, ilat)` given start point,
 /// distance in meters, and compass bearing in degrees.
 ///
@@ -81,6 +92,22 @@ pub fn destination(lon1: i32, lat1: i32, distance_m: f64, angle_deg: f64) -> (i3
 pub struct AngleResult {
     pub angle_deg: f64,
     pub cos_angle: f64,
+}
+
+/// [`AngleResult::cos_angle`] of [`calc_angle`], for callers that do not need the degrees.
+#[inline]
+pub fn calc_cos_angle(lon0: i32, lat0: i32, lon1: i32, lat1: i32, lon2: i32, lat2: i32) -> f64 {
+    let [lon2m, lat2m] = lon_lat_to_meter_scales(lat1);
+    let dx10 = f64::from(lon1 - lon0) * lon2m;
+    let dy10 = f64::from(lat1 - lat0) * lat2m;
+    let dx21 = f64::from(lon2 - lon1) * lon2m;
+    let dy21 = f64::from(lat2 - lat1) * lat2m;
+
+    let dd2 = (dx10 * dx10 + dy10 * dy10) * (dx21 * dx21 + dy21 * dy21);
+    if dd2 == 0.0 {
+        return 1.0;
+    }
+    (dy10 * dy21 + dx10 * dx21) / dd2.sqrt()
 }
 
 /// Calculates the turn angle in degrees (`-180..=180`) and cosine defined by three
@@ -445,6 +472,46 @@ mod tests {
         // Point outside radius returns None
         assert!(seg.project_point(near, proj.radius, false).is_none());
         assert!(seg.project_point(near, proj.radius, true).is_some());
+    }
+
+    #[test]
+    fn whole_meters_matches_library_rounding() {
+        let reference = |d: f64| d.round().max(1.0) as i32;
+        let below_half = 0.499_999_999_999_999_94;
+        for d in [
+            0.0, -0.0, -3.7, below_half, 0.5, 1.0, 1.5, 2.5, 1e9, 2_147_483_646.5, 2_147_483_647.5,
+            1e300, f64::INFINITY, f64::NEG_INFINITY, f64::NAN,
+        ] {
+            assert_eq!(whole_meters(d), reference(d), "{d}");
+        }
+        let mut state = 1u64;
+        for _ in 0..200_000 {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let d = (state >> 20) as f64 / 65_536.0;
+            for d in [d, d * 1e-3, d * 1e-6, (d * 1e-6).floor() + 0.5] {
+                assert_eq!(whole_meters(d), reference(d), "{d}");
+            }
+        }
+    }
+
+    #[test]
+    fn calc_cos_angle_is_bit_identical_to_calc_angle() {
+        let mut state = 7u64;
+        let mut next = |range: i32| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (state >> 33) as i32 % range
+        };
+        for _ in 0..200_000 {
+            let (lon1, lat1) = (188_000_000 + next(9_999), 60_000_000 + next(90_000_000));
+            // Small ranges make repeated points and straight lines common.
+            let range = [3, 50, 5_000][next(3) as usize];
+            let (lon0, lat0) = (lon1 - range / 2 + next(range), lat1 - range / 2 + next(range));
+            let (lon2, lat2) = (lon1 - range / 2 + next(range), lat1 - range / 2 + next(range));
+            assert_eq!(
+                calc_cos_angle(lon0, lat0, lon1, lat1, lon2, lat2).to_bits(),
+                calc_angle(lon0, lat0, lon1, lat1, lon2, lat2).cos_angle.to_bits()
+            );
+        }
     }
 
     #[test]

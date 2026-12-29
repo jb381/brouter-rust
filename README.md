@@ -8,7 +8,7 @@ An idiomatic, zero-`unsafe` Rust port of [`abrensch/brouter`](https://github.com
 - **Drop-in `.rd5` & `.brf` compatibility**: reads official `brouter.de` 5°×5° `.rd5` segment files and upstream `profiles2/` `.brf` routing profiles directly.
 - **Fast 2-pass guided A\* engine**:
   - `StdModel`, `KinematicModel` / `KinematicNoCostModel`, turn restrictions, circular/polyline/polygon no-go zones (additive soft weights), alternative routes (`0..=3`), antimeridian-safe roundtrips, batched multi-point `GetElev`/`GetInfo`, voice hints, and GPX / GeoJSON / KML / CSV export.
-  - Bounded cross-request **64 MiB verified 1/32° micro-tile LRU cache** + inode-validated `.rd5` header cache with automatic hot-reload.
+  - Bounded cross-request **128 MiB cache of decoded 1/32° micro-tiles** + inode-validated `.rd5` header cache with automatic hot-reload.
 - **Axum HTTP server + Embedded Streamable HTTP MCP + Interactive API Docs**:
   - Upstream-compatible `/brouter` (including `roundtripDistance`, `roundtripDirection`, `roundtripPoints`, `allowSameway`) and `/brouter/profile` endpoints.
   - Embedded **Streamable HTTP `/mcp`** sharing the segment cache and worker concurrency semaphore, protected by DNS-rebinding `Host` allowlist, strict browser `Origin` allowlist, scoped CORS, and optional Bearer token authentication (`--mcp-bearer-token` / `BROUTER_MCP_TOKEN`).
@@ -41,7 +41,7 @@ An idiomatic, zero-`unsafe` Rust port of [`abrensch/brouter`](https://github.com
 | [`brouter-util`](crates/brouter-util) | Bit/byte/varint/diff/mix coders, streaming BRouter CRC32, CheapRuler/CheapAngleMeter, antimeridian-safe geo helpers | Yes |
 | [`brouter-codec`](crates/brouter-codec) | `StatCoder`, `NoisyDiffCoder`, `TagValueCoder`, 3-pass `MicroCache2` codec | Yes |
 | [`brouter-expressions`](crates/brouter-expressions) | `lookups.dat` v11 parser & tag codec, `.brf` AST compiler, constant optimizer, `%param%` metadata | Yes |
-| [`brouter-mapaccess`](crates/brouter-mapaccess) | `.rd5` reader/writer, inode-validated header cache + 64 MiB micro-tile LRU, arena-backed `GraphArena` & `NodesCache`, turn restrictions, `.df5` diff/patch | Yes |
+| [`brouter-mapaccess`](crates/brouter-mapaccess) | `.rd5` reader/writer, inode-validated header cache + 128 MiB decoded micro-tile cache, arena-backed `GraphArena` & `NodesCache`, turn restrictions, `.df5` diff/patch | Yes |
 | [`brouter-core`](crates/brouter-core) | 2-pass guided A\*, `StdModel` & `KinematicModel`, no-go geometry, voice hints, roundtrips, batched point queries, GPX/GeoJSON/KML/CSV formatters | Yes |
 | [`brouter-map-creator`](crates/brouter-map-creator) | Pure-Rust OSM `.pbf` + DEM (`.bef`/`.hgt`) → 5°×5° `.rd5` segment compiler | Native |
 | [`brouter-service`](crates/brouter-service) | Transport-independent application layer: `.brf` profile store, worker pool (admission, deadline, cancellation), and route execution shared by HTTP and MCP | Native |
