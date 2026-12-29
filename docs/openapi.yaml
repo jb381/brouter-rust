@@ -204,7 +204,7 @@ paths:
         - name: id
           in: path
           required: true
-          description: Custom profile identifier (e.g. `custom_1730000000000_1` or `my_gravel`)
+          description: Custom profile identifier (e.g. `custom_5f2c9a0d7b1e4c3386a4d0e9f7b21c58` or `my_gravel`)
           schema:
             type: string
       requestBody:
@@ -1063,7 +1063,7 @@ components:
       properties:
         profileid:
           type: string
-          example: custom_1730000000000_1
+          example: custom_5f2c9a0d7b1e4c3386a4d0e9f7b21c58
 
     ProfileUploadError:
       type: object

@@ -5,6 +5,7 @@ Low-cost, serverless production setup using:
 - **Firebase Hosting** — Global CDN + automatic HTTPS for `brouter.courses`, serving the Leptos WASM Web UI (`crates/brouter-ui/dist`) with zero cold start and proxying `/brouter`, `/brouter/**`, `/api/**`, and `/mcp` to Cloud Run.
 - **Cloud Run** (`brouter-api`, `europe-west1`) — Scales to zero when idle; serves the routing HTTP API and stateless Streamable HTTP MCP (`--mcp-stateless`) protected by a Bearer token from **GCP Secret Manager**. (`--export-dir` is omitted on Cloud Run so `export_route_gpx` refuses writes to ephemeral container disk.)
 - **Cloud Storage (GCS)** — Holds the ~12–16 GB of European 5°×5° `.rd5` tiles, mounted read-only into Cloud Run via GCS FUSE (`~$0.30/mo`).
+- **Cloud Storage (GCS), second bucket** — Holds uploaded custom profiles, mounted read-write and shared by all Cloud Run instances. Profiles are deleted 180 days after their last upload.
 - **Cloud Run Job** (`brouter-sync-segments`) — Downloads & CRC32-verifies `.rd5` tiles from `brouter.de` straight into the GCS bucket (on demand or weekly via Cloud Scheduler).
 - **GitHub Actions** ([`.github/workflows/deploy.yml`](../.github/workflows/deploy.yml)) — Keyless auto-deployment via Workload Identity Federation on `v*` release tags (plus manual `workflow_dispatch`).
 
@@ -21,6 +22,7 @@ Run these commands once in a terminal with `gcloud` authenticated (`gcloud auth 
 export PROJECT_ID="brouter-courses"              # must be globally unique in GCP
 export REGION="europe-west1"                     # Belgium (Tier-1 pricing; matches firebase.json)
 export BUCKET="${PROJECT_ID}-segments"           # globally unique GCS bucket name
+export PROFILES_BUCKET="${PROJECT_ID}-custom-profiles" # globally unique GCS bucket name
 export GITHUB_REPO="jb381/brouter-rust"          # owner/repo allowed to deploy
 
 # 1) Create (or select) your GCP project & link your billing account (with credits)
@@ -79,6 +81,19 @@ gcloud storage buckets create "gs://${BUCKET}" \
   --uniform-bucket-level-access \
   --public-access-prevention
 
+# Second bucket for uploaded custom profiles, which expire 180 days after their last upload
+gcloud storage buckets create "gs://${PROFILES_BUCKET}" \
+  --location="$REGION" \
+  --uniform-bucket-level-access \
+  --public-access-prevention
+
+cat > /tmp/profiles-lifecycle.json <<'EOF'
+{"rule": [{"action": {"type": "Delete"}, "condition": {"age": 180}}]}
+EOF
+gcloud storage buckets update "gs://${PROFILES_BUCKET}" \
+  --lifecycle-file=/tmp/profiles-lifecycle.json
+rm -f /tmp/profiles-lifecycle.json
+
 # 5) Create dedicated Service Accounts (least privilege)
 gcloud iam service-accounts create brouter-runtime \
   --display-name="BRouter Cloud Run Runtime & Sync Job"
@@ -89,10 +104,12 @@ gcloud iam service-accounts create brouter-deploy \
 export RUNTIME_SA="brouter-runtime@${PROJECT_ID}.iam.gserviceaccount.com"
 export DEPLOY_SA="brouter-deploy@${PROJECT_ID}.iam.gserviceaccount.com"
 
-# Grant runtime SA read/write access ONLY to the segments bucket
-gcloud storage buckets add-iam-policy-binding "gs://${BUCKET}" \
-  --member="serviceAccount:${RUNTIME_SA}" \
-  --role="roles/storage.objectUser"
+# Grant runtime SA read/write access ONLY to the two buckets
+for bucket in "$BUCKET" "$PROFILES_BUCKET"; do
+  gcloud storage buckets add-iam-policy-binding "gs://${bucket}" \
+    --member="serviceAccount:${RUNTIME_SA}" \
+    --role="roles/storage.objectUser"
+done
 
 # Create the Bearer token secret for https://brouter.courses/mcp
 export MCP_TOKEN="$(openssl rand -hex 32)"
@@ -152,6 +169,7 @@ echo "GCP_WIF_PROVIDER     = projects/${PROJECT_NUMBER}/locations/global/workloa
 echo "GCP_DEPLOY_SA        = ${DEPLOY_SA}"
 echo "GCP_RUNTIME_SA       = ${RUNTIME_SA}"
 echo "GCS_SEGMENTS_BUCKET  = ${BUCKET}"
+echo "GCS_PROFILES_BUCKET  = ${PROFILES_BUCKET}"
 echo ""
 echo "=== Save your MCP Bearer token (for https://brouter.courses/mcp) ==="
 echo "BROUTER_MCP_TOKEN    = ${MCP_TOKEN}"
@@ -166,6 +184,8 @@ echo "BROUTER_MCP_TOKEN    = ${MCP_TOKEN}"
 >   --workload-identity-pool="github-pool" \
 >   --attribute-condition="assertion.repository=='jb381/brouter-rust' && (assertion.ref=='refs/heads/main' || assertion.ref.startsWith('refs/tags/v'))"
 > ```
+
+> **Upgrading from a setup without a profiles bucket:** Uploaded profiles used to live on a single Cloud Run instance. To keep them, set `PROJECT_ID`, `REGION`, `PROFILES_BUCKET` and `RUNTIME_SA` as above, then create the bucket, its lifecycle rule and its IAM binding with the commands from steps 4 and 5. Add the bucket name as the GitHub variable `GCS_PROFILES_BUCKET`; the next deploy mounts it. Without the variable, deploys keep working as before.
 
 ---
 
@@ -184,7 +204,7 @@ Or in the browser: open [Firebase Console](https://console.firebase.google.com/)
 
 ## 3. Add GitHub Repository Variables
 
-In GitHub, open **Settings → Secrets and variables → Actions → Variables** and add the 6 values printed at the end of Step 1:
+In GitHub, open **Settings → Secrets and variables → Actions → Variables** and add the 7 values printed at the end of Step 1:
 
 | Variable | Example |
 |---|---|
@@ -194,6 +214,7 @@ In GitHub, open **Settings → Secrets and variables → Actions → Variables**
 | `GCP_DEPLOY_SA` | `brouter-deploy@brouter-courses.iam.gserviceaccount.com` |
 | `GCP_RUNTIME_SA` | `brouter-runtime@brouter-courses.iam.gserviceaccount.com` |
 | `GCS_SEGMENTS_BUCKET` | `brouter-courses-segments` |
+| `GCS_PROFILES_BUCKET` | `brouter-courses-custom-profiles` |
 
 *(No GitHub secrets are needed — Workload Identity Federation uses short-lived OIDC tokens, and the MCP Bearer token lives directly in GCP Secret Manager.)*
 
