@@ -16,8 +16,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Shared application layer (`brouter-service`)**: The profile store, worker admission, cancellation and route execution moved out of `brouter-server` and `brouter-mcp` into one crate that both use. `/brouter`, `/brouter/profile` and the MCP tools no longer carry separate copies of this logic.
 - **Cache of decoded map tiles**: The tile cache now keeps tiles decoded instead of compressed, so repeated and nearby requests skip most of the loading work. A request also reuses the tiles around its waypoints. The default for `--tile-cache-mb` is now 128, which holds about as many tiles as 64 did before (`brouter-mapaccess`, `brouter-codec`).
 - **Faster search with unchanged routes**: A 4-ary open queue, cheaper turn angles and rounding, and elevation factors computed once per way type (`brouter-core`).
+- **Cloud Run sizing**: `brouter-api` now has 6 GiB of memory instead of 4, and takes 2 requests per instance instead of 4 to match its two routing threads, so further routes start a new instance instead of queueing (`deploy.yml`).
 
 ### Fixed
+- **Weekly map refresh**: The segment sync job refreshes tiles older than 6 days instead of 7, so a weekly schedule no longer skips tiles that are a few minutes short of a week old (`deploy.yml`).
 - **Custom profiles in production**: Uploaded profiles can be kept in a storage bucket shared by all Cloud Run instances (`GCS_PROFILES_BUCKET`). They were previously found only on the instance that received them. IDs now come from the profile's content, so uploading the same profile again returns the same ID (`brouter-service`).
 - **Request timeout covers queueing**: `--timeout-secs` now limits the wait for a worker plus the routing time. `/brouter` could previously take up to 15 s longer than configured and outlive the 60 s Cloud Run request limit (`brouter-server`).
 - **Wrong routes in race exports**: Leaving a free leg while it was still routing could save another route's geometry for that leg and export it in the stitched GPX. The main route could also come back outdated (`brouter-ui`).

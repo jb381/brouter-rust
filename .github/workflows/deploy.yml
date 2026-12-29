@@ -265,8 +265,8 @@ jobs:
             --allow-unauthenticated \
             --port=17777 \
             --cpu=2 \
-            --memory=4Gi \
-            --concurrency=4 \
+            --memory=6Gi \
+            --concurrency=2 \
             --min-instances=0 \
             --max-instances=4 \
             --timeout=60s \
@@ -317,7 +317,7 @@ jobs:
             --clear-volume-mounts \
             --add-volume="name=segments,type=cloud-storage,bucket=${GCS_SEGMENTS_BUCKET}" \
             --add-volume-mount="volume=segments,mount-path=/data/segments" \
-            --set-env-vars="REGION_PRESET=europe,MAX_AGE_DAYS=7" \
+            --set-env-vars="REGION_PRESET=europe,MAX_AGE_DAYS=6" \
             "${sa_flag[@]}"
 
   build-frontend:
