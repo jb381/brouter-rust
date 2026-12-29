@@ -16,10 +16,10 @@ use brouter_map_creator::{MapCreatorConfig, build_segments};
 use brouter_mapaccess::{
     FileSegmentSource, MemorySegmentSource, SegmentSource, rd5_diff::write_rd5_container,
 };
+use brouter_server::ProfileStore;
 use brouter_server::download::verify_rd5_file_strict;
 use brouter_server::http::{AppState, build_router};
 use brouter_server::params::{parse_form_urlencoded, parse_nogo_shapes, parse_nogos};
-use brouter_server::profiles::ProfileStore;
 use brouter_util::RawCoord;
 use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
 use tokio::sync::Semaphore;

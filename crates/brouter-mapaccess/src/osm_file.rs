@@ -3,12 +3,12 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use brouter_codec::{MicroCache, TagValueValidator, WaypointMatcher};
+use brouter_codec::{DecodedTile, MicroCache, TagValueValidator, WaypointMatcher};
 use brouter_util::{ByteReader, crc32};
 
 use crate::error::{MapAccessError, Result};
 use crate::physical_file::PhysicalFile;
-use crate::source::{SegmentReader, SubTileBytes};
+use crate::source::SegmentReader;
 
 static NEXT_OSMFILE_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -209,15 +209,25 @@ impl OsmFile {
         Ok(Some(buf))
     }
 
-    /// Reads, CRC32-verifies, and returns a zero-copy `SubTileBytes` payload (truncating the
-    /// 4-byte CRC trailer in place without reallocating or copying).
-    pub fn read_verified_sub_tile_bytes(&self, sub_idx: usize) -> Result<Option<SubTileBytes>> {
+    /// Reads the encoded payload of `sub_idx` and checks (and strips) its CRC trailer.
+    pub fn read_verified_sub_tile_bytes(&self, sub_idx: usize) -> Result<Option<Vec<u8>>> {
         let Some(mut raw) = self.read_raw_sub_tile(sub_idx)? else {
             return Ok(None);
         };
         let payload_len = self.verify_sub_tile_crc(&raw)?.len();
         raw.truncate(payload_len);
-        Ok(Some(SubTileBytes::new(raw)))
+        Ok(Some(raw))
+    }
+
+    /// Reads, checks, and decodes `sub_idx`.
+    pub fn read_tile(&self, sub_idx: usize) -> Result<Option<DecodedTile>> {
+        let Some(payload) = self.read_verified_sub_tile_bytes(sub_idx)? else {
+            return Ok(None);
+        };
+        let row_col = sub_idx as i32;
+        let lon_idx = self.divisor * self.lon_degree + row_col % self.divisor;
+        let lat_idx = self.divisor * self.lat_degree + row_col / self.divisor;
+        Ok(Some(DecodedTile::decode(&payload, lon_idx, lat_idx, self.divisor)?))
     }
 
     /// Reads the entire payload block (`[index_size .. pos_idx.last()]`) for this 1°×1° tile

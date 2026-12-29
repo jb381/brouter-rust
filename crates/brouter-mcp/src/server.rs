@@ -4,16 +4,19 @@ use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use brouter_core::{
-    EngineMode, NogoArea, OutputFormat, RoutingEngine, RoutingError, RoutingRequest,
-    TurnInstructionMode, format_track,
+    EngineMode, NogoArea, OutputFormat, RoutingError, RoutingRequest, TurnInstructionMode,
+    format_track,
 };
 use brouter_mapaccess::SegmentSource;
-use brouter_mapaccess::io_context::{BlockingWaitYielder, enter_request_io_context};
+use brouter_service::{
+    CommitGate, JobContext, JobError, JobLimits, ProfileRepository, ProfileStoreError, RouteError,
+    RouteService, TempFileGuard, WorkerPool,
+};
 use brouter_util::RawCoord;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::{Json, Parameters};
@@ -28,19 +31,18 @@ pub use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService,
 };
 use rmcp::{RoleServer, ServerHandler, ServiceExt, tool, tool_handler, tool_router};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
 use crate::geocode::{GeocodeCache, build_geocode_client, run_geocode_with_cache};
-use crate::repository::ProfileRepository;
 use crate::types::{
     Coordinate, ExportRouteGpxRequest, ExportRouteGpxResponse, GeocodeRequest, GeocodeResponse,
     GetPointInfoRequest, GetPointInfoResponse, GetProfileSourceRequest, GetProfileSourceResponse,
     IndexedField, ListProfilesRequest, ListProfilesResponse, ListSegmentsResponse, NogoCircleInput,
-    NogoShapeInput, PlanRoundtripRequest, PlanRouteRequest, PointInfoItem, RouteRequestParams,
-    RouteSummaryResponse, SegmentTileInfo, ValidateProfileRequest, ValidateProfileResponse,
-    build_ui_permalink, round_distance_km, summarize_route, to_waypoint_input, track_bbox,
-    validate_export_filename,
+    NogoShapeInput, PlanRoundtripRequest, PlanRouteRequest, PointInfoItem, ProfileInfo,
+    RouteRequestParams, RouteSummaryResponse, SegmentTileInfo, ValidateProfileRequest,
+    ValidateProfileResponse, build_ui_permalink, round_distance_km, summarize_route,
+    to_waypoint_input, track_bbox, validate_export_filename,
 };
 
 const MAX_WAYPOINTS: usize = 50;
@@ -88,134 +90,8 @@ impl Default for McpConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CommitPhase {
-    Pending,
-    Committing,
-    Cancelled,
-}
-
-/// RAII guard that sets an `AtomicBool` cancellation flag when dropped.
-#[derive(Debug)]
-pub struct CancelOnDrop(Arc<AtomicBool>);
-
-impl CancelOnDrop {
-    pub fn new(flag: Arc<AtomicBool>) -> Self {
-        Self(flag)
-    }
-}
-
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
-    }
-}
-
-/// [`BlockingWaitYielder`] backed by a Tokio [`Semaphore`] so blocking workers release
-/// their concurrency permit during idle on-demand `.rd5` downloads and re-acquire it
-/// before resuming CPU-bound routing.
-///
-/// Must only be used from `spawn_blocking` / dedicated blocking threads, never from a
-/// Tokio async worker thread (re-acquisition uses `Handle::block_on`).
-#[derive(Debug)]
-pub struct SemaphorePermitYielder {
-    semaphore: Arc<Semaphore>,
-    permit: Option<OwnedSemaphorePermit>,
-    runtime: tokio::runtime::Handle,
-}
-
-impl SemaphorePermitYielder {
-    pub fn new(
-        semaphore: Arc<Semaphore>,
-        permit: OwnedSemaphorePermit,
-        runtime: tokio::runtime::Handle,
-    ) -> Self {
-        Self {
-            semaphore,
-            permit: Some(permit),
-            runtime,
-        }
-    }
-}
-
-impl BlockingWaitYielder for SemaphorePermitYielder {
-    fn release(&mut self) {
-        self.permit = None;
-    }
-
-    fn reacquire(&mut self, cancel: &AtomicBool, deadline: Option<std::time::Instant>) -> bool {
-        if self.permit.is_some() {
-            return true;
-        }
-        if cancel.load(Ordering::Relaxed) {
-            return false;
-        }
-        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-            return false;
-        }
-        if let Ok(permit) = self.semaphore.clone().try_acquire_owned() {
-            self.permit = Some(permit);
-            return true;
-        }
-        let sem = Arc::clone(&self.semaphore);
-        let acquired = self.runtime.block_on(async move {
-            let mut acq = std::pin::pin!(sem.acquire_owned());
-            loop {
-                if cancel.load(Ordering::Relaxed) {
-                    return None;
-                }
-                let slice = match deadline {
-                    Some(d) => {
-                        let rem = d.saturating_duration_since(std::time::Instant::now());
-                        if rem.is_zero() {
-                            return None;
-                        }
-                        rem.min(Duration::from_millis(25))
-                    }
-                    None => Duration::from_millis(25),
-                };
-                tokio::select! {
-                    biased;
-                    res = &mut acq => return res.ok(),
-                    () = tokio::time::sleep(slice) => {}
-                }
-            }
-        });
-        match acquired {
-            Some(permit) => {
-                self.permit = Some(permit);
-                true
-            }
-            None => false,
-        }
-    }
-}
-
-/// RAII guard that removes a temporary file on drop unless disarmed.
-#[derive(Debug)]
-pub struct TempFileGuard(Option<PathBuf>);
-
-impl TempFileGuard {
-    pub fn new(path: PathBuf) -> Self {
-        Self(Some(path))
-    }
-
-    pub fn disarm(&mut self) {
-        self.0 = None;
-    }
-}
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        if let Some(p) = self.0.take() {
-            let _ = fs::remove_file(p);
-        }
-    }
-}
-
 #[derive(Debug)]
 struct SharedMcpConfig {
-    timeout: Duration,
     ui_base_url: Option<String>,
     openapi_yaml: Option<String>,
     export_dir: Option<PathBuf>,
@@ -234,10 +110,8 @@ struct PinnedExportDir {
 /// BRouter MCP server handling `tools/*` and `resources/*` via `rmcp`.
 #[derive(Clone)]
 pub struct BrouterMcpServer {
-    segments: Arc<dyn SegmentSource>,
-    profiles: Arc<dyn ProfileRepository>,
-    concurrency: Arc<Semaphore>,
-    metadata_concurrency: Arc<Semaphore>,
+    routes: RouteService,
+    metadata_workers: WorkerPool,
     config: Arc<SharedMcpConfig>,
     geocode_permits: Arc<Semaphore>,
     geocode_cache: Arc<GeocodeCache>,
@@ -248,7 +122,7 @@ pub struct BrouterMcpServer {
 impl std::fmt::Debug for BrouterMcpServer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BrouterMcpServer")
-            .field("timeout", &self.config.timeout)
+            .field("timeout", &self.routes.timeout())
             .field("ui_base_url", &self.config.ui_base_url)
             .field("export_dir", &self.config.export_dir)
             .field("offline", &self.config.offline)
@@ -262,21 +136,20 @@ impl BrouterMcpServer {
         profiles: Arc<dyn ProfileRepository>,
         config: McpConfig,
     ) -> Self {
-        let concurrency = Arc::new(Semaphore::new(config.max_concurrency.max(1)));
-        Self::with_shared_semaphore(segments, profiles, concurrency, config)
+        let workers = WorkerPool::new(config.max_concurrency);
+        let timeout = config.timeout.max(Duration::from_secs(1));
+        Self::with_routes(
+            RouteService::new(segments, profiles, workers, timeout),
+            config,
+        )
     }
 
-    /// Creates a [`BrouterMcpServer`] sharing an existing worker concurrency semaphore
-    /// (for example with an Axum HTTP server mounting `/mcp` alongside `/brouter`).
-    pub fn with_shared_semaphore(
-        segments: Arc<dyn SegmentSource>,
-        profiles: Arc<dyn ProfileRepository>,
-        concurrency: Arc<Semaphore>,
-        config: McpConfig,
-    ) -> Self {
-        let metadata_permits = config.max_concurrency.max(MAX_CONCURRENT_METADATA);
+    /// Creates a [`BrouterMcpServer`] on an existing [`RouteService`], sharing its workers,
+    /// segments, and profiles (for example with an Axum server mounting `/mcp` alongside
+    /// `/brouter`). `config.max_concurrency` and `config.timeout` do not apply here.
+    pub fn with_routes(routes: RouteService, config: McpConfig) -> Self {
+        let metadata_workers = config.max_concurrency.max(MAX_CONCURRENT_METADATA);
         let shared_config = Arc::new(SharedMcpConfig {
-            timeout: config.timeout.max(Duration::from_secs(1)),
             ui_base_url: config.ui_base_url,
             openapi_yaml: config.openapi_yaml,
             export_dir: config.export_dir,
@@ -285,10 +158,8 @@ impl BrouterMcpServer {
             allow_nominatim_fallback: config.allow_nominatim_fallback,
         });
         Self {
-            segments,
-            profiles,
-            concurrency,
-            metadata_concurrency: Arc::new(Semaphore::new(metadata_permits)),
+            routes,
+            metadata_workers: WorkerPool::new(metadata_workers),
             config: shared_config,
             geocode_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_GEOCODES)),
             geocode_cache: Arc::new(GeocodeCache::new()),
@@ -304,160 +175,51 @@ impl BrouterMcpServer {
             .map_err(Clone::clone)
     }
 
-    /// Executes lightweight discovery/metadata work on a dedicated semaphore so listing profiles,
-    /// reading profile sources, listing segments, and reading resources do not stall behind
-    /// long-running A* routes.
-    async fn run_metadata_blocking_cancellable<T, F>(
+    /// Runs lightweight discovery work on dedicated workers so listing profiles or segments
+    /// and reading resources do not stall behind long-running A* routes.
+    async fn run_metadata<T, F>(
         &self,
         ctx: &RequestContext<RoleServer>,
         work: F,
     ) -> Result<T, String>
     where
         T: Send + 'static,
-        F: FnOnce(Arc<AtomicBool>, Duration) -> Result<T, String> + Send + 'static,
+        F: FnOnce(&JobContext) -> Result<T, String> + Send + 'static,
     {
-        self.run_blocking_on_semaphore(
-            &self.metadata_concurrency,
-            ctx,
-            move |cancel, rem, _commit| work(cancel, rem),
-        )
-        .await
+        self.run_on(&self.metadata_workers, ctx, work).await
     }
 
-    /// Executes CPU-bound or blocking work under a single deadline covering both semaphore
-    /// queue admission and execution, while honoring MCP client cancellation (`ctx.ct`).
-    /// The semaphore permit stays owned by the blocking worker until it exits.
-    async fn run_blocking_cancellable<T, F>(
+    /// Runs CPU-bound routing or profile work on the shared routing workers.
+    async fn run_routing<T, F>(
         &self,
         ctx: &RequestContext<RoleServer>,
         work: F,
     ) -> Result<T, String>
     where
         T: Send + 'static,
-        F: FnOnce(Arc<AtomicBool>, Duration) -> Result<T, String> + Send + 'static,
+        F: FnOnce(&JobContext) -> Result<T, String> + Send + 'static,
     {
-        self.run_blocking_with_commit(ctx, move |cancel, rem, _commit| work(cancel, rem))
+        self.run_on(self.routes.workers(), ctx, work).await
+    }
+
+    async fn run_on<T, F>(
+        &self,
+        workers: &WorkerPool,
+        ctx: &RequestContext<RoleServer>,
+        work: F,
+    ) -> Result<T, String>
+    where
+        T: Send + 'static,
+        F: FnOnce(&JobContext) -> Result<T, String> + Send + 'static,
+    {
+        workers
+            .run(
+                JobLimits::new(self.routes.timeout()),
+                ctx.ct.cancelled(),
+                work,
+            )
             .await
-    }
-
-    /// Variant of [`Self::run_blocking_cancellable`] that serializes cancellation with a
-    /// side-effecting commit phase. Once the worker transitions `CommitPhase::Pending` to
-    /// `CommitPhase::Committing`, the caller awaits the publish outcome instead of falsely
-    /// reporting cancellation after mutating disk.
-    async fn run_blocking_with_commit<T, F>(
-        &self,
-        ctx: &RequestContext<RoleServer>,
-        work: F,
-    ) -> Result<T, String>
-    where
-        T: Send + 'static,
-        F: FnOnce(
-                Arc<AtomicBool>,
-                Duration,
-                Arc<std::sync::Mutex<CommitPhase>>,
-            ) -> Result<T, String>
-            + Send
-            + 'static,
-    {
-        self.run_blocking_on_semaphore(&self.concurrency, ctx, work)
-            .await
-    }
-
-    async fn run_blocking_on_semaphore<T, F>(
-        &self,
-        semaphore: &Arc<Semaphore>,
-        ctx: &RequestContext<RoleServer>,
-        work: F,
-    ) -> Result<T, String>
-    where
-        T: Send + 'static,
-        F: FnOnce(Arc<AtomicBool>, Duration, Arc<std::sync::Mutex<CommitPhase>>) -> Result<T, String>
-            + Send
-            + 'static,
-    {
-        if ctx.ct.is_cancelled() {
-            return Err("operation cancelled".to_owned());
-        }
-        let timeout = self.config.timeout;
-        let deadline = Instant::now() + timeout;
-        let timeout_secs = timeout.as_secs();
-
-        let permit = tokio::select! {
-            biased;
-            () = ctx.ct.cancelled() => {
-                return Err("operation cancelled".to_owned());
-            }
-            () = tokio::time::sleep_until(deadline) => {
-                return Err(format!("operation timed out waiting for worker after {timeout_secs} s"));
-            }
-            acq = Arc::clone(semaphore).acquire_owned() => {
-                acq.map_err(|_| "server shutting down".to_owned())?
-            }
-        };
-
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(format!("operation timed out after {timeout_secs} s"));
-        }
-
-        let cancel = Arc::new(AtomicBool::new(false));
-        let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
-        let worker_cancel = Arc::clone(&cancel);
-        let commit_phase = Arc::new(std::sync::Mutex::new(CommitPhase::Pending));
-        let worker_commit = Arc::clone(&commit_phase);
-
-        let concurrency = Arc::clone(semaphore);
-        let runtime = tokio::runtime::Handle::current();
-        let std_deadline = deadline.into_std();
-
-        let mut handle = tokio::task::spawn_blocking(move || {
-            let yielder = SemaphorePermitYielder::new(concurrency, permit, runtime);
-            let _io_guard = enter_request_io_context(
-                Arc::clone(&worker_cancel),
-                Some(std_deadline),
-                Some(Box::new(yielder)),
-            );
-            if worker_cancel.load(Ordering::Relaxed) {
-                return Err("operation cancelled".to_owned());
-            }
-            work(worker_cancel, remaining, worker_commit)
-        });
-
-        let try_abort = |reason: String| -> Option<String> {
-            cancel.store(true, Ordering::Relaxed);
-            let mut phase = commit_phase
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if *phase == CommitPhase::Committing {
-                // Commit already started; await final worker result so we never misreport.
-                None
-            } else {
-                *phase = CommitPhase::Cancelled;
-                Some(reason)
-            }
-        };
-
-        let map_join = |res: Result<Result<T, String>, tokio::task::JoinError>| match res {
-            Ok(inner) => inner,
-            Err(e) => Err(format!("internal worker failure: {e}")),
-        };
-
-        tokio::select! {
-            biased;
-            () = ctx.ct.cancelled() => {
-                if let Some(err) = try_abort("operation cancelled".to_owned()) {
-                    return Err(err);
-                }
-                map_join(handle.await)
-            }
-            () = tokio::time::sleep_until(deadline) => {
-                if let Some(err) = try_abort(format!("operation timed out after {timeout_secs} s")) {
-                    return Err(err);
-                }
-                map_join(handle.await)
-            }
-            res = &mut handle => map_join(res),
-        }
+            .map_err(|e| e.to_string())?
     }
 
     fn convert_nogos(
@@ -561,30 +323,6 @@ impl BrouterMcpServer {
         Ok(routing_req)
     }
 
-    fn compile_and_route(
-        profiles: &Arc<dyn ProfileRepository>,
-        segments: &Arc<dyn SegmentSource>,
-        profile_name: &str,
-        overrides: &HashMap<String, String>,
-        req: &mut RoutingRequest,
-        cancel: Arc<AtomicBool>,
-        remaining: Duration,
-    ) -> Result<brouter_core::RouteOutput, String> {
-        let compiled = profiles
-            .get_compiled(profile_name, overrides)
-            .map_err(|e| e.to_string())?;
-        if cancel.load(Ordering::Relaxed) {
-            return Err("operation cancelled".to_owned());
-        }
-        let remaining_ms = remaining.as_millis().clamp(1, u128::from(u64::MAX)) as u64;
-        req.timeout_ms = Some(remaining_ms);
-        let engine = RoutingEngine::new(Arc::clone(segments), compiled);
-        engine.route_with_cancel(req, cancel).map_err(|e| match e {
-            RoutingError::Cancelled => "routing cancelled".to_owned(),
-            other => other.to_string(),
-        })
-    }
-
     #[allow(clippy::too_many_arguments)]
     async fn execute_route_summary(
         &self,
@@ -600,22 +338,16 @@ impl BrouterMcpServer {
         include_gpx: bool,
         include_geojson: bool,
     ) -> Result<RouteSummaryResponse, String> {
-        let profiles = Arc::clone(&self.profiles);
-        let segments = Arc::clone(&self.segments);
+        let routes = self.routes.clone();
         let config = Arc::clone(&self.config);
         let alt = req.alternative_idx;
         let has_heading = req.heading.is_some();
 
-        self.run_blocking_cancellable(ctx, move |cancel, remaining| {
-            let output = Self::compile_and_route(
-                &profiles,
-                &segments,
-                &profile_name,
-                &overrides,
-                &mut req,
-                cancel,
-                remaining,
-            )?;
+        self.run_routing(ctx, move |job| {
+            let output = routes
+                .route(job, &profile_name, &overrides, &mut req)
+                .map_err(route_error_message)?
+                .output;
             summarize_route(
                 output,
                 &profile_name,
@@ -719,8 +451,7 @@ impl BrouterMcpServer {
         filename: &str,
         gpx_bytes: &[u8],
         overwrite: bool,
-        cancel: &AtomicBool,
-        commit_phase: &std::sync::Mutex<CommitPhase>,
+        gate: &CommitGate,
     ) -> Result<PathBuf, String> {
         let PinnedExportDir {
             canonical_dir,
@@ -747,7 +478,7 @@ impl BrouterMcpServer {
             .create_new(true)
             .open(&tmp_path)
             .map_err(|e| format!("failed creating temp export file: {e}"))?;
-        let mut guard = TempFileGuard(Some(tmp_path.clone()));
+        let mut guard = TempFileGuard::new(tmp_path.clone());
         f.write_all(gpx_bytes)
             .map_err(|e| format!("failed writing GPX export file: {e}"))?;
         f.sync_data()
@@ -755,14 +486,8 @@ impl BrouterMcpServer {
         drop(f);
 
         // Serialize final cancellation check with entering the commit phase
-        {
-            let mut phase = commit_phase
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if *phase == CommitPhase::Cancelled || cancel.load(Ordering::Relaxed) {
-                return Err("operation cancelled".to_owned());
-            }
-            *phase = CommitPhase::Committing;
+        if !gate.begin_commit() {
+            return Err(JobError::Cancelled.to_string());
         }
 
         Self::verify_pinned_dir(
@@ -823,7 +548,7 @@ impl BrouterMcpServer {
         ctx: RequestContext<RoleServer>,
         Parameters(req): Parameters<ListProfilesRequest>,
     ) -> Result<Json<ListProfilesResponse>, String> {
-        let profiles = Arc::clone(&self.profiles);
+        let profiles = Arc::clone(self.routes.profiles());
         let mode = req.mode.as_deref().map(str::to_ascii_lowercase);
         if let Some(ref m) = mode
             && !matches!(m.as_str(), "bike" | "car" | "foot")
@@ -833,8 +558,9 @@ impl BrouterMcpServer {
             ));
         }
         let mut list = self
-            .run_metadata_blocking_cancellable(&ctx, move |_cancel, _rem| {
-                profiles.list_profiles().map_err(|e| e.to_string())
+            .run_metadata(&ctx, move |_job| {
+                let list = profiles.list_profiles().map_err(|e| e.to_string())?;
+                Ok(list.iter().map(ProfileInfo::from).collect::<Vec<_>>())
             })
             .await?;
 
@@ -869,14 +595,14 @@ impl BrouterMcpServer {
         ctx: RequestContext<RoleServer>,
         Parameters(req): Parameters<GetProfileSourceRequest>,
     ) -> Result<Json<GetProfileSourceResponse>, String> {
-        let profiles = Arc::clone(&self.profiles);
+        let profiles = Arc::clone(self.routes.profiles());
         let name = req.name.trim().to_owned();
         if name.is_empty() {
             return Err("profile `name` must not be empty".to_owned());
         }
         let name_for_task = name.clone();
         let source = self
-            .run_metadata_blocking_cancellable(&ctx, move |_cancel, _rem| {
+            .run_metadata(&ctx, move |_job| {
                 profiles
                     .read_source(&name_for_task)
                     .map_err(|e| e.to_string())
@@ -901,9 +627,9 @@ impl BrouterMcpServer {
         &self,
         ctx: RequestContext<RoleServer>,
     ) -> Result<Json<ListSegmentsResponse>, String> {
-        let segments = Arc::clone(&self.segments);
+        let segments = Arc::clone(self.routes.segments());
         let tiles: Vec<SegmentTileInfo> = self
-            .run_metadata_blocking_cancellable(&ctx, move |_cancel, _rem| {
+            .run_metadata(&ctx, move |_job| {
                 Ok(segments
                     .list_segments()
                     .into_iter()
@@ -1060,26 +786,19 @@ impl BrouterMcpServer {
             pt.validate(IndexedField("points", idx))?;
         }
 
-        let profiles = Arc::clone(&self.profiles);
-        let segments = Arc::clone(&self.segments);
+        let routes = self.routes.clone();
         let profile_name = req.profile;
         let points = req.points;
 
         let results = self
-            .run_blocking_cancellable(&ctx, move |cancel, _rem| {
-                let compiled = profiles
-                    .get_compiled(&profile_name, &HashMap::new())
-                    .map_err(|e| e.to_string())?;
-                if cancel.load(Ordering::Relaxed) {
-                    return Err("operation cancelled".to_owned());
-                }
+            .run_routing(&ctx, move |job| {
                 let raw_coords: Vec<RawCoord> = points
                     .iter()
                     .map(|pt| RawCoord::from_lon_lat(pt.lon, pt.lat))
                     .collect();
-                let r = RoutingRequest::new(Vec::new());
-                let engine = RoutingEngine::new(Arc::clone(&segments), Arc::clone(&compiled));
-                let batch = engine.points_info_with_cancel(&raw_coords, &r, Arc::clone(&cancel));
+                let batch = routes
+                    .points_info(job, &profile_name, &raw_coords)
+                    .map_err(route_error_message)?;
                 let mut items = Vec::with_capacity(points.len());
                 for (pt, res) in points.iter().zip(batch) {
                     match res {
@@ -1136,49 +855,36 @@ impl BrouterMcpServer {
         ctx: RequestContext<RoleServer>,
         Parameters(req): Parameters<ValidateProfileRequest>,
     ) -> Result<Json<ValidateProfileResponse>, String> {
-        let profiles = Arc::clone(&self.profiles);
+        let profiles = Arc::clone(self.routes.profiles());
         let resp = if req.save {
-            self.run_blocking_with_commit(&ctx, move |cancel, _rem, commit_phase| {
-                if cancel.load(Ordering::Relaxed) {
-                    return Err("operation cancelled".to_owned());
-                }
-                // Compile in Pending (cancellable) and enter Committing right before writing.
+            self.run_routing(&ctx, move |job| {
+                // Compile while cancellable and enter the commit phase right before writing.
                 let mut enter_commit = || {
-                    let mut phase = commit_phase
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if *phase == CommitPhase::Cancelled || cancel.load(Ordering::Relaxed) {
-                        return Err(crate::repository::ProfileRepoError::Cancelled);
+                    if job.gate().begin_commit() {
+                        Ok(())
+                    } else {
+                        Err(ProfileStoreError::Cancelled)
                     }
-                    *phase = CommitPhase::Committing;
-                    Ok(())
                 };
-                let (saved_id, profile) = profiles
-                    .upload_custom_with_hook(
-                        req.existing_id.as_deref(),
-                        &req.source,
-                        &mut enter_commit,
-                    )
+                let (saved_id, summary) = profiles
+                    .save_custom(req.existing_id.as_deref(), &req.source, &mut enter_commit)
                     .map_err(|e| e.to_string())?;
                 Ok(ValidateProfileResponse {
                     valid: true,
                     saved_profile_id: Some(saved_id),
-                    profile,
+                    profile: ProfileInfo::from(&summary),
                 })
             })
             .await?
         } else {
-            self.run_blocking_cancellable(&ctx, move |cancel, _rem| {
-                if cancel.load(Ordering::Relaxed) {
-                    return Err("operation cancelled".to_owned());
-                }
-                let profile = profiles
-                    .validate_only(&req.source)
+            self.run_routing(&ctx, move |_job| {
+                let summary = profiles
+                    .validate_source(&req.source)
                     .map_err(|e| e.to_string())?;
                 Ok(ValidateProfileResponse {
                     valid: true,
                     saved_profile_id: None,
-                    profile,
+                    profile: ProfileInfo::from(&summary),
                 })
             })
             .await?
@@ -1208,7 +914,7 @@ impl BrouterMcpServer {
             return Err("geocoding is disabled in --offline mode".to_owned());
         }
         let client = self.geocode_client()?;
-        let timeout = self.config.timeout;
+        let timeout = self.routes.timeout();
         let deadline = Instant::now() + timeout;
         let timeout_secs = timeout.as_secs();
         let resp = tokio::time::timeout_at(
@@ -1268,8 +974,7 @@ impl BrouterMcpServer {
         )?;
         let has_polylines = !req.route.nogo_polylines.is_empty();
 
-        let profiles = Arc::clone(&self.profiles);
-        let segments = Arc::clone(&self.segments);
+        let routes = self.routes.clone();
         let config = Arc::clone(&self.config);
         let has_heading = routing_req.heading.is_some();
         let route = req.route;
@@ -1277,7 +982,7 @@ impl BrouterMcpServer {
         let overwrite = req.overwrite;
 
         let resp = self
-            .run_blocking_with_commit(&ctx, move |cancel, remaining, commit_phase| {
+            .run_routing(&ctx, move |job| {
                 // Pin export_dir and pre-check destination once before running expensive routing.
                 let export_dir = config.export_dir.as_deref().ok_or_else(|| {
                     "GPX file export is disabled; start the server with --export-dir <DIR>"
@@ -1285,15 +990,15 @@ impl BrouterMcpServer {
                 })?;
                 let pinned = Self::pin_and_precheck_export_dir(export_dir, &filename, overwrite)?;
 
-                let output = Self::compile_and_route(
-                    &profiles,
-                    &segments,
-                    &route.profile,
-                    &route.profile_overrides,
-                    &mut routing_req,
-                    Arc::clone(&cancel),
-                    remaining,
-                )?;
+                let output = routes
+                    .route(
+                        job,
+                        &route.profile,
+                        &route.profile_overrides,
+                        &mut routing_req,
+                    )
+                    .map_err(route_error_message)?
+                    .output;
                 let track = output
                     .track
                     .as_ref()
@@ -1329,8 +1034,7 @@ impl BrouterMcpServer {
                     &filename,
                     gpx_text.as_bytes(),
                     overwrite,
-                    &cancel,
-                    &commit_phase,
+                    job.gate(),
                 )?;
                 Ok(ExportRouteGpxResponse {
                     path: saved_path.display().to_string(),
@@ -1405,13 +1109,14 @@ impl ServerHandler for BrouterMcpServer {
         let uri = request.uri;
         match uri.as_str() {
             "brouter://profiles" => {
-                let profiles = Arc::clone(&self.profiles);
+                let profiles = Arc::clone(self.routes.profiles());
                 let json = self
-                    .run_metadata_blocking_cancellable(&context, move |_cancel, _rem| {
+                    .run_metadata(&context, move |_job| {
                         let list = profiles.list_profiles().map_err(|e| {
                             tracing::error!(error = %e, "failed reading profiles resource");
                             "internal error reading profiles".to_owned()
                         })?;
+                        let list: Vec<ProfileInfo> = list.iter().map(Into::into).collect();
                         serde_json::to_string(&list).map_err(|e| {
                             tracing::error!(error = %e, "failed serializing profiles resource");
                             "internal error serializing profiles".to_owned()
@@ -1422,9 +1127,9 @@ impl ServerHandler for BrouterMcpServer {
                 Ok(text_resource(uri, "application/json", json))
             }
             "brouter://segments" => {
-                let segments = Arc::clone(&self.segments);
+                let segments = Arc::clone(self.routes.segments());
                 let json = self
-                    .run_metadata_blocking_cancellable(&context, move |_cancel, _rem| {
+                    .run_metadata(&context, move |_job| {
                         let tiles: Vec<SegmentTileInfo> = segments
                             .list_segments()
                             .into_iter()
@@ -1487,13 +1192,28 @@ pub fn streamable_http_service(
     )
 }
 
+/// MCP clients see routing cancellation as a routing outcome, not a tool failure.
+fn route_error_message(err: RouteError) -> String {
+    match err {
+        RouteError::Routing(RoutingError::Cancelled) => "routing cancelled".to_owned(),
+        other => other.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::repository::{ProfileInfo, ProfileRepoError};
     use brouter_expressions::CompiledProfile;
     use brouter_mapaccess::{OsmFile, PhysicalFile, SegmentBounds, SegmentReader};
+    use brouter_service::ProfileSummary;
     use rmcp::model::{CallToolRequestParams, ResourceContents};
+
+    fn open_gate() -> CommitGate {
+        CommitGate::new(
+            Arc::default(),
+            std::time::Instant::now() + Duration::from_secs(60),
+        )
+    }
 
     #[derive(Debug, Default)]
     struct CountingProfileRepo {
@@ -1503,26 +1223,26 @@ mod tests {
     }
 
     impl ProfileRepository for CountingProfileRepo {
-        fn list_profiles(&self) -> Result<Vec<ProfileInfo>, ProfileRepoError> {
+        fn list_profiles(&self) -> Result<Vec<ProfileSummary>, ProfileStoreError> {
             Ok(Vec::new())
         }
 
-        fn read_source(&self, _name: &str) -> Result<String, ProfileRepoError> {
-            Err(ProfileRepoError::NotFound("none".into()))
+        fn read_source(&self, _name: &str) -> Result<String, ProfileStoreError> {
+            Err(ProfileStoreError::NotFound("none".into()))
         }
 
         fn get_compiled(
             &self,
             _name: &str,
             _overrides: &HashMap<String, String>,
-        ) -> Result<Arc<CompiledProfile>, ProfileRepoError> {
+        ) -> Result<Arc<CompiledProfile>, ProfileStoreError> {
             self.compiled_calls.fetch_add(1, Ordering::SeqCst);
-            Err(ProfileRepoError::NotFound("should not route".into()))
+            Err(ProfileStoreError::NotFound("should not route".into()))
         }
 
-        fn validate_only(&self, _source: &str) -> Result<ProfileInfo, ProfileRepoError> {
+        fn validate_source(&self, _source: &str) -> Result<ProfileSummary, ProfileStoreError> {
             self.validate_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(ProfileInfo {
+            Ok(ProfileSummary {
                 name: "validation".into(),
                 model: "StdModel".into(),
                 valid_for_bikes: true,
@@ -1532,15 +1252,16 @@ mod tests {
             })
         }
 
-        fn upload_custom(
+        fn save_custom(
             &self,
             _existing_id: Option<&str>,
             _source: &str,
-        ) -> Result<(String, ProfileInfo), ProfileRepoError> {
+            _before_commit: &mut dyn FnMut() -> Result<(), ProfileStoreError>,
+        ) -> Result<(String, ProfileSummary), ProfileStoreError> {
             self.upload_calls.fetch_add(1, Ordering::SeqCst);
             Ok((
                 "custom_test_1".into(),
-                ProfileInfo {
+                ProfileSummary {
                     name: "custom_test_1".into(),
                     model: "StdModel".into(),
                     valid_for_bikes: true,
@@ -1612,7 +1333,7 @@ mod tests {
         });
         let client = ().serve(client_io).await.unwrap();
 
-        // 1. validate_profile(save=true) must call upload_custom ONCE without validate_only
+        // 1. validate_profile(save=true) must call save_custom ONCE without validate_source
         let save_res = client
             .call_tool(
                 CallToolRequestParams::new("validate_profile").with_arguments(
@@ -1675,8 +1396,8 @@ mod tests {
     }
 
     impl ProfileRepository for BlockingProfileRepo {
-        fn list_profiles(&self) -> Result<Vec<ProfileInfo>, ProfileRepoError> {
-            Ok(vec![ProfileInfo {
+        fn list_profiles(&self) -> Result<Vec<ProfileSummary>, ProfileStoreError> {
+            Ok(vec![ProfileSummary {
                 name: "trekking".into(),
                 model: "StdModel".into(),
                 valid_for_bikes: true,
@@ -1686,7 +1407,7 @@ mod tests {
             }])
         }
 
-        fn read_source(&self, name: &str) -> Result<String, ProfileRepoError> {
+        fn read_source(&self, name: &str) -> Result<String, ProfileStoreError> {
             Ok(format!("---context:global\n# {name}\n"))
         }
 
@@ -1694,7 +1415,7 @@ mod tests {
             &self,
             _name: &str,
             _overrides: &HashMap<String, String>,
-        ) -> Result<Arc<CompiledProfile>, ProfileRepoError> {
+        ) -> Result<Arc<CompiledProfile>, ProfileStoreError> {
             {
                 let (lock, cvar) = &*self.started;
                 *lock.lock().unwrap() = true;
@@ -1707,19 +1428,20 @@ mod tests {
                     released = cvar.wait(released).unwrap();
                 }
             }
-            Err(ProfileRepoError::NotFound("released".into()))
+            Err(ProfileStoreError::NotFound("released".into()))
         }
 
-        fn validate_only(&self, _source: &str) -> Result<ProfileInfo, ProfileRepoError> {
-            Err(ProfileRepoError::NotFound("unused".into()))
+        fn validate_source(&self, _source: &str) -> Result<ProfileSummary, ProfileStoreError> {
+            Err(ProfileStoreError::NotFound("unused".into()))
         }
 
-        fn upload_custom(
+        fn save_custom(
             &self,
             _existing_id: Option<&str>,
             _source: &str,
-        ) -> Result<(String, ProfileInfo), ProfileRepoError> {
-            Err(ProfileRepoError::NotFound("unused".into()))
+            _before_commit: &mut dyn FnMut() -> Result<(), ProfileStoreError>,
+        ) -> Result<(String, ProfileSummary), ProfileStoreError> {
+            Err(ProfileStoreError::NotFound("unused".into()))
         }
     }
 
@@ -1883,8 +1605,7 @@ mod tests {
             "race.gpx",
             b"new",
             false,
-            &AtomicBool::new(false),
-            &std::sync::Mutex::new(CommitPhase::Pending),
+            &open_gate(),
         )
         .unwrap_err();
         assert!(err.contains("already exists"), "got: {err}");
@@ -1910,8 +1631,7 @@ mod tests {
                 "sym.gpx",
                 b"<gpx/>",
                 true,
-                &AtomicBool::new(false),
-                &std::sync::Mutex::new(CommitPhase::Pending),
+                &open_gate(),
             )
             .unwrap_err();
             assert!(err.contains("symlink"), "got: {err}");
@@ -1933,46 +1653,5 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&export_dir);
-    }
-
-    async fn exercise_yielder_reacquire_after_contention() {
-        let sem = Arc::new(Semaphore::new(1));
-        let permit = sem.clone().acquire_owned().await.unwrap();
-        let runtime = tokio::runtime::Handle::current();
-        let join = tokio::task::spawn_blocking(move || {
-            let mut yielder = SemaphorePermitYielder::new(sem, permit, runtime);
-            yielder.release();
-            let holder_sem = yielder.semaphore.clone();
-            let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
-            yielder.runtime.spawn(async move {
-                let _permit = holder_sem.acquire_owned().await.unwrap();
-                let _ = acquired_tx.send(());
-                tokio::time::sleep(Duration::from_millis(60)).await;
-            });
-            // Ensure the spawned holder grabbed the released permit before re-acquiring,
-            // forcing the contended Handle::block_on path rather than try_acquire.
-            acquired_rx
-                .recv_timeout(Duration::from_secs(2))
-                .expect("holder task must acquire released permit");
-            let cancel = AtomicBool::new(false);
-            let started = std::time::Instant::now();
-            let ok = yielder.reacquire(&cancel, None);
-            assert!(ok, "permit re-acquire must succeed after contention clears");
-            assert!(
-                started.elapsed() >= Duration::from_millis(20),
-                "expected re-acquire to wait for contended holder"
-            );
-        });
-        join.await.expect("blocking yielder task must not panic");
-    }
-
-    #[tokio::test]
-    async fn semaphore_permit_yielder_reacquires_on_current_thread_runtime() {
-        exercise_yielder_reacquire_after_contention().await;
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn semaphore_permit_yielder_reacquires_on_multi_thread_runtime() {
-        exercise_yielder_reacquire_after_contention().await;
     }
 }

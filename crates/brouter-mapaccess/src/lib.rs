@@ -13,6 +13,7 @@ pub mod source;
 pub mod turn_restriction;
 pub mod waypoint;
 
+pub use brouter_codec::DecodedTile;
 pub use error::{MapAccessError, Result};
 pub use geometry::{TransferNode, decode_geometry};
 pub use graph::{GraphArena, GraphMemoryStats, LinkId, NodeId, NodesCache, OsmLink, OsmNode};
@@ -21,7 +22,7 @@ pub use physical_file::PhysicalFile;
 #[cfg(not(target_arch = "wasm32"))]
 pub use source::{FileSegmentReader, FileSegmentSource};
 pub use source::{
-    MemorySegmentSource, SegmentBounds, SegmentReader, SegmentSource, SubTileBytes,
+    MemorySegmentSource, SegmentBounds, SegmentReader, SegmentSource,
     parse_canonical_segment_name, parse_segment_name, segment_base_name,
 };
 pub use turn_restriction::{TurnRestriction, is_turn_forbidden};

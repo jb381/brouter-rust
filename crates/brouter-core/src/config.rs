@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use brouter_expressions::CompiledProfile;
 use brouter_mapaccess::{MatchedWaypoint, WaypointType};
-use brouter_util::{RawCoord, SegmentGeo, distance, lon_lat_to_meter_scales};
+use brouter_util::{RawCoord, SegmentGeo, distance, lon_lat_to_meter_scales, whole_meters};
 
 use crate::error::{Result, RoutingError};
 use crate::nogo::{
@@ -1238,7 +1238,7 @@ impl SearchContext {
             let dy = f64::from(lat2 - lat1) * dlat2m;
             let d = (dy * dy + dx * dx).sqrt();
             return SegmentEval {
-                dist_m: d.round().max(1.0) as i32,
+                dist_m: whole_meters(d),
                 nogo_cost: accumulated_nogo_cost,
                 shortest_match: false,
                 way_fraction: 0.0,
@@ -1303,7 +1303,7 @@ impl SearchContext {
         }
 
         SegmentEval {
-            dist_m: seg_d.round().max(1.0) as i32,
+            dist_m: whole_meters(seg_d),
             nogo_cost,
             shortest_match,
             way_fraction,

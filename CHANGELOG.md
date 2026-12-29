@@ -12,7 +12,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Retry for failed requests**: Connection errors are explained in plain language and offer a Retry button (`brouter-ui`).
 - **Remembered base map**: The chosen map style is kept between visits (`brouter-ui`).
 
+### Changed
+- **Shared application layer (`brouter-service`)**: The profile store, worker admission, cancellation and route execution moved out of `brouter-server` and `brouter-mcp` into one crate that both use. `/brouter`, `/brouter/profile` and the MCP tools no longer carry separate copies of this logic.
+- **Cache of decoded map tiles**: The tile cache now keeps tiles decoded instead of compressed, so repeated and nearby requests skip most of the loading work. A request also reuses the tiles around its waypoints. The default for `--tile-cache-mb` is now 128, which holds about as many tiles as 64 did before (`brouter-mapaccess`, `brouter-codec`).
+- **Faster search with unchanged routes**: A 4-ary open queue, cheaper turn angles and rounding, and elevation factors computed once per way type (`brouter-core`).
+
 ### Fixed
+- **Request timeout covers queueing**: `--timeout-secs` now limits the wait for a worker plus the routing time. `/brouter` could previously take up to 15 s longer than configured and outlive the 60 s Cloud Run request limit (`brouter-server`).
 - **Wrong routes in race exports**: Leaving a free leg while it was still routing could save another route's geometry for that leg and export it in the stitched GPX. The main route could also come back outdated (`brouter-ui`).
 - **File drops outside the map**: Dropping a file on the planner or elevation panel no longer navigates away from the page, and the drop hint no longer flickers (`brouter-ui`).
 - **Stops across the antimeridian**: Longitudes beyond ±180° are wrapped before routing and sharing (`brouter-ui`).

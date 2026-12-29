@@ -225,7 +225,7 @@ class ServerHarness:
         threads: int,
         java_port: int,
         rust_port: int,
-        tile_cache_mb: int = 64,
+        tile_cache_mb: int = 128,
         probe_case: RouteCase | None = None,
     ) -> None:
         self.rust_bin = rust_bin
@@ -644,7 +644,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--threads", type=int, default=4)
     ap.add_argument("--java-port", type=int, default=17778)
     ap.add_argument("--rust-port", type=int, default=17779)
-    ap.add_argument("--tile-cache-mb", type=int, default=64)
+    ap.add_argument("--tile-cache-mb", type=int, default=128)
     ap.add_argument("--concurrency-secs", type=float, default=6.0)
     ap.add_argument("--cold-starts", type=int, default=3, help="Repeated cold-start measurements")
     ap.add_argument("--seed", type=int, default=42, help="Seed for AB/BA interleaving")

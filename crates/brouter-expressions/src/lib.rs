@@ -8,7 +8,7 @@ pub mod parser;
 pub mod vm;
 
 pub use error::{ExprError, Result};
-pub use eval::{NodeBuiltins, NodeEvaluator, WayBuiltins, WayEvaluator};
+pub use eval::{ElevationDivs, NodeBuiltins, NodeEvaluator, WayBuiltins, WayEvaluator};
 pub use lookup::{CrossingClassLookup, LookupMetadata, LookupTable, LookupValue};
 pub use parser::{
     CompiledContext, CompiledProfile, ParamType, ProfileParamMeta,

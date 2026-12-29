@@ -7,6 +7,7 @@ members = [
     "crates/brouter-mapaccess",
     "crates/brouter-core",
     "crates/brouter-map-creator",
+    "crates/brouter-service",
     "crates/brouter-mcp",
     "crates/brouter-server",
 ]
@@ -28,6 +29,7 @@ brouter-expressions = { path = "crates/brouter-expressions" }
 brouter-mapaccess = { path = "crates/brouter-mapaccess" }
 brouter-core = { path = "crates/brouter-core" }
 brouter-map-creator = { path = "crates/brouter-map-creator" }
+brouter-service = { path = "crates/brouter-service" }
 brouter-mcp = { path = "crates/brouter-mcp" }
 
 thiserror = "2"
@@ -37,6 +39,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 flate2 = "1"
 axum = "0.8"
+bytes = "1"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "net", "signal", "fs", "io-util"] }
 tokio-util = "0.7"
 tower = { version = "0.5", features = ["util"] }

@@ -4,7 +4,8 @@ Guidelines for contributors and AI agents working on `brouter-rust`.
 
 ## Repository Layout
 
-- Root Cargo workspace (`Cargo.toml`): `brouter-util`, `brouter-codec`, `brouter-expressions`, `brouter-mapaccess`, `brouter-core`, `brouter-map-creator`, `brouter-mcp`, and `brouter-server` (CLI binary `brouter`).
+- Root Cargo workspace (`Cargo.toml`): `brouter-util`, `brouter-codec`, `brouter-expressions`, `brouter-mapaccess`, `brouter-core`, `brouter-map-creator`, `brouter-service`, `brouter-mcp`, and `brouter-server` (CLI binary `brouter`).
+- Layering: `brouter-service` owns the profile store, worker admission/deadlines, and route execution. `brouter-server` (HTTP/CLI) and `brouter-mcp` are adapters on top of it. Shared behavior belongs in `brouter-service`; `brouter-server` depends on `brouter-mcp` only to mount or start the MCP server.
 - Web UI (`crates/brouter-ui`): Leptos CSR WASM app, intentionally **excluded** from the root workspace with its own `Cargo.toml` and `Cargo.lock`, built with `trunk`.
 - Deployment config: `Dockerfile`, `docker-compose.yml`, `firebase.json`, `docs/deploy-gcp.md`, and `.github/workflows/`.
 

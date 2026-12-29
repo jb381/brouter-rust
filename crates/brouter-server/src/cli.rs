@@ -14,7 +14,8 @@ use brouter_mapaccess::rd5_diff::{apply_rd5_diff, diff_rd5};
 use brouter_mapaccess::{
     FileSegmentReader, FileSegmentSource, PhysicalFile, SegmentReader, SegmentSource,
 };
-use brouter_mcp::{BrouterMcpServer, McpConfig, ProfileRepository, serve_stdio};
+use brouter_mcp::{BrouterMcpServer, McpConfig, serve_stdio};
+use brouter_service::{ProfileRepository, ProfileStore};
 use clap::{Args, Parser, Subcommand};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -29,7 +30,6 @@ use crate::http::{
     AppState, McpHttpConfig, OPENAPI_YAML, RouterOptions, build_router_with_options,
 };
 use crate::params::parse_lonlats;
-use crate::profiles::ProfileStore;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -69,8 +69,8 @@ pub struct CommonRuntimeArgs {
     /// Max routing time per request/call in seconds
     #[arg(long, default_value_t = 60)]
     pub timeout_secs: u64,
-    /// Cross-request verified 1/32° micro-tile LRU cache budget in MiB (0 disables)
-    #[arg(long, default_value_t = 64)]
+    /// Cross-request cache budget for decoded 1/32° map tiles in MiB (0 disables)
+    #[arg(long, default_value_t = 128)]
     pub tile_cache_mb: usize,
     /// Optional directory where MCP `export_route_gpx` is allowed to write `.gpx` files
     #[arg(long)]

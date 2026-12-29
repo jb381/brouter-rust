@@ -1,6 +1,6 @@
 //! Benchmarks for `brouter-mapaccess`:
 //! - Multi-threaded `FileSegmentSource` tile cache contention & empty-tile fast path
-//! - Single-threaded `FileSegmentSource::read_verified_sub_tile` hot/empty paths
+//! - Single-threaded `FileSegmentSource::read_tile` hot/empty paths
 //! - `NodesCache::load_tile_for` cold weave and already-woven fast path
 //! - `WaypointMatcherImpl` segment scanning & snapping latency (sparse/dense/island-reject)
 //! - `rd5_diff` (`write_rd5_container_with_minor`, `diff_rd5`, `apply_rd5_diff`)
@@ -137,14 +137,12 @@ fn bench_tile_cache_contention(c: &mut Criterion) {
     std::fs::create_dir_all(&seg_dir).unwrap();
 
     const POPULATED: usize = 256;
-    const PAYLOAD_LEN: usize = 512;
+    const NODES: usize = 3;
     let mut tiles: [Option<Vec<Option<Vec<u8>>>>; 25] = std::array::from_fn(|_| None);
     let mut subs = vec![None; 1024];
     for (i, slot) in subs.iter_mut().enumerate().take(POPULATED) {
-        *slot = Some(vec![
-            (i as u8).wrapping_mul(31).wrapping_add(7);
-            PAYLOAD_LEN
-        ]);
+        let (col, row) = (i as i32 % 32, i as i32 / 32);
+        *slot = Some(build_micro_cache_bytes(180 * 32 + col, 90 * 32 + row, 100, i as u32));
     }
     tiles[0] = Some(subs);
     let rd5 = write_rd5_container_with_minor(11, 0, 1_700_000_000, 3, &tiles);
@@ -156,13 +154,13 @@ fn bench_tile_cache_contention(c: &mut Criterion) {
     group.measurement_time(Duration::from_secs(2));
 
     for threads in [1usize, 4, 8] {
-        // 1. Hot hit spread across 256 tiles (default 64 MiB cache)
+        // 1. Hot hit spread across 256 tiles (default cache size)
         {
             let src = Arc::new(FileSegmentSource::new(&seg_dir));
             let osmf = src.open_osm_file(180, 90, None).unwrap().unwrap();
             for sub in 0..POPULATED {
-                let p = src.read_verified_sub_tile(&osmf, sub).unwrap().unwrap();
-                assert_eq!(p.len(), PAYLOAD_LEN);
+                let p = src.read_tile(&osmf, sub).unwrap().unwrap();
+                assert_eq!(p.node_count(), NODES);
             }
             group.throughput(Throughput::Elements(threads as u64));
             group.bench_with_input(
@@ -186,9 +184,9 @@ fn bench_tile_cache_contention(c: &mut Criterion) {
                                     for i in 0..iters {
                                         let sub = ((i as usize) + offset) % POPULATED;
                                         if let Some(p) =
-                                            src.read_verified_sub_tile(&osmf, sub).unwrap()
+                                            src.read_tile(&osmf, sub).unwrap()
                                         {
-                                            acc = acc.wrapping_add(p.len());
+                                            acc = acc.wrapping_add(p.node_count());
                                         }
                                     }
                                     std::hint::black_box(acc);
@@ -209,7 +207,7 @@ fn bench_tile_cache_contention(c: &mut Criterion) {
         {
             let src = Arc::new(FileSegmentSource::new(&seg_dir));
             let osmf = src.open_osm_file(180, 90, None).unwrap().unwrap();
-            assert!(src.read_verified_sub_tile(&osmf, 1023).unwrap().is_none());
+            assert!(src.read_tile(&osmf, 1023).unwrap().is_none());
             group.throughput(Throughput::Elements(threads as u64));
             group.bench_with_input(
                 BenchmarkId::new("empty_fastpath", threads),
@@ -231,7 +229,7 @@ fn bench_tile_cache_contention(c: &mut Criterion) {
                                     for i in 0..iters {
                                         let sub =
                                             POPULATED + (((i as usize) + tid) % (1024 - POPULATED));
-                                        if src.read_verified_sub_tile(&osmf, sub).unwrap().is_none()
+                                        if src.read_tile(&osmf, sub).unwrap().is_none()
                                         {
                                             count += 1;
                                         }
@@ -250,9 +248,9 @@ fn bench_tile_cache_contention(c: &mut Criterion) {
             );
         }
 
-        // 3. Miss + eviction churn (small 64 KiB cache < 256 * 576B working set)
+        // 3. Miss + eviction churn (32 KiB cache smaller than the 256 tiles)
         {
-            let src = Arc::new(FileSegmentSource::new(&seg_dir).with_tile_cache_bytes(64 * 1024));
+            let src = Arc::new(FileSegmentSource::new(&seg_dir).with_tile_cache_bytes(32 * 1024));
             let osmf = src.open_osm_file(180, 90, None).unwrap().unwrap();
             group.throughput(Throughput::Elements(threads as u64));
             group.bench_with_input(
@@ -276,9 +274,9 @@ fn bench_tile_cache_contention(c: &mut Criterion) {
                                     for i in 0..iters {
                                         let sub = ((i as usize) + offset) % POPULATED;
                                         if let Some(p) =
-                                            src.read_verified_sub_tile(&osmf, sub).unwrap()
+                                            src.read_tile(&osmf, sub).unwrap()
                                         {
-                                            acc = acc.wrapping_add(p.len());
+                                            acc = acc.wrapping_add(p.node_count());
                                         }
                                     }
                                     std::hint::black_box(acc);
@@ -298,30 +296,30 @@ fn bench_tile_cache_contention(c: &mut Criterion) {
 
     group.finish();
 
-    // Single-thread hot hit and empty fast path for FileSegmentSource::read_verified_sub_tile
+    // Single-thread hot hit and empty fast path for FileSegmentSource::read_tile
     {
         let src = FileSegmentSource::new(&seg_dir);
         let osmf = src.open_osm_file(180, 90, None).unwrap().unwrap();
-        let warm = src.read_verified_sub_tile(&osmf, 0).unwrap().unwrap();
-        assert_eq!(warm.len(), PAYLOAD_LEN);
-        assert!(src.read_verified_sub_tile(&osmf, 1023).unwrap().is_none());
+        let warm = src.read_tile(&osmf, 0).unwrap().unwrap();
+        assert_eq!(warm.node_count(), NODES);
+        assert!(src.read_tile(&osmf, 1023).unwrap().is_none());
 
         let mut group = c.benchmark_group("file_segment_verified_sub_tile");
-        group.throughput(Throughput::Bytes(PAYLOAD_LEN as u64));
+        group.throughput(Throughput::Elements(1));
         group.bench_function("hit_single", |b| {
             b.iter(|| {
                 let payload = src
-                    .read_verified_sub_tile(black_box(&osmf), black_box(17))
+                    .read_tile(black_box(&osmf), black_box(17))
                     .expect("read sub tile")
                     .expect("non-empty tile");
-                black_box(payload.len())
+                black_box(payload.node_count())
             });
         });
         group.throughput(Throughput::Elements(1));
         group.bench_function("empty_fastpath_single", |b| {
             b.iter(|| {
                 let payload = src
-                    .read_verified_sub_tile(black_box(&osmf), black_box(1023))
+                    .read_tile(black_box(&osmf), black_box(1023))
                     .expect("read empty sub tile");
                 black_box(payload.is_none())
             });

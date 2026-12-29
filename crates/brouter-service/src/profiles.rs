@@ -14,11 +14,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 
-use axum::body::Bytes;
 use brouter_expressions::{CompiledProfile, ExprError, LookupMetadata, ProfileParamMeta};
-use brouter_mcp::TempFileGuard;
+use bytes::Bytes;
 use serde::Serialize;
 use thiserror::Error;
+
+use crate::fs::TempFileGuard;
+use crate::repository::ProfileRepository;
 
 pub const CUSTOM_PREFIX: &str = "custom_";
 pub const SHARED_PREFIX: &str = "shared_";
@@ -102,6 +104,9 @@ pub enum ProfileStoreError {
 
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+
+    #[error("operation cancelled")]
+    Cancelled,
 }
 
 /// JSON summary returned by `GET /api/profiles`.
@@ -931,46 +936,34 @@ impl ProfileStore {
         requested_id: Option<&str>,
         body: &str,
     ) -> Result<String, ProfileStoreError> {
-        self.upload_custom_with_summary(requested_id, body)
+        self.upload_custom_with_hook(requested_id, body, || Ok(()))
             .map(|(id, _)| id)
     }
 
-    /// Validates, stores, and returns both the saved custom profile ID and metadata from the
-    /// exact committed compilation.
-    pub fn upload_custom_with_summary(
+    /// Validates and stores a custom profile, calling `before_commit` once the upload is ready
+    /// to publish: after compiling, waiting for other uploads, and syncing the temporary file.
+    /// Returns the saved ID and the metadata of the exact committed compilation.
+    pub fn upload_custom_with_hook(
         &self,
         requested_id: Option<&str>,
         body: &str,
+        before_commit: impl FnOnce() -> Result<(), ProfileStoreError>,
     ) -> Result<(String, ProfileSummary), ProfileStoreError> {
-        self.upload_custom_inner(requested_id, body, || Ok(()), |e| e)
-    }
-
-    fn upload_custom_inner<E, F, M>(
-        &self,
-        requested_id: Option<&str>,
-        body: &str,
-        before_commit: F,
-        map_err: M,
-    ) -> Result<(String, ProfileSummary), E>
-    where
-        F: FnOnce() -> Result<(), E>,
-        M: Fn(ProfileStoreError) -> E,
-    {
         if body.len() > MAX_PROFILE_BYTES {
-            return Err(map_err(ProfileStoreError::TooLarge));
+            return Err(ProfileStoreError::TooLarge);
         }
 
         let seq = self.upload_seq.fetch_add(1, Ordering::Relaxed);
         let full_id = match requested_id {
             Some(id) => {
-                let clean = Self::validate_id(id).map_err(&map_err)?;
+                let clean = Self::validate_id(id)?;
                 let candidate = if clean.starts_with(CUSTOM_PREFIX) {
                     clean.to_owned()
                 } else {
                     format!("{CUSTOM_PREFIX}{clean}")
                 };
                 // Validate the final prefixed ID length & characters before committing
-                Self::validate_id(&candidate).map_err(&map_err)?.to_owned()
+                Self::validate_id(&candidate)?.to_owned()
             }
             None => {
                 let ts = SystemTime::now()
@@ -982,15 +975,14 @@ impl ProfileStore {
 
         // Compile to validate syntax & lookup references before storing
         let empty = HashMap::new();
-        let compiled = Arc::new(
-            CompiledProfile::compile(&full_id, body, Arc::clone(&self.lookups), &empty, false)
-                .map_err(|e| map_err(ProfileStoreError::Compile(e)))?,
-        );
+        let compiled = Arc::new(CompiledProfile::compile(
+            &full_id,
+            body,
+            Arc::clone(&self.lookups),
+            &empty,
+            false,
+        )?);
         let summary = Self::summary_from_compiled(&full_id, &compiled);
-
-        // Allow callers (e.g. MCP cancellation/commit protocol) to abort after compiling
-        // and immediately before mutating disk/memory state.
-        before_commit()?;
 
         let raw_id = full_id.strip_prefix(CUSTOM_PREFIX).unwrap_or(&full_id);
         if let Some(dir) = &self.custom_dir {
@@ -1002,23 +994,23 @@ impl ProfileStore {
             let is_existing = match fs::symlink_metadata(&final_path) {
                 Ok(meta) => {
                     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                        return Err(map_err(ProfileStoreError::InvalidName(full_id.clone())));
+                        return Err(ProfileStoreError::InvalidName(full_id.clone()));
                     }
                     true
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-                Err(e) => return Err(map_err(ProfileStoreError::Io(e))),
+                Err(e) => return Err(e.into()),
             };
             if !is_existing {
                 let mut count = 0usize;
-                for entry in fs::read_dir(dir).map_err(|e| map_err(ProfileStoreError::Io(e)))? {
-                    let entry = entry.map_err(|e| map_err(ProfileStoreError::Io(e)))?;
+                for entry in fs::read_dir(dir)? {
+                    let entry = entry?;
                     let is_regular = entry.file_type().is_ok_and(|ft| ft.is_file());
                     let path = entry.path();
                     if is_regular && path.extension().and_then(|e| e.to_str()) == Some("brf") {
                         count += 1;
                         if count >= self.max_disk_custom_profiles {
-                            return Err(map_err(ProfileStoreError::LimitReached));
+                            return Err(ProfileStoreError::LimitReached);
                         }
                     }
                 }
@@ -1032,19 +1024,17 @@ impl ProfileStore {
             let mut tmp_file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .open(&tmp_path)
-                .map_err(|e| map_err(ProfileStoreError::Io(e)))?;
+                .open(&tmp_path)?;
             let mut guard = TempFileGuard::new(tmp_path.clone());
             tmp_file
                 .write_all(body.as_bytes())
-                .and_then(|()| tmp_file.sync_all())
-                .map_err(|e| map_err(ProfileStoreError::Io(e)))?;
-            let tmp_meta = tmp_file
-                .metadata()
-                .map_err(|e| map_err(ProfileStoreError::Io(e)))?;
+                .and_then(|()| tmp_file.sync_all())?;
+            let tmp_meta = tmp_file.metadata()?;
             let tmp_stamp = DiskStamp::from_meta(&tmp_meta);
             drop(tmp_file);
-            fs::rename(&tmp_path, &final_path).map_err(|e| map_err(ProfileStoreError::Io(e)))?;
+            // Everything slow is done; a refused commit only leaves the temp file to clean up.
+            before_commit()?;
+            fs::rename(&tmp_path, &final_path)?;
             guard.disarm();
 
             // Update caches while still holding `disk_upload_lock` so concurrent overwrites
@@ -1055,6 +1045,7 @@ impl ProfileStore {
             self.insert_base_entry(&full_id, SourceVersion::Disk(tmp_stamp), compiled);
             self.invalidate_list_cache();
         } else {
+            before_commit()?;
             let gen_id = seq;
             if let Ok(mut guard) = self.memory_custom.lock() {
                 guard.insert(full_id.clone(), (gen_id, body.to_owned()));
@@ -1210,79 +1201,34 @@ impl ProfileStore {
     }
 }
 
-fn map_repo_err(e: ProfileStoreError) -> brouter_mcp::ProfileRepoError {
-    match e {
-        ProfileStoreError::NotFound(s) => brouter_mcp::ProfileRepoError::NotFound(s),
-        ProfileStoreError::InvalidName(s) => brouter_mcp::ProfileRepoError::InvalidName(s),
-        ProfileStoreError::TooLarge => {
-            brouter_mcp::ProfileRepoError::TooLarge(format!("max {MAX_PROFILE_BYTES} bytes"))
-        }
-        ProfileStoreError::LimitReached => brouter_mcp::ProfileRepoError::TooLarge(format!(
-            "custom profile limit reached (max {MAX_DISK_CUSTOM_PROFILES})"
-        )),
-        ProfileStoreError::Compile(e) => brouter_mcp::ProfileRepoError::Compile(e.to_string()),
-        ProfileStoreError::Io(e) => brouter_mcp::ProfileRepoError::Io(e.to_string()),
-    }
-}
-
-fn to_mcp_info(summary: ProfileSummary) -> brouter_mcp::ProfileInfo {
-    brouter_mcp::ProfileInfo {
-        name: summary.name,
-        model: summary.model,
-        valid_for_bikes: summary.valid_for_bikes,
-        valid_for_cars: summary.valid_for_cars,
-        valid_for_foot: summary.valid_for_foot,
-        params: summary.params.iter().map(Into::into).collect(),
-    }
-}
-
-impl brouter_mcp::ProfileRepository for ProfileStore {
-    fn list_profiles(
-        &self,
-    ) -> Result<Vec<brouter_mcp::ProfileInfo>, brouter_mcp::ProfileRepoError> {
-        let list = ProfileStore::list_profiles(self).map_err(map_repo_err)?;
-        Ok(list.into_iter().map(to_mcp_info).collect())
+impl ProfileRepository for ProfileStore {
+    fn list_profiles(&self) -> Result<Vec<ProfileSummary>, ProfileStoreError> {
+        ProfileStore::list_profiles(self)
     }
 
-    fn read_source(&self, name: &str) -> Result<String, brouter_mcp::ProfileRepoError> {
-        ProfileStore::read_source(self, name).map_err(map_repo_err)
+    fn read_source(&self, name: &str) -> Result<String, ProfileStoreError> {
+        ProfileStore::read_source(self, name)
     }
 
     fn get_compiled(
         &self,
         name: &str,
         overrides: &HashMap<String, String>,
-    ) -> Result<Arc<CompiledProfile>, brouter_mcp::ProfileRepoError> {
-        ProfileStore::get_compiled(self, name, overrides).map_err(map_repo_err)
+    ) -> Result<Arc<CompiledProfile>, ProfileStoreError> {
+        ProfileStore::get_compiled(self, name, overrides)
     }
 
-    fn validate_only(
-        &self,
-        source: &str,
-    ) -> Result<brouter_mcp::ProfileInfo, brouter_mcp::ProfileRepoError> {
-        let summary = self.validate_source(source).map_err(map_repo_err)?;
-        Ok(to_mcp_info(summary))
+    fn validate_source(&self, source: &str) -> Result<ProfileSummary, ProfileStoreError> {
+        ProfileStore::validate_source(self, source)
     }
 
-    fn upload_custom(
+    fn save_custom(
         &self,
         existing_id: Option<&str>,
         source: &str,
-    ) -> Result<(String, brouter_mcp::ProfileInfo), brouter_mcp::ProfileRepoError> {
-        let (id, summary) = ProfileStore::upload_custom_with_summary(self, existing_id, source)
-            .map_err(map_repo_err)?;
-        Ok((id, to_mcp_info(summary)))
-    }
-
-    fn upload_custom_with_hook(
-        &self,
-        existing_id: Option<&str>,
-        source: &str,
-        before_commit: &mut dyn FnMut() -> Result<(), brouter_mcp::ProfileRepoError>,
-    ) -> Result<(String, brouter_mcp::ProfileInfo), brouter_mcp::ProfileRepoError> {
-        let (id, summary) =
-            self.upload_custom_inner(existing_id, source, before_commit, map_repo_err)?;
-        Ok((id, to_mcp_info(summary)))
+        before_commit: &mut dyn FnMut() -> Result<(), ProfileStoreError>,
+    ) -> Result<(String, ProfileSummary), ProfileStoreError> {
+        self.upload_custom_with_hook(existing_id, source, before_commit)
     }
 }
 
@@ -1594,6 +1540,38 @@ mod tests {
                 "concurrent cold compiles must share one singleflight Arc"
             );
         }
+    }
+
+    #[test]
+    fn upload_asks_to_commit_only_once_ready_to_publish() {
+        let dir = temp_test_dir("brouter_commit_hook");
+        let profiles_dir = fixtures_profiles_dir();
+        let store = ProfileStore::new(
+            &profiles_dir.join("lookups.dat"),
+            &profiles_dir,
+            Some(dir.clone()),
+            None,
+        )
+        .unwrap();
+        let files = || -> Vec<PathBuf> {
+            fs::read_dir(&dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect()
+        };
+        let res = store.upload_custom_with_hook(Some("late"), MINIMAL_BRF, || {
+            assert!(store.disk_upload_lock.try_lock().is_err());
+            let written = files();
+            assert_eq!(written.len(), 1, "only the temp file: {written:?}");
+            assert_eq!(fs::read_to_string(&written[0]).unwrap(), MINIMAL_BRF);
+            Err(ProfileStoreError::Cancelled)
+        });
+        assert!(
+            matches!(res, Err(ProfileStoreError::Cancelled)),
+            "got {res:?}"
+        );
+        assert!(files().is_empty(), "a refused commit must leave nothing");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

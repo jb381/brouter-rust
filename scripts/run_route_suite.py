@@ -602,7 +602,7 @@ def start_local_server(
     threads: int,
     timeout_s: int,
     *,
-    tile_cache_mb: int | None = 64,
+    tile_cache_mb: int | None = 128,
     timing_headers: bool = False,
 ) -> ServerProcess:
     tmp = Path(tempfile.mkdtemp(prefix="brouter-suite-"))
@@ -834,7 +834,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="warm",
         help="Cache mode (tile-disabled sets --tile-cache-mb 0; cold-process restarts per trial)",
     )
-    ap.add_argument("--tile-cache-mb", type=_non_negative_int, default=64)
+    ap.add_argument("--tile-cache-mb", type=_non_negative_int, default=128)
     ap.add_argument("--timing-headers", action="store_true", help="Enable Server-Timing header parsing")
     ap.add_argument(
         "--keep-alive",

@@ -35,9 +35,44 @@ pub struct WayBuiltins {
     pub downhill_max_slope_cost: f32,
     pub min_speed: f32,
     pub max_speed_explicit: f32,
+    /// Derived from the elevation costs above.
+    pub elevation_divs: ElevationDivs,
+}
+
+/// Integer divisors that turn buffered elevation (micrometers) into cost, derived once per way
+/// result because the search needs them for every link.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ElevationDivs {
+    pub downhill_cost_div: i32,
+    pub downhill_max_slope_div: i32,
+    pub uphill_cost_div: i32,
+    pub uphill_max_slope_div: i32,
+}
+
+impl ElevationDivs {
+    fn new(wb: &WayBuiltins) -> Self {
+        fn divisor(cost: f32) -> Option<i32> {
+            let cost = cost as i32;
+            (cost > 0).then(|| 1_000_000 / cost)
+        }
+        let downhill_cost_div = divisor(wb.downhill_cost).unwrap_or(wb.downhill_cost as i32);
+        let uphill_cost_div = divisor(wb.uphill_cost).unwrap_or(wb.uphill_cost as i32);
+        Self {
+            downhill_cost_div,
+            downhill_max_slope_div: divisor(wb.downhill_max_slope_cost)
+                .unwrap_or(downhill_cost_div),
+            uphill_cost_div,
+            uphill_max_slope_div: divisor(wb.uphill_max_slope_cost).unwrap_or(uphill_cost_div),
+        }
+    }
 }
 
 impl WayBuiltins {
+    fn with_derived(mut self) -> Self {
+        self.elevation_divs = ElevationDivs::new(&self);
+        self
+    }
+
     #[inline]
     pub fn from_slice(v: &[f32]) -> Self {
         #[inline(always)]
@@ -67,7 +102,9 @@ impl WayBuiltins {
             downhill_max_slope_cost: get(v, 19),
             min_speed: get(v, 20),
             max_speed_explicit: get(v, 21),
+            elevation_divs: ElevationDivs::default(),
         }
+        .with_derived()
     }
 
     #[inline]
@@ -102,7 +139,9 @@ impl WayBuiltins {
             downhill_max_slope_cost: get(vars, indices, 19),
             min_speed: get(vars, indices, 20),
             max_speed_explicit: get(vars, indices, 21),
+            elevation_divs: ElevationDivs::default(),
         }
+        .with_derived()
     }
 }
 

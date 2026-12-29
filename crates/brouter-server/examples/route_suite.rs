@@ -119,8 +119,8 @@ struct Cli {
     #[arg(long)]
     cold_cache: bool,
 
-    /// Micro-tile LRU cache budget in MiB (ignored for `--cache-mode tile-disabled`).
-    #[arg(long, default_value_t = 64)]
+    /// Micro-tile cache budget in MiB (ignored for `--cache-mode tile-disabled`).
+    #[arg(long, default_value_t = 128)]
     tile_cache_mib: usize,
 
     /// Per-route timeout in milliseconds.

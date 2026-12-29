@@ -35,7 +35,12 @@ pub enum AccessType {
 pub struct TagValueWrapper {
     pub data: Arc<[u8]>,
     pub access_type: AccessType,
+    /// Position among the usable sets of the tile's dictionary.
+    pub dictionary_idx: u32,
 }
+
+/// Encoded tag set reduced to the lookups a profile uses, with its access type.
+pub type UsableTags = (Arc<[u8]>, AccessType);
 
 /// Profile-driven validator/filter used while decoding `.rd5` way tag dictionaries.
 pub trait TagValueValidator {
@@ -43,6 +48,57 @@ pub trait TagValueValidator {
     fn unify(&mut self, tag_value_set: &[u8]) -> Arc<[u8]>;
     fn is_lookup_idx_used(&self, idx: usize) -> bool;
     fn check_start_way(&mut self, tag_value_set: &[u8]) -> bool;
+
+    /// Reduces a complete tag set, given as `(lookup index, value)` pairs, to the lookups in use.
+    /// Returns it encoded, with its access type, unless it ends up empty or forbidden.
+    fn filter(
+        &mut self,
+        tags: &[(u32, u32)],
+        scratch: &mut BitWriter,
+    ) -> Option<UsableTags> {
+        scratch.clear();
+        let mut last_used_idx = 0;
+        for &(idx, value) in tags {
+            if self.is_lookup_idx_used(idx as usize) {
+                scratch.encode_var_bits(idx - last_used_idx);
+                scratch.encode_var_bits(value);
+                last_used_idx = idx;
+            }
+        }
+        if last_used_idx == 0 {
+            return None;
+        }
+        scratch.encode_var_bits(0);
+        // Preserve unify() BEFORE access_type() so WayEvaluator::ptr_cache hits on
+        // the canonical unified Arc<[u8]> pointer identity.
+        let data = self.unify(scratch.finish_slice());
+        let access_type = self.access_type(&data);
+        (access_type > AccessType::Forbidden).then_some((data, access_type))
+    }
+}
+
+/// Accepts every tag set unchanged.
+struct AcceptAll;
+
+impl TagValueValidator for AcceptAll {
+    fn access_type(&mut self, _: &[u8]) -> AccessType {
+        AccessType::Normal
+    }
+    fn unify(&mut self, tag_value_set: &[u8]) -> Arc<[u8]> {
+        tag_value_set.into()
+    }
+    fn is_lookup_idx_used(&self, _: usize) -> bool {
+        true
+    }
+    fn check_start_way(&mut self, _: &[u8]) -> bool {
+        true
+    }
+}
+
+#[derive(Default)]
+struct LeafScratch {
+    tags: Vec<(u32, u32)>,
+    writer: BitWriter,
 }
 
 /// Decoder half of `TagValueCoder`.
@@ -60,23 +116,22 @@ pub struct TagValueDecoder {
 impl TagValueDecoder {
     pub fn try_from_reader(
         reader: &mut BitReader<'_>,
-        mut validator: Option<&mut dyn TagValueValidator>,
+        validator: Option<&mut dyn TagValueValidator>,
     ) -> Result<Self> {
+        let mut accept_all = AcceptAll;
+        let validator = validator.unwrap_or(&mut accept_all);
         let max_bits = reader.data().len().saturating_mul(8);
         let is_branch_root = reader.bit_position() < max_bits && reader.peek_bits(1) != 0;
-        let (mut nodes, mut leaves, mut scratch) = if is_branch_root {
-            (
-                Vec::with_capacity(64),
-                Vec::with_capacity(64),
-                BitWriter::with_capacity(32),
-            )
+        let (mut nodes, mut leaves) = if is_branch_root {
+            (Vec::with_capacity(64), Vec::with_capacity(64))
         } else {
-            (Vec::new(), Vec::new(), BitWriter::new())
+            (Vec::new(), Vec::new())
         };
+        let mut scratch = LeafScratch::default();
         let mut lut = [NONE_LEAF; LUT_SIZE];
         let root = Self::decode_tree(
             reader,
-            &mut validator,
+            validator,
             &mut scratch,
             &mut nodes,
             &mut leaves,
@@ -101,8 +156,8 @@ impl TagValueDecoder {
     #[allow(clippy::too_many_arguments)]
     fn decode_tree(
         reader: &mut BitReader<'_>,
-        validator: &mut Option<&mut dyn TagValueValidator>,
-        scratch: &mut BitWriter,
+        validator: &mut dyn TagValueValidator,
+        scratch: &mut LeafScratch,
         nodes: &mut Vec<(u32, u32)>,
         leaves: &mut Vec<TagValueWrapper>,
         lut: &mut [u32; LUT_SIZE],
@@ -177,79 +232,44 @@ impl TagValueDecoder {
 
     fn decode_leaf(
         reader: &mut BitReader<'_>,
-        validator: &mut Option<&mut dyn TagValueValidator>,
-        scratch: &mut BitWriter,
+        validator: &mut dyn TagValueValidator,
+        scratch: &mut LeafScratch,
         leaves: &mut Vec<TagValueWrapper>,
         max_bits: usize,
     ) -> Result<u32> {
-        let mut inum: usize = 0;
-        let mut last_encoded_inum: usize = 0;
-        let mut has_data = false;
-
+        scratch.tags.clear();
+        let mut idx = 0u32;
         loop {
             if reader.bit_position() > max_bits {
                 return Err(CodecError::CorruptData(
                     "truncated tag-value leaf".into(),
                 ));
             }
-            let delta = reader.decode_var_bits() as usize;
+            let delta = reader.decode_var_bits();
             if delta == 0 {
-                if !has_data {
-                    return Ok(NONE_LEAF);
-                }
-                scratch.encode_var_bits(0);
                 break;
             }
-            inum = inum.checked_add(delta).ok_or_else(|| {
+            idx = idx.checked_add(delta).ok_or_else(|| {
                 CodecError::CorruptData("tag-value lookup index overflow".into())
             })?;
-            let data = reader.decode_var_bits();
-
-            let used = match validator.as_deref() {
-                Some(v) => v.is_lookup_idx_used(inum),
-                None => true,
-            };
-            if used {
-                let enc_delta = u32::try_from(inum - last_encoded_inum).map_err(|_| {
-                    CodecError::CorruptData("tag-value encoded delta overflow".into())
-                })?;
-                if !has_data {
-                    scratch.clear();
-                    has_data = true;
-                }
-                scratch.encode_var_bits(enc_delta);
-                scratch.encode_var_bits(data);
-                last_encoded_inum = inum;
-            }
+            scratch.tags.push((idx, reader.decode_var_bits()));
         }
 
-        let bytes = scratch.finish_slice();
-        let (unified, access_type) = match validator.as_deref_mut() {
-            Some(v) => {
-                // Preserve unify() BEFORE access_type() so WayEvaluator::ptr_cache hits on
-                // the canonical unified Arc<[u8]> pointer identity.
-                let u = v.unify(bytes);
-                let at = v.access_type(&u);
-                (u, at)
-            }
-            None => (Arc::from(bytes), AccessType::Normal),
+        let Some((data, access_type)) = validator.filter(&scratch.tags, &mut scratch.writer) else {
+            return Ok(NONE_LEAF);
         };
-
-        if access_type > AccessType::Forbidden {
-            let leaf_idx = leaves.len();
-            if leaf_idx >= MAX_ARENA_ENTRIES {
-                return Err(CodecError::CorruptData(
-                    "tag-value Huffman tree exceeds maximum leaf count".into(),
-                ));
-            }
-            leaves.push(TagValueWrapper {
-                data: unified,
-                access_type,
-            });
-            Ok(LEAF_FLAG | (leaf_idx as u32))
-        } else {
-            Ok(NONE_LEAF)
+        let leaf_idx = leaves.len();
+        if leaf_idx >= MAX_ARENA_ENTRIES {
+            return Err(CodecError::CorruptData(
+                "tag-value Huffman tree exceeds maximum leaf count".into(),
+            ));
         }
+        leaves.push(TagValueWrapper {
+            data,
+            access_type,
+            dictionary_idx: leaf_idx as u32,
+        });
+        Ok(LEAF_FLAG | (leaf_idx as u32))
     }
 
     #[inline]

@@ -94,14 +94,18 @@ impl<'a> ByteReader<'a> {
         if b0 < 0x80 {
             return Ok(u32::from(b0));
         }
-        self.read_var_u32_slow(b0)
+        let b1 = self.read_u8()?;
+        let v = u32::from(b0 & 0x7f) | (u32::from(b1 & 0x7f) << 7);
+        if b1 < 0x80 {
+            return Ok(v);
+        }
+        self.read_var_u32_slow(v)
     }
 
     #[cold]
     #[inline(never)]
-    fn read_var_u32_slow(&mut self, b0: u8) -> Result<u32> {
-        let mut v = u32::from(b0 & 0x7f);
-        for shift in [7u32, 14, 21] {
+    fn read_var_u32_slow(&mut self, mut v: u32) -> Result<u32> {
+        for shift in [14u32, 21] {
             let b = self.read_u8()?;
             v |= u32::from(b & 0x7f) << shift;
             if (b & 0x80) == 0 {
@@ -250,6 +254,11 @@ impl ByteWriter {
     pub fn write_var_u32(&mut self, v: u32) {
         if v < 0x80 {
             self.buf.push(v as u8);
+            return;
+        }
+        if v < 0x4000 {
+            self.buf
+                .extend_from_slice(&[(v as u8) | 0x80, (v >> 7) as u8]);
             return;
         }
         self.write_var_u32_slow(v);
