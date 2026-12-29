@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0] - Full-stack performance architecture, non-blocking offline WASM worker, and Squadrats onboarding
+
+### Added
+- **Non-blocking offline WASM routing worker (`brouter-ui`)**: Moved offline routing, profile parsing, and `.rd5` segment handling into a dedicated Trunk Web Worker with zero-copy transferable `.rd5` uploads (`Arc<Vec<u8>>`), direct `OsmTrack` conversion (skipping GeoJSON round-trips), compiled profile LRU caching, per-tile memory breakdown and removal controls, and crash-recovery handling (#53).
+- **Guided Squadrats setup**: Added step-by-step link/UID onboarding and simplified Squadrats overlay controls in the planner (#43).
+- **Built-in container healthcheck (`brouter healthcheck`)**: Added a native CLI healthcheck subcommand so the slim Docker runtime no longer needs `curl` (#49).
+
+### Changed
+- **Core A* engine & search memory (`brouter-core`)**:
+  - Shrank standard `PathState` by 37.5% (96 → 60 B), compacted `GraphArena::by_pos` 4.25× per slot, introduced typed `SearchModel` dispatch (`StdSearchModel` / `KinematicSearchModel`), and replaced hot SipHash maps with fast hashers (#40).
+  - Cut alternative-route latency by skipping intermediate detailed replay and redundant cache resets while preserving cancellation, timeout, and inverse-validation invariants (#41).
+  - Accelerated A* inner loops with early `cost_factor` rejection, reusable `SearchScratch` lanes, `PreparedLink` multi-holder evaluation, and exact-bit physics invalidation for braking-speed caches (#52).
+  - Accelerated hard/soft no-go checks (circles, polygons, polylines) with AABB prefilters, a spatial grid index, and `i64` fast-path geometry, encapsulating mutation via `all_nogos()` and `replace_nogos()` (#56).
+  - Eliminated per-trackpoint allocations across GPX/GeoJSON/KML/CSV formatters, voice hints, and track indices using shared `Arc<str>` tags (#39).
+- **Expression VM & node evaluation (`brouter-expressions`, `brouter-core`)**:
+  - Replaced AST tree-walking with `u64` bitmask tag lookups, a flat bytecode VM, unified expression cache, and zero-clone parser (#51).
+  - Added content-ID `NodeEvaluator` caching with foreign `way:*` dependency tracking, stateful-profile guards, arena-generation invalidation, and zero-allocation crossing lookups (#45).
+- **Codec & low-level primitives (`brouter-util`, `brouter-codec`)**:
+  - Widened `BitReader` to `u64` with branchless varints, SWAR Morton coding, Slicing-by-8 CRC-32, and fast hashers (#44).
+  - Added a flat-arena Huffman decoder, prefix lookup table, and zero-allocation `MicroCache` / encoder paths with strict truncated-stream validation before visitor callbacks (#48).
+- **Map access & tile caching (`brouter-mapaccess`)**:
+  - Replaced single-lock tile caching with a sharded CLOCK cache, waypoint AABB filtering, reusable `WeaveScratch`, and faster RD5 delta decoding with file-replacement owner invalidation (#46).
+- **Map creator pipeline (`brouter-map-creator`)**:
+  - Upgraded PBF-to-`.rd5` generation to two-pass PBF ingest, borrowed tags, parallel segment builds, and a byte-budgeted elevation LRU with capped DEM workers and exact elevation rounding (#54).
+- **Server & MCP concurrency (`brouter-server`, `brouter-mcp`)**:
+  - Eliminated routing/metadata permit starvation, added `ProfileStore` singleflight compilation, cached profile/segment listings with 30-second periodic and symlink-aware rescans, buffered `.rd5` verification/download I/O, and added auto-download cancellation (#55).
+  - Added MCP format opt-out for faster route summaries, isolated metadata/Nominatim concurrency permits, and added bounded geocoding response caching (#47).
+- **Web UI rendering & reactivity (`brouter-ui`)**:
+  - Adopted `Arc<ComputedRoute>` shared ownership, keyed paginated lists, and fine-grained signal updates to cut reactive cloning and DOM churn (#50).
+  - Switched map overlays to Leaflet Canvas / TypedArray binary route syncing, spatial POI projection, and incremental Squadrats delta updates (#42).
+- **Build, packaging & hosting (`Cargo.toml`, `Dockerfile`, `firebase.json`)**:
+  - Tuned release profiles, trimmed Cargo feature flags, slimmed the Docker runtime image, and added immutable `Cache-Control` headers for content-hashed UI assets with `no-cache` on unhashed entry/worker files (#49, #53).
+
+### Fixed
+- **Docker dependency cache build (`Dockerfile`)**: Auto-generated stub files in Stage 0 for all workspace `[[bench]]` targets (`nogo_bench`, `expr_bench`, `mapaccess_bench`, `routing_bench`) so `docker build --target server-runtime` succeeds cleanly on release builds.
+
 ## [0.12.0] - Squadrats map overlay and live tile-hunting feedback
 
 ### Added
