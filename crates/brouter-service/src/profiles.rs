@@ -940,9 +940,9 @@ impl ProfileStore {
             .map(|(id, _)| id)
     }
 
-    /// Validates and stores a custom profile, calling `before_commit` after compilation and
-    /// immediately before mutating disk/memory state. Returns the saved ID and the metadata of
-    /// the exact committed compilation.
+    /// Validates and stores a custom profile, calling `before_commit` once the upload is ready
+    /// to publish: after compiling, waiting for other uploads, and syncing the temporary file.
+    /// Returns the saved ID and the metadata of the exact committed compilation.
     pub fn upload_custom_with_hook(
         &self,
         requested_id: Option<&str>,
@@ -983,10 +983,6 @@ impl ProfileStore {
             false,
         )?);
         let summary = Self::summary_from_compiled(&full_id, &compiled);
-
-        // Allow callers (e.g. MCP cancellation/commit protocol) to abort after compiling
-        // and immediately before mutating disk/memory state.
-        before_commit()?;
 
         let raw_id = full_id.strip_prefix(CUSTOM_PREFIX).unwrap_or(&full_id);
         if let Some(dir) = &self.custom_dir {
@@ -1036,6 +1032,8 @@ impl ProfileStore {
             let tmp_meta = tmp_file.metadata()?;
             let tmp_stamp = DiskStamp::from_meta(&tmp_meta);
             drop(tmp_file);
+            // Everything slow is done; a refused commit only leaves the temp file to clean up.
+            before_commit()?;
             fs::rename(&tmp_path, &final_path)?;
             guard.disarm();
 
@@ -1047,6 +1045,7 @@ impl ProfileStore {
             self.insert_base_entry(&full_id, SourceVersion::Disk(tmp_stamp), compiled);
             self.invalidate_list_cache();
         } else {
+            before_commit()?;
             let gen_id = seq;
             if let Ok(mut guard) = self.memory_custom.lock() {
                 guard.insert(full_id.clone(), (gen_id, body.to_owned()));
@@ -1541,6 +1540,38 @@ mod tests {
                 "concurrent cold compiles must share one singleflight Arc"
             );
         }
+    }
+
+    #[test]
+    fn upload_asks_to_commit_only_once_ready_to_publish() {
+        let dir = temp_test_dir("brouter_commit_hook");
+        let profiles_dir = fixtures_profiles_dir();
+        let store = ProfileStore::new(
+            &profiles_dir.join("lookups.dat"),
+            &profiles_dir,
+            Some(dir.clone()),
+            None,
+        )
+        .unwrap();
+        let files = || -> Vec<PathBuf> {
+            fs::read_dir(&dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect()
+        };
+        let res = store.upload_custom_with_hook(Some("late"), MINIMAL_BRF, || {
+            assert!(store.disk_upload_lock.try_lock().is_err());
+            let written = files();
+            assert_eq!(written.len(), 1, "only the temp file: {written:?}");
+            assert_eq!(fs::read_to_string(&written[0]).unwrap(), MINIMAL_BRF);
+            Err(ProfileStoreError::Cancelled)
+        });
+        assert!(
+            matches!(res, Err(ProfileStoreError::Cancelled)),
+            "got {res:?}"
+        );
+        assert!(files().is_empty(), "a refused commit must leave nothing");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

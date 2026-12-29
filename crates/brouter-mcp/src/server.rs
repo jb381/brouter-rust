@@ -216,12 +216,7 @@ impl BrouterMcpServer {
             .run(
                 JobLimits::new(self.routes.timeout()),
                 ctx.ct.cancelled(),
-                move |job| {
-                    if job.is_cancelled() {
-                        return Err(JobError::Cancelled.to_string());
-                    }
-                    work(job)
-                },
+                work,
             )
             .await
             .map_err(|e| e.to_string())?
@@ -1213,6 +1208,13 @@ mod tests {
     use brouter_service::ProfileSummary;
     use rmcp::model::{CallToolRequestParams, ResourceContents};
 
+    fn open_gate() -> CommitGate {
+        CommitGate::new(
+            Arc::default(),
+            std::time::Instant::now() + Duration::from_secs(60),
+        )
+    }
+
     #[derive(Debug, Default)]
     struct CountingProfileRepo {
         validate_calls: AtomicU64,
@@ -1603,7 +1605,7 @@ mod tests {
             "race.gpx",
             b"new",
             false,
-            &CommitGate::new(Arc::default()),
+            &open_gate(),
         )
         .unwrap_err();
         assert!(err.contains("already exists"), "got: {err}");
@@ -1629,7 +1631,7 @@ mod tests {
                 "sym.gpx",
                 b"<gpx/>",
                 true,
-                &CommitGate::new(Arc::default()),
+                &open_gate(),
             )
             .unwrap_err();
             assert!(err.contains("symlink"), "got: {err}");

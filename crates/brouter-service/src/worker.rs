@@ -67,22 +67,27 @@ enum CommitPhase {
 #[derive(Debug)]
 pub struct CommitGate {
     cancel: Arc<AtomicBool>,
+    deadline: Instant,
     phase: Mutex<CommitPhase>,
 }
 
 impl CommitGate {
-    pub fn new(cancel: Arc<AtomicBool>) -> Self {
+    pub fn new(cancel: Arc<AtomicBool>, deadline: Instant) -> Self {
         Self {
             cancel,
+            deadline,
             phase: Mutex::new(CommitPhase::Pending),
         }
     }
 
-    /// Enters the commit phase, or returns `false` if the job was already cancelled.
+    /// Enters the commit phase, or returns `false` if the job was cancelled or is out of time.
     #[must_use]
     pub fn begin_commit(&self) -> bool {
         let mut phase = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
-        if *phase == CommitPhase::Cancelled || self.cancel.load(Ordering::Relaxed) {
+        if *phase == CommitPhase::Cancelled
+            || self.cancel.load(Ordering::Relaxed)
+            || Instant::now() >= self.deadline
+        {
             return false;
         }
         *phase = CommitPhase::Committing;
@@ -178,18 +183,30 @@ impl WorkerPool {
         let queue_wait = limits.max_queue_wait.min(limits.timeout);
         let mut client_cancelled = std::pin::pin!(client_cancelled);
 
+        let admission = async {
+            if let Ok(permit) = Arc::clone(&self.semaphore).try_acquire_owned() {
+                return Ok(permit);
+            }
+            let permit = Arc::clone(&self.semaphore)
+                .acquire_owned()
+                .await
+                .map_err(|_| JobError::ShuttingDown)?;
+            // A busy runtime may deliver the permit after the limit but before the timer.
+            if started.elapsed() >= queue_wait {
+                return Err(JobError::QueueTimeout(queue_wait));
+            }
+            Ok(permit)
+        };
         let permit = tokio::select! {
             biased;
             () = &mut client_cancelled => return Err(JobError::Cancelled),
-            acquired = Arc::clone(&self.semaphore).acquire_owned() => {
-                acquired.map_err(|_| JobError::ShuttingDown)?
-            }
+            admitted = admission => admitted?,
             () = tokio::time::sleep(queue_wait) => return Err(JobError::QueueTimeout(queue_wait)),
         };
 
         let cancel = Arc::new(AtomicBool::new(false));
         let _cancel_on_drop = CancelOnDrop(Arc::clone(&cancel));
-        let gate = Arc::new(CommitGate::new(Arc::clone(&cancel)));
+        let gate = Arc::new(CommitGate::new(Arc::clone(&cancel), deadline));
         let job = JobContext {
             cancel: Arc::clone(&cancel),
             gate: Arc::clone(&gate),
@@ -202,26 +219,41 @@ impl WorkerPool {
             tokio::runtime::Handle::current(),
         );
 
+        // `None` means the job was cancelled or ran out of time before a thread picked it up.
         let mut handle = tokio::task::spawn_blocking(move || {
+            if job.is_cancelled() || job.remaining().is_zero() {
+                return None;
+            }
             // Owns the permit until the work completes, yielding it only while parked on an
             // on-demand `.rd5` download.
             let _io_guard =
                 enter_request_io_context(cancel, Some(deadline), Some(Box::new(yielder)));
-            work(&job)
+            Some(work(&job))
         });
 
+        // Cancellation and the deadline win over a result that arrives too late, unless the job
+        // already started committing.
         let aborted = tokio::select! {
             biased;
-            finished = &mut handle => return finished.map_err(worker_failed),
             () = &mut client_cancelled => JobError::Cancelled,
             () = tokio::time::sleep_until(deadline.into()) => {
                 JobError::DeadlineExceeded(limits.timeout)
+            }
+            finished = &mut handle => {
+                let result = finished.map_err(worker_failed)?;
+                // The timer has millisecond resolution, so check the clock as well.
+                let late = Instant::now() >= deadline && gate.try_abort();
+                return match result {
+                    Some(value) if !late => Ok(value),
+                    None if !late => Err(JobError::Cancelled),
+                    _ => Err(JobError::DeadlineExceeded(limits.timeout)),
+                };
             }
         };
         if gate.try_abort() {
             return Err(aborted);
         }
-        handle.await.map_err(worker_failed)
+        handle.await.map_err(worker_failed)?.ok_or(aborted)
     }
 }
 
@@ -426,9 +458,109 @@ mod tests {
 
     #[test]
     fn cancelled_gate_refuses_to_commit() {
-        let gate = CommitGate::new(Arc::new(AtomicBool::new(false)));
+        let gate = CommitGate::new(Arc::default(), Instant::now() + Duration::from_secs(60));
         assert!(gate.try_abort());
         assert!(!gate.begin_commit());
+    }
+
+    #[test]
+    fn expired_gate_refuses_to_commit() {
+        let gate = CommitGate::new(Arc::default(), Instant::now());
+        assert!(!gate.begin_commit());
+        assert!(gate.try_abort());
+    }
+
+    // The next three tests block the runtime's only thread, so several events are already due
+    // when `run` is polled again.
+
+    #[tokio::test]
+    async fn result_after_the_deadline_is_a_timeout() {
+        let pool = WorkerPool::new(1);
+        let (res, ()) = tokio::join!(
+            pool.run(limits(20), std::future::pending(), |_| {
+                std::thread::sleep(Duration::from_millis(40));
+            }),
+            async { std::thread::sleep(Duration::from_millis(120)) }
+        );
+        assert!(
+            matches!(res, Err(JobError::DeadlineExceeded(_))),
+            "got {res:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancellation_wins_over_a_finished_result() {
+        let pool = WorkerPool::new(1);
+        let (cancel, cancelled) = tokio::sync::oneshot::channel::<()>();
+        let (res, ()) = tokio::join!(
+            pool.run(
+                limits(10_000),
+                async {
+                    let _ = cancelled.await;
+                },
+                |_| ()
+            ),
+            async {
+                std::thread::sleep(Duration::from_millis(60));
+                let _ = cancel.send(());
+            }
+        );
+        assert!(matches!(res, Err(JobError::Cancelled)), "got {res:?}");
+    }
+
+    #[tokio::test]
+    async fn worker_freed_after_the_queue_limit_is_not_used() {
+        let semaphore = Arc::new(Semaphore::new(1));
+        let permit = Arc::clone(&semaphore).try_acquire_owned().unwrap();
+        let pool = WorkerPool::from_semaphore(semaphore);
+        let ran = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&ran);
+        let (res, ()) = tokio::join!(
+            pool.run(
+                limits(10_000).with_max_queue_wait(Duration::from_millis(20)),
+                std::future::pending(),
+                move |_| seen.store(true, Ordering::Relaxed),
+            ),
+            async move {
+                std::thread::sleep(Duration::from_millis(60));
+                drop(permit);
+            }
+        );
+        assert!(matches!(res, Err(JobError::QueueTimeout(_))), "got {res:?}");
+        assert!(!ran.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn job_that_expires_before_a_thread_is_free_never_runs() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = wait.recv();
+            });
+            let pool = WorkerPool::new(1);
+            let ran = Arc::new(AtomicBool::new(false));
+            let seen = Arc::clone(&ran);
+            let res = pool
+                .run(limits(30), std::future::pending(), move |_| {
+                    seen.store(true, Ordering::Relaxed);
+                })
+                .await;
+            assert!(
+                matches!(res, Err(JobError::DeadlineExceeded(_))),
+                "got {res:?}"
+            );
+            drop(release);
+            blocker.await.unwrap();
+            pool.run(limits(5_000), std::future::pending(), |_| ())
+                .await
+                .expect("permit released without running the expired job");
+            assert!(!ran.load(Ordering::Relaxed));
+        });
     }
 
     async fn exercise_yielder_reacquire_after_contention() {
