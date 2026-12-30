@@ -66,6 +66,9 @@ pub struct CommonRuntimeArgs {
     /// Max concurrent routing requests/tasks
     #[arg(long, default_value_t = 4)]
     pub threads: usize,
+    /// Extra permits reserved for short routes that run while all normal workers are busy (0 disables)
+    #[arg(long, default_value_t = 1)]
+    pub express_permits: usize,
     /// Max routing time per request/call in seconds
     #[arg(long, default_value_t = 60)]
     pub timeout_secs: u64,
@@ -394,7 +397,13 @@ pub async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 ui_dist_dir: ui_dir,
                 mcp,
             };
-            let app = build_router_with_options(state, RouterOptions { timing_headers });
+            let app = build_router_with_options(
+                state,
+                RouterOptions {
+                    timing_headers,
+                    express_permits: Some(runtime.express_permits),
+                },
+            );
             let listener = tokio::net::TcpListener::bind(bind).await?;
             info!(
                 %bind,
@@ -634,6 +643,7 @@ pub async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 store as Arc<dyn ProfileRepository>,
                 McpConfig {
                     max_concurrency: runtime.threads.max(1),
+                    express_permits: runtime.express_permits,
                     timeout: Duration::from_secs(runtime.timeout_secs.max(1)),
                     ui_base_url: runtime.ui_url,
                     openapi_yaml: Some(OPENAPI_YAML.to_owned()),

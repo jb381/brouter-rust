@@ -14,8 +14,9 @@ use brouter_core::{
 };
 use brouter_mapaccess::SegmentSource;
 use brouter_service::{
-    CommitGate, JobContext, JobError, JobLimits, ProfileRepository, ProfileStoreError, RouteError,
-    RouteService, TempFileGuard, WorkerPool,
+    CommitGate, JobClass, JobContext, JobError, JobLimits, ProfileRepository, ProfileStoreError,
+    RouteError, RouteService, TempFileGuard, WorkerPool, classify_point_query,
+    classify_route_request,
 };
 use brouter_util::RawCoord;
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -58,6 +59,8 @@ static EXPORT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 pub struct McpConfig {
     /// Maximum concurrent CPU-bound routing/profile worker tasks.
     pub max_concurrency: usize,
+    /// Extra permits reserved for short routes that run while all normal workers are busy.
+    pub express_permits: usize,
     /// Per-call deadline covering both queue admission and worker execution.
     pub timeout: Duration,
     /// Optional base URL of the running `brouter-ui` web app (e.g. `http://127.0.0.1:17777`)
@@ -79,6 +82,7 @@ impl Default for McpConfig {
     fn default() -> Self {
         Self {
             max_concurrency: 4,
+            express_permits: 1,
             timeout: Duration::from_secs(60),
             ui_base_url: None,
             openapi_yaml: None,
@@ -136,7 +140,8 @@ impl BrouterMcpServer {
         profiles: Arc<dyn ProfileRepository>,
         config: McpConfig,
     ) -> Self {
-        let workers = WorkerPool::new(config.max_concurrency);
+        let workers =
+            WorkerPool::with_express_permits(config.max_concurrency, config.express_permits);
         let timeout = config.timeout.max(Duration::from_secs(1));
         Self::with_routes(
             RouteService::new(segments, profiles, workers, timeout),
@@ -186,26 +191,29 @@ impl BrouterMcpServer {
         T: Send + 'static,
         F: FnOnce(&JobContext) -> Result<T, String> + Send + 'static,
     {
-        self.run_on(&self.metadata_workers, ctx, work).await
+        self.run_on(&self.metadata_workers, ctx, JobClass::Normal, work)
+            .await
     }
 
     /// Runs CPU-bound routing or profile work on the shared routing workers.
     async fn run_routing<T, F>(
         &self,
         ctx: &RequestContext<RoleServer>,
+        class: JobClass,
         work: F,
     ) -> Result<T, String>
     where
         T: Send + 'static,
         F: FnOnce(&JobContext) -> Result<T, String> + Send + 'static,
     {
-        self.run_on(self.routes.workers(), ctx, work).await
+        self.run_on(self.routes.workers(), ctx, class, work).await
     }
 
     async fn run_on<T, F>(
         &self,
         workers: &WorkerPool,
         ctx: &RequestContext<RoleServer>,
+        class: JobClass,
         work: F,
     ) -> Result<T, String>
     where
@@ -214,6 +222,7 @@ impl BrouterMcpServer {
     {
         workers
             .run(
+                class,
                 JobLimits::new(self.routes.timeout()),
                 ctx.ct.cancelled(),
                 work,
@@ -340,10 +349,11 @@ impl BrouterMcpServer {
     ) -> Result<RouteSummaryResponse, String> {
         let routes = self.routes.clone();
         let config = Arc::clone(&self.config);
+        let class = classify_route_request(&req);
         let alt = req.alternative_idx;
         let has_heading = req.heading.is_some();
 
-        self.run_routing(ctx, move |job| {
+        self.run_routing(ctx, class, move |job| {
             let output = routes
                 .route(job, &profile_name, &overrides, &mut req)
                 .map_err(route_error_message)?
@@ -788,10 +798,11 @@ impl BrouterMcpServer {
 
         let routes = self.routes.clone();
         let profile_name = req.profile;
+        let class = classify_point_query(req.points.len());
         let points = req.points;
 
         let results = self
-            .run_routing(&ctx, move |job| {
+            .run_routing(&ctx, class, move |job| {
                 let raw_coords: Vec<RawCoord> = points
                     .iter()
                     .map(|pt| RawCoord::from_lon_lat(pt.lon, pt.lat))
@@ -857,7 +868,7 @@ impl BrouterMcpServer {
     ) -> Result<Json<ValidateProfileResponse>, String> {
         let profiles = Arc::clone(self.routes.profiles());
         let resp = if req.save {
-            self.run_routing(&ctx, move |job| {
+            self.run_routing(&ctx, JobClass::Upload, move |job| {
                 // Compile while cancellable and enter the commit phase right before writing.
                 let mut enter_commit = || {
                     if job.gate().begin_commit() {
@@ -877,7 +888,7 @@ impl BrouterMcpServer {
             })
             .await?
         } else {
-            self.run_routing(&ctx, move |_job| {
+            self.run_routing(&ctx, JobClass::Express, move |_job| {
                 let summary = profiles
                     .validate_source(&req.source)
                     .map_err(|e| e.to_string())?;
@@ -976,13 +987,14 @@ impl BrouterMcpServer {
 
         let routes = self.routes.clone();
         let config = Arc::clone(&self.config);
+        let class = classify_route_request(&routing_req);
         let has_heading = routing_req.heading.is_some();
         let route = req.route;
         let filename = req.filename;
         let overwrite = req.overwrite;
 
         let resp = self
-            .run_routing(&ctx, move |job| {
+            .run_routing(&ctx, class, move |job| {
                 // Pin export_dir and pre-check destination once before running expensive routing.
                 let export_dir = config.export_dir.as_deref().ok_or_else(|| {
                     "GPX file export is disabled; start the server with --export-dir <DIR>"

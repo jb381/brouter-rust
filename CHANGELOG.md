@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Short routes bypass long-route queues (`brouter-service`, `brouter-server`, `brouter-mcp`)**: Requests classified cheap from their parameters (under 5 km beeline, at most 8 waypoints, small point queries or roundtrips) may use one spare express permit while all normal workers are busy, so a 2 km route no longer waits behind two 20 s routes and fails with 503. Long routes keep all normal workers, `--express-permits` defaults to 1 (0 disables), and profile uploads run on their own serialized permit so a slow profile bucket cannot occupy routing or express permits.
+
 ## [1.1.0] - Faster routing, shared service layer, persistent profile storage, and Cloud Run sizing
 
 ### Added

@@ -24,8 +24,8 @@ use brouter_mcp::{
     BrouterMcpServer, McpConfig, StreamableHttpServerConfig, streamable_http_service,
 };
 use brouter_service::{
-    JobError, JobLimits, ProfileRepository, ProfileStore, ProfileStoreError, RouteError,
-    RouteService, WorkerPool,
+    JobClass, JobError, JobLimits, ProfileRepository, ProfileStore, ProfileStoreError, RouteError,
+    RouteService, WorkerPool, classify_route_request,
 };
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -352,6 +352,9 @@ pub struct RouterOptions {
     /// `Server-Timing` header (`parse`, `queue`, `profile`, `route`, `total`) and CORS
     /// exposes it to browsers.
     pub timing_headers: bool,
+    /// Extra permits reserved for cheap jobs classified by `brouter_service`. `None`
+    /// defaults to one permit per non-empty pool (0 disables the express lane).
+    pub express_permits: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -423,10 +426,13 @@ pub fn build_router(state: AppState) -> Router {
 pub fn build_router_with_options(state: AppState, options: RouterOptions) -> Router {
     let ui_dir = state.ui_dist_dir.clone();
     let mcp_cfg = state.mcp.clone();
+    let express_permits = options
+        .express_permits
+        .unwrap_or_else(|| if state.concurrency.available_permits() > 0 { 1 } else { 0 });
     let routes = RouteService::new(
         Arc::clone(&state.segments),
         Arc::clone(&state.profiles) as Arc<dyn ProfileRepository>,
-        WorkerPool::from_semaphore(Arc::clone(&state.concurrency)),
+        WorkerPool::from_semaphore_with_express(Arc::clone(&state.concurrency), express_permits),
         state.max_running_time,
     );
     let timing_headers = options.timing_headers;
@@ -659,15 +665,21 @@ async fn execute_route(state: RouterState, raw_params: HashMap<String, String>) 
     let routes = state.routes.clone();
     let job_profile = profile.clone();
     let overrides = parsed.profile_overrides;
+    let class = classify_route_request(&parsed.request);
     let mut req = parsed.request;
     let result = state
         .routes
         .workers()
-        .run(job_limits(&state), std::future::pending(), move |job| {
-            routes
-                .route(job, &job_profile, &overrides, &mut req)
-                .map(|routed| (routed, job.queue_time()))
-        })
+        .run(
+            class,
+            job_limits(&state),
+            std::future::pending(),
+            move |job| {
+                routes
+                    .route(job, &job_profile, &overrides, &mut req)
+                    .map(|routed| (routed, job.queue_time()))
+            },
+        )
         .await;
     let elapsed_ms = started.elapsed().as_millis() as u64;
 
@@ -816,15 +828,20 @@ async fn upload_profile_inner(state: RouterState, id: Option<String>, body: Byte
     let res = state
         .routes
         .workers()
-        .run(job_limits(&state), std::future::pending(), move |job| {
-            profiles.upload_custom_with_hook(id.as_deref(), &text, || {
-                if job.gate().begin_commit() {
-                    Ok(())
-                } else {
-                    Err(ProfileStoreError::Cancelled)
-                }
-            })
-        })
+        .run(
+            JobClass::Upload,
+            job_limits(&state),
+            std::future::pending(),
+            move |job| {
+                profiles.upload_custom_with_hook(id.as_deref(), &text, || {
+                    if job.gate().begin_commit() {
+                        Ok(())
+                    } else {
+                        Err(ProfileStoreError::Cancelled)
+                    }
+                })
+            },
+        )
         .await;
 
     let error_json = |status: StatusCode, message: &str| {
@@ -1376,6 +1393,7 @@ mod tests {
             state,
             RouterOptions {
                 timing_headers: true,
+                express_permits: None,
             },
         );
         let resp = timed_app
