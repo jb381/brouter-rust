@@ -38,6 +38,8 @@
   const BASE_LAYER_KEY = "brouter_base_layer";
 
   const LINE_CAPS = { lineJoin: "round", lineCap: "round", interactive: false };
+  // The SVG layer extends 10% past the window, which shows while the map is being moved.
+  const SELECTION_PADDING = 0.1;
   const SELECTION_MARGIN = 24;
   const SELECTION_TOL2 = 1;
   const SLOPE_PALETTE = [
@@ -681,8 +683,10 @@
     const count = rc.latlngs.length;
     const scale = Math.pow(2, zoom);
     const ox = origin.x, oy = origin.y;
-    const minX = tl.x - SELECTION_MARGIN, minY = tl.y - SELECTION_MARGIN;
-    const maxX = tl.x + size.x + SELECTION_MARGIN, maxY = tl.y + size.y + SELECTION_MARGIN;
+    const marginX = size.x * SELECTION_PADDING + SELECTION_MARGIN;
+    const marginY = size.y * SELECTION_PADDING + SELECTION_MARGIN;
+    const minX = tl.x - marginX, minY = tl.y - marginY;
+    const maxX = tl.x + size.x + marginX, maxY = tl.y + size.y + marginY;
     const runs = [];
     let run = null;
     let keptX = 0, keptY = 0, lastI = 0, lastPushed = true;
@@ -817,16 +821,12 @@
     selection.cache = routeCache;
     selection.start = clampedStart;
     selection.end = clampedEnd;
-    if (willFit) {
-      selection.casing.setLatLngs([]);
-      selection.line.setLatLngs([]);
-      map.fitBounds(bounds, { padding: [36, 36], maxZoom: map.getZoom() });
-    } else {
-      const parts = selectionParts(routeCache, points, clampedStart, clampedEnd, atStart, atEnd);
-      const latlngs = parts.length === 0 ? [] : parts.length === 1 ? parts[0] : parts;
-      selection.casing.setLatLngs(latlngs);
-      selection.line.setLatLngs(latlngs);
-    }
+    const parts = selectionParts(routeCache, points, clampedStart, clampedEnd, atStart, atEnd);
+    const latlngs = parts.length === 0 ? [] : parts.length === 1 ? parts[0] : parts;
+    selection.casing.setLatLngs(latlngs);
+    selection.line.setLatLngs(latlngs);
+    // The part that is already in view stays visible until the map has moved.
+    if (willFit) map.fitBounds(bounds, { padding: [36, 36], maxZoom: map.getZoom() });
   }
 
   function buildSlopeGroup(slopeFlat, slopeColors, slopeCounts) {
