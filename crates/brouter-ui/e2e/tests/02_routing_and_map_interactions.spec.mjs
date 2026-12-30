@@ -160,14 +160,14 @@ test.describe("02 · Routing, Profiles, Alternatives, Direct Legs & Undo/Redo", 
     const rows = page.locator(".stops .wpt-row");
     const coords = rows.locator(".mono");
     const original = await coords.allTextContents();
-    await expect(rows.first().getByTitle("Move waypoint up")).toBeDisabled();
-    await expect(rows.last().getByTitle("Move waypoint down")).toBeDisabled();
+    await expect(rows.first().getByTitle("Move stop up")).toBeDisabled();
+    await expect(rows.last().getByTitle("Move stop down")).toBeDisabled();
 
     const rerouted = page.waitForResponse((response) =>
       new URL(response.url()).searchParams.get("lonlats") === [via, a, b].join("|")
     );
-    await rows.first().getByTitle("Move waypoint down").press("Enter");
-    await expect(rows.nth(1).getByTitle("Move waypoint down")).toBeFocused();
+    await rows.first().getByTitle("Move stop down").press("Enter");
+    await expect(rows.nth(1).getByTitle("Move stop down")).toBeFocused();
     expect((await rerouted).status()).toBe(200);
     await expect(coords).toHaveText([original[1], original[0], original[2]]);
     expect(page.url()).toContain(`lonlats=${via};${a};${b}`);

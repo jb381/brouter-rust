@@ -121,7 +121,7 @@ test.describe("23 · Stop names", () => {
       for (const query of ["market", "station", "market"]) {
         await search.fill(query);
         await search.press("Enter");
-        await page.getByTitle("Add as route waypoint").click();
+        await page.getByTitle("Add as stop").click();
       }
       await openPlanner(page);
       await expect(names(page)).toHaveCount(3);
@@ -198,7 +198,7 @@ test.describe("23 · Stop names", () => {
     await expect(popup).toHaveAccessibleName("Destination");
 
     // The answer must not take the focus away from the row it renames.
-    const up = page.locator(".stops .wpt-row").nth(1).getByTitle("Move waypoint up");
+    const up = page.locator(".stops .wpt-row").nth(1).getByTitle("Move stop up");
     await up.focus();
     await held[0].fulfill(answer(place(b, { name: "<b>Café</b>" })));
     await expect(names(page)).toHaveText(["<b>Café</b>, Musterstadt"]);

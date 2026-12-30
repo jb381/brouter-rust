@@ -180,7 +180,7 @@ pub fn SearchBox(
                                     <button
                                         type="button"
                                         class="search-result-main"
-                                        title=if stop.is_some() { "Set waypoint" } else { "Center map here" }
+                                        title=if stop.is_some() { "Use as stop" } else { "Center map here" }
                                         on:click=move |ev| {
                                             open.set(false);
                                             if stop.is_none() {
@@ -192,9 +192,7 @@ pub fn SearchBox(
                                             }
                                             if stop.is_some() {
                                                 add_stop(&item);
-                                                if stop == Some("+") {
-                                                    focus_next_field(&ev);
-                                                }
+                                                focus_next_field(&ev);
                                             }
                                         }
                                     >
@@ -209,7 +207,7 @@ pub fn SearchBox(
                                     <button
                                         type="button"
                                         class="search-add-btn" hidden=stop.is_some()
-                                        title="Add as route waypoint"
+                                        title="Add as stop"
                                         on:click=move |_| {
                                             add_stop(&place);
                                             map_bridge::pan_to_zoom(lon, lat, 13);
@@ -251,7 +249,7 @@ fn focus_next_field(ev: &web_sys::MouseEvent) {
         return;
     }
     request_animation_frame(|| {
-        if let Ok(Some(input)) = document().query_selector(".stop-add input")
+        if let Ok(Some(input)) = document().query_selector(".stop-search input:enabled")
             && let Ok(input) = input.dyn_into::<web_sys::HtmlElement>()
         {
             let _ = input.focus();

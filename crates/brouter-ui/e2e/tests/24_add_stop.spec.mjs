@@ -73,6 +73,24 @@ test.describe("24 · Add a stop by name", () => {
     tracker.assertNoErrors();
   });
 
+  test("an empty plan is filled without leaving the keyboard", async ({ page }) => {
+    const tracker = await setup(page);
+    await openApp(page, hash.split("&")[0]);
+    await page.getByRole("button", { name: "Open planner", exact: true }).click();
+    await page.getByLabel("Choose a starting point").focus();
+    for (const [query, next] of [
+      ["station", "Choose a destination"],
+      ["market", "Add a stop"],
+    ]) {
+      await page.keyboard.type(query);
+      await page.keyboard.press("Enter");
+      await page.locator(".stop-search .search-result-main").press("Enter");
+      await expect(page.getByLabel(next)).toBeFocused();
+    }
+    await expectStops(page, [a, mid]);
+    tracker.assertNoErrors();
+  });
+
   test("in a race leg the field sits above the fixed end and inserts before it", async ({
     page,
   }) => {

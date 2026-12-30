@@ -211,7 +211,7 @@ fn WaypointActions(state: UiState) -> impl IntoView {
                         state.error.set(None);
                     }
                 }
-            >{move || if locked() { "Clear vias" } else { "Clear" }}</button>
+            >{move || if locked() { "Clear stops" } else { "Clear" }}</button>
         </div>
     }
 }
@@ -653,7 +653,7 @@ pub fn Sidebar(
                                     </div>
                                 })
                             })}
-                            <div class="subcard stops" role="group" aria-label="Waypoints">
+                            <div class="subcard stops" role="group" aria-label="Stops">
                                 <WaypointList state=state />
                                 <p class="hint-sub">{move || {
                                     if state.active_leg.get().is_some() {
