@@ -1,6 +1,7 @@
 //! Reactive Leptos signals, undo/redo history, and multi-GPX parcours / free-leg state
 //! for the BRouter Web UI.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -15,6 +16,7 @@ use crate::enrichment::{OsmPoi, PinnedPoi, PoiCategory, RouteWeatherReport};
 use crate::parcours::{
     FreeLegKey, ParcoursSegment, ParsedGpxTrack, SavedFreeLeg, parcours_color_for_index,
 };
+use crate::route_cache::RouteCache;
 use crate::squadrats::{
     SquadratsDataset, SquadratsPrefs, SquadratsRouteImpact, load_prefs as load_squadrats_prefs,
 };
@@ -114,6 +116,7 @@ pub struct UiState {
     pub error: RwSignal<Option<String>>,
     pub route_request_seq: RwSignal<u64>,
     pub route_abort: StoredValue<Option<web_sys::AbortController>, LocalStorage>,
+    pub route_cache: StoredValue<RefCell<RouteCache>, LocalStorage>,
     pub hovered_point_idx: RwSignal<Option<usize>>,
     pub editor_open: RwSignal<bool>,
     pub editor_source: RwSignal<String>,
@@ -222,6 +225,7 @@ impl UiState {
             error: RwSignal::new(None),
             route_request_seq: RwSignal::new(0),
             route_abort: StoredValue::new_local(None),
+            route_cache: StoredValue::new_local(RefCell::new(RouteCache::new())),
             hovered_point_idx: RwSignal::new(None),
             editor_open: RwSignal::new(false),
             editor_source: RwSignal::new(String::new()),
@@ -343,6 +347,25 @@ impl UiState {
 
     pub fn redo(&self) {
         self.apply_history(self.redo_stack, self.undo_stack);
+    }
+
+    pub fn cached_route(&self, url: &str, now_ms: u64) -> Option<Arc<ComputedRoute>> {
+        self.route_cache
+            .try_with_value(|cache| cache.borrow_mut().get(url, now_ms))
+            .flatten()
+    }
+
+    pub fn cache_route(&self, url: String, route: Arc<ComputedRoute>, now_ms: u64) {
+        let _ = self
+            .route_cache
+            .try_with_value(|cache| cache.borrow_mut().insert(url, route, now_ms));
+    }
+
+    /// Clears all cached server routes, e.g. after a profile upload changed what a URL means.
+    pub fn clear_route_cache(&self) {
+        let _ = self
+            .route_cache
+            .try_with_value(|cache| cache.borrow_mut().clear());
     }
 
     /// Aborts any in-flight single-leg HTTP route request and invalidates pending responses.
