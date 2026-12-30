@@ -1,4 +1,5 @@
 pub mod elevation_chart;
+pub mod error_message;
 pub mod explore_panel;
 pub mod export_panel;
 pub mod icons;

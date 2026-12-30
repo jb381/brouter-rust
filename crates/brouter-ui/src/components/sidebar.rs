@@ -5,6 +5,7 @@ use wasm_bindgen_futures::spawn_local;
 use web_sys::PointerEvent;
 
 use crate::api::{ParamType, TagShare, fetch_profile_source, reverse_waypoints};
+use crate::components::error_message::ErrorMessage;
 use crate::components::explore_panel::ExplorePanel;
 use crate::components::export_panel::ExportPanel;
 use crate::components::icons::{
@@ -482,11 +483,9 @@ pub fn Sidebar(
                 })}
             </div>
 
-            <div class="sidebar-scroll" node_ref=scroll>
-                {move || state.error.get().map(|err| view! {
-                    <div class="error-banner">{err}</div>
-                })}
+            <ErrorMessage state=state class="error-banner" />
 
+            <div class="sidebar-scroll" node_ref=scroll>
                 {move || match active_tab() {
                     SidebarTab::Profile => view! {
                         <div class="tab-section">

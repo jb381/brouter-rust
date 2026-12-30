@@ -11,13 +11,14 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 
 use crate::api::{
     ComputedRoute, NogoPolygon, PermalinkState, ProfileSummary, WaypointPt,
-    build_roundtrip_url, build_route_url, extract_missing_segment, fetch_profiles, fetch_roundtrip,
-    fetch_route, fetch_segments, find_via_insert_index, format_permalink_hash, is_retryable_error,
+    build_roundtrip_url, build_route_url, fetch_profiles, fetch_roundtrip,
+    fetch_route, fetch_segments, find_via_insert_index, format_permalink_hash,
     parse_permalink_hash, preview_overrides,
 };
 use crate::components::elevation_chart::ElevationChart;
+use crate::components::error_message::ErrorMessage;
 use crate::components::icons::{
-    IconCheck, IconFit, IconGrid, IconLayers, IconLoop, IconMapPin, IconPolygon,
+    IconCheck, IconFit, IconGrid, IconLoop, IconMapPin, IconPolygon,
     IconRedo, IconSettings, IconShare, IconTrash, IconUndo, IconUpload,
 };
 use crate::components::parcours_panel::import_gpx_files;
@@ -1348,6 +1349,8 @@ pub fn App() -> impl IntoView {
                             <SquadratsPopover state=state />
                         })}
 
+                        // An error stacks below the open round trip form instead of covering it.
+                        <div class="map-notices">
                         // Floating Round trip Generator popover
                         {move || state.roundtrip_open.get().then(|| view! {
                             <div class="roundtrip-popover">
@@ -1412,6 +1415,8 @@ pub fn App() -> impl IntoView {
                                 </button>
                             </div>
                         })}
+                        <ErrorMessage state=state class="map-error-toast" />
+                        </div>
 
                         // Imported GPX / multi-parcours status pill
                         {move || match parcours_pill.get() {
@@ -1500,38 +1505,6 @@ pub fn App() -> impl IntoView {
                                     ),
                                 ))}
                             </div>
-                        })}
-
-                        {move || state.error.get().map(|err| {
-                            let missing_tile = extract_missing_segment(&err).map(ToOwned::to_owned);
-                            let can_retry = is_retryable_error(&err)
-                                && state.route.read_untracked().is_none()
-                                && state.waypoints.read_untracked().len() >= 2;
-                            view! {
-                                <div class="map-error-toast" role="alert">
-                                    <span class="map-error-msg">{err}</span>
-                                    {missing_tile.map(|_| view! {
-                                        <button
-                                            class="map-error-action"
-                                            title="Show installed .rd5 tile boundaries on the map"
-                                            on:click=move |_| map_bridge::show_segments_overlay()
-                                        >
-                                            <IconLayers />
-                                            <span>"Show tiles"</span>
-                                        </button>
-                                    })}
-                                    {can_retry.then(|| view! {
-                                        <button class="map-error-action"
-                                            on:click=move |_| state.waypoints.notify()
-                                        >"Retry"</button>
-                                    })}
-                                    <button
-                                        class="map-error-dismiss"
-                                        aria-label="Dismiss error"
-                                        on:click=move |_| state.error.set(None)
-                                    >"×"</button>
-                                </div>
-                            }
                         })}
                     </div>
 
