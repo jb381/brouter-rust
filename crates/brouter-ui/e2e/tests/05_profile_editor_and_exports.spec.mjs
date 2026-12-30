@@ -75,9 +75,7 @@ test.describe("05 · Profile Editor, Parameter Overrides, Exports & GPX Import",
     expect((await ovReq).status()).toBe(200);
 
     // Reset button appears and clears overrides
-    const resetBtn = page
-      .locator(".subcard", { hasText: "Parameters" })
-      .getByRole("button", { name: "Reset" });
+    const resetBtn = page.getByRole("button", { name: "Reset all" });
     await expect(resetBtn).toBeVisible();
     await resetBtn.click();
     await expect(resetBtn).toHaveCount(0);

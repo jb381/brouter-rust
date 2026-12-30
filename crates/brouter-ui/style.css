@@ -171,7 +171,7 @@ select { cursor: pointer; }
 .sidebar-resize:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .ride-panel .sidebar-resize { display: none; }
 .planner-heading, .subcard-header, .custom-badge-row,
-.sidebar-footer, .elevation-header, .param-item, .editor-modal .card-title,
+.sidebar-footer, .elevation-header, .param-default, .editor-modal .card-title,
 .roundtrip-head, .free-leg-head, .active-leg-foot, .active-leg-banner,
 .pinned-pois-head, .daylight-row, .poi-popup-head {
   display: flex;
@@ -179,7 +179,7 @@ select { cursor: pointer; }
   justify-content: space-between;
 }
 .planner-heading, .subcard-header, .custom-badge-row,
-.sidebar-footer, .param-item, .active-leg-banner, .daylight-row {
+.sidebar-footer, .param-default, .active-leg-banner, .daylight-row {
   gap: 8px;
 }
 .sidebar-footer-meta, .search-result-title, .search-result-sub, .gpx-ref-name,
@@ -1024,24 +1024,35 @@ h1 { font: 650 20px/1.3 var(--font); letter-spacing: -.035em; }
   .ele-axis-actions button { min-height: 32px; border-radius: 16px; }
 }
 
-.params-list { display: flex; flex-direction: column; gap: 7px; }
 .param-item {
-  font-size: 12px;
-  padding-block: 7px;
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px 12px;
+  padding-block: 8px;
   border-bottom: 1px solid var(--border);
 }
-.param-item label { color: #334155; flex: 1; min-width: 0; overflow-wrap: anywhere; }
-.param-item input[type="number"], .param-item select {
-  width: 108px;
-  flex-shrink: 0;
-  padding: 8px;
+.param-item label { font-size: 13px; font-weight: 600; cursor: pointer; }
+.param-item label small {
+  display: block;
+  color: var(--muted);
   font-size: 12px;
+  font-weight: 400;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
 }
-.param-item input[type="checkbox"] {
-  width: 15px;
-  height: 15px;
-  accent-color: var(--accent);
-  cursor: pointer;
+.param-item code { font-size: 11px; }
+/* A checkbox can be hit anywhere in its column, not only on the small box. */
+.param-item:has([type="checkbox"]) label::after { content: ""; position: absolute; inset: 0 0 0 auto; width: 44px; }
+.param-item input { position: relative; }
+.param-item input[type="number"] { width: 88px; font-size: 13px; }
+.param-item input[type="checkbox"] { width: 18px; height: 18px; cursor: pointer; }
+.param-item select, .param-default { grid-column: 1 / -1; }
+.param-item select { font-size: 13px; }
+.param-default { position: relative; font-size: 12px; }
+@media (max-width: 389px) {
+  .param-item select.long { height: 64px; white-space: normal; }
 }
 
 .download-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 7px; }
@@ -1291,6 +1302,9 @@ button.tools-toggle[aria-expanded="true"] { color: white; background: var(--acce
   .planner-header { padding: 6px 10px 0 4px; }
   .waypoint-actions button { min-height: 44px; }
   .search-input { font-size: 16px; }
+  .param-item :is(input[type="number"], select) { min-height: 44px; font-size: 16px; }
+  .param-item input[type="checkbox"] { width: 22px; height: 22px; }
+  .profile-tab button { min-height: 44px; min-width: 60px; }
   .map-search { max-width: calc(100% - 84px); }
   .map-search .search-input-row { padding-right: 4px; }
   .search-go-btn, .search-icon-btn { width: 40px; height: 40px; }
