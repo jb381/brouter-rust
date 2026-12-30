@@ -1772,3 +1772,174 @@ fn cached_alternative_refs_match_independent_routes_byte_for_byte() {
     two_legs.alternatives[0].push(Vec::new());
     assert_eq!(route(1, Some(&two_legs)).0.formatted, expected);
 }
+
+#[derive(Default)]
+struct TestLegCache {
+    inner: std::sync::Mutex<TestLegCacheInner>,
+}
+
+#[derive(Default)]
+struct TestLegCacheInner {
+    entries: HashMap<brouter_core::LegCacheKey, Arc<OsmTrack>>,
+    hits: usize,
+    misses: usize,
+}
+
+impl brouter_core::RoutingCache for TestLegCache {
+    fn get_leg(&self, key: &brouter_core::LegCacheKey) -> Option<Arc<OsmTrack>> {
+        let mut inner = self.inner.lock().unwrap();
+        let hit = inner.entries.get(key).cloned();
+        if hit.is_some() {
+            inner.hits += 1;
+        } else {
+            inner.misses += 1;
+        }
+        hit
+    }
+
+    fn insert_leg(&self, key: brouter_core::LegCacheKey, track: Arc<OsmTrack>) {
+        self.inner.lock().unwrap().entries.insert(key, track);
+    }
+}
+
+#[test]
+fn leg_cache_reuses_unchanged_later_legs_with_identical_output() {
+    let lookups = Arc::new(
+        LookupMetadata::from_file("../../fixtures/profiles2/lookups.dat").expect("lookups"),
+    );
+    let profile = Arc::new(
+        CompiledProfile::from_file(
+            "../../fixtures/profiles2/trekking.brf",
+            Arc::clone(&lookups),
+            &HashMap::new(),
+        )
+        .expect("trekking"),
+    );
+    let (mem, coords) = build_three_corridor_rd5(&lookups);
+    let source: Arc<dyn SegmentSource> = Arc::new(mem);
+    let uncached = RoutingEngine::new(Arc::clone(&source), Arc::clone(&profile));
+    let cache = Arc::new(TestLegCache::default());
+    let cached = RoutingEngine::new(Arc::clone(&source), Arc::clone(&profile))
+        .with_route_cache(Arc::clone(&cache) as Arc<dyn brouter_core::RoutingCache>);
+
+    let req = RoutingRequest::new(vec![
+        WaypointInput::from_coord("a", coords[0]),
+        WaypointInput::from_coord("b", coords[1]),
+        WaypointInput::from_coord("c", coords[5]),
+    ]);
+    let fresh = uncached.route(&req).expect("fresh");
+    let via_cache = cached.route(&req).expect("cached");
+    assert_eq!(via_cache.formatted, fresh.formatted);
+    assert_eq!(via_cache.track.as_ref().map(|t| t.cost), fresh.track.as_ref().map(|t| t.cost));
+    let counts = || {
+        let inner = cache.inner.lock().unwrap();
+        (inner.hits, inner.misses, inner.entries.len())
+    };
+    // The first leg starts from the graph woven for all points and is never cached.
+    assert_eq!(counts(), (0, 1, 1), "only the later leg is cached");
+
+    // Move the first point: the later leg hits.
+    let mut req_edit = req.clone();
+    req_edit.waypoints[0].coord = coords[2];
+    let fresh_edit = uncached.route(&req_edit).expect("fresh edit");
+    let cached_edit = cached.route(&req_edit).expect("cached edit");
+    assert_eq!(cached_edit.formatted, fresh_edit.formatted);
+    assert_eq!(counts(), (1, 1, 1));
+
+    // Dropping the first point makes the remembered leg the first one, which must not use it.
+    let mut req_first = req.clone();
+    req_first.waypoints.remove(0);
+    let fresh_first = uncached.route(&req_first).expect("fresh first leg");
+    let cached_first = cached.route(&req_first).expect("cached first leg");
+    assert_eq!(cached_first.formatted, fresh_first.formatted);
+    assert_eq!(counts(), (1, 1, 1));
+
+    // A different start heading only concerns the first leg.
+    let mut req_heading = req.clone();
+    req_heading.heading = Some(90);
+    let fresh_heading = uncached.route(&req_heading).expect("fresh heading");
+    let cached_heading = cached.route(&req_heading).expect("cached heading");
+    assert_eq!(cached_heading.formatted, fresh_heading.formatted);
+    assert_eq!(counts(), (2, 1, 1));
+
+    // Same coordinates, different hard nogo must not reuse cached legs.
+    let mut req_nogo = req.clone();
+    req_nogo
+        .nogos
+        .push(NogoArea::circle("mid", coords[3], 120.0, None));
+    let fresh_nogo = uncached.route(&req_nogo).expect("fresh nogo");
+    let cached_nogo = cached.route(&req_nogo).expect("cached nogo");
+    assert_eq!(cached_nogo.formatted, fresh_nogo.formatted);
+    assert_eq!(counts(), (2, 2, 2), "a nogo change must miss");
+}
+
+/// The server numbers points by position ("from", "via1", …, "to"), so adding a point renames
+/// the ones after it. Unchanged legs must still hit, and the output must carry the new names.
+#[test]
+fn leg_cache_hits_after_an_added_point_renumbers_the_others() {
+    let lookups = Arc::new(
+        LookupMetadata::from_file("../../fixtures/profiles2/lookups.dat").expect("lookups"),
+    );
+    let profile = Arc::new(
+        CompiledProfile::from_file(
+            "../../fixtures/profiles2/trekking.brf",
+            Arc::clone(&lookups),
+            &HashMap::new(),
+        )
+        .expect("trekking"),
+    );
+    let (mem, coords) = build_three_corridor_rd5(&lookups);
+    let source: Arc<dyn SegmentSource> = Arc::new(mem);
+    let uncached = RoutingEngine::new(Arc::clone(&source), Arc::clone(&profile));
+    let cache = Arc::new(TestLegCache::default());
+    let cached = RoutingEngine::new(Arc::clone(&source), Arc::clone(&profile))
+        .with_route_cache(Arc::clone(&cache) as Arc<dyn brouter_core::RoutingCache>);
+
+    let request = |pts: &[RawCoord]| {
+        let mut req = RoutingRequest::new(
+            pts.iter()
+                .enumerate()
+                .map(|(i, &c)| {
+                    let name = match i {
+                        0 => "from".to_owned(),
+                        i if i + 1 == pts.len() => "to".to_owned(),
+                        i => format!("via{i}"),
+                    };
+                    WaypointInput::from_coord(name, c)
+                })
+                .collect(),
+        );
+        req.export_waypoints = true;
+        req
+    };
+    let searched_legs = || cache.inner.lock().unwrap().entries.len();
+    let check = |pts: &[RawCoord], new_legs: usize, what: &str| {
+        let before = searched_legs();
+        let req = request(pts);
+        let fresh = uncached.route(&req).expect("fresh");
+        let via_cache = cached.route(&req).expect("cached");
+        assert_eq!(via_cache.formatted, fresh.formatted, "{what}");
+        assert_eq!(searched_legs() - before, new_legs, "{what}");
+        let names = |r: &brouter_core::RouteOutput| {
+            r.track.as_ref().map(|t| {
+                t.matched_waypoints
+                    .iter()
+                    .map(|w| w.name.clone())
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(names(&via_cache), names(&fresh), "{what}");
+    };
+
+    check(&[coords[0], coords[1], coords[5]], 1, "first request");
+    // The former last point now faces the new one, which can turn its matched edge around, so
+    // the leg that ends there is searched again besides the new one. Likewise for the point
+    // before an inserted one.
+    check(&[coords[0], coords[1], coords[5], coords[6]], 2, "appended point");
+    check(
+        &[coords[0], coords[1], coords[2], coords[5], coords[6]],
+        2,
+        "inserted point",
+    );
+    check(&[coords[0], coords[1], coords[5], coords[6]], 0, "deleted point");
+}
