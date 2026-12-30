@@ -33,7 +33,7 @@ test.describe("02 · Routing, Profiles, Alternatives, Direct Legs & Undo/Redo", 
     expect(distM).toBeGreaterThan(TEST_ROUTE.minDistM);
     expect(distM).toBeLessThan(TEST_ROUTE.maxDistM);
 
-    await expect(page.locator("#planner").getByRole("button", { name: "Create round trip" })).toBeHidden();
+    await expect(page.locator("#planner").getByRole("button", { name: "Create round trip" })).toBeVisible();
     await expect(page.getByRole("button", { name: "Main route" })).toHaveAttribute("aria-pressed", "true");
 
     // Compact route stats & route summary breakdowns rendered
@@ -160,14 +160,14 @@ test.describe("02 · Routing, Profiles, Alternatives, Direct Legs & Undo/Redo", 
     const rows = page.locator(".stops .wpt-row");
     const coords = rows.locator(".mono");
     const original = await coords.allTextContents();
-    await expect(rows.first().getByTitle("Move waypoint up")).toBeDisabled();
-    await expect(rows.last().getByTitle("Move waypoint down")).toBeDisabled();
+    await expect(rows.first().getByTitle("Move stop up")).toBeDisabled();
+    await expect(rows.last().getByTitle("Move stop down")).toBeDisabled();
 
     const rerouted = page.waitForResponse((response) =>
       new URL(response.url()).searchParams.get("lonlats") === [via, a, b].join("|")
     );
-    await rows.first().getByTitle("Move waypoint down").press("Enter");
-    await expect(rows.nth(1).getByTitle("Move waypoint down")).toBeFocused();
+    await rows.first().getByTitle("Move stop down").press("Enter");
+    await expect(rows.nth(1).getByTitle("Move stop down")).toBeFocused();
     expect((await rerouted).status()).toBe(200);
     await expect(coords).toHaveText([original[1], original[0], original[2]]);
     expect(page.url()).toContain(`lonlats=${via};${a};${b}`);
@@ -267,7 +267,7 @@ test.describe("02 · Routing, Profiles, Alternatives, Direct Legs & Undo/Redo", 
     tracker.assertNoErrors();
   });
 
-  test("focuses search and fits the route from the map, and cancels polygon drawing", async ({ page }) => {
+  test("focuses search and fits the route from the map, and cancels drawing an area", async ({ page }) => {
     const tracker = await setupPage(page);
     await openApp(page, TEST_ROUTE.hash);
     await openPlanner(page);
@@ -289,10 +289,10 @@ test.describe("02 · Routing, Profiles, Alternatives, Direct Legs & Undo/Redo", 
     await expect(page).not.toHaveURL(zoomedUrl);
 
     await page.getByRole("button", { name: "Tools", exact: true }).click();
-    await page.getByRole("button", { name: "Avoid a polygon" }).click();
+    await page.getByRole("button", { name: "Draw area to avoid" }).click();
     await map.click({ position: { x: 650, y: 180 } });
     const drawing = page.locator(".nogo-floating-pill");
-    await expect(drawing).toContainText("1 pts");
+    await expect(drawing).toContainText("1 corner");
     await page.keyboard.press("Escape");
     await expect(drawing).toBeHidden();
     await expect(page.locator(".stops .wpt-row")).toHaveCount(2);

@@ -4,7 +4,7 @@ use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::PointerEvent;
 
-use crate::api::{ParamType, TagShare, fetch_profile_source, reverse_waypoints};
+use crate::api::{TagShare, fetch_profile_source, reverse_waypoints};
 use crate::components::error_message::ErrorMessage;
 use crate::components::explore_panel::ExplorePanel;
 use crate::components::export_panel::ExportPanel;
@@ -15,6 +15,7 @@ use crate::components::icons::{
 };
 use crate::components::instructions::DataTab;
 use crate::components::parcours_panel::ParcoursPanel;
+use crate::components::profile_settings::ProfileSettings;
 use crate::components::version_footer::VersionFooter;
 use crate::components::waypoint_list::WaypointList;
 use crate::map_bridge;
@@ -60,6 +61,24 @@ pub fn format_thousands(n: i32) -> String {
     out
 }
 
+/// Plain words for OSM tag values that are hard to understand.
+fn tag_name(value: &str) -> String {
+    match value {
+        "unspecified" => "unknown".to_owned(),
+        "unclassified" => "minor road".to_owned(),
+        "sett" => "flat cobbles".to_owned(),
+        _ => value.replace(['_', ':'], " "),
+    }
+}
+
+fn short_distance(meters: i32) -> String {
+    if meters >= 1000 {
+        format!("{:.1} km", f64::from(meters) / 1000.0)
+    } else {
+        format!("{meters} m")
+    }
+}
+
 #[component]
 fn BreakdownBar(title: &'static str, items: Vec<TagShare>) -> impl IntoView {
     if items.is_empty() {
@@ -72,27 +91,29 @@ fn BreakdownBar(title: &'static str, items: Vec<TagShare>) -> impl IntoView {
                 {items.iter().map(|it| {
                     let w = format!("{:.2}%", it.percent.max(0.5));
                     let style = format!("width:{w}; background:{};", it.color);
-                    let tip = format!("{}: {:.1}% ({})", it.label, it.percent, format_distance(it.distance_m));
+                    let tip = format!("{}: {:.1}% ({})", tag_name(&it.label), it.percent, short_distance(it.distance_m));
                     view! { <div class="breakdown-seg" style=style title=tip></div> }
                 }).collect_view()}
             </div>
-            <div class="breakdown-legend">
+            // Safari hides a list without bullets from VoiceOver unless the role says so.
+            <ul class="breakdown-legend" role="list">
                 {items.into_iter().map(|it| {
                     let dot_style = format!("background:{};", it.color);
-                    let label = it.label.replace(['_', ':'], " ");
+                    let distance = short_distance(it.distance_m);
                     let share = if it.percent < 1.0 {
                         "<1%".to_owned()
                     } else {
                         format!("{:.0}%", it.percent)
                     };
                     view! {
-                        <span class="breakdown-pill" title=format_distance(it.distance_m)>
+                        <li class="breakdown-item">
                             <span class="breakdown-dot" style=dot_style></span>
-                            <span>{format!("{label} {share}")}</span>
-                        </span>
+                            <span class="breakdown-name">{tag_name(&it.label)}</span>
+                            <span>{distance}", "{share}</span>
+                        </li>
                     }
                 }).collect_view()}
-            </div>
+            </ul>
         </div>
     }
     .into_any()
@@ -212,7 +233,7 @@ fn WaypointActions(state: UiState) -> impl IntoView {
                         state.error.set(None);
                     }
                 }
-            >{move || if locked() { "Clear vias" } else { "Clear" }}</button>
+            >{move || if locked() { "Clear stops" } else { "Clear" }}</button>
         </div>
     }
 }
@@ -334,7 +355,6 @@ pub fn Sidebar(
 ) -> impl IntoView {
     let panel = NodeRef::<leptos::html::Aside>::new();
     let width = RwSignal::new(None::<i32>);
-    let include_gpx_turns = RwSignal::new(false);
     let edit_button = NodeRef::<leptos::html::Button>::new();
     // The panel is inert while the editor is open, which drops focus. Return it on close.
     Effect::watch(
@@ -405,7 +425,10 @@ pub fn Sidebar(
             if state.sidebar_open.get_untracked()
                 && !matches!(
                     tab,
-                    SidebarTab::Waypoints | SidebarTab::Explore | SidebarTab::More
+                    SidebarTab::Waypoints
+                        | SidebarTab::Explore
+                        | SidebarTab::Export
+                        | SidebarTab::More
                 )
                 && let Some(title) = heading.get_untracked()
             {
@@ -452,10 +475,11 @@ pub fn Sidebar(
                 {[
                     (SidebarTab::Waypoints, "Plan"),
                     (SidebarTab::Explore, "Explore"),
+                    (SidebarTab::Export, "Export"),
                     (SidebarTab::More, "More"),
                 ].into_iter().map(|(tab, name)| {
                     let current = move || match state.sidebar_tab.get() {
-                        SidebarTab::Waypoints | SidebarTab::Explore => state.sidebar_tab.get() == tab,
+                        open @ (SidebarTab::Waypoints | SidebarTab::Explore | SidebarTab::Export) => open == tab,
                         _ => tab == SidebarTab::More,
                     };
                     view! {
@@ -472,9 +496,10 @@ pub fn Sidebar(
                     SidebarTab::Waypoints => "Route planner",
                     SidebarTab::Explore if state.ride_tab.get().is_some() => "Along the route",
                     SidebarTab::Explore => "Explore",
+                    SidebarTab::Export => "Export",
                     SidebarTab::Parcours => "Parcours & race",
                     SidebarTab::Profile => "Advanced profile",
-                    SidebarTab::Data => "Routing data",
+                    SidebarTab::Data => "Offline routing",
                     SidebarTab::More => "More",
                     SidebarTab::About => "About",
                 }}</h1>
@@ -488,146 +513,22 @@ pub fn Sidebar(
             <div class="sidebar-scroll" node_ref=scroll>
                 {move || match active_tab() {
                     SidebarTab::Profile => view! {
-                        <div class="tab-section">
+                        <div class="tab-section profile-tab">
                             <ProfilePicker state=state />
                             <div class="subcard">
                                 <div class="subcard-header">
                                     <span class="subcard-title">"Profile script"</span>
-                                    <button class="primary" node_ref=edit_button on:click=open_editor>"Edit .brf"</button>
+                                    <button node_ref=edit_button on:click=open_editor>"Edit .brf"</button>
                                 </div>
-                                {move || match state.custom_profile_id.get() {
-                                    Some(cid) => view! {
-                                        <div class="custom-badge-row">
-                                            <span class="mono">{format!("Active: {cid}")}</span>
-                                            <button on:click=move |_| state.custom_profile_id.set(None)>"Reset"</button>
-                                        </div>
-                                    }.into_any(),
-                                    None => view! {
-                                        <p class="hint-sub">
-                                            {move || format!("Edit {}.brf to customize how routes are calculated.", state.selected_profile.get())}
-                                        </p>
-                                    }.into_any(),
-                                }}
-                            </div>
-
-                            {move || active_meta().filter(|m| !m.params.is_empty()).map(|meta| {
-                                view! {
-                                    <div class="subcard">
-                                        <div class="subcard-header">
-                                            <span class="subcard-title">"Parameters"</span>
-                                            {move || (!state.param_overrides.read().is_empty()).then(|| view! {
-                                                <button on:click=move |_| state.param_overrides.update(|m| m.clear())>"Reset"</button>
-                                            })}
-                                        </div>
-                                        <div class="params-list">
-                                            {meta.params.into_iter().map(|pm| {
-                                                let pname = pm.name;
-                                                let pdesc = if pm.description.is_empty() { pname.clone() } else { pm.description };
-                                                let default_val = pm.default_value;
-                                                let p_read = pname.clone();
-                                                let p_write = pname.clone();
-                                                let set_val = move |val: String| {
-                                                    state.param_overrides.update(|m| {
-                                                        m.insert(p_write.clone(), val);
-                                                    });
-                                                };
-                                                let control = match pm.param_type {
-                                                    ParamType::Boolean => view! {
-                                                        <input
-                                                            type="checkbox"
-                                                            prop:checked=move || {
-                                                                state.param_overrides.with(|m| {
-                                                                    m.get(&p_read)
-                                                                        .and_then(|s| s.parse::<f32>().ok())
-                                                                        .unwrap_or(default_val)
-                                                                        != 0.0
-                                                                })
-                                                            }
-                                                            on:change=move |ev| {
-                                                                set_val(if event_target_checked(&ev) { "1" } else { "0" }.to_owned());
-                                                            }
-                                                        />
-                                                    }.into_any(),
-                                                    ParamType::Number => {
-                                                        let p_write_num = pname.clone();
-                                                        view! {
-                                                            <input
-                                                                type="number"
-                                                                step="any"
-                                                                prop:value=move || {
-                                                                    state.param_overrides.with(|m| {
-                                                                        m.get(&p_read)
-                                                                            .cloned()
-                                                                            .unwrap_or_else(|| format!("{default_val}"))
-                                                                    })
-                                                                }
-                                                                on:change=move |ev| {
-                                                                    let raw = event_target_value(&ev);
-                                                                    let trimmed = raw.trim();
-                                                                    let valid = !trimmed.is_empty()
-                                                                        && trimmed.parse::<f64>().is_ok_and(f64::is_finite);
-                                                                    state.param_overrides.update(|m| {
-                                                                        if valid {
-                                                                            m.insert(p_write_num.clone(), trimmed.to_owned());
-                                                                        } else {
-                                                                            m.remove(&p_write_num);
-                                                                        }
-                                                                    });
-                                                                }
-                                                            />
-                                                        }.into_any()
-                                                    }
-                                                    ParamType::Choice { options } => {
-                                                        let ui_default = if pname == "turnInstructionMode" {
-                                                            "3".to_owned()
-                                                        } else {
-                                                            format!("{}", default_val as i32)
-                                                        };
-                                                        let ui_def_sel = ui_default.clone();
-                                                        let p_opt_base = pname.clone();
-                                                        view! {
-                                                            <select
-                                                                prop:value=move || {
-                                                                    state.param_overrides.with(|m| {
-                                                                        m.get(&p_read)
-                                                                            .cloned()
-                                                                            .unwrap_or_else(|| ui_def_sel.clone())
-                                                                    })
-                                                                }
-                                                                on:change=move |ev| set_val(event_target_value(&ev))
-                                                            >
-                                                                {options.into_iter().map(|(val, desc)| {
-                                                                    let val_sel = val.clone();
-                                                                    let p_opt = p_opt_base.clone();
-                                                                    let opt_default = ui_default.clone();
-                                                                    view! {
-                                                                        <option
-                                                                            value=val
-                                                                            selected=move || {
-                                                                                state.param_overrides.with(|m| {
-                                                                                    m.get(&p_opt)
-                                                                                        .map(String::as_str)
-                                                                                        .unwrap_or(opt_default.as_str())
-                                                                                        == val_sel.as_str()
-                                                                                })
-                                                                            }
-                                                                        >{desc}</option>
-                                                                    }
-                                                                }).collect_view()}
-                                                            </select>
-                                                        }.into_any()
-                                                    }
-                                                };
-                                                view! {
-                                                    <div class="param-item">
-                                                        <label title=pdesc>{pname}</label>
-                                                        {control}
-                                                    </div>
-                                                }
-                                            }).collect_view()}
-                                        </div>
+                                {move || state.custom_profile_id.get().map(|cid| view! {
+                                    <div class="custom-badge-row">
+                                        <span class="mono">{format!("Active: {cid}")}</span>
+                                        <button on:click=move |_| state.custom_profile_id.set(None)>"Reset"</button>
                                     </div>
-                                }
+                                })}
+                            </div>
+                            {move || active_meta().filter(|m| !m.params.is_empty()).map(|meta| view! {
+                                <ProfileSettings state=state params=meta.params />
                             })}
                         </div>
                     }.into_any(),
@@ -652,7 +553,7 @@ pub fn Sidebar(
                                     </div>
                                 })
                             })}
-                            <div class="subcard stops" role="group" aria-label="Waypoints">
+                            <div class="subcard stops" role="group" aria-label="Stops">
                                 <WaypointList state=state />
                                 <p class="hint-sub">{move || {
                                     if state.active_leg.get().is_some() {
@@ -673,7 +574,7 @@ pub fn Sidebar(
                             <div hidden=move || state.waypoints.read().len() < 2 && state.alternative_idx.get() == 0>
                                 <AlternativesSelector state=state aria_label="Alternative Route" main_label="Main route" />
                             </div>
-                            <button class="roundtrip-link" hidden=move || { state.waypoints.read().len() >= 2 }
+                            <button class="roundtrip-link" hidden=move || state.active_leg.get().is_some()
                                 on:click=move |_| {
                                     state.draw_mode.set(DrawMode::Waypoint);
                                     state.roundtrip_open.set(true);
@@ -687,6 +588,15 @@ pub fn Sidebar(
                                     let count = state.nogos.read().len() + state.nogo_polygons.read().len();
                                     if count > 0 { format!("Avoid areas ({count})") } else { "Avoid areas".to_owned() }
                                 }}</summary>
+                                <div class="avoid-draw">
+                                    <button on:click=move |_| {
+                                        state.start_area();
+                                        state.reveal_map();
+                                    }><IconPolygon />"Draw area"</button>
+                                    <p class="hint-sub" hidden=move || !state.nogo_polygons.read().is_empty()>
+                                        "Routes go around the areas you draw."
+                                    </p>
+                                </div>
                                 // Keep circles from existing permalinks removable.
                                 <div class="subcard" hidden=move || state.nogos.read().is_empty()>
                                     <div class="subcard-header">
@@ -694,7 +604,7 @@ pub fn Sidebar(
                                             {move || format!("Circles ({})", state.nogos.read().len())}
                                         </span>
                                         <button
-                                            class="danger"
+                                            class="danger" aria-label="Clear circles"
                                             on:click=move |_| {
                                                 state.push_history();
                                                 state.nogos.set(Vec::new());
@@ -718,7 +628,7 @@ pub fn Sidebar(
                                                     </button>
                                                     <button
                                                         class="icon-del"
-                                                        title="Remove nogo"
+                                                        title="Remove circle" aria-label=format!("Remove circle {}", i + 1)
                                                         on:click=move |_| {
                                                             state.push_history();
                                                             state.nogos.update(|list| {
@@ -734,69 +644,58 @@ pub fn Sidebar(
                                     </div>
                                 </div>
 
-                                <div class="subcard">
+                                <div class="subcard" hidden=move || state.nogo_polygons.read().is_empty()>
                                     <div class="subcard-header">
                                         <span class="subcard-title">
-                                            {move || format!("Polygons ({})", state.nogo_polygons.read().len())}
+                                            {move || format!("Areas ({})", state.nogo_polygons.read().len())}
                                         </span>
                                         <button
-                                            class="danger"
-                                            disabled=move || state.nogo_polygons.read().is_empty() && state.draft_polygon.read().is_empty()
+                                            class="danger" aria-label="Clear areas"
                                             on:click=move |_| {
                                                 state.push_history();
                                                 state.nogo_polygons.set(Vec::new());
-                                                state.draft_polygon.set(Vec::new());
                                             }
                                         >"Clear"</button>
                                     </div>
-                                    {move || state.nogo_polygons.with(|polys| {
-                                        if polys.is_empty() {
-                                            return view! {
-                                                <p class="hint-sub">"Use the polygon tool to draw a custom boundary."</p>
-                                            }.into_any();
-                                        }
-                                        view! {
-                                            <div class="wpt-list">
-                                                {polys.iter().enumerate().map(|(i, p)| {
-                                                    let count = p.points.len();
-                                                    let centroid = if count > 0 {
-                                                        let (sx, sy) = p.points.iter().fold((0.0, 0.0), |(ax, ay), &(x, y)| (ax + x, ay + y));
-                                                        Some((sx / count as f64, sy / count as f64))
-                                                    } else {
-                                                        None
-                                                    };
-                                                    view! {
-                                                        <div class="wpt-row nogo-row">
-                                                            <button
-                                                                class="wpt-jump"
-                                                                on:click=move |_| {
-                                                                    if let Some((lon, lat)) = centroid {
-                                                                        state.reveal_map();
-                                                                        map_bridge::pan_to(lon, lat);
-                                                                    }
+                                    <div class="wpt-list">
+                                        {move || state.nogo_polygons.with(|polys| polys.iter().enumerate().map(|(i, p)| {
+                                            let count = p.points.len();
+                                            let centroid = if count > 0 {
+                                                let (sx, sy) = p.points.iter().fold((0.0, 0.0), |(ax, ay), &(x, y)| (ax + x, ay + y));
+                                                Some((sx / count as f64, sy / count as f64))
+                                            } else {
+                                                None
+                                            };
+                                            view! {
+                                                <div class="wpt-row nogo-row">
+                                                    <button
+                                                        class="wpt-jump"
+                                                        on:click=move |_| {
+                                                            if let Some((lon, lat)) = centroid {
+                                                                state.reveal_map();
+                                                                map_bridge::pan_to(lon, lat);
+                                                            }
+                                                        }
+                                                    >
+                                                        <span class="nogo-row-icon"><IconPolygon /></span>
+                                                        <span class="mono">{format!("Area {} ({count} corners)", i + 1)}</span>
+                                                    </button>
+                                                    <button
+                                                        class="icon-del"
+                                                        title="Remove area" aria-label=format!("Remove area {}", i + 1)
+                                                        on:click=move |_| {
+                                                            state.push_history();
+                                                            state.nogo_polygons.update(|list| {
+                                                                if i < list.len() {
+                                                                    list.remove(i);
                                                                 }
-                                                            >
-                                                                <span class="nogo-row-icon"><IconPolygon /></span>
-                                                                <span class="mono">{format!("Polygon #{} ({count} vertices)", i + 1)}</span>
-                                                            </button>
-                                                            <button
-                                                                class="icon-del"
-                                                                title="Remove polygon"
-                                                                on:click=move |_| {
-                                                                    state.push_history();
-                                                                    state.nogo_polygons.update(|list| {
-                                                                        if i < list.len() {
-                                                                            list.remove(i);
-                                                                        }
-                                                                    });
-                                                                }
-                                                            >"×"</button>
-                                                        </div>
-                                                    }
-                                                }).collect_view()}
-                                            </div>
-                                        }.into_any()
-                                    })}
+                                                            });
+                                                        }
+                                                    >"×"</button>
+                                                </div>
+                                            }
+                                        }).collect_view())}
+                                    </div>
                                 </div>
                             </details>
                             {move || state.route.read().as_ref().map(|r| view! {
@@ -809,19 +708,16 @@ pub fn Sidebar(
                     }.into_any(),
 
                     SidebarTab::More => view! {
-                        <div class="tab-section more-tab">
-                            {move || state.route.read().as_ref().filter(|_| !state.loading.get()).map(|r| view! {
-                                <ExportPanel state=state wasm_client=wasm_client distance_m=r.distance_m include_gpx_turns=include_gpx_turns />
-                            })}
+                        <div class="tab-section">
                             <div class="more-links">
-                                <button on:click=move |_| state.sidebar_tab.set(SidebarTab::Parcours)>
-                                    <IconFlag />"Parcours & race"<IconArrow />
-                                </button>
-                                <button on:click=move |_| state.sidebar_tab.set(SidebarTab::Data)>
-                                    <IconDatabase />"Offline maps & data"<IconArrow />
-                                </button>
                                 <button on:click=move |_| state.sidebar_tab.set(SidebarTab::Profile)>
                                     <IconSettings />"Advanced profile"<IconArrow />
+                                </button>
+                                <button on:click=move |_| state.sidebar_tab.set(SidebarTab::Data)>
+                                    <IconDatabase />"Offline routing"<IconArrow />
+                                </button>
+                                <button on:click=move |_| state.sidebar_tab.set(SidebarTab::Parcours)>
+                                    <IconFlag />"Parcours & race"<IconArrow />
                                 </button>
                                 <button on:click=move |_| state.sidebar_tab.set(SidebarTab::About)>
                                     <IconCompass />"About"<IconArrow />
@@ -837,6 +733,7 @@ pub fn Sidebar(
                         </div>
                     }.into_any(),
                     SidebarTab::Explore => view! { <ExplorePanel state=state /> }.into_any(),
+                    SidebarTab::Export => view! { <ExportPanel state=state wasm_client=wasm_client /> }.into_any(),
                     SidebarTab::Parcours => view! { <ParcoursPanel state=state wasm_client=wasm_client /> }.into_any(),
                     SidebarTab::Data => view! { <DataTab state=state wasm_client=wasm_client /> }.into_any(),
                 }}

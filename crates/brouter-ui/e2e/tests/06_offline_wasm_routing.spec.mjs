@@ -51,15 +51,15 @@ test.describe("06 · Offline In-Browser WASM Routing Mode", () => {
     // Open Data tab and load both Dreieich .rd5 tiles into WASM memory
     const nav = page.getByRole("navigation", { name: "Planner" });
     await nav.getByRole("button", { name: "More" }).click();
-    await page.getByRole("button", { name: "Offline maps & data" }).click();
+    await page.getByRole("button", { name: "Offline routing" }).click();
 
     const rd5Input = page.locator('input[type="file"][accept=".rd5"]');
     await rd5Input.setInputFiles([tileN50, tileN45]);
 
     await expect(page.locator(".sidebar")).toContainText(
-      "Loaded 2 .rd5 tile(s) into browser WASM memory."
+      "Routes are now calculated on this device."
     );
-    await expect(page.getByRole("button", { name: "Local (WASM)" })).toHaveClass(
+    await expect(page.getByRole("button", { name: "On this device" })).toHaveClass(
       /active/
     );
 
@@ -83,13 +83,13 @@ test.describe("06 · Offline In-Browser WASM Routing Mode", () => {
     expect(distM).toBeLessThan(3000);
     expect(serverRouteCalls).toBe(0);
 
-    // Verify offline Blob download buttons exist instead of server anchor links
-    await nav.getByRole("button", { name: "More" }).click();
-    await expect(page.locator(".download-grid button.btn-link")).toHaveCount(4);
+    // Downloads work without the server
+    await nav.getByRole("button", { name: "Export" }).click();
+    await expect(page.locator(".download-grid button")).toHaveCount(3);
 
     const [download] = await Promise.all([
       page.waitForEvent("download"),
-      page.getByRole("button", { name: "GPX", exact: true }).click(),
+      page.locator(".export-tab").getByRole("button", { name: "Download GPX" }).click(),
     ]);
     expect(download.suggestedFilename()).toMatch(/^brouter-vibepacking-(?:\d+m|\d+\.\dkm)\.gpx$/);
     const stem = download.suggestedFilename().slice(0, -4);
@@ -101,7 +101,7 @@ test.describe("06 · Offline In-Browser WASM Routing Mode", () => {
     await page.getByRole("checkbox", { name: /Include turn instructions/ }).check();
     const [withTurns] = await Promise.all([
       page.waitForEvent("download"),
-      page.getByRole("button", { name: "GPX", exact: true }).click(),
+      page.locator(".export-tab").getByRole("button", { name: "Download GPX" }).click(),
     ]);
     expect(withTurns.suggestedFilename()).toBe(`${stem}-turns.gpx`);
     const withCues = fs.readFileSync(await withTurns.path(), "utf8");
@@ -122,6 +122,7 @@ test.describe("06 · Offline In-Browser WASM Routing Mode", () => {
     expect(serverRouteCalls).toBe(0);
 
     // Verify offline custom .brf validation in Profile editor
+    await nav.getByRole("button", { name: "More" }).click();
     await page.getByRole("button", { name: "Advanced profile" }).click();
     const intensity = page.locator(".param-item", { hasText: "gravel_intensity" }).locator("select");
     await expect(intensity).toHaveValue("1");
@@ -138,6 +139,10 @@ test.describe("06 · Offline In-Browser WASM Routing Mode", () => {
     await dialog.getByRole("button", { name: "Compile and apply" }).click();
     await expect(dialog).toHaveCount(0);
     await expect(page.locator(".custom-badge-row")).toContainText("custom_local_");
+    await nav.getByRole("button", { name: "Export" }).click();
+    await expect(page.getByRole("region", { name: "Share route" })).toContainText(
+      "The link does not include your edited profile."
+    );
     expect(serverRouteCalls).toBe(0);
 
     // A worker loss must invalidate pending replies, tiles and export handles.
@@ -147,14 +152,14 @@ test.describe("06 · Offline In-Browser WASM Routing Mode", () => {
         new ErrorEvent("error", { message: "simulated crash", cancelable: true })
       );
     });
-    await expect(page.locator("body")).toContainText("Reload tiles to continue offline routing.");
+    await expect(page.locator("body")).toContainText("Load them again to continue.");
     await nav.getByRole("button", { name: "More" }).click();
-    await page.getByRole("button", { name: "Offline maps & data" }).click();
-    await expect(page.locator(".sidebar")).toContainText("Local WASM worker stopped");
-    await expect(page.getByRole("button", { name: "Clear tiles" })).toHaveCount(0);
+    await page.locator(".more-links").getByRole("button", { name: "Offline routing" }).click();
+    await expect(page.locator(".sidebar")).toContainText("Offline routing stopped");
+    await expect(page.getByRole("button", { name: "Remove all files" })).toHaveCount(0);
     expect(await page.evaluate(() => window.workerStarts)).toBe(1);
     await rd5Input.setInputFiles([tileN50, tileN45]);
-    await expect(page.locator(".sidebar")).toContainText("Loaded 2 .rd5 tile(s)");
+    await expect(page.locator(".sidebar")).toContainText("Loaded 2 files");
     expect(await page.evaluate(() => window.routingWorkers.length)).toBe(2);
     await waitForRouteSummary(page);
     expect(serverRouteCalls).toBe(0);
@@ -185,15 +190,15 @@ test.describe("06 · Offline In-Browser WASM Routing Mode", () => {
       await openPlanner(page);
       const nav = page.getByRole("navigation", { name: "Planner" });
       await nav.getByRole("button", { name: "More" }).click();
-      await page.getByRole("button", { name: "Offline maps & data" }).click();
+      await page.getByRole("button", { name: "Offline routing" }).click();
       const rd5Input = page.locator('input[type="file"][accept=".rd5"]');
 
       await rd5Input.setInputFiles([damaged]);
-      await expect(page.locator(".sidebar")).toContainText("Loaded 0; error:");
+      await expect(page.locator(".sidebar")).toContainText("E5_N50.rd5 was not loaded:");
       await expect(page.locator(".sidebar")).toContainText("corrupt .rd5 file");
 
       await rd5Input.setInputFiles([truncated]);
-      await expect(page.locator(".sidebar")).toContainText("Loaded 0; error:");
+      await expect(page.locator(".sidebar")).toContainText("E5_N45.rd5 was not loaded:");
       await expect(page.locator(".sidebar")).toContainText("invalid .rd5 file");
 
       // Valid tiles still load and route offline after the rejected uploads.
@@ -201,7 +206,7 @@ test.describe("06 · Offline In-Browser WASM Routing Mode", () => {
         route.abort("blockedbyclient")
       );
       await rd5Input.setInputFiles([tileN50, tileN45]);
-      await expect(page.locator(".sidebar")).toContainText("Loaded 2 .rd5 tile(s)");
+      await expect(page.locator(".sidebar")).toContainText("Loaded 2 files");
       await nav.getByRole("button", { name: "Plan", exact: true }).click();
       await page.getByLabel("Routing Profile").selectOption("vibepacking");
       await addWaypointByCoords(page, 50.002515, 8.720897, "A");

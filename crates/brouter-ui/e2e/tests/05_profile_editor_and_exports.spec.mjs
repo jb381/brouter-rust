@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { test, expect } from "@playwright/test";
-import { TEST_ROUTE, openApp, openPlanner, setupPage, waitForRouteSummary } from "./helpers.mjs";
+import { TEST_ROUTE, downloadFrom, openApp, openPlanner, setupPage, waitForRouteSummary } from "./helpers.mjs";
 
 const ROUTE_HASH = TEST_ROUTE.hash;
 
@@ -75,9 +75,7 @@ test.describe("05 · Profile Editor, Parameter Overrides, Exports & GPX Import",
     expect((await ovReq).status()).toBe(200);
 
     // Reset button appears and clears overrides
-    const resetBtn = page
-      .locator(".subcard", { hasText: "Parameters" })
-      .getByRole("button", { name: "Reset" });
+    const resetBtn = page.getByRole("button", { name: "Reset all" });
     await expect(resetBtn).toBeVisible();
     await resetBtn.click();
     await expect(resetBtn).toHaveCount(0);
@@ -94,33 +92,29 @@ test.describe("05 · Profile Editor, Parameter Overrides, Exports & GPX Import",
     await openPlanner(page);
     await waitForRouteSummary(page);
 
-    await page.getByRole("button", { name: "More", exact: true }).click();
+    await page.getByRole("button", { name: "Export", exact: true }).click();
     await expect(page.getByRole("button", { name: "GPX with pins on route" })).toBeDisabled();
     await expect(page.getByText("Pin places in Explore to add course points.")).toBeVisible();
-    const links = page.locator(".download-grid a.btn-link");
-    await expect(links).toHaveCount(4);
+    await expect(page.locator(".download-grid button")).toHaveText(["GeoJSON", "KML", "CSV"]);
 
     const checks = [
-      { label: "GPX", marker: "<trkpt" },
-      { label: "GeoJSON", marker: "FeatureCollection" },
-      { label: "KML", marker: "<coordinates>" },
-      { label: "CSV", marker: "Longitude\tLatitude" },
+      { label: "Download GPX", ext: "gpx", marker: "<trkpt" },
+      { label: "GeoJSON", ext: "geojson", marker: "FeatureCollection" },
+      { label: "KML", ext: "kml", marker: "<coordinates>" },
+      { label: "CSV", ext: "csv", marker: "Longitude\tLatitude" },
     ];
 
-    const stem = (await links.first().getAttribute("download")).replace(/\.gpx$/, "");
-    expect(stem).toMatch(/^brouter-tretvieh-(?:\d+m|\d+\.\dkm)$/);
-    for (const { label, marker } of checks) {
-      const link = links.filter({ hasText: label });
-      const filename = `${stem}.${label.toLowerCase()}`;
-      await expect(link).toHaveAttribute("download", filename);
-      const href = await link.getAttribute("href");
-      expect(href).toBeTruthy();
-      const resp = await request.get(href);
+    let stem;
+    for (const { label, ext, marker } of checks) {
+      const { filename, body, resp } = await downloadFrom(page, label);
+      stem ??= filename.replace(/\.gpx$/, "");
+      expect(stem).toMatch(/^brouter-tretvieh-(?:\d+m|\d+\.\dkm)$/);
+      expect(filename).toBe(`${stem}.${ext}`);
       expect(resp.status()).toBe(200);
       expect(resp.headers()["content-disposition"]).toBe(`attachment; filename="${filename}"`);
-      const body = await resp.text();
       expect(body).toContain(marker);
-      if (label === "GPX") {
+      const href = resp.url();
+      if (ext === "gpx") {
         expect(href).toContain("timode=0");
         expect(body).not.toContain("<wpt ");
         const custom = await request.get(href + "&trackname=My+Ride");
@@ -138,13 +132,13 @@ test.describe("05 · Profile Editor, Parameter Overrides, Exports & GPX Import",
     await openApp(page, ROUTE_HASH + "&profile:turnInstructionMode=2");
     await openPlanner(page);
     await waitForRouteSummary(page);
-    await page.getByRole("button", { name: "More", exact: true }).click();
+    await page.getByRole("button", { name: "Export", exact: true }).click();
 
     const turns = page.getByRole("checkbox", { name: /Include turn instructions/ });
     await expect(turns).not.toBeChecked();
     await turns.check();
-    await expect(page.getByRole("link", { name: "GPX", exact: true })).toHaveAttribute("href", /timode=2/);
-    await expect(page.getByRole("link", { name: "GeoJSON" })).toHaveAttribute("href", /timode=2/);
+    expect((await downloadFrom(page, "Download GPX")).resp.url()).toMatch(/timode=2/);
+    expect((await downloadFrom(page, "GeoJSON")).resp.url()).toMatch(/timode=2/);
 
     // Stub the new tabs so the test never contacts a third-party service.
     const stubExternal = (route) => route.fulfill({ body: "Import" });
@@ -177,8 +171,8 @@ test.describe("05 · Profile Editor, Parameter Overrides, Exports & GPX Import",
     }
     await expect(turns).toBeChecked();
     await turns.uncheck();
-    await expect(page.getByRole("link", { name: "GPX", exact: true })).toHaveAttribute("href", /timode=0/);
-    await expect(page.getByRole("link", { name: "GeoJSON" })).toHaveAttribute("href", /timode=2/);
+    expect((await downloadFrom(page, "Download GPX")).resp.url()).toMatch(/timode=0/);
+    expect((await downloadFrom(page, "GeoJSON")).resp.url()).toMatch(/timode=2/);
     tracker.assertNoErrors();
   });
 
@@ -214,8 +208,11 @@ test.describe("05 · Profile Editor, Parameter Overrides, Exports & GPX Import",
     await waitForRouteSummary(page);
     expect(await page.locator(".wpt-row").count()).toBeGreaterThanOrEqual(2);
 
-    // Dismiss reference overlay
-    await refPill.locator(".gpx-ref-close").click();
+    // Dismiss reference overlay. An undo takes its place until that is dismissed too.
+    await refPill.getByRole("button", { name: "Remove imported GPX parcours" }).click();
+    await expect(refPill).toHaveText(/^Removed E2E Test Track/);
+    await expect(page.locator(".parcours-pin")).toHaveCount(0);
+    await refPill.getByRole("button", { name: "Dismiss" }).click();
     await expect(refPill).toHaveCount(0);
 
     tracker.assertNoErrors();
@@ -242,7 +239,7 @@ test.describe("05 · Profile Editor, Parameter Overrides, Exports & GPX Import",
     await expect(anchors).toHaveText(["P2 End", "P3 Start"]);
     const editor = await page.locator(".active-leg-editor").elementHandle();
     await page.locator(".parcours-card").first()
-      .getByRole("button", { name: "Remove parcours segment" }).click();
+      .getByRole("button", { name: "Remove P1 Stage 1" }).click();
 
     await expect(page.locator(".parcours-card")).toHaveCount(2);
     await expect(anchors).toHaveText(["P1 End", "P2 Start"]);

@@ -451,6 +451,8 @@ pub fn parse_lat_lon_query(input: &str) -> Option<(f64, f64)> {
 pub struct SearchResult {
     pub title: String,
     pub subtitle: String,
+    /// What the stop list shows once this place is a stop. Typed coordinates have no name.
+    pub stop_name: Option<String>,
     pub lon: f64,
     pub lat: f64,
 }
@@ -523,6 +525,60 @@ pub(crate) async fn get_text_with_timeout(
         .map_err(|e| format!("read error: {e}"))
 }
 
+fn photon_text(feature: &serde_json::Value, key: &str) -> Option<String> {
+    let text = feature.get("properties")?.get(key)?.as_str()?.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+fn photon_street(feature: &serde_json::Value) -> Option<String> {
+    let street = photon_text(feature, "street")?;
+    Some(match photon_text(feature, "housenumber") {
+        Some(number) => format!("{street} {number}"),
+        None => street,
+    })
+}
+
+/// Whether the words of `place` include the town. "Frankfurt" stands for "Frankfurt am Main",
+/// but "Sankt" not for "Sankt Augustin", and "Berliner Straße" is not Berlin.
+fn names_town(place: &str, town: &str) -> bool {
+    let words = |text: &str| -> Vec<String> {
+        text.split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .map(str::to_lowercase)
+            .collect()
+    };
+    let main_part: Vec<_> = town
+        .split_whitespace()
+        .take_while(|word| word.starts_with(char::is_uppercase))
+        .collect();
+    let mut town_words = words(&main_part.join(" "));
+    if town_words.is_empty() {
+        town_words = words(town);
+    }
+    !town_words.is_empty() && words(place).windows(town_words.len()).any(|part| part == town_words)
+}
+
+/// Place name or street address, plus the town unless the place already says it.
+fn photon_stop_name(feature: &serde_json::Value) -> Option<String> {
+    let town = photon_text(feature, "city");
+    let place = photon_text(feature, "name").or_else(|| photon_street(feature));
+    let (Some(place), Some(town)) = (&place, &town) else {
+        return place.or(town);
+    };
+    Some(if names_town(place, town) { place.clone() } else { format!("{place}, {town}") })
+}
+
+/// Names the place at a point, or nothing if there is none close by or Photon does not answer.
+pub async fn reverse_place(lon: f64, lat: f64) -> Option<String> {
+    // Five decimals are about a metre. The radius is in kilometres.
+    let url = format!(
+        "https://photon.komoot.io/reverse?lon={lon:.5}&lat={lat:.5}&limit=1&radius=0.25"
+    );
+    let text = get_text_with_timeout(&url, 3_000).await.ok()?;
+    let found: serde_json::Value = serde_json::from_str(&text).ok()?;
+    photon_stop_name(found.get("features")?.get(0)?)
+}
+
 /// Searches places via OSM Photon (with automatic Nominatim fallback) plus instant offline `lat, lon`.
 pub async fn search_places(query: &str) -> Result<Vec<SearchResult>, String> {
     let q = query.trim();
@@ -533,6 +589,7 @@ pub async fn search_places(query: &str) -> Result<Vec<SearchResult>, String> {
         return Ok(vec![SearchResult {
             title: format!("{lat:.5}, {lon:.5}"),
             subtitle: "Direct coordinates (lat, lon)".to_owned(),
+            stop_name: None,
             lon,
             lat,
         }]);
@@ -562,20 +619,8 @@ pub async fn search_places(query: &str) -> Result<Vec<SearchResult>, String> {
             if !is_valid_lon_lat(lon, lat) {
                 continue;
             }
-            let props = f.get("properties");
-            let get_s = |k: &str| {
-                props
-                    .and_then(|p| p.get(k))
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned)
-            };
-            let street_line = match (get_s("street"), get_s("housenumber")) {
-                (Some(st), Some(hn)) => Some(format!("{st} {hn}")),
-                (Some(st), None) => Some(st),
-                _ => None,
-            };
+            let get_s = |k: &str| photon_text(f, k);
+            let street_line = photon_street(f);
             let title = get_s("name")
                 .or_else(|| street_line.clone())
                 .or_else(|| get_s("city"))
@@ -597,6 +642,7 @@ pub async fn search_places(query: &str) -> Result<Vec<SearchResult>, String> {
             out.push(SearchResult {
                 title,
                 subtitle: sub_parts.join(", "),
+                stop_name: photon_stop_name(f),
                 lon,
                 lat,
             });
@@ -635,6 +681,8 @@ pub async fn search_places(query: &str) -> Result<Vec<SearchResult>, String> {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .trim();
+        // A house comes as "5, Hauptstraße, ...", so one part alone can be just a number.
+        let stop_name = display.split(',').take(2).collect::<Vec<_>>().join(",");
         let mut split = display.splitn(2, ',');
         let title = split.next().unwrap_or("").trim().to_owned();
         let subtitle = split.next().unwrap_or("").trim().to_owned();
@@ -645,6 +693,7 @@ pub async fn search_places(query: &str) -> Result<Vec<SearchResult>, String> {
                 title
             },
             subtitle,
+            stop_name: (!stop_name.is_empty()).then_some(stop_name),
             lon,
             lat,
         });
@@ -797,7 +846,7 @@ pub async fn fetch_version() -> Result<ServerVersionInfo, String> {
     fetch_json("/api/version").await
 }
 
-async fn fetch_route_text(
+pub async fn fetch_route_text(
     url: &str,
     abort_signal: Option<&web_sys::AbortSignal>,
 ) -> Result<String, String> {
@@ -2049,42 +2098,58 @@ pub fn parse_roundtrip_geojson(raw: &str) -> Result<(ComputedRoute, Vec<Waypoint
     Ok((route, list.waypoints))
 }
 
-fn tag_palette_color(key: &str, value: &str, rank: usize) -> &'static str {
-    const FALLBACK: [&str; 6] = [
-        "#2563eb", "#10b981", "#f59e0b", "#8b5cf6", "#ec4899", "#64748b",
-    ];
+/// Clearly different colors, so no two entries of one bar look alike.
+const TAG_PALETTE: [&str; 9] = [
+    "#2563eb", "#22d3ee", "#a78bfa", "#059669", "#dc2626", "#f97316", "#92400e", "#84cc16",
+    "#831843",
+];
+
+const TAG_UNSPECIFIED_COLOR: &str = "#94a3b8";
+
+/// The color a tag value has in every bar, unless a longer entry of the bar has it already.
+fn usual_tag_color(key: &str, value: &str) -> Option<&'static str> {
+    let [blue, cyan, violet, green, red, orange, brown, lime, _] = TAG_PALETTE;
     if value == "unspecified" {
-        return "#94a3b8";
+        return Some(TAG_UNSPECIFIED_COLOR);
     }
-    let mapped = if key == "surface" {
+    Some(if key == "surface" {
         match value {
-            "asphalt" | "paved" => Some("#2563eb"),
-            "concrete" | "concrete:plates" | "paving_stones" => Some("#0284c7"),
-            "compacted" | "fine_gravel" => Some("#f59e0b"),
-            "gravel" | "pebblestone" => Some("#d97706"),
-            "unpaved" | "dirt" | "earth" | "ground" | "grass" | "mud" | "sand" => Some("#16a34a"),
-            "cobblestone" | "sett" => Some("#7c3aed"),
-            _ => None,
+            "asphalt" | "paved" => blue,
+            "concrete" | "concrete:plates" | "paving_stones" => cyan,
+            "compacted" | "fine_gravel" => orange,
+            "gravel" | "pebblestone" => brown,
+            "unpaved" | "dirt" | "earth" | "ground" | "grass" | "mud" | "sand" => green,
+            "cobblestone" | "sett" => violet,
+            _ => return None,
         }
     } else {
         match value {
-            "cycleway" => Some("#059669"),
-            "path" | "footway" | "bridleway" => Some("#16a34a"),
-            "track" => Some("#ca8a04"),
-            "residential" | "living_street" | "service" => Some("#3b82f6"),
-            "unclassified" | "tertiary" | "tertiary_link" => Some("#6366f1"),
-            "secondary" | "secondary_link" => Some("#f97316"),
-            "primary" | "primary_link" | "trunk" | "motorway" => Some("#dc2626"),
-            _ => None,
-        }
-    };
-    mapped.unwrap_or_else(|| {
-        if key == "surface" && rank.is_multiple_of(6) {
-            "#0ea5e9"
-        } else {
-            FALLBACK[rank % FALLBACK.len()]
+            "cycleway" => green,
+            "path" | "footway" | "bridleway" => lime,
+            "track" => brown,
+            "residential" | "living_street" | "service" => blue,
+            "unclassified" | "tertiary" | "tertiary_link" => violet,
+            "secondary" | "secondary_link" => orange,
+            "primary" | "primary_link" | "trunk" | "motorway" => red,
+            _ => return None,
         }
     })
+}
+
+/// One color per entry, none twice. Usual colors come first, so that a stand-in never takes the
+/// usual color of an entry further down.
+fn tag_colors<'a>(key: &str, values: impl Iterator<Item = &'a str>) -> Vec<&'static str> {
+    let mut colors = Vec::new();
+    for value in values {
+        let usual = usual_tag_color(key, value).filter(|color| !colors.contains(&Some(*color)));
+        colors.push(usual);
+    }
+    for i in 0..colors.len() {
+        if colors[i].is_none() {
+            colors[i] = TAG_PALETTE.into_iter().rev().find(|color| !colors.contains(&Some(*color)));
+        }
+    }
+    colors.into_iter().map(|color| color.unwrap_or(TAG_UNSPECIFIED_COLOR)).collect()
 }
 
 /// Aggregates distance shares by `key=value` from GeoJSON `messages` rows (col 3 = Distance, col 9 = WayTags).
@@ -2131,17 +2196,17 @@ pub fn aggregate_message_tag_breakdown(
     let mut items: Vec<(String, i32)> = totals.into_iter().collect();
     items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
+    let colors = tag_colors(key, items.iter().take(limit).map(|(label, _)| label.as_str()));
     let mut out = Vec::new();
     let mut other_dist = 0i32;
     for (idx, (label, dist)) in items.into_iter().enumerate() {
         if idx < limit {
             let pct = ((f64::from(dist) / f64::from(denom)) * 1000.0).round() / 10.0;
-            let color = tag_palette_color(key, &label, idx);
             out.push(TagShare {
                 label,
                 distance_m: dist,
                 percent: pct,
-                color: Cow::Borrowed(color),
+                color: Cow::Borrowed(colors[idx]),
             });
         } else {
             other_dist = other_dist.saturating_add(dist);
@@ -2383,71 +2448,112 @@ fn from_hex(b: u8) -> Option<u8> {
 }
 
 /// Computes the insertion index inside `waypoints` when the user clicks `(click_lon, click_lat)`
-/// on the rendered route polyline. Walks the route polyline monotonically to locate each waypoint
-/// along the track, then inserts the new via-point into the leg containing the nearest track vertex.
+/// on the rendered route, or on the lines between the stops while there is no route.
+///
+/// Every stop is first placed on the route: in order, and with the smallest total distance, so a
+/// road ridden twice cannot pull a stop onto the wrong pass. The new stop then goes into the leg
+/// that runs closest to the click. The first pass wins where both use the same road.
 pub fn find_via_insert_index(
     waypoints: &[WaypointPt],
     route_points: &[RoutePoint],
     click_lon: f64,
     click_lat: f64,
 ) -> usize {
-    if waypoints.len() < 2 {
-        return waypoints.len();
-    }
-    if route_points.len() < 2 {
-        return waypoints.len() - 1;
+    /// Differences below this (in square metres) are rounding noise, not a closer line.
+    const SAME: f64 = 0.01;
+    const M_PER_DEG: f64 = 111_320.0;
+
+    let last_stop = waypoints.len().saturating_sub(1);
+    if last_stop < 2 {
+        return waypoints.len().min(1);
     }
 
+    // Planar metres around the click.
     let cos_lat = click_lat.to_radians().cos().max(0.1);
-    let sq_dist = |lon1: f64, lat1: f64, lon2: f64, lat2: f64| -> f64 {
-        let dx = (lon1 - lon2) * cos_lat;
-        let dy = lat1 - lat2;
-        dx * dx + dy * dy
+    let planar = |lon: f64, lat: f64| {
+        (
+            (lon - click_lon) * cos_lat * M_PER_DEG,
+            (lat - click_lat) * M_PER_DEG,
+        )
+    };
+    let stops: Vec<_> = waypoints.iter().map(|w| planar(w.lon, w.lat)).collect();
+    let has_route = route_points.len() >= 2;
+    let line: Vec<_> = if has_route {
+        route_points.iter().map(|p| planar(p.lon, p.lat)).collect()
+    } else {
+        stops.clone()
     };
 
-    // Find nearest point on the route polyline to the click
-    let mut best_click_idx = 0usize;
-    let mut best_click_d = f64::INFINITY;
-    for (idx, pt) in route_points.iter().enumerate() {
-        let d = sq_dist(pt.lon, pt.lat, click_lon, click_lat);
-        if d < best_click_d {
-            best_click_d = d;
-            best_click_idx = idx;
-        }
-    }
+    // Squared distance from `p` to the part `from..=to` (0..=1) of segment `i`, and where on it.
+    let nearest = |p: (f64, f64), i: usize, from: f64, to: f64| -> (f64, f64) {
+        let (a, b) = (line[i], line[i + 1]);
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let len2 = dx * dx + dy * dy;
+        let along = if len2 > 0.0 {
+            ((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len2
+        } else {
+            0.0
+        };
+        let t = along.max(from).min(to);
+        let (ex, ey) = (a.0 + t * dx - p.0, a.1 + t * dy - p.1);
+        (ex * ex + ey * ey, t)
+    };
 
-    // Locate each waypoint monotonically along the route polyline
-    let mut wp_track_indices = Vec::with_capacity(waypoints.len());
-    let mut search_start = 0usize;
-    for (w_idx, wp) in waypoints.iter().enumerate() {
-        if w_idx == 0 {
-            wp_track_indices.push(0);
-            continue;
-        }
-        if w_idx == waypoints.len() - 1 {
-            wp_track_indices.push(route_points.len() - 1);
-            continue;
-        }
-        let mut best_i = search_start;
-        let mut best_d = f64::INFINITY;
-        for (i, pt) in route_points.iter().enumerate().skip(search_start) {
-            let d = sq_dist(pt.lon, pt.lat, wp.lon, wp.lat);
-            if d < best_d {
-                best_d = d;
-                best_i = i;
+    // Position of each stop on the line as segment index + fraction.
+    let last_segment = line.len() - 2;
+    let mut at: Vec<(usize, f64)> = (0..=last_stop).map(|i| (i, 0.0)).collect();
+    at[last_stop] = (last_segment, 1.0);
+    if has_route {
+        // Per via stop: the smallest total so far, and the places where it got smaller. The flag
+        // says that the stop before lies on the same segment.
+        let mut found = vec![(f64::INFINITY, Vec::<(u32, f64, bool)>::new()); last_stop - 1];
+        for i in 0..=last_segment {
+            // The stops before are all on earlier segments, or the last of them is on this one.
+            let mut earlier = 0.0;
+            let mut here = None;
+            for (stop, (best, places)) in stops[1..last_stop].iter().zip(&mut found) {
+                let (d, t) = nearest(*stop, i, 0.0, 1.0);
+                let (mut total, mut place) = (earlier + d, (i as u32, t, false));
+                if let Some((before, from)) = here {
+                    let (d, t) = nearest(*stop, i, from, 1.0);
+                    if before + d < total {
+                        (total, place) = (before + d, (i as u32, t, true));
+                    }
+                }
+                earlier = *best;
+                here = None;
+                if total < *best - SAME {
+                    *best = total;
+                    places.push(place);
+                    here = Some((total, place.1));
+                }
             }
         }
-        wp_track_indices.push(best_i);
-        search_start = best_i;
-    }
-
-    // Find the leg [wp_i, wp_{i+1}] that contains `best_click_idx`
-    for i in 0..(wp_track_indices.len() - 1) {
-        if best_click_idx <= wp_track_indices[i + 1] {
-            return i + 1;
+        let mut until = last_segment;
+        for (stop, (_, places)) in (1..last_stop).zip(&found).rev() {
+            if let Some(&(i, t, same)) = places.iter().rfind(|place| place.0 as usize <= until) {
+                let i = i as usize;
+                at[stop] = (i, t);
+                until = if same { i } else { i.saturating_sub(1) };
+            }
         }
     }
-    waypoints.len() - 1
+
+    let mut leg = 0;
+    let mut leg_d = f64::INFINITY;
+    for (idx, ends) in at.windows(2).enumerate() {
+        let ((from, from_t), (to, to_t)) = (ends[0], ends[1]);
+        for i in from..=to {
+            let lo = if i == from { from_t } else { 0.0 };
+            let hi = if i == to { to_t } else { 1.0 };
+            let (d, _) = nearest((0.0, 0.0), i, lo, hi);
+            if d < leg_d - SAME {
+                leg = idx;
+                leg_d = d;
+            }
+        }
+    }
+    leg + 1
 }
 
 /// Detects a missing `.rd5` datafile name from a `brouter-server` error string.
@@ -2638,6 +2744,85 @@ mod tests {
         assert_eq!(find_via_insert_index(&wpts, &pts, 8.2, 50.0), 1);
         // Click near 8.8 -> between wpt 1 (8.5) and wpt 2 (9.0) => insert at index 2
         assert_eq!(find_via_insert_index(&wpts, &pts, 8.8, 50.0), 2);
+    }
+
+    fn insert_index(stops: &[(f64, f64)], route: &[(f64, f64)], click: (f64, f64)) -> usize {
+        let stops: Vec<_> = stops.iter().map(|p| WaypointPt::new(p.0, p.1)).collect();
+        let route: Vec<_> = route
+            .iter()
+            .map(|p| RoutePoint { lon: p.0, lat: p.1, ele: None, cum_dist_m: 0.0, grade_pct: 0.0 })
+            .collect();
+        find_via_insert_index(&stops, &route, click.0, click.1)
+    }
+
+    #[test]
+    fn via_insert_index_measures_to_the_line_of_a_straight_leg() {
+        // A straight leg of two points, then a leg with many points that turns back beside it.
+        let stops = [(8.0, 50.0), (8.4, 50.0), (8.2, 50.05)];
+        let mut route = vec![(8.0, 50.0)];
+        route.extend((0..=20).map(|i| (8.4 - f64::from(i) * 0.01, 50.0 + f64::from(i) * 0.0025)));
+        assert_eq!(insert_index(&stops, &route, (8.2, 50.001)), 1);
+        assert_eq!(insert_index(&stops, &route, (8.25, 50.036)), 2);
+    }
+
+    #[test]
+    fn via_insert_index_keeps_stops_in_order_on_out_and_back_routes() {
+        // Out along the road and back, where the way back passes stop 1 a little closer.
+        let stops = [(8.0, 50.0), (8.1, 50.0001), (8.3, 50.0), (8.0, 50.0)];
+        let out = (0..=30).map(|i| (8.0 + f64::from(i) * 0.01, 50.0));
+        let back = (0..30).map(|i| (8.29 - f64::from(i) * 0.01, 50.00002));
+        let route: Vec<_> = out.chain(back).collect();
+        assert_eq!(insert_index(&stops, &route, (8.05, 49.9999)), 1);
+        assert_eq!(insert_index(&stops, &route, (8.2, 49.9999)), 2);
+        assert_eq!(insert_index(&stops, &route, (8.2, 50.0002)), 3);
+    }
+
+    #[test]
+    fn via_insert_index_keeps_stops_in_order_on_one_straight_segment() {
+        // The way to stop 1 already passes stop 2, which comes after a detour.
+        let stops = [(8.0, 0.0), (8.08, 0.0), (8.02, 0.0), (8.02, 0.05)];
+        let route = [(8.0, 0.0), (8.08, 0.0), (8.05, 0.005), (8.02, 0.0), (8.02, 0.05)];
+        assert_eq!(insert_index(&stops, &route, (8.05, 0.005)), 2);
+        assert_eq!(insert_index(&stops, &route, (8.05, 0.0)), 1);
+        assert_eq!(insert_index(&stops, &route, (8.02, 0.03)), 3);
+        // Two stops in riding order on the same segment.
+        let stops = [(8.0, 0.0), (8.02, 0.0), (8.06, 0.0), (8.08, 0.0)];
+        for (leg, lon) in [8.01, 8.04, 8.07].into_iter().enumerate() {
+            assert_eq!(insert_index(&stops, &route[..2], (lon, 0.0001)), leg + 1);
+        }
+    }
+
+    #[test]
+    fn via_insert_index_prefers_the_first_pass_on_a_shared_road() {
+        let stops = [(8.0, 50.0), (8.3, 50.0), (8.0, 50.0)];
+        let route: Vec<_> = (0..=60)
+            .map(|i: i32| (8.0 + f64::from(30 - (i - 30).abs()) * 0.01, 50.0))
+            .collect();
+        for lon in [8.005, 8.113, 8.29] {
+            assert_eq!(insert_index(&stops, &route, (lon, 50.0003)), 1);
+        }
+    }
+
+    #[test]
+    fn via_insert_index_follows_a_loop_back_to_the_start() {
+        let stops = [(8.0, 50.0), (8.1, 50.0), (8.1, 50.1), (8.0, 50.1), (8.0, 50.0)];
+        let clicks = [(8.05, 49.999), (8.101, 50.05), (8.05, 50.101), (7.999, 50.05)];
+        for (leg, click) in clicks.into_iter().enumerate() {
+            assert_eq!(insert_index(&stops, &stops, click), leg + 1);
+            // Without a route the lines between the stops decide.
+            assert_eq!(insert_index(&stops, &[], click), leg + 1);
+        }
+    }
+
+    #[test]
+    fn via_insert_index_handles_short_lists_and_long_routes() {
+        assert_eq!(insert_index(&[], &[], (8.0, 50.0)), 0);
+        assert_eq!(insert_index(&[(8.0, 50.0)], &[], (8.0, 50.0)), 1);
+        assert_eq!(insert_index(&[(8.0, 50.0), (9.0, 50.0)], &[], (9.5, 50.0)), 1);
+
+        let route: Vec<_> = (0..100_000).map(|i| (8.0 + f64::from(i) * 1e-5, 50.0)).collect();
+        let stops: Vec<_> = (0..=20).map(|i| (8.0 + f64::from(i) * 0.05, 50.0)).collect();
+        assert_eq!(insert_index(&stops, &route, (8.523, 50.0001)), 11);
     }
 
     #[test]
@@ -2909,6 +3094,36 @@ mod tests {
         assert_eq!(shares[2].label, "gravel");
         assert_eq!(shares[3].label, "other");
         assert_eq!(shares[3].distance_m, 200);
+        assert_eq!(shares.iter().map(|s| s.distance_m).sum::<i32>(), 1000);
+    }
+
+    #[test]
+    fn tag_breakdown_never_repeats_a_color() {
+        for (key, tags) in [
+            ("surface", ["asphalt", "paved", "concrete", "paving_stones", "sett", "cobblestone"]),
+            ("highway", ["tertiary", "unclassified", "path", "footway", "pedestrian", "steps"]),
+        ] {
+            let mut rows: Vec<Vec<String>> = tags
+                .iter()
+                .map(|tag| {
+                    let mut row = vec!["0".to_owned(); 10];
+                    row[3] = "100".into();
+                    row[9] = format!("{key}={tag}");
+                    row
+                })
+                .collect();
+            rows.push(rows[0].clone());
+            let shares = aggregate_message_tag_breakdown(&rows, key, 750, 6);
+            assert_eq!(shares.len(), 7);
+            let colors: std::collections::HashSet<_> = shares.iter().map(|s| &s.color).collect();
+            assert_eq!(colors.len(), shares.len());
+        }
+        // Path and track keep their usual colors although others need a stand-in before them.
+        let values = ["tertiary", "unclassified", "path", "footway", "track"];
+        let colors = tag_colors("highway", values.into_iter());
+        for i in [0, 2, 4] {
+            assert_eq!(Some(colors[i]), usual_tag_color("highway", values[i]));
+        }
     }
 
     #[test]
@@ -3019,5 +3234,35 @@ mod tests {
                 .unwrap_err()
                 .starts_with("JSON decode error:")
         );
+    }
+
+    #[test]
+    fn stop_names_are_a_place_or_address_with_its_town() {
+        let name = |props: serde_json::Value| {
+            photon_stop_name(&serde_json::json!({ "properties": props }))
+        };
+        let town = "Bad Vilbel";
+        let address = serde_json::json!({ "street": "Niddaplatz", "housenumber": "2", "city": town });
+        assert_eq!(name(address).as_deref(), Some("Niddaplatz 2, Bad Vilbel"));
+        let cafe = serde_json::json!({ "name": "Café", "street": "Niddaplatz", "city": town });
+        assert_eq!(name(cafe).as_deref(), Some("Café, Bad Vilbel"));
+        let station = serde_json::json!({ "name": "Bahnhof Bad Vilbel", "city": town });
+        assert_eq!(name(station).as_deref(), Some("Bahnhof Bad Vilbel"));
+        let main_station =
+            serde_json::json!({ "name": "Frankfurt Hauptbahnhof", "city": "Frankfurt am Main" });
+        assert_eq!(name(main_station).as_deref(), Some("Frankfurt Hauptbahnhof"));
+        let street = serde_json::json!({ "street": "Bad Nauheimer Weg", "city": town });
+        assert_eq!(name(street).as_deref(), Some("Bad Nauheimer Weg, Bad Vilbel"));
+        assert_eq!(name(serde_json::json!({ "city": town })).as_deref(), Some(town));
+        for (place, town, known) in [
+            ("Berliner Straße 5", "Berlin", false),
+            ("Autohaus Meier", "Au", false),
+            ("Sankt Martin", "Sankt Augustin", false),
+            ("Bahnhof München-Pasing", "München", true),
+            ("Rathaus Frankfurt (Oder)", "Frankfurt (Oder)", true),
+        ] {
+            assert_eq!(names_town(place, town), known, "{place}, {town}");
+        }
+        assert_eq!(name(serde_json::json!({ "name": " ", "country": "DE" })), None);
     }
 }

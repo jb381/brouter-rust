@@ -142,7 +142,17 @@ pub fn WaypointList(
                     let can_move = movable.len() > 1 && movable.contains(&i);
                     let badge = if first { "A".to_string() } else if last { "B".to_string() } else { i.to_string() };
                     let precision = if leg { 4 } else { 5 };
+                    let coords = StoredValue::new(format!("{:.precision$}, {:.precision$}", wp.lat, wp.lon));
                     let direct = wp.direct;
+                    // A name can arrive later. It must not rebuild the list under a drag or the focus.
+                    let name = Memo::new(move |_| {
+                        state.stop_names.read().get(wp.lon, wp.lat).map(ToOwned::to_owned)
+                    });
+                    let spoken = Memo::new({
+                        let badge = badge.clone();
+                        move |_| format!("stop {badge}, {}", name.get().unwrap_or_else(|| coords.get_value()))
+                    });
+                    let jump_hint = if can_move { "Drag to reorder or tap to center the map" } else { "Center map on stop" };
                     let (start_idx, end_idx) = (movable.start, movable.end);
                     let move_stop = move |to: usize, event: web_sys::MouseEvent| {
                         state.move_waypoint(i, to);
@@ -151,6 +161,8 @@ pub fn WaypointList(
                         }
                     };
                     view! {
+                        // A race leg ends at a fixed point, so a new stop goes before it.
+                        {(locked && last).then(|| view! { <SearchBox state=state stop="+" /> })}
                         <div class=if leg { "leg-wpt-row" } else { "wpt-row" }
                             class:locked=fixed data-waypoint=i
                             class:wpt-dragging=move || source.get() == Some(i)
@@ -161,7 +173,10 @@ pub fn WaypointList(
                             }
                         >
                             <button class="wpt-jump" class:reorderable=can_move
-                                title=if can_move { "Drag to reorder or tap to center the map" } else { "Center map on waypoint" }
+                                title=move || match name.get() {
+                                    Some(name) => format!("{name}\n{}\n{jump_hint}", coords.get_value()),
+                                    None => jump_hint.to_owned(),
+                                }
                                 on:pointerdown=move |ev| if can_move { start(ev, i); }
                                 on:pointermove=update
                                 on:pointerup=move |ev| finish(ev, true)
@@ -196,11 +211,18 @@ pub fn WaypointList(
                                         <span class="wpt-dot" class:start=first class:end=last class:via=!first && !last>{badge}</span>
                                     }.into_any()
                                 }}
-                                <span class="mono">{format!("{:.precision$}, {:.precision$}", wp.lat, wp.lon)}</span>
+                                {move || match name.get() {
+                                    Some(name) => view! { <span class="wpt-name">{name}</span> }.into_any(),
+                                    None => view! { <span class="mono">{coords.get_value()}</span> }.into_any(),
+                                }}
                             </button>
                             {(!last).then(|| view! {
                                 <button class="wpt-direct-btn" class:active=direct aria-pressed=direct.to_string()
-                                    title="Use a straight line to the next waypoint"
+                                    title=if direct {
+                                        "Straight line to the next stop. Click to follow roads and paths."
+                                    } else {
+                                        "Follows roads and paths to the next stop. Click for a straight line."
+                                    }
                                     on:click=move |_| {
                                         state.push_history();
                                         state.waypoints.update(|list| {
@@ -213,18 +235,21 @@ pub fn WaypointList(
                             })}
                             {can_move.then(|| view! {
                                 <span class="wpt-move">
-                                    <button class="move-up" title="Move waypoint up" disabled=i == start_idx
+                                    <button class="move-up" title="Move stop up" aria-label=move || format!("Move {} up", spoken.get())
+                                        disabled=i == start_idx
                                         on:click=move |ev| move_stop(i.saturating_sub(1), ev)>
                                         <IconChevronUp />
                                     </button>
-                                    <button class="move-down" title="Move waypoint down" disabled=i + 1 == end_idx
+                                    <button class="move-down" title="Move stop down" aria-label=move || format!("Move {} down", spoken.get())
+                                        disabled=i + 1 == end_idx
                                         on:click=move |ev| move_stop(i + 1, ev)>
                                         <IconChevronDown />
                                     </button>
                                 </span>
                             })}
                             {(!fixed).then(|| view! {
-                                <button class="icon-del" title=if leg { "Remove via-point" } else { "Remove waypoint" }
+                                <button class="icon-del" title="Remove stop"
+                                    aria-label=move || format!("Remove {}", spoken.get())
                                     on:click=move |_| {
                                         state.push_history();
                                         state.waypoints.update(|list| {
@@ -242,7 +267,7 @@ pub fn WaypointList(
                     }
                 }).collect_view()}
                 {(!locked && len == 0).then(|| view! { <SearchBox state=state stop="A" /> })}
-                {(!locked && len < 2).then(|| view! { <SearchBox state=state stop="B" /> })}
+                {(!locked).then(|| view! { <SearchBox state=state stop=if len < 2 { "B" } else { "+" } /> })}
             </div>
         }
     }

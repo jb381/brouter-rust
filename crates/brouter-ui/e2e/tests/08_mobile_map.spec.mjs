@@ -37,13 +37,13 @@ test("reorder stops by touch on a small phone", async ({ page }) => {
     return range.getClientRects().length;
   });
   expect(lines).toBeLessThanOrEqual(2);
-  const moveUp = rows.last().getByTitle("Move waypoint up");
+  const moveUp = rows.last().getByTitle("Move stop up");
   await expect(moveUp).toBeInViewport({ ratio: 1 });
   const box = await moveUp.boundingBox();
   expect(Math.min(box.width, box.height)).toBeGreaterThanOrEqual(44);
   await moveUp.tap();
   await expect(coords).toHaveText(original.reverse());
-  await expect(rows.first().getByTitle("Remove waypoint")).toBeInViewport({ ratio: 1 });
+  await expect(rows.first().getByTitle("Remove stop")).toBeInViewport({ ratio: 1 });
   await coords.first().tap();
   await expect(page.locator("#planner")).toBeHidden();
   await page.getByRole("button", { name: "Open planner" }).tap();
@@ -85,14 +85,14 @@ test("tap the map, undo and reopen tools without dropping extra pins", async ({ 
   await openApp(page);
 
   const tools = page.getByRole("button", { name: "Tools", exact: true });
-  const polygon = page.getByRole("button", { name: "Avoid a polygon" });
+  const area = page.getByRole("button", { name: "Draw area to avoid" });
   const pins = page.locator(".brouter-wpt-icon");
   await expect(tools).toBeVisible();
   await expect(page.locator(".map-toolbar")).toBeHidden();
   await tools.tap();
-  await expect(polygon).toBeVisible();
+  await expect(area).toBeVisible();
   await page.touchscreen.tap(275, 240);
-  await expect(polygon).toBeHidden();
+  await expect(area).toBeHidden();
   await expect(pins).toHaveCount(0);
 
   await page.touchscreen.tap(160, 240);
@@ -102,7 +102,7 @@ test("tap the map, undo and reopen tools without dropping extra pins", async ({ 
   await page.getByTitle("Redo (Ctrl+Shift+Z)").tap();
   await expect(pins).toHaveCount(1);
   await tools.tap();
-  await polygon.tap();
+  await area.tap();
   await expect(tools).toHaveAttribute("aria-expanded", "false");
   await page.locator(".nogo-floating-pill").getByRole("button", { name: "Cancel" }).tap();
   await tools.tap();

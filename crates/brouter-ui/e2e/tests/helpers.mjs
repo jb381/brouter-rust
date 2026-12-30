@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect } from "@playwright/test";
@@ -25,8 +26,8 @@ export const TEST_ROUTE = usingFullSegments
       minDistM: 2000,
       maxDistM: 4000,
       minDistinctProfileDists: 2,
-      roundtripRadiusKm: 5,
-      roundtripMinDistM: 5000,
+      roundtripLengthKm: 40,
+      roundtripMinDistM: 32_000,
       nogoCircle: "8.6680,50.1135,150",
       nogoPoly: "8.660,50.110,8.664,50.110,8.662,50.114",
       hash: "#map=13/50.1130/8.6670&lonlats=8.6821,50.1109;8.6512,50.1155&profile=tretvieh",
@@ -40,7 +41,7 @@ export const TEST_ROUTE = usingFullSegments
       minDistM: 500,
       maxDistM: 2000,
       minDistinctProfileDists: 2,
-      roundtripRadiusKm: 0.25,
+      roundtripLengthKm: 2,
       roundtripMinDistM: 300,
       nogoCircle: "8.7222,50.0000,40",
       nogoPoly: "8.7215,49.9995,8.7230,49.9995,8.7222,50.0008",
@@ -112,6 +113,10 @@ export async function setupPage(page) {
         body: TRANSPARENT_PNG,
       })
   );
+  // Map clicks ask Photon for a place name. Tests that need one add their own answer.
+  await page.route("https://photon.komoot.io/reverse*", (route) =>
+    route.fulfill({ json: { type: "FeatureCollection", features: [] } })
+  );
 
   return {
     errors,
@@ -139,6 +144,16 @@ export async function openApp(page, hash = "") {
 export async function openPlanner(page) {
   await page.getByRole("button", { name: "Open planner", exact: true }).click();
   await expect(page.locator("aside.sidebar")).toBeVisible();
+}
+
+/** Clicks a download in the Export panel. Returns the saved file and the server response. */
+export async function downloadFrom(page, name) {
+  const [file, resp] = await Promise.all([
+    page.waitForEvent("download"),
+    page.waitForResponse((r) => r.url().includes("/brouter?")),
+    page.locator(".export-tab").getByRole("button", { name, exact: true }).click(),
+  ]);
+  return { filename: file.suggestedFilename(), body: await readFile(await file.path(), "utf8"), resp };
 }
 
 export function navTab(page, name) {

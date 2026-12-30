@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Squadrats look like on Squadrats**: Collected tiles are flat orange with one line around the whole area, the Yard is a stronger orange, new route tiles are green and the Übersquadrat has a thin frame. The overlay buttons show their map color (`brouter-ui`).
+
 ## [1.2.0] - No repeated route calculations, route preview, and faster start
 
 ### How much faster

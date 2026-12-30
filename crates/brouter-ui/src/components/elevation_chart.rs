@@ -4,13 +4,15 @@
 use std::fmt::Write as _;
 use std::ops::Index;
 
+use brouter_core::OutputFormat;
 use brouter_core::climbs::{Category, Climb};
 use leptos::ev;
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
-use web_sys::{Element, PointerEvent};
+use web_sys::{Element, KeyboardEvent, PointerEvent};
 
 use crate::api::{RoutePoint, slope_color};
+use crate::components::export_panel::DownloadButton;
 use crate::components::icons::{
     IconChevronDown, IconChevronUp, IconElevation, IconGrid, IconMapPin, IconSun,
 };
@@ -18,6 +20,7 @@ use crate::components::sidebar::{format_distance, format_duration, format_thousa
 use crate::components::squadrats_panel::upgrades;
 use crate::map_bridge;
 use crate::state::{ExploreSection, RouteColorMode, SidebarTab, UiState};
+use crate::wasm_client::WasmRouterClient;
 
 fn elevation_bounds(points: &[RoutePoint]) -> Option<(f64, f64)> {
     elevation_bounds_iter(points.iter())
@@ -158,10 +161,15 @@ fn visible_profile(points: &[RoutePoint], start: f64, end: f64) -> VisibleProfil
     }
 }
 
+/// Movement in px that still counts as a click or tap. A finger is less steady than a mouse.
+const CLICK_SLOP: u32 = 5;
+const TAP_SLOP: u32 = 8;
+
 #[derive(Clone, Copy)]
 struct Drag {
     pointer_id: i32,
     start_x: i32,
+    start_y: i32,
     start_m: f64,
     moved: bool,
 }
@@ -192,6 +200,50 @@ enum PendingPointerUpdate {
         start_idx: f64,
         end_idx: f64,
     },
+}
+
+/// Distance, height, grade and climb at a track point, for the tooltip and screen readers.
+fn point_reading(
+    climbs: &[Climb],
+    pt: &RoutePoint,
+    height_m: f64,
+) -> (String, String, String, Option<String>) {
+    let distance = if pt.cum_dist_m >= 1000.0 {
+        format!("{:.2} km", pt.cum_dist_m / 1000.0)
+    } else {
+        format!("{:.0} m", pt.cum_dist_m)
+    };
+    let i = climbs.partition_point(|c| c.end_m < pt.cum_dist_m);
+    let climb = climbs
+        .get(i)
+        .filter(|c| c.start_m <= pt.cum_dist_m)
+        .map(|c| format!("Climb {} · {}", i + 1, category_label(c.category)));
+    let grade = format!("{:+.1}%", pt.grade_pct);
+    (distance, format!("{height_m:.0} m"), grade, climb)
+}
+
+/// The point itself, or the closest one inside the visible section. None if it has no points.
+fn visible_index(points: &[RoutePoint], index: usize, window: (f64, f64)) -> Option<usize> {
+    let first = points.partition_point(|p| p.cum_dist_m < window.0);
+    let end = points.partition_point(|p| p.cum_dist_m <= window.1);
+    (first < end).then(|| index.clamp(first, end - 1))
+}
+
+/// The next track point in arrow-key direction, at least one point further and
+/// inside the visible section.
+fn step_index(
+    points: &[RoutePoint],
+    from: usize,
+    step_m: f64,
+    window: (f64, f64),
+) -> Option<usize> {
+    let near = track_index(points, points[from].cum_dist_m + step_m).round() as usize;
+    let next = if step_m > 0.0 {
+        near.max(from + 1)
+    } else {
+        near.min(from.saturating_sub(1))
+    };
+    visible_index(points, next, window)
 }
 
 fn category_label(category: Category) -> &'static str {
@@ -306,7 +358,11 @@ fn climb_picker<F: Fn() + Copy + 'static>(
 }
 
 #[component]
-pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoView {
+pub fn ElevationChart(
+    state: UiState,
+    wasm_client: StoredValue<WasmRouterClient, LocalStorage>,
+    tools_open: RwSignal<bool>,
+) -> impl IntoView {
     const W: f64 = 1000.0;
     const H: f64 = 120.0;
     const PAD_T: f64 = 8.0;
@@ -390,6 +446,7 @@ pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoVi
             && !state.squadrats_popover_open.get_untracked()
         {
             clear_selection();
+            set_hovered(None);
         }
     });
     on_cleanup(move || {
@@ -462,7 +519,7 @@ pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoVi
                             </span>
                         })
                     })}
-                    {move || state.weather_report.with(|rep_opt| rep_opt.as_ref().map(|rep| {
+                    {move || state.weather_report.with(|rep_opt| rep_opt.as_ref().filter(|_| state.weather_is_current()).map(|rep| {
                         let kind = rep.overall_wind_kind();
                         let style = format!("color:{}; border-color:{}33;", kind.color(), kind.color());
                         let text = format!(
@@ -489,13 +546,15 @@ pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoVi
                         <span class="legend-chip"><i style="background:#f97316;"></i>"+5%"</span>
                         <span class="legend-chip"><i style="background:#dc2626;"></i>"+8%+"</span>
                     </div>
-                    <div class="seg-toggle" title="Route line color mode on map">
+                    <div class="seg-toggle" role="group" aria-label="Route line color" title="Route line color mode on map">
                         <button
                             class:active=move || state.route_color_mode.get() == RouteColorMode::Slope
+                            aria-pressed=move || (state.route_color_mode.get() == RouteColorMode::Slope).to_string()
                             on:click=move |_| state.route_color_mode.set(RouteColorMode::Slope)
                         >"Slope"</button>
                         <button
                             class:active=move || state.route_color_mode.get() == RouteColorMode::Classic
+                            aria-pressed=move || (state.route_color_mode.get() == RouteColorMode::Classic).to_string()
                             on:click=move |_| state.route_color_mode.set(RouteColorMode::Classic)
                         >"Blue"</button>
                     </div>
@@ -517,6 +576,8 @@ pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoVi
                             </span>
                         </div>
                     })}
+                    <DownloadButton state=state wasm_client=wasm_client format=OutputFormat::Gpx
+                        label="GPX" name="Download GPX" class="bar-gpx" />
                 </div>
             </div>
 
@@ -607,6 +668,7 @@ pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoVi
                             drag.set_value(Some(Drag {
                                 pointer_id: ev.pointer_id(),
                                 start_x: ev.client_x(),
+                                start_y: ev.client_y(),
                                 start_m,
                                 moved: false,
                             }));
@@ -617,13 +679,14 @@ pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoVi
                         if !ev.is_primary() {
                             return;
                         }
-                        let Some((_, distance)) = plot_distance(&ev, start_m, end_m) else { return };
+                        let Some((el, distance)) = plot_distance(&ev, start_m, end_m) else { return };
                         let route = state.route.read_untracked();
                         let Some(route) = route.as_ref() else { return };
                         let points = &route.points;
                         let nearest = || track_index(points, distance).round() as usize;
+                        let touch = ev.pointer_type() == "touch";
                         let Some(mut active) = drag.get_value() else {
-                            if !finished && ev.pointer_type() != "touch" {
+                            if !finished && !touch {
                                 schedule_pointer_update(PendingPointerUpdate::Hover(nearest()));
                             }
                             return;
@@ -634,7 +697,15 @@ pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoVi
 
                         // Ignore a little hand movement on taps. Once a drag starts,
                         // returning to the anchor must never trigger click-to-pan.
-                        active.moved |= ev.client_x().abs_diff(active.start_x) >= 5;
+                        let dx = ev.client_x().abs_diff(active.start_x);
+                        let dy = ev.client_y().abs_diff(active.start_y);
+                        let slop = if touch { TAP_SLOP } else { CLICK_SLOP };
+                        if touch && !active.moved && dy >= slop && dy > dx {
+                            // A vertical swipe scrolls. It neither selects nor taps.
+                            drag.set_value(None);
+                            return;
+                        }
+                        active.moved |= dx >= slop;
                         drag.set_value((!finished).then_some(active));
                         if active.moved {
                             let start = active.start_m.min(distance);
@@ -659,16 +730,58 @@ pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoVi
                                 });
                             }
                         } else if finished && let Some(pt) = points.get(nearest()) {
+                            let shown = touch && state.hovered_point_idx.get_untracked()
+                                .and_then(|idx| points.get(idx))
+                                .is_some_and(|p| {
+                                    let px = (p.cum_dist_m - distance).abs() / width_m
+                                        * el.get_bounding_client_rect().width();
+                                    px < 12.0
+                                });
                             clear_selection();
+                            if shown {
+                                set_hovered(None);
+                                return;
+                            }
+                            if touch {
+                                set_hovered(visible_index(points, nearest(), (start_m, end_m)));
+                            }
                             map_bridge::pan_to(pt.lon, pt.lat);
                         }
                     };
 
                     let cancel_drag = move |ev: PointerEvent| {
-                        if drag.get_value().is_some_and(|d| d.pointer_id == ev.pointer_id()) {
+                        let Some(active) = drag.get_value().filter(|d| d.pointer_id == ev.pointer_id()) else {
+                            return;
+                        };
+                        // The browser took over a swipe that never became a selection.
+                        drag.set_value(None);
+                        if active.moved {
                             clear_selection();
                             set_hovered(None);
                         }
+                    };
+
+                    let move_by_key = move |ev: KeyboardEvent| {
+                        if ev.ctrl_key() || ev.meta_key() || ev.alt_key() || drag.get_value().is_some() {
+                            return;
+                        }
+                        let step = width_m / if ev.shift_key() { 10.0 } else { 100.0 };
+                        let step = match ev.key().as_str() {
+                            "ArrowRight" | "ArrowUp" => step,
+                            "ArrowLeft" | "ArrowDown" => -step,
+                            "PageUp" => width_m / 10.0,
+                            "PageDown" => -width_m / 10.0,
+                            "Home" => -max_dist,
+                            "End" => max_dist,
+                            _ => return,
+                        };
+                        ev.prevent_default();
+                        let route = state.route.read_untracked();
+                        let Some(route) = route.as_ref() else { return };
+                        let from = state.hovered_point_idx.get_untracked()
+                            .filter(|idx| *idx < route.points.len())
+                            .unwrap_or(0);
+                        set_hovered(step_index(&route.points, from, step, (start_m, end_m)));
                     };
 
                     let spans = route.climbs.iter().filter_map(|c| {
@@ -685,14 +798,28 @@ pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoVi
                             )></div>
                         })
                     }).collect_view();
+                    let shown_m = move || {
+                        let idx = state.hovered_point_idx.get()?;
+                        state.route.read_untracked().as_ref()?.points.get(idx).map(|p| p.cum_dist_m)
+                    };
+                    let shown_text = move || {
+                        let idx = state.hovered_point_idx.get();
+                        let route = state.route.read_untracked();
+                        let Some((route, pt)) = route.as_ref()
+                            .and_then(|r| Some((r, r.points.get(idx?)?)))
+                        else {
+                            return "No point selected".to_owned();
+                        };
+                        let (distance, height, grade, climb) =
+                            point_reading(&route.climbs, pt, pt.ele.unwrap_or(min_ele));
+                        let climb = climb.map(|c| format!(", {c}")).unwrap_or_default();
+                        format!("{distance}, height {height}, grade {grade}{climb}")
+                    };
                     let hover_overlay = move || {
                         let idx = state.hovered_point_idx.get()?;
                         let route = state.route.read_untracked();
                         let route = route.as_ref()?;
                         let pt = route.points.get(idx)?;
-                        let i = route.climbs.partition_point(|c| c.end_m < pt.cum_dist_m);
-                        let climb = route.climbs.get(i).filter(|c| c.start_m <= pt.cum_dist_m)
-                            .map(|c| format!("Climb {} · {}", i + 1, category_label(c.category)));
                         if window.is_some() && !(start_m..=end_m).contains(&pt.cum_dist_m) {
                             return None;
                         }
@@ -700,13 +827,7 @@ pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoVi
                         let e = pt.ele.unwrap_or(min_ele);
                         let y_pct = ((PAD_T + (1.0 - (e - min_ele) / span) * plot_h) / H * 100.0)
                             .clamp(0.0, 100.0);
-                        let dist_str = if pt.cum_dist_m >= 1000.0 {
-                            format!("{:.2} km", pt.cum_dist_m / 1000.0)
-                        } else {
-                            format!("{:.0} m", pt.cum_dist_m)
-                        };
-                        let ele_str = format!("{e:.0} m");
-                        let grade_str = format!("{:+.1}%", pt.grade_pct);
+                        let (dist_str, ele_str, grade_str, climb) = point_reading(&route.climbs, pt, e);
                         let grade_col = if pt.grade_pct <= -6.0 {
                             "#4ade80"
                         } else if pt.grade_pct <= -2.0 {
@@ -720,16 +841,10 @@ pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoVi
                         } else {
                             "#f87171"
                         };
-                        let flip_left = x_pct > 75.0;
-                        let tip_style = if flip_left {
-                            format!("right: {:.2}%;", 100.0 - x_pct + 1.2)
-                        } else {
-                            format!("left: {:.2}%;", x_pct + 1.2)
-                        };
                         Some(view! {
                             <div class="ele-crosshair" style=format!("left:{x_pct:.3}%;")></div>
                             <div class="ele-dot" style=format!("left:{x_pct:.3}%; top:{y_pct:.3}%;")></div>
-                            <div class="ele-tooltip" style=tip_style>
+                            <div class="ele-tooltip" class:flip={x_pct > 50.0} class:below={y_pct < 50.0} style=format!("--x:{x_pct:.2}%;")>
                                 <strong>{dist_str}</strong>
                                 <span>" · "</span>
                                 <span>{ele_str}</span>
@@ -778,14 +893,24 @@ pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoVi
                             <div class="ele-plot-col">
                                 <div
                                     class="ele-plot-area"
-                                    role="img"
-                                    aria-label="Elevation profile. Drag to select a section for zooming or click to pan the map."
+                                    role="slider"
+                                    tabindex="0"
+                                    aria-label="Point on the elevation profile"
+                                    aria-valuemin=format!("{start_m:.0}")
+                                    aria-valuemax=format!("{end_m:.0}")
+                                    aria-valuenow=move || format!("{:.0}", shown_m().unwrap_or(start_m))
+                                    aria-valuetext=shown_text
+                                    on:keydown=move_by_key
                                     on:pointerdown=start_drag
                                     on:pointermove=move |ev| update_pointer(ev, false)
                                     on:pointerup=move |ev| update_pointer(ev, true)
                                     on:pointercancel=cancel_drag
                                     on:lostpointercapture=cancel_drag
-                                    on:pointerleave=move |_| {
+                                    on:pointerleave=move |ev| {
+                                        // Lifting a finger also "leaves" the plot. Keep the tapped point.
+                                        if ev.pointer_type() == "touch" {
+                                            return;
+                                        }
                                         if drag.get_value().is_none() {
                                             cancel_pointer_raf();
                                         }
@@ -944,6 +1069,28 @@ mod tests {
         assert!(indices.len() <= 450);
         assert!(indices.iter().any(|&i| profile[i].ele == Some(420.0)));
         assert!(indices.iter().any(|&i| profile[i].ele == Some(120.0)));
+    }
+
+    #[test]
+    fn arrow_keys_always_move_and_stay_in_the_visible_section() {
+        let points = [0.0, 10.0, 10.0, 500.0, 1000.0].map(|cum_dist_m| RoutePoint {
+            lon: 0.0,
+            lat: 0.0,
+            ele: None,
+            cum_dist_m,
+            grade_pct: 0.0,
+        });
+        let full = (0.0, 1000.0);
+        assert_eq!(step_index(&points, 0, 1.0, full), Some(1));
+        assert_eq!(step_index(&points, 1, 1.0, full), Some(2));
+        assert_eq!(step_index(&points, 3, -1.0, full), Some(2));
+        assert_eq!(step_index(&points, 0, -1.0, full), Some(0));
+        assert_eq!(step_index(&points, 0, 1000.0, full), Some(4));
+        assert_eq!(step_index(&points, 4, 1.0, full), Some(4));
+        // A zoomed section keeps the point inside it.
+        assert_eq!(step_index(&points, 0, 1.0, (5.0, 600.0)), Some(1));
+        assert_eq!(step_index(&points, 3, 1.0, (5.0, 600.0)), Some(3));
+        assert_eq!(step_index(&points, 3, 1.0, (5.0, 6.0)), None);
     }
 
     #[test]

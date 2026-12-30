@@ -19,7 +19,9 @@
   let savedLegsLayer = null;
   let segmentLayer = null;
   let poiLayer = null;
+  let poiMarkers = new Map();
   let weatherLayer = null;
+  let stopPopup = null;
   let hoverMarker = null;
   let locationControl = null;
   let callbacks = {
@@ -34,6 +36,11 @@
     onPoiAddVia: null,
     onPoiTogglePin: null,
   };
+  let drawing = false;
+  // How far beside a route line a click still counts as on it, in px.
+  const HIT_MOUSE = 12;
+  const HIT_TOUCH = 22;
+  let hitDistance = HIT_MOUSE;
   let resizeObserver = null;
   let resizeRaf = null;
 
@@ -260,18 +267,41 @@
     return null;
   }
 
+  // Laptops with a touch screen have both, so the pointer in use decides, not the device.
+  // Right-clicks have no meaning on these lines and go to the avoid area below.
+  function trackPointer(ev) {
+    hitDistance = ev.type === "contextmenu" ? -1 : ev.pointerType === "touch" ? HIT_TOUCH : HIT_MOUSE;
+  }
+
+  // An invisible wide line that only takes clicks. It costs no drawing time, and it stops
+  // straight at both ends, so a click past the start or destination still adds a new stop.
+  const HitLine = typeof L === "undefined" ? null : L.Polyline.extend({
+    _updatePath() {},
+    _clickTolerance: () => HIT_TOUCH,
+    _containsPoint(p) {
+      if (drawing || hitDistance < 0 || !this._pxBounds?.contains(p)) return false;
+      const max = hitDistance * hitDistance;
+      return this._parts.some((part) => {
+        const last = part.length - 1;
+        for (let i = 0; i < last; i++) {
+          const a = part[i], b = part[i + 1];
+          const dx = b.x - a.x, dy = b.y - a.y;
+          const t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / (dx * dx + dy * dy || 1);
+          if ((t < 0 && i === 0) || (t > 1 && i === last - 1)) continue;
+          const at = Math.max(0, Math.min(1, t));
+          if ((a.x + at * dx - p.x) ** 2 + (a.y + at * dy - p.y) ** 2 <= max) return true;
+        }
+        return false;
+      });
+    },
+  });
+
   function addHitLine(layer, latlngs, tooltip, tooltipOpts, onClick) {
-    const hit = L.polyline(latlngs, {
-      color: "#000000",
-      weight: 14,
-      opacity: 0.001,
-      interactive: true,
-      renderer: vectorRenderer,
-    }).addTo(layer);
+    const hit = new HitLine(latlngs, { renderer: vectorRenderer }).addTo(layer);
     hit.bindTooltip(tooltip, tooltipOpts);
     hit.on("click", (ev) => {
       L.DomEvent.stopPropagation(ev);
-      onClick(ev);
+      if (!closeStopPopup()) onClick(ev);
     });
     return hit;
   }
@@ -446,20 +476,14 @@
     raster.active = false;
   }
 
-  function drawRectPath(ctx, rects, style, stroke, lineWidth) {
+  function fillRectPath(ctx, rects, style) {
     if (!rects.length) return;
-    if (stroke) {
-      ctx.strokeStyle = style;
-      ctx.lineWidth = lineWidth;
-    } else {
-      ctx.fillStyle = style;
-    }
+    ctx.fillStyle = style;
     ctx.beginPath();
     for (let i = 0; i < rects.length; i += 4) {
       ctx.rect(rects[i], rects[i + 1], rects[i + 2], rects[i + 3]);
     }
-    if (stroke) ctx.stroke();
-    else ctx.fill();
+    ctx.fill();
   }
 
   // Separate fills that share a device pixel leave a light seam between two batches. Moving the
@@ -475,7 +499,7 @@
   }
 
   function drawFills(ctx, rects, style, onePath) {
-    if (onePath || rects.length <= RECT_BATCH * 4) return drawRectPath(ctx, rects, style, false);
+    if (onePath || rects.length <= RECT_BATCH * 4) return fillRectPath(ctx, rects, style);
     alignRowsToPixels(ctx, rects);
     drawRectBatches(ctx, rects, style, false);
   }
@@ -500,284 +524,141 @@
     }
   }
 
-  function paintGrid(ctx, coords, data, zoom, routeOnly) {
+  // Same visual language as Squadrats itself: one orange that gets stronger
+  // inside the Yard, flat green for new route tiles, and thin lines only
+  // around areas. Cells never get their own border, so the map stays readable.
+  const SQ_COLORS = {
+    visited: [255, 115, 0],
+    route: [0, 224, 112],
+    outline: "rgba(74, 58, 46, 0.62)",
+    grid: "rgba(54, 60, 92, 0.15)",
+    gridMajor: "rgba(54, 60, 92, 0.42)",
+    uber: "#8a5a00",
+    target: "#663399",
+  };
+
+  // Fills the cells of each layer ({ alpha, keep(key) }) in one color.
+  // Returns whether the canvas contains any cell.
+  function fillTiles(ctx, tiles, view, rgb, layers) {
+    const { x0, y0, count, size, left, top } = view;
+    const small = tiles.keys.size <= 4096;
+    if (!small && size <= 4 && size * ctx.canvas.width / 256 <= 4) {
+      let raster = null;
+      for (const { alpha, keep } of layers) {
+        forEachCell(tiles, x0, y0, count, (x, y, key) => {
+          if (keep && !keep(key)) return;
+          if (!raster) raster = getSquadratsRaster(ctx);
+          addRasterRect(raster, x * size - left, y * size - top, size, size);
+        });
+        if (raster?.touchedCount) compositeRaster(raster, ...rgb, alpha);
+      }
+      flushRaster(ctx);
+      return raster !== null;
+    }
+    let painted = false;
+    for (const { alpha, keep } of layers) {
+      const rects = [];
+      const cells = small ? null : new Uint8Array(count * count);
+      forEachCell(tiles, x0, y0, count, (x, y, key) => {
+        if (keep && !keep(key)) return;
+        if (cells) cells[(y - y0) * count + x - x0] = 1;
+        else rects.push(x * size - left, y * size - top, size, size);
+      });
+      // Large collections: merge neighbors into horizontal runs.
+      for (let i = 0; cells && i < cells.length; i++) {
+        if (!cells[i]) continue;
+        const col = i % count, first = i;
+        while (i + 1 < first - col + count && cells[i + 1]) i++;
+        const y = y0 + (first - col) / count;
+        rects.push((x0 + col) * size - left, y * size - top, (i - first + 1) * size, size);
+      }
+      if (!rects.length) continue;
+      painted = true;
+      drawFills(ctx, rects, `rgba(${rgb}, ${alpha})`, small);
+    }
+    return painted;
+  }
+
+  // Line around a whole area. Edges stay inside their cell so clipping at
+  // Leaflet tile seams never cuts them in half, even above the native zoom.
+  function outlineTiles(ctx, tiles, view, maxTile, w) {
+    const { x0, y0, count, size, left, top } = view;
+    const { keys } = tiles;
+    const rects = [];
+    forEachCell(tiles, x0, y0, count, (x, y, key) => {
+      const px = x * size - left, py = y * size - top;
+      const north = !y || !keys.has(key - 1) ? w : 0;
+      const south = y === maxTile - 1 || !keys.has(key + 1) ? w : 0;
+      if (north) rects.push(px, py, size, w);
+      if (south) rects.push(px, py + size - w, size, w);
+      const vh = size - north - south;
+      if (!keys.has(tileKey((x + maxTile - 1) % maxTile, y))) rects.push(px, py + north, w, vh);
+      if (!keys.has(tileKey((x + 1) % maxTile, y))) rects.push(px + size - w, py + north, w, vh);
+    });
+    drawRectBatches(ctx, rects, SQ_COLORS.outline, false);
+  }
+
+  // `backdrop` marks Squadrats drawn underneath Squadratinhos: a pale area
+  // with a stronger outline, so two layers of orange never look like a Yard.
+  function paintGrid(ctx, coords, data, zoom, routeOnly, backdrop) {
     const size = 256 * 2 ** (coords.z - zoom);
     const count = Math.max(1, 256 / size);
     const tilesAtZ = 2 ** coords.z;
     const wrappedX = ((coords.x % tilesAtZ) + tilesAtZ) % tilesAtZ;
     const left = wrappedX * 256, top = coords.y * 256;
     const x0 = Math.floor(left / size), y0 = Math.floor(top / size);
+    const view = { x0, y0, count, size, left, top };
     const { visited, yard, targets, route, uber } = data;
-    const { opacity, show_grid, show_yard, show_targets, show_route_new, show_uber } = sqOptions;
-    const maxTile = 2 ** zoom;
-    const pixelScale = ctx.canvas.width / 256;
-    const smallData = (routeOnly ? route?.keys.size : visited.keys.size) <= 4096;
-    const pixelMode = !smallData && size <= 4 && size * pixelScale <= 4;
-    const baseX = x0 * size - left, baseY = y0 * size - top;
+    const { show_grid, show_yard, show_targets, show_route_new, show_uber } = sqOptions;
+    const opacity = sqOptions.opacity * (backdrop ? .4 : 1);
     if (routeOnly) {
       if (!show_route_new || !route?.keys.size) return;
-      if (pixelMode) {
-        let raster = null;
-        const strokeRects = size >= 4 ? [] : null;
-        forEachCell(route, x0, y0, count, (x, y) => {
-          if (!raster) raster = getSquadratsRaster(ctx);
-          const px = x * size - left, py = y * size - top;
-          addRasterRect(raster, px, py, size, size);
-          if (strokeRects) strokeRects.push(px + 1, py + 1, size - 2, size - 2);
-        });
-        if (!raster || raster.touchedCount === 0) return;
-        paintedRoutes.add(ctx.canvas);
-        compositeRaster(raster, 5, 194, 131, Math.min(.85, opacity * 1.4));
-        flushRaster(ctx);
-        if (strokeRects) drawRectBatches(ctx, strokeRects, "#00855e", true, 2);
-        return;
-      }
-      let grid = null, rows = null, sparse = null;
-      forEachCell(route, x0, y0, count, (x, y) => {
-        if (grid) {
-          const row = y - y0;
-          grid[row * count + x - x0] = 1;
-          rows[row] = 1;
-        } else {
-          if (!sparse) sparse = [];
-          sparse.push(x, y);
-          if (sparse.length > 256 * 2) {
-            grid = new Uint8Array(count * count);
-            rows = new Uint8Array(count);
-            for (let i = 0; i < sparse.length; i += 2) {
-              const row = sparse[i + 1] - y0;
-              grid[row * count + sparse[i] - x0] = 1;
-              rows[row] = 1;
-            }
-            sparse = null;
-          }
-        }
-      });
-      if (!grid && !sparse) return;
-      if (!grid) {
-        const fillRects = [], strokeRects = size >= 4 ? [] : null;
-        for (let i = 0; i < sparse.length; i += 2) {
-          const px = sparse[i] * size - left, py = sparse[i + 1] * size - top;
-          fillRects.push(px, py, size, size);
-          if (strokeRects) strokeRects.push(px + 1, py + 1, size - 2, size - 2);
-        }
-        paintedRoutes.add(ctx.canvas);
-        drawRectPath(ctx, fillRects, `rgba(5, 194, 131, ${Math.min(.85, opacity * 1.4)})`, false);
-        if (strokeRects) drawRectPath(ctx, strokeRects, "#00855e", true, 2);
-        return;
-      }
-      const routeRuns = [];
-      const strokeRects = size >= 4 ? [] : null;
-      for (let row = 0; row < count; row++) {
-        if (!rows[row]) continue;
-        const offset = row * count, py = baseY + row * size;
-        let col = 0;
-        while (col < count) {
-          if (!grid[offset + col]) {
-            col++;
-            continue;
-          }
-          let end = col + 1;
-          while (end < count && grid[offset + end]) end++;
-          routeRuns.push(baseX + col * size, py, (end - col) * size, size);
-          if (strokeRects) {
-            for (let k = col; k < end; k++) {
-              strokeRects.push(baseX + k * size + 1, py + 1, size - 2, size - 2);
-            }
-          }
-          col = end;
-        }
-      }
-      if (!routeRuns.length) return;
-      paintedRoutes.add(ctx.canvas);
-      drawFills(ctx, routeRuns, `rgba(5, 194, 131, ${Math.min(.85, opacity * 1.4)})`, smallData);
-      if (strokeRects) drawRectBatches(ctx, strokeRects, "#00855e", true, 2);
+      const alpha = Math.min(.85, opacity * 1.9);
+      if (fillTiles(ctx, route, view, SQ_COLORS.route, [{ alpha }])) paintedRoutes.add(ctx.canvas);
       return;
     }
     ctx.save();
-    if (show_grid && size >= 8) {
-      ctx.fillStyle = "rgba(54, 60, 92, 0.19)";
-      ctx.beginPath();
-      // Above the native zoom a cell spans several Leaflet canvases.
-      if (left % size === 0) {
-        for (let x = 0; x < 256; x += size) ctx.rect(x, 0, 1, 256);
-      }
-      if (top % size === 0) {
-        for (let y = 0; y < 256; y += size) ctx.rect(0, y, 256, 1);
-      }
-      ctx.fill();
-    }
+    fillTiles(ctx, visited, view, SQ_COLORS.visited, show_yard && !backdrop ? [
+      { alpha: opacity, keep: key => !yard.has(key) },
+      // Like stacking two layers: clearly stronger at any opacity setting.
+      { alpha: 1 - (1 - opacity) ** 2, keep: key => yard.has(key) },
+    ] : [{ alpha: opacity }]);
 
-    if (pixelMode) {
-      let raster = null;
-      forEachCell(visited, x0, y0, count, (x, y, key) => {
-        if (show_yard && yard.has(key)) return;
-        if (!raster) raster = getSquadratsRaster(ctx);
-        addRasterRect(raster, x * size - left, y * size - top, size, size);
-      });
-      if (raster?.touchedCount) compositeRaster(raster, 239, 89, 107, opacity);
-      if (show_yard) {
-        forEachCell(visited, x0, y0, count, (x, y, key) => {
-          if (!yard.has(key)) return;
-          if (!raster) raster = getSquadratsRaster(ctx);
-          addRasterRect(raster, x * size - left, y * size - top, size, size);
-        });
-        if (raster?.touchedCount) compositeRaster(raster, 156, 74, 166, opacity * 1.12);
-        // Keep edges inside their cell so clipping at Leaflet tile seams
-        // never cuts the perimeter in half, even above the native zoom.
-        const w = Math.min(2, size / 3);
-        forEachCell(visited, x0, y0, count, (x, y, key) => {
-          if (!yard.has(key)) return;
-          if (!raster) raster = getSquadratsRaster(ctx);
-          const px = x * size - left, py = y * size - top;
-          const westX = (x + maxTile - 1) % maxTile;
-          const eastX = (x + 1) % maxTile;
-          const north = !y || !yard.has(key - 1);
-          const south = y === maxTile - 1 || !yard.has(key + 1);
-          const west = !yard.has(tileKey(westX, y));
-          const east = !yard.has(tileKey(eastX, y));
-          if (north) addRasterRect(raster, px, py, size, w);
-          if (south) addRasterRect(raster, px, py + size - w, size, w);
-          const vy = py + (north ? w : 0);
-          const vh = size - (north ? w : 0) - (south ? w : 0);
-          if (west) addRasterRect(raster, px, vy, w, vh);
-          if (east) addRasterRect(raster, px + size - w, vy, w, vh);
-        });
-        if (raster?.touchedCount) compositeRaster(raster, 103, 57, 147, 1);
-      }
-      flushRaster(ctx);
-    } else {
-      let grid = null, rows = null, sparse = null;
-      forEachCell(visited, x0, y0, count, (x, y, key) => {
-        const value = show_yard && yard.has(key) ? 2 : 1;
-        if (grid) {
-          const row = y - y0;
-          grid[row * count + x - x0] = value;
-          rows[row] = 1;
-        } else {
-          if (!sparse) sparse = [];
-          sparse.push(x, y, key, value);
-          if (sparse.length > 256 * 4) {
-            grid = new Uint8Array(count * count);
-            rows = new Uint8Array(count);
-            for (let i = 0; i < sparse.length; i += 4) {
-              const row = sparse[i + 1] - y0;
-              grid[row * count + sparse[i] - x0] = sparse[i + 3];
-              rows[row] = 1;
-            }
-            sparse = null;
-          }
-        }
-      });
-      if (!grid && sparse?.length) {
-        const coralRects = [], yardRects = [], borderRects = [], perimeterRects = [];
-        const w = Math.min(2, size / 3);
-        for (let i = 0; i < sparse.length; i += 4) {
-          const x = sparse[i], y = sparse[i + 1], key = sparse[i + 2], value = sparse[i + 3];
-          const px = x * size - left, py = y * size - top;
-          if (value === 1) coralRects.push(px, py, size, size);
-          else yardRects.push(px, py, size, size);
-          if (size >= 6) borderRects.push(px + .5, py + .5, size - 1, size - 1);
-          if (value === 2) {
-            const westX = (x + maxTile - 1) % maxTile;
-            const eastX = (x + 1) % maxTile;
-            if (!yard.has(tileKey(westX, y))) perimeterRects.push(px, py, w, size);
-            if (!yard.has(tileKey(eastX, y))) perimeterRects.push(px + size - w, py, w, size);
-            if (!y || !yard.has(key - 1)) perimeterRects.push(px, py, size, w);
-            if (y === maxTile - 1 || !yard.has(key + 1)) perimeterRects.push(px, py + size - w, size, w);
-          }
-        }
-        drawRectPath(ctx, coralRects, `rgba(239, 89, 107, ${opacity})`, false);
-        drawRectPath(ctx, yardRects, `rgba(156, 74, 166, ${opacity * 1.12})`, false);
-        if (borderRects.length) drawRectPath(ctx, borderRects, "rgba(169, 45, 80, 0.26)", true, 1);
-        drawRectPath(ctx, perimeterRects, "#673993", false);
-      } else if (grid) {
-        const coralRects = [], yardRects = [], borderRects = [];
-        const perimeterBatches = [];
-        let perimeterBatch = [], perimeterBatchRects = 0;
-        const w = Math.min(2, size / 3);
-        for (let row = 0; row < count; row++) {
-          if (!rows[row]) continue;
-          const offset = row * count, py = baseY + row * size;
-          let col = 0;
-          while (col < count) {
-            const value = grid[offset + col];
-            if (!value) {
-              col++;
-              continue;
-            }
-            let end = col + 1;
-            while (end < count && grid[offset + end] === value) end++;
-            const px = baseX + col * size;
-            if (value === 1) coralRects.push(px, py, (end - col) * size, size);
-            else yardRects.push(px, py, (end - col) * size, size);
-            if (size >= 6) {
-              for (let k = col; k < end; k++) {
-                borderRects.push(baseX + k * size + .5, py + .5, size - 1, size - 1);
-              }
-            }
-            if (value === 2) {
-              for (let k = col; k < end; k++) {
-                if (perimeterBatchRects >= RECT_BATCH - 4) {
-                  perimeterBatches.push(perimeterBatch);
-                  perimeterBatch = [];
-                  perimeterBatchRects = 0;
-                }
-                const x = x0 + k, y = y0 + row;
-                const key = tileKey(x, y);
-                const cellX = baseX + k * size;
-                const westX = (x + maxTile - 1) % maxTile;
-                const eastX = (x + 1) % maxTile;
-                const north = !y || !yard.has(key - 1);
-                const south = y === maxTile - 1 || !yard.has(key + 1);
-                const west = !yard.has(tileKey(westX, y));
-                const east = !yard.has(tileKey(eastX, y));
-                if (north) { perimeterBatch.push(cellX, py, size, w); perimeterBatchRects++; }
-                if (south) { perimeterBatch.push(cellX, py + size - w, size, w); perimeterBatchRects++; }
-                const vy = py + (north ? w : 0);
-                const vh = size - (north ? w : 0) - (south ? w : 0);
-                if (west) { perimeterBatch.push(cellX, vy, w, vh); perimeterBatchRects++; }
-                if (east) { perimeterBatch.push(cellX + size - w, vy, w, vh); perimeterBatchRects++; }
-              }
-            }
-            col = end;
-          }
-        }
-        drawFills(ctx, coralRects, `rgba(239, 89, 107, ${opacity})`, smallData);
-        drawFills(ctx, yardRects, `rgba(156, 74, 166, ${opacity * 1.12})`, smallData);
-        if (borderRects.length) drawRectBatches(ctx, borderRects, "rgba(169, 45, 80, 0.26)", true, 1);
-        if (perimeterBatch.length) perimeterBatches.push(perimeterBatch);
-        for (const batch of perimeterBatches) drawRectBatches(ctx, batch, "#673993", false);
+    // Zoomed further out, the full grid is only noise over the map.
+    if (show_grid && size >= 16) {
+      // Above the native zoom a cell spans several Leaflet canvases.
+      const cols = left % size === 0 ? count : 0;
+      const rows = top % size === 0 ? count : 0;
+      // Every eighth Squadratinho line is also a Squadrat boundary.
+      for (const major of zoom === 17 ? [false, true] : [false]) {
+        const wanted = index => zoom !== 17 || (index % 8 === 0) === major;
+        ctx.fillStyle = major ? SQ_COLORS.gridMajor : SQ_COLORS.grid;
+        ctx.beginPath();
+        for (let i = 0; i < cols; i++) if (wanted(x0 + i)) ctx.rect(i * size, 0, 1, 256);
+        for (let i = 0; i < rows; i++) if (wanted(y0 + i)) ctx.rect(0, i * size, 256, 1);
+        ctx.fill();
       }
     }
+    // Below 4px per cell the lines would cover the areas they surround.
+    if (size >= 4) outlineTiles(ctx, visited, view, 2 ** zoom, backdrop ? 2 : 1);
 
     if (show_targets && size >= 8) {
-      const frames = [], arms = [];
-      const arm = Math.min(9, size / 3);
+      const frames = [];
       forEachCell(targets, x0, y0, count, (x, y) => {
-        const px = x * size - left + 1, py = y * size - top + 1;
-        frames.push(px, py, size - 2, size - 2);
-        arms.push(px, py, arm, 3, px, py, 3, arm);
+        frames.push(x * size - left + 1.5, y * size - top + 1.5, size - 3, size - 3);
       });
-      if (frames.length) {
-        ctx.setLineDash([4, 3]);
-        drawRectBatches(ctx, frames, "#bb6505", true, 1.5);
-        ctx.setLineDash([]);
-        drawRectBatches(ctx, arms, "#bb6505", false);
-      }
+      ctx.setLineDash([4, 3]);
+      drawRectBatches(ctx, frames, SQ_COLORS.target, true, 1.5);
+      ctx.setLineDash([]);
     }
     if (show_uber && uber && uber.size > 0) {
       const span = size * uber.size;
-      const w = Math.min(5, span / 2);
-      const px = uber.x * size - left + w / 2, py = uber.y * size - top + w / 2;
-      const rw = span - w;
-      if (px + rw + w >= 0 && px - w <= 256 && py + rw + w >= 0 && py - w <= 256) {
+      const w = Math.min(zoom === 14 ? 3 : 2, span / 2);
+      const px = uber.x * size - left, py = uber.y * size - top;
+      if (px + span >= 0 && px <= 256 && py + span >= 0 && py <= 256) {
         ctx.lineWidth = w;
-        ctx.strokeStyle = zoom === 14 ? "#714010" : "#ffffff";
-        ctx.strokeRect(px, py, rw, rw);
-        ctx.lineWidth = w * .6;
-        ctx.strokeStyle = zoom === 14 ? "#ffcc44" : "#2659e0";
-        ctx.strokeRect(px, py, rw, rw);
+        ctx.strokeStyle = SQ_COLORS.uber;
+        ctx.strokeRect(px + w / 2, py + w / 2, span - w, span - w);
       }
     }
     ctx.restore();
@@ -796,8 +677,8 @@
     const show17 = hasFine && ((mode === "z17" && coords.z >= 10)
       || (mode === "both" && coords.z >= 13)
       || (mode === "auto" && autoFine));
-    if (show14) paintGrid(ctx, coords, sq14, 14, routeOnly);
-    if (show17) paintGrid(ctx, coords, sq17, 17, routeOnly);
+    if (show14) paintGrid(ctx, coords, sq14, 14, routeOnly, show17);
+    if (show17) paintGrid(ctx, coords, sq17, 17, routeOnly, false);
   }
 
   function repaintSquadrats(routeOnly = false) {
@@ -829,7 +710,7 @@
       },
     });
     // Route edits only repaint the transparent upper grid. Dense visited
-    // tiles, Yard outlines and trophy frames stay in the lower grid.
+    // tiles, area outlines and trophy frames stay in the lower grid.
     function grid(canvases, routeOnly) {
       canvases.clear();
       const layer = new Grid({ pane: "squadratsPane", minZoom: 5, keepBuffer: 1, canvases, routeOnly });
@@ -908,7 +789,7 @@
             class: "poi-popup-btn poi-popup-btn-primary",
             onClick: (ev) => {
               ev.stopPropagation();
-              if (callbacks.onPoiAddVia) callbacks.onPoiAddVia(poi.lon, poi.lat);
+              if (callbacks.onPoiAddVia) callbacks.onPoiAddVia(poi.lon, poi.lat, poi.name);
               marker.closePopup();
             },
           },
@@ -929,6 +810,78 @@
         )
       )
     );
+  }
+
+  function openStopPopup(rec, byKeyboard) {
+    const index = waypointMarkers.indexOf(rec);
+    const content = el(
+      "div",
+      { class: "poi-popup" },
+      el("div", { class: "poi-popup-title" }, rec.title),
+      !rec.locked && el(
+        "div",
+        { class: "poi-popup-actions" },
+        el("button", {
+          type: "button",
+          class: "poi-popup-btn",
+          // A second click while the popup fades out must not remove the next stop.
+          onClick: () => stopPopup === popup && callbacks.onWaypointRightClick?.(index),
+        }, "Remove stop")
+      )
+    );
+    rec.marker.closeTooltip();
+    // Keep it clear of the search box above and the buttons at the right and below.
+    const popup = L.popup({
+      maxWidth: 200,
+      offset: [0, -12],
+      closeOnClick: false,
+      closeOnEscapeKey: false,
+      autoPanPaddingTopLeft: [12, 76],
+      autoPanPaddingBottomRight: [64, 96],
+    });
+    popup.index = index;
+    popup.on("remove", () => {
+      stopPopup = null;
+      if (!popup.getElement().contains(document.activeElement)) return;
+      // Back to the stop, or to the one that took its place. A focused stop shows its
+      // tooltip, which would only be in the way after a click or tap.
+      const next = byKeyboard && waypointMarkers[Math.min(index, waypointMarkers.length - 1)];
+      (next ? next.marker.getElement() : map.getContainer()).focus({ preventScroll: true });
+    });
+    popup.setLatLng(rec.marker.getLatLng()).setContent(content).openOn(map);
+    stopPopup = popup;
+    const box = popup.getElement();
+    box.setAttribute("role", "dialog");
+    box.setAttribute("aria-label", rec.name);
+    if (byKeyboard) {
+      // Holding Enter must not press the button as well.
+      box.addEventListener("keydown", (ev) => ev.repeat && ev.key !== "Tab" && ev.preventDefault());
+      box.querySelector("button, .leaflet-popup-close-button").focus({ preventScroll: true });
+    } else {
+      // Screen readers click as well. They announce the dialog when it gets the focus.
+      box.tabIndex = -1;
+      box.focus({ preventScroll: true });
+    }
+  }
+
+  function closeStopPopup() {
+    const open = stopPopup !== null;
+    stopPopup?.close();
+    return open;
+  }
+
+  function onStopClick(tapped, ev) {
+    const at = map.mouseEventToLatLng(ev.originalEvent);
+    if (drawing) {
+      callbacks.onMapClick?.(...lonLat(at));
+      return;
+    }
+    // Touch areas of close stops overlap, so the nearest stop counts, not the topmost.
+    const distance = (r) => at.distanceTo(r.marker.getLatLng());
+    const rec = waypointMarkers.reduce((a, b) => (distance(b) < distance(a) ? b : a), tapped);
+    const wasOpen = stopPopup?.index === waypointMarkers.indexOf(rec);
+    closeStopPopup();
+    if (!wasOpen) openStopPopup(rec, false);
   }
 
   function selectionPointAt(points, index) {
@@ -1382,6 +1335,9 @@
       // SVG route-selection highlights always paint above Canvas route polylines.
       vectorRenderer = L.canvas({ padding: 0.5 }).addTo(map);
       svgRenderer = L.svg().addTo(map);
+      for (const type of ["pointerdown", "pointermove", "contextmenu"]) {
+        container.addEventListener(type, trackPointer, true);
+      }
 
       // Segments overlay is optional via Layer Control so dashed boxes don't clutter the map
       squadratsLayer = createSquadratsLayer();
@@ -1435,6 +1391,7 @@
       L.control.scale({ imperial: false, position: "bottomleft" }).addTo(map);
 
       map.on("click", (e) => {
+        if (closeStopPopup()) return;
         if (callbacks.onMapClick) callbacks.onMapClick(...lonLat(e.latlng));
       });
 
@@ -1475,6 +1432,7 @@
       if (!Array.isArray(pts)) return;
       const locked = Boolean(lockEndpoints);
       const count = pts.length;
+      let changed = waypointMarkers.length !== count;
 
       // Remove surplus markers if the waypoint list shrank
       while (waypointMarkers.length > count) {
@@ -1491,15 +1449,18 @@
         const label = isStart ? "A" : isEnd ? "B" : String(idx);
         const baseCls = isStart ? "wpt-start" : isEnd ? "wpt-end" : "wpt-via";
         const cls = isLockedEnd ? `${baseCls} wpt-locked` : baseCls;
-        const tip = isLockedEnd
-          ? isStart
-            ? "Leg Start (anchored to parcours end)"
-            : "Leg End (anchored to next parcours start)"
+        const role = isStart ? "Start" : isEnd ? "Destination" : `Via ${idx}`;
+        const name = isLockedEnd
+          ? isStart ? "Leg Start" : "Leg End"
+          : pt.name ? `${role}: ${pt.name}` : role;
+        const hint = !isLockedEnd
+          ? "drag to move, right-click to remove"
           : isStart
-          ? "Start (drag to move, right-click to remove)"
-          : isEnd
-          ? "Destination (drag to move, right-click to remove)"
-          : `Via ${idx} (drag to move, right-click to remove)`;
+          ? "anchored to parcours end"
+          : "anchored to next parcours start";
+        const tip = `${escapeHtml(name)} (${hint})`;
+        // The mouse hint does not belong into the popup, the reason for a fixed end does.
+        const title = isLockedEnd ? `${name} (${hint})` : name;
 
         if (idx < waypointMarkers.length) {
           const rec = waypointMarkers[idx];
@@ -1507,6 +1468,7 @@
           marker._wptIdx = idx;
           marker._wptLocked = isLockedEnd;
           if (rec.lat !== pt.lat || rec.lon !== pt.lon) {
+            changed = true;
             marker.setLatLng([pt.lat, pt.lon]);
             rec.lat = pt.lat;
             rec.lon = pt.lon;
@@ -1525,9 +1487,17 @@
           }
           if (rec.tip !== tip) {
             marker.setTooltipContent(tip);
-            rec.tip = tip;
+            Object.assign(rec, { tip, name, title });
+            marker.getElement()?.setAttribute("aria-label", name);
+            // The place name can arrive while the popup is open.
+            if (stopPopup?.index === idx) {
+              const box = stopPopup.getElement();
+              box.setAttribute("aria-label", name);
+              box.querySelector(".poi-popup-title").textContent = title;
+            }
           }
           if (rec.locked !== isLockedEnd) {
+            changed = true;
             if (isLockedEnd) marker.dragging?.disable();
             else marker.dragging?.enable();
             rec.locked = isLockedEnd;
@@ -1547,6 +1517,14 @@
           marker._wptIdx = idx;
           marker._wptLocked = isLockedEnd;
           marker.bindTooltip(tip, { direction: "top", offset: [0, -17] });
+          marker.on("click", (ev) => onStopClick(rec, ev));
+          marker.on("keydown", ({ originalEvent: ev }) => {
+            if (drawing || (ev.key !== "Enter" && ev.key !== " ")) return;
+            ev.preventDefault();
+            closeStopPopup();
+            openStopPopup(rec, true);
+          });
+          marker.on("dragstart", closeStopPopup);
           marker.on("dragend", (ev) => {
             if (marker._wptLocked) return;
             const position = lonLat(ev.target.getLatLng());
@@ -1558,17 +1536,23 @@
             L.DomEvent.stopPropagation(ev);
             if (callbacks.onWaypointRightClick) callbacks.onWaypointRightClick(marker._wptIdx);
           });
-          waypointMarkers.push({
+          const rec = {
             marker,
             lat: pt.lat,
             lon: pt.lon,
             cls,
             label,
             tip,
+            name,
+            title,
             locked: isLockedEnd,
-          });
+          };
+          waypointMarkers.push(rec);
+          marker.getElement()?.setAttribute("aria-label", name);
+          marker.getElement()?.setAttribute("aria-haspopup", "dialog");
         }
       }
+      if (changed) closeStopPopup();
     },
 
     setNogos(jsonStr) {
@@ -1586,7 +1570,7 @@
           dashArray: "6 4",
           renderer: vectorRenderer,
         }).addTo(nogoLayer);
-        circle.bindTooltip(`Nogo ${Math.round(n.radius)} m (right-click to remove)`, {
+        circle.bindTooltip(`Avoided circle, ${Math.round(n.radius)} m (right-click to remove)`, {
           sticky: true,
         });
         bindRightClick(circle, "onNogoRightClick", idx);
@@ -1609,7 +1593,7 @@
           renderer: vectorRenderer,
         }).addTo(nogoPolygonLayer);
         poly.bindTooltip(
-          `Nogo polygon (${p.points.length} vertices — right-click to remove)`,
+          `Avoided area, ${p.points.length} corners (right-click to remove)`,
           { sticky: true }
         );
         bindRightClick(poly, "onNogoPolygonRightClick", idx);
@@ -1648,6 +1632,13 @@
           renderer: vectorRenderer,
         }).addTo(draftPolygonLayer);
       });
+    },
+
+    closeStopPopup,
+
+    setDrawing(on) {
+      drawing = on;
+      if (on) closeStopPopup();
     },
 
     setRouteBinary(coordsFlat, slopeFlat, slopeColors, slopeCounts, useSlope) {
@@ -1691,7 +1682,7 @@
         }).addTo(routeLayer);
       }
 
-      // Transparent wider hit target on top so clicking anywhere along the route inserts a via-point
+      // On top, so clicking anywhere along the route inserts a via-point
       routeHitLine = addHitLine(
         routeLayer,
         latlngs,
@@ -1984,11 +1975,21 @@
 
     setPois(jsonStr) {
       if (!map || !poiLayer) return;
-      poiLayer.clearLayers();
       const pois = safeParseJson(jsonStr, "setPois");
-      if (!Array.isArray(pois) || pois.length === 0) return;
+      const old = poiMarkers;
+      poiMarkers = new Map();
 
-      for (const poi of pois) {
+      for (const poi of Array.isArray(pois) ? pois : []) {
+        // A route change only alters the distances. Keep those markers, and an open popup.
+        const key = JSON.stringify({ ...poi, route_dist_m: null });
+        const kept = old.get(key);
+        if (kept) {
+          old.delete(key);
+          poiMarkers.set(key, kept);
+          kept.poi = poi;
+          if (kept.isPopupOpen()) kept.getPopup().update();
+          continue;
+        }
         const bg = poi.color || "#2563eb";
         const icon = L.divIcon({
           className: `brouter-poi-icon${poi.pinned ? " poi-pin-pinned" : ""}`,
@@ -1997,15 +1998,18 @@
           iconAnchor: [13, 13],
         });
         const marker = L.marker([poi.lat, poi.lon], { icon }).addTo(poiLayer);
+        marker.poi = poi;
+        poiMarkers.set(key, marker);
         marker.bindTooltip(
           `${escapeHtml(poi.name)} · ${escapeHtml(poi.category_label)}`,
           { direction: "top", offset: [0, -14] }
         );
         // Lazy popup factory: build DOM subtree and listeners only when opened.
-        marker.bindPopup(() => buildPoiPopup(poi, marker), {
+        marker.bindPopup(() => buildPoiPopup(marker.poi, marker), {
           maxWidth: 260,
         });
       }
+      for (const marker of old.values()) poiLayer.removeLayer(marker);
     },
 
     setWeatherPoints(jsonStr) {

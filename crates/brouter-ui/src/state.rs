@@ -12,14 +12,19 @@ use crate::api::{
     ComputedRoute, NogoCircle, NogoPolygon, ProfileSummary, SegmentInfo, WaypointPt,
     find_via_insert_index,
 };
-use crate::enrichment::{OsmPoi, PinnedPoi, PoiCategory, RouteWeatherReport};
+use crate::enrichment::{
+    FoundPlaces, OsmPoi, PinnedPoi, PoiCategory, PoiSearch, RouteWeatherReport, route_areas_touch,
+    same_path,
+};
 use crate::parcours::{
-    FreeLegKey, ParcoursSegment, ParsedGpxTrack, SavedFreeLeg, parcours_color_for_index,
+    FreeLegKey, ParcoursSegment, ParsedGpxTrack, RemovedParcours, SavedFreeLeg,
+    parcours_color_for_index,
 };
 use crate::route_cache::RouteCache;
 use crate::squadrats::{
     SquadratsDataset, SquadratsPrefs, SquadratsRouteImpact, load_prefs as load_squadrats_prefs,
 };
+use crate::stop_names::{StopLookups, StopNames};
 use crate::wasm_client::LocalExportHandle;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +51,7 @@ pub enum SidebarTab {
     Profile,
     Waypoints,
     Explore,
+    Export,
     Parcours,
     More,
     About,
@@ -66,6 +72,15 @@ pub struct HistorySnapshot {
 }
 
 const MAX_HISTORY: usize = 50;
+pub const MIN_AREA_CORNERS: usize = 3;
+
+/// Distance on the screen between two nearby places, in CSS pixels.
+fn screen_distance_px(a: (f64, f64), b: (f64, f64), zoom: u8) -> f64 {
+    let px_per_degree = 256.0 * f64::from(zoom).exp2() / 360.0;
+    let dx = (a.0 - b.0) * px_per_degree;
+    let dy = (a.1 - b.1) * px_per_degree / a.1.to_radians().cos();
+    dx.hypot(dy)
+}
 
 #[derive(Debug, Clone)]
 pub struct NormalPlannerSnapshot {
@@ -86,6 +101,8 @@ pub struct UiState {
     pub profiles: RwSignal<Vec<ProfileSummary>>,
     pub segments: RwSignal<Vec<SegmentInfo>>,
     pub local_segments: RwSignal<Vec<SegmentInfo>>,
+    /// Changes once per finished load or removal, so several files cause one new route.
+    pub local_files_rev: RwSignal<u64>,
     pub engine_backend: RwSignal<EngineBackend>,
     pub local_exports: RwSignal<Option<LocalExportHandle>>,
     pub wasm_upload_gen: RwSignal<u64>,
@@ -97,14 +114,23 @@ pub struct UiState {
     pub param_overrides: RwSignal<HashMap<String, String>>,
     pub alternative_idx: RwSignal<u8>,
     pub waypoints: RwSignal<Vec<WaypointPt>>,
+    pub stop_names: RwSignal<StopNames>,
+    pub stop_lookups: StoredValue<StopLookups>,
     pub nogos: RwSignal<Vec<NogoCircle>>,
     pub nogo_polygons: RwSignal<Vec<NogoPolygon>>,
     pub draft_polygon: RwSignal<Vec<(f64, f64)>>,
+    /// Set for a moment after an area was finished.
+    pub area_just_finished: StoredValue<bool>,
     pub draw_mode: RwSignal<DrawMode>,
     pub roundtrip_open: RwSignal<bool>,
-    pub roundtrip_radius_km: RwSignal<f64>,
+    pub roundtrip_length_km: RwSignal<f64>,
     pub roundtrip_dir_deg: RwSignal<f64>,
     pub roundtrip_points: RwSignal<usize>,
+    /// Request number of the round trip that has not succeeded yet, and whether it interrupted
+    /// another route.
+    pub roundtrip_request: StoredValue<(u64, bool)>,
+    /// Shown when the closest round trip is far from the wanted length.
+    pub roundtrip_note: RwSignal<Option<String>>,
     pub explore_section: RwSignal<ExploreSection>,
     pub ride_tab: RwSignal<Option<SidebarTab>>,
     pub sidebar_tab: RwSignal<SidebarTab>,
@@ -130,13 +156,14 @@ pub struct UiState {
     pub parcours_segments: RwSignal<Vec<ParcoursSegment>>,
     pub next_parcours_id: RwSignal<u64>,
     pub free_legs: RwSignal<HashMap<FreeLegKey, SavedFreeLeg>>,
+    pub removed_parcours: RwSignal<Vec<RemovedParcours>>,
     pub active_leg: RwSignal<Option<FreeLegKey>>,
     pub batch_routing_legs: RwSignal<bool>,
     pub batch_route_gen: RwSignal<u64>,
     pub batch_status: RwSignal<Option<String>>,
     pub batch_abort: StoredValue<Option<web_sys::AbortController>, LocalStorage>,
     pub normal_snapshot: StoredValue<Option<NormalPlannerSnapshot>, LocalStorage>,
-    pub link_copied: RwSignal<bool>,
+    pub include_gpx_turns: RwSignal<bool>,
     pub gpx_dragging: RwSignal<bool>,
     // Enrichment: OSM POIs, Open-Meteo weather & daylight
     pub poi_categories: RwSignal<Vec<PoiCategory>>,
@@ -147,12 +174,18 @@ pub struct UiState {
     pub poi_error: RwSignal<Option<String>>,
     pub poi_status: RwSignal<Option<String>>,
     pub poi_seq: RwSignal<u64>,
+    /// The last search started, repeated by "Try again".
+    pub poi_search: RwSignal<Option<PoiSearch>>,
+    /// Complete result behind `pois`, which only holds what fits the current route.
+    pub poi_found: RwSignal<Option<FoundPlaces>, LocalStorage>,
     pub departure_utc_secs: RwSignal<i64>,
     pub tz_offset_east_min: RwSignal<i32>,
     pub weather_report: RwSignal<Option<RouteWeatherReport>>,
     pub weather_loading: RwSignal<bool>,
     pub weather_error: RwSignal<Option<String>>,
     pub weather_seq: RwSignal<u64>,
+    /// The route `weather_report` was made for.
+    pub weather_route: RwSignal<Option<Arc<ComputedRoute>>>,
     // Squadrats tile-hunting overlay & live route impact
     pub squadrats_prefs: RwSignal<SquadratsPrefs>,
     pub squadrats_popover_open: RwSignal<bool>,
@@ -197,6 +230,7 @@ impl UiState {
             profiles: RwSignal::new(Vec::new()),
             segments: RwSignal::new(Vec::new()),
             local_segments: RwSignal::new(Vec::new()),
+            local_files_rev: RwSignal::new(0),
             engine_backend: RwSignal::new(EngineBackend::Server),
             local_exports: RwSignal::new(None),
             wasm_upload_gen: RwSignal::new(0),
@@ -208,14 +242,19 @@ impl UiState {
             param_overrides: RwSignal::new(HashMap::new()),
             alternative_idx: RwSignal::new(0),
             waypoints: RwSignal::new(Vec::new()),
+            stop_names: RwSignal::new(StopNames::default()),
+            stop_lookups: StoredValue::new(StopLookups::default()),
             nogos: RwSignal::new(Vec::new()),
             nogo_polygons: RwSignal::new(Vec::new()),
             draft_polygon: RwSignal::new(Vec::new()),
+            area_just_finished: StoredValue::new(false),
             draw_mode: RwSignal::new(DrawMode::Waypoint),
             roundtrip_open: RwSignal::new(false),
-            roundtrip_radius_km: RwSignal::new(5.0),
+            roundtrip_length_km: RwSignal::new(40.0),
             roundtrip_dir_deg: RwSignal::new(45.0),
             roundtrip_points: RwSignal::new(5),
+            roundtrip_request: StoredValue::new((u64::MAX, false)),
+            roundtrip_note: RwSignal::new(None),
             explore_section: RwSignal::new(ExploreSection::Places),
             ride_tab: RwSignal::new(None),
             sidebar_tab: RwSignal::new(SidebarTab::Waypoints),
@@ -240,13 +279,14 @@ impl UiState {
             parcours_segments: RwSignal::new(Vec::new()),
             next_parcours_id: RwSignal::new(1),
             free_legs: RwSignal::new(HashMap::new()),
+            removed_parcours: RwSignal::new(Vec::new()),
             active_leg: RwSignal::new(None),
             batch_routing_legs: RwSignal::new(false),
             batch_route_gen: RwSignal::new(0),
             batch_status: RwSignal::new(None),
             batch_abort: StoredValue::new_local(None),
             normal_snapshot: StoredValue::new_local(None),
-            link_copied: RwSignal::new(false),
+            include_gpx_turns: RwSignal::new(false),
             gpx_dragging: RwSignal::new(false),
             poi_categories: RwSignal::new(vec![
                 PoiCategory::Bike,
@@ -261,12 +301,15 @@ impl UiState {
             poi_error: RwSignal::new(None),
             poi_status: RwSignal::new(None),
             poi_seq: RwSignal::new(0),
+            poi_search: RwSignal::new(None),
+            poi_found: RwSignal::new_local(None),
             departure_utc_secs: RwSignal::new(default_dep),
             tz_offset_east_min: RwSignal::new(default_tz),
             weather_report: RwSignal::new(None),
             weather_loading: RwSignal::new(false),
             weather_error: RwSignal::new(None),
             weather_seq: RwSignal::new(0),
+            weather_route: RwSignal::new(None),
             squadrats_prefs: RwSignal::new(load_squadrats_prefs()),
             squadrats_popover_open: RwSignal::new(false),
             squadrats_dataset: RwSignal::new(None),
@@ -280,6 +323,12 @@ impl UiState {
 
     pub fn open_ride_panel(&self, tab: SidebarTab) {
         self.ride_tab.set(Some(tab));
+        self.sidebar_open.set(true);
+    }
+
+    pub fn open_offline_panel(&self) {
+        self.ride_tab.set(None);
+        self.sidebar_tab.set(SidebarTab::Data);
         self.sidebar_open.set(true);
     }
 
@@ -371,6 +420,50 @@ impl UiState {
             .try_with_value(|cache| cache.borrow_mut().clear());
     }
 
+    pub fn start_area(&self) {
+        self.roundtrip_open.set(false);
+        // On a phone it would cover the guidance.
+        self.roundtrip_note.set(None);
+        self.draw_mode.set(DrawMode::NogoPolygon);
+    }
+
+    pub fn drawing_area(&self) -> bool {
+        self.draw_mode.get_untracked() == DrawMode::NogoPolygon
+    }
+
+    /// Adds a corner to the drawn area. Tapping the first corner again finishes the area.
+    pub fn add_area_corner(&self, lon: f64, lat: f64) {
+        let first = self.draft_polygon.with_untracked(|corners| {
+            (corners.len() >= MIN_AREA_CORNERS).then(|| corners[0])
+        });
+        let zoom = self.map_view.get_untracked().map(|(zoom, _, _)| zoom);
+        if let (Some(first), Some(zoom)) = (first, zoom)
+            && screen_distance_px(first, (lon, lat), zoom) <= 14.0
+        {
+            self.finish_area();
+        } else {
+            self.draft_polygon.update(|corners| corners.push((lon, lat)));
+        }
+    }
+
+    pub fn undo_area_corner(&self) {
+        self.draft_polygon.update(|corners| {
+            corners.pop();
+        });
+    }
+
+    pub fn finish_area(&self) {
+        let points = self.draft_polygon.get_untracked();
+        if points.len() < MIN_AREA_CORNERS {
+            return;
+        }
+        self.push_history();
+        self.nogo_polygons
+            .update(|areas| areas.push(NogoPolygon { points }));
+        self.draft_polygon.set(Vec::new());
+        self.draw_mode.set(DrawMode::Waypoint);
+    }
+
     /// Aborts any in-flight single-leg HTTP route request and invalidates pending responses.
     pub fn cancel_active_route(&self) -> u64 {
         let _ = self.route_abort.try_update_value(|prev| {
@@ -382,6 +475,11 @@ impl UiState {
         let next = self.route_request_seq.get_untracked() + 1;
         self.route_request_seq.set(next);
         next
+    }
+
+    /// True while a round trip runs or after it failed, until another route is calculated.
+    pub fn roundtrip_pending(&self) -> bool {
+        self.roundtrip_request.get_value().0 == self.route_request_seq.get_untracked()
     }
 
     pub fn clear_route_preview(&self) {
@@ -587,12 +685,62 @@ impl UiState {
 
     /// Resets a free leg's saved route and via-points back to unplanned state.
     pub fn reset_free_leg(&self, key: FreeLegKey) {
+        // A running batch job would otherwise write the old via-points back.
+        self.cancel_batch_routing();
+        self.snapshot_active_leg();
         if self.active_leg.get_untracked() == Some(key) {
             self.exit_free_leg(false);
         }
-        self.free_legs.update(|legs| {
-            legs.remove(&key);
+        let number = self.parcours_segments.with_untracked(|segs| {
+            segs.windows(2).position(|w| (w[0].id, w[1].id) == key)
         });
+        self.keep_for_undo(
+            format!("Cleared free leg {}", number.map_or(1, |idx| idx + 1)),
+            Vec::new(),
+            |leg_key| leg_key == key,
+        );
+    }
+
+    /// Moves the matching legs out of the plan and remembers them together with `segments`.
+    fn keep_for_undo(
+        &self,
+        what: String,
+        segments: Vec<(usize, ParcoursSegment)>,
+        is_removed: impl Fn(FreeLegKey) -> bool,
+    ) {
+        let mut removed = HashMap::new();
+        self.free_legs.update(|legs| {
+            let (gone, kept) = std::mem::take(legs)
+                .into_iter()
+                .partition(|&(key, _)| is_removed(key));
+            removed = gone;
+            *legs = kept;
+        });
+        self.removed_parcours.update(|stack| {
+            stack.push(RemovedParcours { what, segments, legs: removed });
+        });
+    }
+
+    /// Puts back what the last removal took away. Segments and legs added since then stay,
+    /// but a leg that was planned again is replaced by the removed one.
+    pub fn undo_parcours_removal(&self) {
+        let Some(last) = self.removed_parcours.try_update(Vec::pop).flatten() else {
+            return;
+        };
+        self.cancel_batch_routing();
+        self.snapshot_active_leg();
+        self.parcours_segments.update(|list| {
+            for (idx, seg) in last.segments {
+                list.insert(idx.min(list.len()), seg);
+            }
+        });
+        // The open leg is replaced by the restored one, or a restored segment now splits it.
+        if let Some(active) = self.active_leg.get_untracked()
+            && (last.legs.contains_key(&active) || self.leg_anchor_coords(active).is_none())
+        {
+            self.exit_free_leg(false);
+        }
+        self.free_legs.update(|legs| legs.extend(last.legs));
     }
 
     pub fn movable_waypoints(&self) -> std::ops::Range<usize> {
@@ -622,6 +770,11 @@ impl UiState {
         });
     }
 
+    /// Remembers the place name of a stop. Reordering, undo and race legs find it by position.
+    pub fn name_stop(&self, lon: f64, lat: f64, name: String) {
+        self.stop_names.update(|names| names.insert(lon, lat, name));
+    }
+
     /// Inserts a waypoint cleanly: appends in normal planner mode, or inserts as a via-point
     /// right before the locked end anchor when editing a free leg.
     pub fn add_waypoint_point(&self, lon: f64, lat: f64) {
@@ -642,40 +795,117 @@ impl UiState {
     pub fn clear_pois(&self) {
         self.poi_seq.update(|seq| *seq += 1);
         self.poi_loading.set(false);
+        self.poi_search.set(None);
+        self.poi_found.set(None);
         self.pois.set(Rc::from([]));
         self.poi_status.set(None);
         self.poi_error.set(None);
+    }
+
+    /// Shows the found places with their distances for the current route.
+    pub fn show_found_places(&self) {
+        let shown = self.poi_found.with_untracked(|found| {
+            let found = found.as_ref()?;
+            Some(self.route.with_untracked(|route| {
+                let route = route.as_deref();
+                let pois = found.for_route(route);
+                // Nothing on the old route says nothing about the new one.
+                let unknown = found.pois.is_empty()
+                    && route.is_some_and(|route| found.search.scope.misses_parts_of(route));
+                ((!unknown).then(|| found.status(pois.len())), pois)
+            }))
+        });
+        let (status, pois) = shown.unwrap_or_else(|| (None, Rc::from([])));
+        if !self.poi_loading.get_untracked() {
+            self.poi_status.set(status);
+        }
+        if !self.pois.with_untracked(|old| Rc::ptr_eq(old, &pois)) {
+            self.pois.set(pois);
+        }
+    }
+
+    /// The search behind the shown places, or the last one if none has finished, when it followed
+    /// a route that is not the current one any more.
+    pub fn outdated_poi_search(&self) -> Option<PoiSearch> {
+        let route = self.route.get()?;
+        self.poi_found
+            .get()
+            .map(|found| found.search)
+            .or_else(|| self.poi_search.get())
+            .filter(|search| search.scope.misses_parts_of(&route))
+    }
+
+    /// False while the forecast belongs to another path or to other arrival times.
+    pub fn weather_is_current(&self) -> bool {
+        self.route.with(|route| {
+            self.weather_route.with(|old| {
+                route.as_ref().zip(old.as_ref()).is_some_and(|(new, old)| {
+                    new.total_time_s == old.total_time_s && same_path(new, old)
+                })
+            })
+        })
+    }
+
+    /// Keeps places and forecast usable after the route changed. Never asks a public service.
+    pub fn fit_enrichment_to_route(&self) {
+        let route = self.route.get_untracked();
+        let route = route.as_deref();
+        // A failed calculation is not a removed route. Undo brings the last one back.
+        let failed = route.is_none() && self.error.with_untracked(Option::is_some);
+
+        self.weather_seq.update(|seq| *seq += 1);
+        self.weather_loading.set(false);
+        self.weather_error.set(None);
+        let keep_weather = failed
+            || self.weather_route.with_untracked(|old| {
+                old.as_deref().zip(route).is_some_and(|(old, new)| route_areas_touch(old, new))
+            });
+        if !keep_weather {
+            self.clear_weather();
+        }
+
+        self.poi_error.set(None);
+        let obsolete = |search: &PoiSearch| search.scope.is_obsolete_for(route);
+        let outdated = self.poi_search.with_untracked(|search| {
+            search.as_ref().is_some_and(|search| {
+                obsolete(search) || route.is_some_and(|route| search.scope.misses_parts_of(route))
+            })
+        });
+        if outdated && self.poi_loading.get_untracked() {
+            self.poi_seq.update(|seq| *seq += 1);
+            self.poi_loading.set(false);
+            self.poi_status.set(None);
+        }
+        if failed {
+            return;
+        }
+        self.poi_search
+            .maybe_update(|search| search.take_if(|search| obsolete(search)).is_some());
+        self.poi_found
+            .maybe_update(|found| found.take_if(|found| obsolete(&found.search)).is_some());
+        self.show_found_places();
     }
 
     pub fn clear_weather(&self) {
         self.weather_seq.update(|seq| *seq += 1);
         self.weather_loading.set(false);
         self.weather_report.set(None);
+        self.weather_route.set(None);
         self.weather_error.set(None);
     }
 
-    /// Inserts a POI coordinate as a via-point along the closest leg of the active route
-    /// (or appends cleanly when fewer than two waypoints exist).
+    /// Inserts a stop into the closest leg of the route, or of the lines between the stops while
+    /// there is no route. Appends when fewer than two waypoints exist.
     pub fn insert_via_point_smart(&self, lon: f64, lat: f64) {
         let insert_at = self.waypoints.with_untracked(|wpts| {
-            if wpts.len() < 2 {
-                return None;
-            }
-            self.route.with_untracked(|r| {
-                r.as_ref()
-                    .map(|route| find_via_insert_index(wpts, &route.points, lon, lat))
+            self.route.with_untracked(|route| {
+                let points = route.as_ref().map_or(&[][..], |r| &r.points);
+                find_via_insert_index(wpts, points, lon, lat)
             })
         });
-        if let Some(insert_at) = insert_at {
-            self.push_history();
-            self.waypoints.update(|v| {
-                let pos = insert_at.clamp(1, v.len().saturating_sub(1).max(1));
-                let pos = pos.min(v.len());
-                v.insert(pos, WaypointPt::new(lon, lat));
-            });
-            return;
-        }
-        self.add_waypoint_point(lon, lat);
+        self.push_history();
+        self.waypoints
+            .update(|v| v.insert(insert_at, WaypointPt::new(lon, lat)));
     }
 
     /// Toggles an OSM POI category in the active selection.
@@ -757,14 +987,17 @@ impl UiState {
         };
 
         // Invalidate cached routes for legs adjacent to the reversed segment
-        self.free_legs.update(|legs| {
+        let invalidate = |legs: &mut HashMap<FreeLegKey, SavedFreeLeg>| {
             for (&(from_id, to_id), leg) in legs.iter_mut() {
                 if from_id == id || to_id == id {
                     leg.clear_route();
                     leg.error = None;
                 }
             }
-        });
+        };
+        self.free_legs.update(invalidate);
+        self.removed_parcours
+            .update(|stack| stack.iter_mut().for_each(|removed| invalidate(&mut removed.legs)));
 
         // If the currently active leg touches this segment, update its anchor coordinates immediately
         if let Some(active @ (from_id, to_id)) = self.active_leg.get_untracked()
@@ -786,16 +1019,18 @@ impl UiState {
     /// Removes the parcours segment at `idx` and cleans up legs referencing it.
     pub fn remove_parcours_segment(&self, idx: usize) {
         self.cancel_batch_routing();
+        self.snapshot_active_leg();
 
-        let mut removed_id = None;
+        let mut removed = None;
         self.parcours_segments.update(|list| {
             if idx < list.len() {
-                removed_id = Some(list.remove(idx).id);
+                removed = Some(list.remove(idx));
             }
         });
-        let Some(id) = removed_id else {
+        let Some(seg) = removed else {
             return;
         };
+        let id = seg.id;
 
         if let Some((from_id, to_id)) = self.active_leg.get_untracked()
             && (from_id == id || to_id == id)
@@ -803,19 +1038,27 @@ impl UiState {
             self.exit_free_leg(false);
         }
 
-        self.free_legs.update(|legs| {
-            legs.retain(|&(from_id, to_id), _| from_id != id && to_id != id);
-        });
+        self.keep_for_undo(
+            format!("Removed {}", seg.name),
+            vec![(idx, seg)],
+            |(from_id, to_id)| from_id == id || to_id == id,
+        );
     }
 
     /// Clears all imported parcours segments and planned free legs.
     pub fn clear_parcours(&self) {
         self.cancel_batch_routing();
+        self.snapshot_active_leg();
         if self.active_leg.get_untracked().is_some() {
             self.exit_free_leg(false);
         }
-        self.parcours_segments.set(Vec::new());
-        self.free_legs.update(|legs| legs.clear());
+        let mut segments = Vec::new();
+        self.parcours_segments.update(|list| segments = std::mem::take(list));
+        let what = match segments.as_slice() {
+            [seg] => format!("Removed {}", seg.name),
+            _ => "Cleared race plan".to_owned(),
+        };
+        self.keep_for_undo(what, segments.into_iter().enumerate().collect(), |_| true);
     }
 }
 
@@ -840,6 +1083,34 @@ mod tests {
             ascent_m: 50,
             descent_m: 10,
         }
+    }
+
+    #[test]
+    fn drawing_an_area_undoes_corners_and_closes_at_the_first_one() {
+        Owner::new().with(|| {
+            let state = UiState::new();
+            state.map_view.set(Some((13, 50.0, 8.0)));
+            state.start_area();
+            state.undo_area_corner(); // nothing to undo yet
+            for corner in [(8.0, 50.0), (8.02, 50.0), (8.5, 50.5)] {
+                state.add_area_corner(corner.0, corner.1);
+            }
+            state.undo_area_corner();
+            state.finish_area(); // two corners are not enough
+            assert!(state.drawing_area());
+            assert_eq!(state.draft_polygon.get_untracked().len(), 2);
+
+            state.add_area_corner(8.02, 50.02);
+            state.add_area_corner(8.0, 50.02); // about 180 px away from the first corner
+            assert_eq!(state.draft_polygon.get_untracked().len(), 4);
+            state.add_area_corner(8.001, 50.0005); // about 7 px away
+            assert!(!state.drawing_area());
+            assert!(state.draft_polygon.get_untracked().is_empty());
+            assert_eq!(state.nogo_polygons.get_untracked()[0].points.len(), 4);
+
+            state.undo();
+            assert!(state.nogo_polygons.get_untracked().is_empty());
+        });
     }
 
     #[test]
@@ -1041,6 +1312,174 @@ mod tests {
             // Smart via insertion appends when no route exists yet
             state.insert_via_point_smart(8.68, 50.11);
             assert_eq!(state.waypoints.get_untracked().len(), 1);
+        });
+    }
+
+    #[test]
+    fn route_changes_keep_places_and_forecast_until_they_no_longer_apply() {
+        use crate::api::RoutePoint;
+        use crate::enrichment::{MapBounds, PoiSearchScope};
+
+        let owner = Owner::new();
+        owner.with(|| {
+            let state = UiState::new();
+            // Straight north for about 11 km.
+            let route = |lon: f64| {
+                let points = [0.0, 0.05, 0.1].map(|dlat| RoutePoint {
+                    lon,
+                    lat: 50.0 + dlat,
+                    ele: None,
+                    cum_dist_m: dlat * 111_320.0,
+                    grade_pct: 0.0,
+                });
+                Arc::new(ComputedRoute {
+                    distance_m: 11_132,
+                    filtered_ascend_m: 0,
+                    total_time_s: 3600,
+                    bounds: None,
+                    slope_lat_lon: Vec::new(),
+                    slope_run_colors: Vec::new(),
+                    slope_run_counts: Vec::new(),
+                    points: points.into(),
+                    climbs: Vec::new(),
+                    message_rows: Vec::new(),
+                    highway_breakdown: Vec::new(),
+                    surface_breakdown: Vec::new(),
+                })
+            };
+            let poi = |name: &str, lon: f64, lat: f64| OsmPoi {
+                id: name.into(),
+                category: PoiCategory::Water,
+                name: name.into(),
+                lat,
+                lon,
+                detail: None,
+                opening_hours: None,
+                website: None,
+                phone: None,
+                osm_url: String::new(),
+                route_dist_m: Some(1.0),
+                off_route_m: Some(1.0),
+            };
+            let search = |scope| PoiSearch { scope, categories: vec![PoiCategory::Water] };
+            let find = |scope: PoiSearchScope| {
+                state.poi_search.set(Some(search(scope.clone())));
+                state.poi_found.set(Some(FoundPlaces {
+                    search: search(scope),
+                    // 700 m west and 0 m from the second route.
+                    pois: Rc::from([poi("west", 8.69, 50.02), poi("east", 8.70, 50.08)]),
+                }));
+                state.show_found_places();
+            };
+            let change = |route: Option<Arc<ComputedRoute>>, error: Option<&str>| {
+                state.route.set(route);
+                state.error.set(error.map(str::to_owned));
+                state.fit_enrichment_to_route();
+            };
+            let shown = || {
+                state.pois.with_untracked(|pois| {
+                    pois.iter().map(|p| p.name.clone()).collect::<Vec<_>>()
+                })
+            };
+            let status = || state.poi_status.get_untracked().unwrap_or_default();
+            let outdated = || state.outdated_poi_search().is_some();
+            let (first, second, far) = (route(8.695), route(8.70), route(9.5));
+            let corridor = |route: &Arc<ComputedRoute>| PoiSearchScope::Corridor {
+                route: Arc::clone(route),
+                radius_m: 500,
+            };
+            let report = RouteWeatherReport {
+                checkpoints: Vec::new(),
+                min_temp_c: 1.0,
+                max_temp_c: 2.0,
+                max_precip_prob_pct: 0,
+                avg_tailwind_kmh: 9.0,
+                avg_wind_speed_kmh: 9.0,
+            };
+            let forecast = |route: &Arc<ComputedRoute>| {
+                state.weather_route.set(Some(Arc::clone(route)));
+                state.weather_report.set(Some(report.clone()));
+            };
+
+            change(Some(Arc::clone(&first)), None);
+            find(corridor(&first));
+            forecast(&first);
+            assert_eq!(status(), "Found 2 places within 500 m of the route.");
+            assert!(!outdated() && state.weather_is_current());
+
+            // Another way nearby: measured again, and nothing beyond 500 m stays in the list.
+            change(Some(Arc::clone(&second)), None);
+            assert_eq!(shown(), ["east"]);
+            assert_eq!(status(), "Still within 500 m of the route: 1 of 2.");
+            let km = state.pois.with_untracked(|pois| pois[0].route_dist_m.unwrap());
+            assert!((km - 0.08 * 111_320.0).abs() < 1.0);
+            assert!(outdated() && !state.weather_is_current());
+            assert!(state.weather_report.with_untracked(Option::is_some));
+
+            // A failed calculation removes nothing, and the same path again is no change.
+            change(None, Some("no track found"));
+            assert_eq!(shown(), ["east"]);
+            assert!(!outdated() && !state.weather_is_current());
+            change(Some(route(8.695)), None);
+            assert_eq!(shown(), ["west", "east"]);
+            assert!(!outdated() && state.weather_is_current());
+
+            // Same path, other riding speed: the places still fit, the forecast times do not.
+            let mut slower = (*first).clone();
+            slower.total_time_s = 7200;
+            change(Some(Arc::new(slower)), None);
+            assert!(!outdated() && !state.weather_is_current());
+
+            // A search on another route that found nothing new does not mark these places as old.
+            change(Some(Arc::clone(&second)), None);
+            state.poi_search.set(Some(search(corridor(&second))));
+            assert!(outdated());
+            change(Some(Arc::clone(&first)), None);
+            assert!(!outdated());
+
+            // Nothing found along the old route says nothing about the new one.
+            state.poi_found.set(Some(FoundPlaces { search: search(corridor(&first)), pois: Rc::from([]) }));
+            change(Some(Arc::clone(&second)), None);
+            assert!(status().is_empty() && outdated());
+            change(Some(Arc::clone(&first)), None);
+            assert_eq!(status(), "No matching places within 500 m of the route.");
+
+            // A running search along the old route is dropped, but can be repeated.
+            let seq = state.poi_seq.get_untracked();
+            state.clear_pois();
+            state.poi_search.set(Some(search(corridor(&first))));
+            state.poi_loading.set(true);
+            change(Some(Arc::clone(&second)), None);
+            assert!(!state.poi_loading.get_untracked() && outdated());
+            assert!(state.poi_seq.get_untracked() > seq + 1);
+
+            for next in [None, Some(Arc::clone(&far))] {
+                state.route.set(Some(Arc::clone(&first)));
+                find(corridor(&first));
+                forecast(&first);
+                change(next, None);
+                assert!(shown().is_empty() && status().is_empty() && !outdated());
+                assert!(state.weather_report.with_untracked(Option::is_none));
+            }
+
+            // Places of a map area do not depend on the route, only their distances do.
+            let bounds = MapBounds { south: 50.0, west: 8.6, north: 50.1, east: 8.8 };
+            state.route.set(None);
+            find(PoiSearchScope::Viewport { bounds, route: None });
+            change(Some(Arc::clone(&second)), None);
+            assert_eq!(shown(), ["west", "east"]);
+            assert_eq!(status(), "Found 2 places in this map view.");
+            assert!(!outdated());
+            find(PoiSearchScope::Viewport { bounds, route: Some(Arc::clone(&second)) });
+            change(None, None);
+            assert_eq!(shown(), ["east", "west"]);
+            assert!(state.pois.with_untracked(|pois| pois.iter().all(|p| p.off_route_m.is_none())));
+            for old in [Some(second), None] {
+                state.route.set(old.clone());
+                find(PoiSearchScope::Viewport { bounds, route: old });
+                change(Some(Arc::clone(&far)), None);
+                assert!(shown().is_empty());
+            }
         });
     }
 
@@ -1266,6 +1705,107 @@ mod tests {
             state.exit_free_leg(true);
             assert_eq!(state.route.get_untracked(), None);
             assert!(!state.skip_next_route_calc.get_untracked());
+        });
+    }
+
+    #[test]
+    fn removing_from_the_race_plan_can_be_undone_with_legs_and_routes() {
+        let mk_route = |distance_m| {
+            Arc::new(ComputedRoute {
+                distance_m,
+                filtered_ascend_m: 0,
+                total_time_s: 60,
+                bounds: None,
+                slope_lat_lon: Vec::new(),
+                slope_run_colors: Vec::new(),
+                slope_run_counts: Vec::new(),
+                points: Vec::new(),
+                message_rows: Vec::new(),
+                highway_breakdown: Vec::new(),
+                surface_breakdown: Vec::new(),
+                climbs: Vec::new(),
+            })
+        };
+        Owner::new().with(|| {
+            let state = UiState::new();
+            let ids: Vec<u64> = ["One", "Two", "Three"]
+                .iter()
+                .zip([8.0, 8.2, 8.4])
+                .map(|(name, lon)| {
+                    state.add_parcours_segment(mk_parsed(name, &[(lon, 50.0), (lon + 0.1, 50.0)]))
+                })
+                .collect();
+            let (first, second) = ((ids[0], ids[1]), (ids[1], ids[2]));
+            let order = || {
+                state
+                    .parcours_segments
+                    .with_untracked(|segs| segs.iter().map(|s| s.id).collect::<Vec<_>>())
+            };
+            let saved = |key| {
+                state.free_legs.with_untracked(|legs| {
+                    legs.get(&key).and_then(|l| l.route.as_ref().map(|r| r.distance_m))
+                })
+            };
+            let what = || state.removed_parcours.with_untracked(|s| s.last().map(|r| r.what.clone()));
+
+            for (key, distance_m) in [(first, 111), (second, 222)] {
+                assert!(state.select_free_leg(key).is_some());
+                state.route.set(Some(mk_route(distance_m)));
+            }
+
+            // Clearing while a leg is open keeps that leg's newest route and via-points.
+            state.add_waypoint_point(8.35, 50.1);
+            state.route.set(Some(mk_route(223)));
+            let batch = state.batch_route_gen.get_untracked();
+            let request = state.route_request_seq.get_untracked();
+            state.clear_parcours();
+            assert!(order().is_empty() && state.free_legs.read_untracked().is_empty());
+            assert_eq!(what().as_deref(), Some("Cleared race plan"));
+            // Answers to earlier requests no longer count.
+            assert_ne!(state.batch_route_gen.get_untracked(), batch);
+            assert_ne!(state.route_request_seq.get_untracked(), request);
+
+            // Work done in between survives the undo.
+            let added = state.add_parcours_segment(mk_parsed("Four", &[(8.6, 50.0), (8.7, 50.0)]));
+            state.undo_parcours_removal();
+            assert_eq!(order(), [ids[0], ids[1], ids[2], added]);
+            assert_eq!((saved(first), saved(second)), (Some(111), Some(223)));
+            assert_eq!(state.free_legs.with_untracked(|l| l[&second].via_waypoints.len()), 1);
+            assert_eq!(what(), None);
+
+            // Two removals are undone one after the other, the newest first.
+            state.remove_parcours_segment(1);
+            state.remove_parcours_segment(0);
+            assert_eq!(order(), [ids[2], added]);
+            assert_eq!(what().as_deref(), Some("Removed One"));
+            state.undo_parcours_removal();
+            assert_eq!(what().as_deref(), Some("Removed Two"));
+            // The leg planned across the gap is closed and saved when the segment returns.
+            assert!(state.select_free_leg((ids[0], ids[2])).is_some());
+            state.route.set(Some(mk_route(333)));
+            state.undo_parcours_removal();
+            assert_eq!(state.active_leg.get_untracked(), None);
+            assert_eq!(order(), [ids[0], ids[1], ids[2], added]);
+            assert_eq!((saved(first), saved(second)), (Some(111), Some(223)));
+            assert_eq!(saved((ids[0], ids[2])), Some(333));
+
+            // A reset leg comes back too, and stops a batch that would overwrite it.
+            let batch = state.batch_route_gen.get_untracked();
+            state.reset_free_leg(second);
+            assert_ne!(state.batch_route_gen.get_untracked(), batch);
+            assert_eq!(what().as_deref(), Some("Cleared free leg 2"));
+            assert_eq!(saved(second), None);
+            assert!(state.select_free_leg(second).is_some());
+            state.undo_parcours_removal();
+            assert_eq!(state.active_leg.get_untracked(), None);
+            assert_eq!(saved(second), Some(223));
+
+            // Reversing a neighbor makes the removed leg's route wrong, but keeps its via-points.
+            state.remove_parcours_segment(1);
+            state.reverse_parcours_segment(1);
+            state.undo_parcours_removal();
+            assert_eq!((saved(first), saved(second)), (Some(111), None));
+            assert_eq!(state.free_legs.with_untracked(|l| l[&second].via_waypoints.len()), 1);
         });
     }
 }

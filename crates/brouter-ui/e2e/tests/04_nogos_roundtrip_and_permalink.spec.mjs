@@ -12,7 +12,7 @@ import {
 const ROUTE_HASH = TEST_ROUTE.hash;
 
 test.describe("04 · No-Go Zones, Roundtrip Generator & Permalink Persistence", () => {
-  test("draws polygonal no-go zones and can remove a saved circle", async ({
+  test("draws an area to avoid and can remove a saved circle", async ({
     page,
   }) => {
     const tracker = await setupPage(page);
@@ -25,10 +25,10 @@ test.describe("04 · No-Go Zones, Roundtrip Generator & Permalink Persistence", 
     await avoidDetails.locator("summary").click();
     await expect(avoidDetails).toContainText("Circles (1)");
 
-    // Switch to polygon no-go mode, click 3 vertices, and finish polygon
+    // Start drawing an area, click 3 corners, and finish it
     await page.getByRole("button", { name: "Tools", exact: true }).click();
     await expect(page.getByRole("button", { name: "Avoid a circle" })).toHaveCount(0);
-    await page.getByRole("button", { name: "Avoid a polygon" }).click();
+    await page.getByRole("button", { name: "Draw area to avoid" }).click();
     await clickMapFraction(page, 0.44, 0.42);
     await clickMapFraction(page, 0.54, 0.42);
     await clickMapFraction(page, 0.49, 0.48);
@@ -39,14 +39,14 @@ test.describe("04 · No-Go Zones, Roundtrip Generator & Permalink Persistence", 
     await page.locator(".nogo-floating-pill button", { hasText: /Finish|Done/i }).click();
     expect((await polyReq).status()).toBe(200);
     await waitForRouteSummary(page);
-    await expect(avoidDetails).toContainText("Polygons (1)");
+    await expect(avoidDetails).toContainText("Areas (1)");
 
     // Remove both via delete buttons
-    await avoidDetails.locator('button[title="Remove nogo"]').click();
+    await avoidDetails.getByRole("button", { name: "Remove circle 1" }).click();
     await expect(avoidDetails.getByText(/Circles/)).toBeHidden();
     await expect(page).not.toHaveURL(/nogos=/);
-    await avoidDetails.locator('button[title="Remove polygon"]').click();
-    await expect(avoidDetails).toContainText("Polygons (0)");
+    await avoidDetails.getByRole("button", { name: "Remove area 1" }).click();
+    await expect(avoidDetails.getByText(/Areas \(/)).toBeHidden();
 
     tracker.assertNoErrors();
   });
@@ -65,10 +65,8 @@ test.describe("04 · No-Go Zones, Roundtrip Generator & Permalink Persistence", 
     const popover = page.locator(".roundtrip-popover");
     await expect(popover).toBeVisible();
 
-    // Use a radius fitting the active tile dataset (5 km on full tiles, 0.25 km on Dreieich fixture)
-    const radiusInput = popover.locator('input[type="number"]').first();
-    await radiusInput.fill(String(TEST_ROUTE.roundtripRadiusKm));
-    await radiusInput.dispatchEvent("change");
+    // Use a length fitting the active tile dataset (40 km on full tiles, 2 km on Dreieich fixture)
+    await popover.getByLabel("Length (km)").fill(String(TEST_ROUTE.roundtripLengthKm));
 
     const rtResp = page.waitForResponse(
       (r) => r.url().includes("/brouter?") && r.url().includes("engineMode=4")

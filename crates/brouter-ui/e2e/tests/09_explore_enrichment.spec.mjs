@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { test, expect } from "@playwright/test";
 import {
   TEST_ROUTE,
+  downloadFrom,
   navTab,
   openApp,
   openPlanner,
@@ -161,13 +162,13 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather & Overlays)", () => {
     await expect(page.locator(".pinned-pois-box")).toContainText("Pinned for GPX (1)");
     await expect(page.locator(".pinned-pois-box")).toContainText("Radhaus Mitte");
 
-    await nav.getByRole("button", { name: "More" }).click();
-    const gpxLink = page.getByRole("link", { name: "GPX", exact: true });
-    const stem = (await gpxLink.getAttribute("download")).slice(0, -4);
-    const gpxHref = await gpxLink.getAttribute("href");
+    await nav.getByRole("button", { name: "Export" }).click();
+    const plain = await downloadFrom(page, "Download GPX");
+    const stem = plain.filename.slice(0, -4);
+    const gpxHref = plain.resp.url();
     expect(gpxHref).toContain("&pois=");
     expect(gpxHref).toContain("Radhaus%20Mitte");
-    const gpx = await (await page.request.get(gpxHref)).text();
+    const gpx = plain.body;
     expect(gpx).toContain("<name>Radhaus Mitte</name>");
     expect(gpx.match(/<wpt /g)).toHaveLength(1);
 
@@ -177,12 +178,10 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather & Overlays)", () => {
     await expect(direct).toHaveAccessibleDescription(/1 pin on the track/);
     const turns = page.getByRole("checkbox", { name: /Include turn instructions/ });
     await turns.check();
-    const withTurnsHref = await gpxLink.getAttribute("href");
-    expect(withTurnsHref).toContain("timode=3");
-    await expect(gpxLink).toHaveAttribute("download", `${stem}-turns.gpx`);
-    const [turnFile] = await Promise.all([page.waitForEvent("download"), gpxLink.click()]);
-    expect(turnFile.suggestedFilename()).toBe(`${stem}-turns.gpx`);
-    const withTurns = await readFile(await turnFile.path(), "utf8");
+    const turnFile = await downloadFrom(page, "Download GPX");
+    expect(turnFile.resp.url()).toContain("timode=3");
+    expect(turnFile.filename).toBe(`${stem}-turns.gpx`);
+    const withTurns = turnFile.body;
     expect(withTurns).toContain("<name>Radhaus Mitte</name>");
     expect(withTurns.match(/<wpt /g).length).toBeGreaterThan(1);
     expect(withTurns.split("<trk>")[1]).toEqual(gpx.split("<trk>")[1]);
@@ -228,14 +227,14 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather & Overlays)", () => {
     }
     await page.unroute("**/brouter?**", blockRouter);
     await turns.uncheck();
-    await expect(gpxLink).toHaveAttribute("href", gpxHref);
+    expect((await downloadFrom(page, "Download GPX")).resp.url()).toBe(gpxHref);
 
     await nav.getByRole("button", { name: "Explore" }).click();
     // Insert Rewe City as a via-point -> route waypoint count rises from 2 to 3
     const reweRow = page.locator(".poi-item").filter({ hasText: "Rewe City" });
     await reweRow.getByRole("button", { name: "+ Via" }).click();
     await expect(page.locator(".brouter-wpt-icon")).toHaveCount(3);
-    await expect(page.locator(".poi-item")).toHaveCount(0);
+    await expect(page.locator(".poi-item")).toHaveCount(3);
     await expect(page.locator(".pinned-pois-box")).toContainText("Radhaus Mitte");
 
     await sections.getByText("Weather").click();
@@ -255,7 +254,8 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather & Overlays)", () => {
     await waitForRouteSummary(page);
     await expect(page.locator(".brouter-weather-icon, .ele-weather-badge")).toHaveCount(0);
     await navTab(page, "Explore").click();
-    await expect(page.locator(".weather-report-wrap")).toHaveCount(0);
+    await expect(page.locator(".weather-report-wrap")).toBeVisible();
+    await expect(page.getByText("This forecast is for the previous route.")).toBeVisible();
 
     await nav.getByRole("button", { name: "More" }).click();
     await expect(page.getByRole("button", { name: /Photos/i })).toHaveCount(0);
@@ -578,6 +578,60 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather & Overlays)", () => {
     expect(result.paintMs).toBeLessThan(1500);
     expect(result.maxAlpha).toBeGreaterThan(120);
     expect(result.maxAlpha).toBeLessThan(136);
+    tracker.assertNoErrors();
+  });
+
+  test("draws Squadrats as one area with a stronger Yard, an outline and green route tiles", async ({ page }) => {
+    const tracker = await setupPage(page);
+    await openApp(page, TEST_ROUTE.hash);
+    await waitForRouteSummary(page);
+    const seen = await page.evaluate(async () => {
+      const [cx, cy] = [8587, 5547];
+      const block = [-1, 0, 1].flatMap(dx => [-1, 0, 1].flatMap(dy => [cx + dx, cy + dy]));
+      const empty = new Uint32Array(0);
+      const meta = JSON.stringify({ z14_uber: null, z17_uber: null, z17_locked: false });
+      const map = window.__brouterMap;
+      map.setSquadratsData(new Uint32Array(block), empty, new Uint32Array([cx, cy]), empty, empty, empty, meta);
+      map.setSquadratsRouteNew(new Uint32Array([cx + 3, cy]), empty);
+      map.setSquadratsOptions(JSON.stringify({
+        visible: true, grid_mode: "z14", opacity: 0.4, show_grid: false, show_yard: true,
+        show_uber: false, show_targets: false, show_route_new: true,
+      }));
+      // At zoom 11 a Squadrat is 32 px wide. The middle of the block is in the middle of the map.
+      const n = Math.PI * (1 - (2 * (cy + 0.5)) / 2 ** 14);
+      map.setView(((cx + 0.5) / 2 ** 14) * 360 - 180, (Math.atan(Math.sinh(n)) * 180) / Math.PI, 11);
+      const raf = () => new Promise(resolve => requestAnimationFrame(resolve));
+      for (let i = 0; i < 4; i++) await raf();
+      const box = document.querySelector("#brouter-map").getBoundingClientRect();
+      const canvases = [...document.querySelectorAll(".leaflet-squadrats-pane canvas")];
+      // The strongest color of both canvas layers, `dx` and `dy` px from the middle.
+      const at = (dx, dy) => {
+        const [x, y] = [box.x + box.width / 2 + dx, box.y + box.height / 2 + dy];
+        const colors = canvases.flatMap(canvas => {
+          const r = canvas.getBoundingClientRect();
+          if (x < r.left || x >= r.right || y < r.top || y >= r.bottom) return [];
+          const scale = canvas.width / r.width;
+          return [[...canvas.getContext("2d").getImageData((x - r.left) * scale, (y - r.top) * scale, 1, 1).data]];
+        });
+        return colors.sort((a, b) => b[3] - a[3])[0];
+      };
+      const line = (from, to, point) => Array.from({ length: to - from + 1 }, (_, i) => point(from + i));
+      return {
+        yard: at(0, 4),
+        visited: at(32, 4),
+        betweenVisited: line(8, 24, dy => at(32, dy)),
+        border: line(40, 56, dx => at(dx, 4)),
+        outside: at(64, 4),
+        route: at(96, 4),
+      };
+    });
+    const [, , , visited] = seen.visited;
+    expect(seen.visited[0]).toBeGreaterThan(seen.visited[2] + 150); // orange
+    expect(seen.yard[3]).toBeGreaterThan(visited + 30);
+    expect(new Set(seen.betweenVisited.map(String)).size).toBe(1);
+    expect(Math.max(...seen.border.map(([, , , alpha]) => alpha))).toBeGreaterThan(visited + 30);
+    expect(seen.outside[3]).toBe(0);
+    expect(seen.route[1]).toBeGreaterThan(seen.route[0] + 150); // green
     tracker.assertNoErrors();
   });
 });

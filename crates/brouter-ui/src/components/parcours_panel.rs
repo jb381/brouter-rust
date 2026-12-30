@@ -214,12 +214,14 @@ pub fn ParcoursPanel(
                     Err(err) => {
                         failed += 1;
                         leg.clear_route();
-                        leg.error = Some(err);
+                        leg.error = Some(err.clone());
                         state.free_legs.update(|map| {
                             map.insert(key, leg);
                         });
                         // Otherwise the next snapshot would save the old route again.
                         if state.active_leg.get_untracked() == Some(key) {
+                            // Tells a failed route from a removed one, which clears the places.
+                            state.error.set(Some(err));
                             state.local_exports.set(None);
                             state.route.set(None);
                         }
@@ -250,6 +252,7 @@ pub fn ParcoursPanel(
         });
     };
 
+    let batch_running = Memo::new(move |_| batch_status.read().is_some());
     let has_segments = Memo::new(move |_| !state.parcours_segments.read().is_empty());
     let totals = Memo::new(move |_| {
         state.parcours_segments.with(|segs| {
@@ -352,19 +355,18 @@ pub fn ParcoursPanel(
                                 </div>
                             </div>
 
-                            {move || batch_status.get().map(|msg| view! {
-                                <div class="batch-status-row">
-                                    <span class="spinner"></span>
-                                    <span>{msg}</span>
-                                    <button
-                                        class="btn-compact"
-                                        on:click=move |_| {
-                                            state.cancel_batch_routing();
-                                            batch_status.set(None);
-                                        }
-                                    >"Cancel"</button>
-                                </div>
-                            })}
+                            <div class="race-status" role="status" aria-atomic="false">
+                                {move || batch_running.get().then(|| view! {
+                                    <div class="batch-status-row">
+                                        <span class="spinner"></span>
+                                        <span>{move || batch_status.get()}</span>
+                                        <button
+                                            class="btn-compact"
+                                            on:click=move |_| state.cancel_batch_routing()
+                                        >"Cancel"</button>
+                                    </div>
+                                })}
+                            </div>
 
                             <div class="parcours-actions-grid">
                                 <button
@@ -413,10 +415,7 @@ pub fn ParcoursPanel(
                                 <button
                                     class="danger"
                                     title="Remove all parcours segments and planned free legs"
-                                    on:click=move |_| {
-                                        batch_status.set(None);
-                                        state.clear_parcours();
-                                    }
+                                    on:click=move |_| state.clear_parcours()
                                 >
                                     <span>"Clear all"</span>
                                 </button>
@@ -467,6 +466,54 @@ pub fn ParcoursPanel(
                     </div>
                 }.into_any()
             }}
+            <ParcoursUndo state=state />
+        </div>
+    }
+}
+
+/// Says what was just removed from the race plan and offers to bring it back.
+#[component]
+pub fn ParcoursUndo(state: UiState, #[prop(optional)] on_map: bool) -> impl IntoView {
+    let what = Memo::new(move |_| state.removed_parcours.read().last().map(|r| r.what.clone()));
+    let shown = move || {
+        // The map offers it only while the planner does not.
+        !on_map
+            || state.parcours_segments.read().is_empty()
+                && !(state.sidebar_open.get()
+                    && state.ride_tab.get().is_none()
+                    && state.sidebar_tab.get() == SidebarTab::Parcours)
+    };
+    let (row, name, undo, close) = if on_map {
+        ("gpx-ref-pill", "gpx-ref-name", "gpx-ref-btn", "gpx-ref-close")
+    } else {
+        ("batch-status-row", "parcours-undo-name", "btn-compact", "icon-del")
+    };
+    // The buttons disappear when they are used. Without this the keyboard would start over.
+    let region = NodeRef::<leptos::html::Div>::new();
+    let keep_focus = move || {
+        if let Some(el) = region.get_untracked() {
+            let _ = el.focus();
+        }
+    };
+    view! {
+        <div node_ref=region tabindex="-1" class:race-status=!on_map class:parcours-undo=!on_map role="status">
+            {move || what.get().filter(|_| shown()).map(|what| view! {
+                <div class=row>
+                    <span class=name>{what}</span>
+                    <button class=undo
+                        on:click=move |_| {
+                            keep_focus();
+                            state.undo_parcours_removal();
+                        }
+                    >"Undo"</button>
+                    <button class=close title="Dismiss" aria-label="Dismiss"
+                        on:click=move |_| {
+                            keep_focus();
+                            state.removed_parcours.set(Vec::new());
+                        }
+                    >"×"</button>
+                </div>
+            })}
         </div>
     }
 }
@@ -533,6 +580,8 @@ fn ParcoursGroup(state: UiState, seg_id: u64) -> impl IntoView {
                         info.points_len
                     )
                 };
+                let label = format!("P{num} {}", info.name);
+                let remove_label = format!("Remove {label}");
                 view! {
                     <div class="parcours-card" class:hidden-seg=!info.visible>
                         <div class="parcours-card-main">
@@ -556,14 +605,16 @@ fn ParcoursGroup(state: UiState, seg_id: u64) -> impl IntoView {
                                 </span>
                                 <div class="parcours-info">
                                     <span class="parcours-name">{info.name}</span>
-                                    <span class="parcours-meta">{meta_text}</span>
+                                    <span class="parcours-meta">
+                                        {(!info.visible).then(|| view! { <strong>"Hidden"</strong> " · " })}
+                                        {meta_text}
+                                    </span>
                                 </div>
                             </button>
                             <div class="parcours-seg-controls">
                                 <button
                                     class="seg-icon-btn"
-                                    title=if info.visible { "Hide segment on map" } else { "Show segment on map" }
-                                    aria-label=if info.visible { "Hide segment" } else { "Show segment" }
+                                    title=format!("{} {label} on map", if info.visible { "Hide" } else { "Show" })
                                     on:click=move |_| {
                                         if let Some(idx) = current_idx() {
                                             state.toggle_parcours_visibility(idx);
@@ -578,8 +629,7 @@ fn ParcoursGroup(state: UiState, seg_id: u64) -> impl IntoView {
                                 </button>
                                 <button
                                     class="seg-icon-btn"
-                                    title="Reverse parcours direction (swap start & end)"
-                                    aria-label="Reverse parcours direction"
+                                    title=format!("Reverse direction of {label}")
                                     on:click=move |_| {
                                         if let Some(idx) = current_idx() {
                                             state.reverse_parcours_segment(idx);
@@ -590,8 +640,7 @@ fn ParcoursGroup(state: UiState, seg_id: u64) -> impl IntoView {
                                 </button>
                                 <button
                                     class="seg-icon-btn"
-                                    title="Move segment earlier"
-                                    aria-label="Move segment up"
+                                    title=format!("Move {label} earlier")
                                     disabled=info.idx == 0
                                     on:click=move |_| {
                                         if let Some(idx) = current_idx() {
@@ -603,8 +652,7 @@ fn ParcoursGroup(state: UiState, seg_id: u64) -> impl IntoView {
                                 </button>
                                 <button
                                     class="seg-icon-btn"
-                                    title="Move segment later"
-                                    aria-label="Move segment down"
+                                    title=format!("Move {label} later")
                                     disabled=is_last_seg
                                     on:click=move |_| {
                                         if let Some(idx) = current_idx() {
@@ -616,8 +664,8 @@ fn ParcoursGroup(state: UiState, seg_id: u64) -> impl IntoView {
                                 </button>
                                 <button
                                     class="icon-del"
-                                    title="Remove parcours segment"
-                                    aria-label="Remove parcours segment"
+                                    title=remove_label.clone()
+                                    aria-label=remove_label
                                     on:click=move |_| {
                                         if let Some(idx) = current_idx() {
                                             state.remove_parcours_segment(idx);
@@ -800,9 +848,13 @@ fn FreeLegCard(state: UiState, key: FreeLegKey) -> impl IntoView {
         }
     };
 
+    let leg_num = Memo::new(move |_| leg_pos.with(|p| p.as_ref().map_or(1, |p| p.leg_num)));
+
     view! {
         <div
             class="free-leg-card"
+            role="group"
+            aria-label=move || format!("Free leg {}", leg_num.get())
             class:active=move || is_active.get()
             class:routed=move || has_route.get()
         >
@@ -810,7 +862,7 @@ fn FreeLegCard(state: UiState, key: FreeLegKey) -> impl IntoView {
                 <div class="free-leg-title-col">
                     <div class="free-leg-title-row">
                         <span class="free-leg-name">
-                            {move || format!("Free Leg {}", leg_pos.with(|p| p.as_ref().map_or(1, |p| p.leg_num)))}
+                            {move || format!("Free Leg {}", leg_num.get())}
                         </span>
                         <span class=move || {
                             if is_active.get() {
@@ -843,7 +895,7 @@ fn FreeLegCard(state: UiState, key: FreeLegKey) -> impl IntoView {
                     </div>
                     <div class="free-leg-sub">
                         {move || {
-                            let num = leg_pos.with(|p| p.as_ref().map_or(1, |p| p.leg_num));
+                            let num = leg_num.get();
                             format!("P{num} End → P{} Start", num + 1)
                         }}
                     </div>
@@ -888,6 +940,7 @@ fn FreeLegCard(state: UiState, key: FreeLegKey) -> impl IntoView {
                         <button
                             class="icon-del"
                             title="Clear saved route and via-points for this leg"
+                            aria-label=move || format!("Clear free leg {}", leg_num.get())
                             on:click=move |_| state.reset_free_leg(key)
                         >"×"</button>
                     })}
@@ -921,13 +974,12 @@ fn FreeLegCard(state: UiState, key: FreeLegKey) -> impl IntoView {
             })}
 
             {move || is_active.get().then(|| {
-                let leg_number = Signal::derive(move || leg_pos.with(|p| p.as_ref().map_or(1, |p| p.leg_num)));
                 view! {
                     <div class="active-leg-editor">
                         <ProfilePicker state=state />
                         <AlternativesSelector state=state aria_label="Leg Route Alternatives" main_label="Main" />
 
-                        <WaypointList state=state leg_number=leg_number />
+                        <WaypointList state=state leg_number=Signal::from(leg_num) />
 
                         <div class="active-leg-foot">
                             <span class="hint-sub">"Click map or route line to add via-points."</span>

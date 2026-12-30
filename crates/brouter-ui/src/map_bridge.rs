@@ -23,6 +23,7 @@ use crate::squadrats::{
     SquadratsDataset, SquadratsPrefs, SquadratsRouteImpact, UberSquare, ZOOM_SQUADRAT,
     ZOOM_SQUADRATINHO, pack_tile_pairs, unpack_tile_pairs,
 };
+use crate::stop_names::StopNames;
 
 fn bridge_obj() -> Option<JsValue> {
     let win = web_sys::window()?;
@@ -34,17 +35,10 @@ fn bridge_obj() -> Option<JsValue> {
     }
 }
 
-fn call_bridge(method: &str, args: &Array) {
-    let Some(obj) = bridge_obj() else {
-        return;
-    };
-    let Ok(func_val) = Reflect::get(&obj, &JsValue::from_str(method)) else {
-        return;
-    };
-    let Some(func) = func_val.dyn_ref::<Function>() else {
-        return;
-    };
-    let _ = func.apply(&obj, args);
+fn call_bridge(method: &str, args: &Array) -> Option<JsValue> {
+    let obj = bridge_obj()?;
+    let func = Reflect::get(&obj, &JsValue::from_str(method)).ok()?;
+    func.dyn_ref::<Function>()?.apply(&obj, args).ok()
 }
 
 fn send_json<T: Serialize + ?Sized>(method: &str, value: &T) {
@@ -139,8 +133,19 @@ pub fn show_segments_overlay() {
     call_bridge("showSegmentsOverlay", &Array::new());
 }
 
-pub fn sync_waypoints(waypoints: &[WaypointPt], lock_endpoints: bool) {
-    if let Ok(json) = serde_json::to_string(waypoints) {
+#[derive(Serialize)]
+struct JsWaypoint<'a> {
+    lon: f64,
+    lat: f64,
+    name: Option<&'a str>,
+}
+
+pub fn sync_waypoints(waypoints: &[WaypointPt], names: &StopNames, lock_endpoints: bool) {
+    let stops: Vec<_> = waypoints
+        .iter()
+        .map(|&WaypointPt { lon, lat, .. }| JsWaypoint { lon, lat, name: names.get(lon, lat) })
+        .collect();
+    if let Ok(json) = serde_json::to_string(&stops) {
         let args = Array::of2(
             &JsValue::from_str(&json),
             &JsValue::from_bool(lock_endpoints),
@@ -159,6 +164,16 @@ pub fn sync_nogo_polygons(polygons: &[NogoPolygon]) {
 
 pub fn sync_draft_polygon(points: &[(f64, f64)]) {
     send_json("setDraftPolygon", points);
+}
+
+/// Closes the popup of a stop. False when none was open.
+pub fn close_stop_popup() -> bool {
+    call_bridge("closeStopPopup", &Array::new()).is_some_and(|open| open.is_truthy())
+}
+
+/// While corners of an avoid area are placed, clicks on route lines belong to the area.
+pub fn set_drawing(on: bool) {
+    call_bridge("setDrawing", &Array::of1(&JsValue::from_bool(on)));
 }
 
 /// Transfers route polyline & slope runs to Leaflet via `Float64Array`/`Uint8Array`/`Uint32Array`
@@ -359,12 +374,12 @@ pub fn register_enrichment_callbacks<F1, F2>(
     on_poi_add_via: F1,
     on_poi_toggle_pin: F2,
 ) where
-    F1: Fn(f64, f64) + 'static,
+    F1: Fn(f64, f64, String) + 'static,
     F2: Fn(String) + 'static,
 {
     let args = Array::new();
     let mut stored: Vec<Box<dyn Any>> = Vec::with_capacity(2);
-    push_cb!(args, stored, dyn Fn(f64, f64), on_poi_add_via);
+    push_cb!(args, stored, dyn Fn(f64, f64, String), on_poi_add_via);
     push_cb!(args, stored, dyn Fn(String), on_poi_toggle_pin);
     call_bridge("setEnrichmentCallbacks", &args);
     let old =

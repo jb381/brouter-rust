@@ -18,7 +18,7 @@ use brouter_util::RawCoord;
 
 use crate::api::{
     ComputedRoute, NogoCircle, NogoPolygon, ProfileSummary, SegmentInfo, WaypointPt,
-    route_from_osm_track,
+    extract_missing_segment, route_from_osm_track,
 };
 use crate::worker_protocol::{ExportPoi, InsertRd5Reply};
 
@@ -354,7 +354,7 @@ impl WasmRouterStore {
             let peak_mb = transient_peak as f64 / 1_048_576.0;
             let limit_mb = self.max_tile_bytes as f64 / 1_048_576.0;
             return Err(format!(
-                "Loading `{canonical}.rd5` ({incoming_mb:.1} MB, peak {peak_mb:.1} MB with {loaded_mb:.1} MB currently resident) exceeds the {limit_mb:.0} MB browser WASM tile memory budget. Clear unused tiles first."
+                "Loading `{canonical}.rd5` ({incoming_mb:.1} MB, peak {peak_mb:.1} MB with {loaded_mb:.1} MB currently resident) exceeds the {limit_mb:.0} MB limit for this browser. Remove files you do not need first."
             ));
         }
 
@@ -390,7 +390,7 @@ impl WasmRouterStore {
         let total_bytes = self.source.total_bytes();
         let memory_warning = (total_bytes > self.warn_tile_bytes).then(|| {
             let mb = total_bytes as f64 / 1_048_576.0;
-            format!("High browser tile memory usage ({mb:.0} MB loaded). Clear unused tiles if routing slows down.")
+            format!("{mb:.0} MB is a lot for a browser. Remove files you do not need if routing slows down.")
         });
 
         Ok(InsertRd5Outcome {
@@ -467,8 +467,7 @@ impl WasmRouterStore {
     ) -> Result<LocalRouteBundle, String> {
         if self.source.list_segments().is_empty() {
             return Err(
-                "No local .rd5 tiles loaded. Open More → Offline maps & data to load a tile."
-                    .to_owned(),
+                "No .rd5 files are loaded on this device. Load some or switch to Online.".to_owned(),
             );
         }
         let compiled = self
@@ -537,7 +536,15 @@ impl WasmRouterStore {
         #[cfg(not(target_arch = "wasm32"))]
         let engine = RoutingEngine::new(Arc::new(self.source.clone()), compiled);
 
-        let track = engine.route_track(&req).map_err(|e| e.to_string())?;
+        let track = engine.route_track(&req).map_err(|e| {
+            let err = e.to_string();
+            match extract_missing_segment(&err) {
+                Some(file) => format!(
+                    "This route needs {file}, which is not loaded on this device. Load it or switch to Online."
+                ),
+                None => err,
+            }
+        })?;
         let route = route_from_osm_track(&track)?;
         let loop_waypoints = if roundtrip.is_some() && track.matched_waypoints.len() >= 2 {
             Some(
