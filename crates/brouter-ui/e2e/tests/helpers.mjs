@@ -113,6 +113,10 @@ export async function setupPage(page) {
         body: TRANSPARENT_PNG,
       })
   );
+  // Map clicks ask Photon for a place name. Tests that need one add their own answer.
+  await page.route("https://photon.komoot.io/reverse*", (route) =>
+    route.fulfill({ json: { type: "FeatureCollection", features: [] } })
+  );
 
   return {
     errors,

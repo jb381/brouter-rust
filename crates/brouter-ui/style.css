@@ -355,6 +355,16 @@ h1 { font: 650 20px/1.3 var(--font); letter-spacing: -.035em; }
 }
 [data-drop="before"] { box-shadow: inset 0 3px var(--accent); }
 [data-drop="after"] { box-shadow: inset 0 -3px var(--accent); }
+.wpt-name {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  min-width: 0;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  font: 500 13px/1.25 var(--font);
+  text-align: left;
+}
 .wpt-jump .mono {
   font: 500 13px var(--font);
   font-variant-numeric: tabular-nums;
@@ -1349,8 +1359,12 @@ button.tools-toggle[aria-expanded="true"] { color: white; background: var(--acce
 @media (max-width: 368px) {
   .planner-heading h1 { font-size: 18px; }
   .nav-alt-btn { font-size: 11px; }
-  .wpt-row { gap: 0; }
-  .wpt-jump { gap: 6px; }
+  /* Room for a place name next to four 44px buttons. */
+  .stops .wpt-list { margin-inline: -10px; }
+  .wpt-row { gap: 0; padding-right: 0; }
+  .wpt-jump, .stop-search .search-input-row { gap: 4px; }
+  .wpt-name { font-size: 12px; letter-spacing: -.02em; }
+  .wpt-direct-btn { width: 44px; padding-inline: 0; }
   .wpt-jump .mono { font-size: 11px; }
   .profile-row { gap: 6px; }
   .profile-row .field-title { font-size: 12px; }
@@ -1580,6 +1594,8 @@ button.tools-toggle[aria-expanded="true"] { color: white; background: var(--acce
   min-height: 36px;
 }
 .leg-wpt-row.locked { background: #f1f5f9; }
+.leg-wpt-row .wpt-jump { gap: 6px; }
+.leg-wpt-row .wpt-name { margin-block: -3px; font-size: 12px; letter-spacing: -.02em; }
 .leg-anchor-pill {
   display: inline-flex;
   align-items: center;
@@ -1868,8 +1884,9 @@ button.tools-toggle[aria-expanded="true"] { color: white; background: var(--acce
   .wpt-move button { width: 44px; height: 44px; }
   .wpt-direct-btn { min-height: 36px; }
   .leg-wpt-list { container-type: inline-size; }
+  .leg-wpt-row:has(.wpt-move) { gap: 0; padding-right: 0; }
   @container (max-width: 300px) {
-    .leg-wpt-row:has(.wpt-move) { flex-wrap: wrap; gap: 0; }
+    .leg-wpt-row:has(.wpt-move) { flex-wrap: wrap; }
     .leg-wpt-row:has(.wpt-move) .wpt-jump { flex-basis: 100%; }
     .leg-wpt-row .wpt-move { margin-left: auto; }
   }

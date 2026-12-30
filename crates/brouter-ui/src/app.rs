@@ -33,6 +33,7 @@ use crate::squadrats::{
     sync_squadrats_uid,
 };
 use crate::state::{DrawMode, EngineBackend, RouteColorMode, SidebarTab, UiState};
+use crate::stop_names::look_up_stop;
 use crate::wasm_client::{
     LocalExportHandle, LocalRouteArgs, RouteCallOutcome, WasmRouterClient, file_list_to_vec,
     load_rd5_files_into_wasm, sleep_ms,
@@ -420,7 +421,10 @@ pub fn App() -> impl IntoView {
     Effect::new(move |_| {
         map_bridge::init_map(
             "brouter-map",
-            move |lon, lat| handle_draw_click(state, lon, lat, || state.add_waypoint_point(lon, lat)),
+            move |lon, lat| handle_draw_click(state, lon, lat, || {
+                state.add_waypoint_point(lon, lat);
+                look_up_stop(state, lon, lat);
+            }),
             move |idx, lon, lat| {
                 let locked = state.active_leg.get_untracked().is_some();
                 let len = state.waypoints.get_untracked().len();
@@ -434,6 +438,7 @@ pub fn App() -> impl IntoView {
                         wp.lat = lat;
                     }
                 });
+                look_up_stop(state, lon, lat);
             },
             move |idx| {
                 let locked = state.active_leg.get_untracked().is_some();
@@ -465,7 +470,10 @@ pub fn App() -> impl IntoView {
                 });
             },
             move |lon, lat| {
-                handle_draw_click(state, lon, lat, || state.insert_via_point_smart(lon, lat));
+                handle_draw_click(state, lon, lat, || {
+                    state.insert_via_point_smart(lon, lat);
+                    look_up_stop(state, lon, lat);
+                });
             },
             move |from_id, to_id| {
                 if let Some((start, end)) = state.select_free_leg((from_id, to_id)) {
@@ -491,7 +499,8 @@ pub fn App() -> impl IntoView {
             show_link_on_map(link);
         }
         map_bridge::register_enrichment_callbacks(
-            move |lon, lat| {
+            move |lon, lat, name| {
+                state.name_stop(lon, lat, name);
                 state.insert_via_point_smart(lon, lat);
             },
             move |poi_id| {
@@ -519,7 +528,8 @@ pub fn App() -> impl IntoView {
     // Sync waypoints, nogos, polygons, active segments, parcours overlays, and saved free legs to Leaflet
     Effect::new(move |_| {
         let lock_endpoints = state.active_leg.get().is_some();
-        state.waypoints.with(|wpts| map_bridge::sync_waypoints(wpts, lock_endpoints));
+        let names = state.stop_names.read();
+        state.waypoints.with(|wpts| map_bridge::sync_waypoints(wpts, &names, lock_endpoints));
     });
     Effect::new(move |_| {
         state.nogos.with(|nogos| map_bridge::sync_nogos(nogos));

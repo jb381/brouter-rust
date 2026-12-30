@@ -10,6 +10,7 @@ mod parcours;
 mod route_cache;
 mod squadrats;
 mod state;
+mod stop_names;
 mod wasm_client;
 mod wasm_engine;
 mod worker_protocol;

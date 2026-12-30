@@ -88,6 +88,13 @@ pub fn SearchBox(
         open.set(false);
     };
 
+    let add_stop = move |place: &SearchResult| {
+        if let Some(name) = &place.stop_name {
+            state.name_stop(place.lon, place.lat, name.clone());
+        }
+        state.add_waypoint_point(place.lon, place.lat);
+    };
+
     view! {
         <div class=if stop.is_some() { "stop-search" } else { "map-search-box" }>
             <div class="search-input-row">
@@ -161,6 +168,7 @@ pub fn SearchBox(
                             let lat = item.lat;
                             let title = item.title.clone();
                             let subtitle = item.subtitle.clone();
+                            let place = item.clone();
                             view! {
                                 <div class="search-result-row">
                                     <button
@@ -177,7 +185,7 @@ pub fn SearchBox(
                                                 state.reveal_map();
                                             }
                                             if stop.is_some() {
-                                                state.add_waypoint_point(lon, lat);
+                                                add_stop(&item);
                                             }
                                         }
                                     >
@@ -194,7 +202,7 @@ pub fn SearchBox(
                                         class="search-add-btn" hidden=stop.is_some()
                                         title="Add as route waypoint"
                                         on:click=move |_| {
-                                            state.add_waypoint_point(lon, lat);
+                                            add_stop(&place);
                                             map_bridge::pan_to_zoom(lon, lat, 13);
                                             query.set(String::new());
                                             open.set(false);
