@@ -113,6 +113,18 @@ impl DecodedTile {
         self.node_ids.len()
     }
 
+    /// Returns the tile's base coordinate `(lon_base, lat_base)` used for Morton expansion.
+    #[inline]
+    pub fn base_coords(&self) -> (i32, i32) {
+        (self.lon_base, self.lat_base)
+    }
+
+    /// Returns the tile's sorted Morton-coded node IDs.
+    #[inline]
+    pub fn morton_ids(&self) -> &[u32] {
+        &self.node_ids
+    }
+
     #[inline]
     pub fn node_tag_count(&self) -> usize {
         self.node_tags.len()
