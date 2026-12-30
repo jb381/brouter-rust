@@ -84,6 +84,34 @@ test("a fractional default selects the matching option", async ({ page }) => {
   tracker.assertNoErrors();
 });
 
+test("a link may write a setting in another way", async ({ page }) => {
+  const tracker = await openSettings(
+    page,
+    "#map=13/50.0/8.7&profile=tretvieh&profile:gravel_bike=true&profile:consider_traffic=3.0"
+  );
+  await expect(page.getByRole("checkbox", { name: "Gravel bike", exact: true })).toBeChecked();
+  await expect(setting(page, "gravel_bike")).toContainText("Default: off");
+  await expect(page.getByRole("combobox", { name: "Consider traffic", exact: true })).toHaveValue("3");
+  tracker.assertNoErrors();
+});
+
+test("going back to a default by hand leaves nothing to reset", async ({ page }) => {
+  const tracker = await openSettings(page, TEST_ROUTE.hash);
+  const gravel = page.getByRole("checkbox", { name: "Gravel bike", exact: true });
+  const cost = page.getByRole("spinbutton", { name: "Uphill cost", exact: true });
+  await gravel.check();
+  await expect(page).toHaveURL(/profile:gravel_bike=1/);
+  await gravel.uncheck();
+  await expect(page).not.toHaveURL(/profile:/);
+  await expect(page.getByRole("button", { name: "Reset all" })).toHaveCount(0);
+
+  await cost.fill("1e40");
+  await cost.press("Tab");
+  await expect(cost).toHaveValue("64");
+  await expect(page).not.toHaveURL(/profile:/);
+  tracker.assertNoErrors();
+});
+
 for (const viewport of [{ width: 390, height: 780 }, { width: 320, height: 640 }]) {
   test(`fits a ${viewport.width} px phone with large controls`, async ({ page }) => {
     await page.setViewportSize(viewport);

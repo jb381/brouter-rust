@@ -30,6 +30,15 @@ fn setting_label(name: &str) -> String {
     label
 }
 
+/// Reads a setting the way the routing profiles do, where a link may also say `true` or `false`.
+fn setting_number(value: &str) -> Option<f32> {
+    match value.trim() {
+        "true" => Some(1.0),
+        "false" => Some(0.0),
+        number => number.parse().ok().filter(|n: &f32| n.is_finite()),
+    }
+}
+
 /// The default the way the control writes it, so both can be compared.
 fn control_default(meta: &ProfileParamMeta) -> String {
     match &meta.param_type {
@@ -86,9 +95,11 @@ fn ProfileSetting(state: UiState, index: usize, meta: ProfileParamMeta) -> impl 
             .map_or_else(|| default.clone(), |(_, text)| text.clone()),
     };
     let name = StoredValue::new(meta.name.clone());
+    let default_number = setting_number(&default);
     let set = move |value: Option<String>| {
         state.param_overrides.update(|m| {
-            match value {
+            // The default needs no entry, neither in the link nor for "Reset all".
+            match value.filter(|value| setting_number(value) != default_number) {
                 Some(value) => m.insert(name.get_value(), value),
                 None => m.remove(&name.get_value()),
             };
@@ -102,8 +113,8 @@ fn ProfileSetting(state: UiState, index: usize, meta: ProfileParamMeta) -> impl 
             .unwrap_or_else(|| fallback.clone())
     };
     let current = value.clone();
-    let default_number = default.parse::<f32>().ok();
-    let changed = Memo::new(move |_| current().parse::<f32>().ok() != default_number);
+    let number = Memo::new(move |_| setting_number(&current()));
+    let changed = Memo::new(move |_| number.get() != default_number);
 
     let has_long_option = matches!(&meta.param_type, ParamType::Choice { options }
         if options.iter().any(|(_, text)| text.chars().count() > 34));
@@ -115,14 +126,16 @@ fn ProfileSetting(state: UiState, index: usize, meta: ProfileParamMeta) -> impl 
                 type="checkbox"
                 aria-labelledby=name_id.clone()
                 aria-describedby=described_by
-                prop:checked=move || value().parse().unwrap_or(meta.default_value) != 0.0
+                prop:checked=move || number.get().unwrap_or(meta.default_value) != 0.0
                 on:change=move |ev| {
                     set(Some(if event_target_checked(&ev) { "1" } else { "0" }.to_owned()));
                 }
             />
         }
         .into_any(),
-        ParamType::Number => view! {
+        ParamType::Number => {
+            let used = value.clone();
+            view! {
             <input
                 id=id.clone()
                 type="number"
@@ -133,29 +146,42 @@ fn ProfileSetting(state: UiState, index: usize, meta: ProfileParamMeta) -> impl 
                 on:change=move |ev| {
                     let raw = event_target_value(&ev);
                     let trimmed = raw.trim();
-                    let valid = trimmed.parse::<f64>().is_ok_and(f64::is_finite);
-                    set(valid.then(|| trimmed.to_owned()));
+                    set(setting_number(trimmed).map(|_| trimmed.to_owned()));
+                    // An entry that cannot be used must not stay in the field.
+                    event_target::<web_sys::HtmlInputElement>(&ev).set_value(&untrack(&used));
                 }
             />
+            }
         }
         .into_any(),
-        ParamType::Choice { options } => view! {
+        ParamType::Choice { options } => {
+            let values: Vec<_> = options.iter().map(|(value, _)| value.clone()).collect();
+            // A link may write the number of an option in another way, such as 0 for 0.0.
+            let current = Memo::new(move |_| {
+                let number = number.get();
+                values
+                    .iter()
+                    .find(|value| number.is_some() && setting_number(value) == number)
+                    .cloned()
+                    .unwrap_or_else(&value)
+            });
+            view! {
             <select
                 id=id.clone()
                 class:long=has_long_option
                 aria-labelledby=name_id.clone()
                 aria-describedby=described_by
-                prop:value=value.clone()
+                prop:value=current
                 on:change=move |ev| set(Some(event_target_value(&ev)))
             >
                 {options.into_iter().map(|(option, text)| {
-                    let current = value.clone();
                     let selected = option.clone();
                     view! {
-                        <option value=option selected=move || current() == selected>{text}</option>
+                        <option value=option selected=move || current.read() == selected>{text}</option>
                     }
                 }).collect_view()}
             </select>
+            }
         }
         .into_any(),
     };
@@ -206,6 +232,20 @@ mod tests {
             ("S_C_x", "Air drag"),
         ] {
             assert_eq!(setting_label(name), label);
+        }
+    }
+
+    #[test]
+    fn settings_are_read_like_the_routing_profiles_read_them() {
+        for (value, number) in [
+            ("true", Some(1.0)),
+            ("false", Some(0.0)),
+            (" 0.10 ", Some(0.1)),
+            ("1e40", None),
+            ("NaN", None),
+            ("", None),
+        ] {
+            assert_eq!(setting_number(value), number, "{value}");
         }
     }
 
