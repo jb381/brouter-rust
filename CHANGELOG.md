@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Faster elevation selection on the map**: Dragging a range on the elevation chart now passes Leaflet only the visible selection vertices, pre-projected once per route and thinned to current-zoom pixels, updating at most once per animation frame and recomputing on zoom or view changes (`brouter-ui`).
+
 ## [1.1.0] - Faster routing, shared service layer, persistent profile storage, and Cloud Run sizing
 
 ### Added
