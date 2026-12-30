@@ -1246,7 +1246,7 @@ pub fn App() -> impl IntoView {
                             <button
                                 class="tool-btn"
                                 class:tool-active=move || state.draw_mode.get() == DrawMode::Waypoint && !state.roundtrip_open.get() && !state.squadrats_popover_open.get()
-                                aria-label="Add waypoint"
+                                aria-label="Add stop"
                                 on:click=move |_| {
                                     state.roundtrip_open.set(false);
                                     state.draw_mode.set(DrawMode::Waypoint);

@@ -37,13 +37,13 @@ test("reorder stops by touch on a small phone", async ({ page }) => {
     return range.getClientRects().length;
   });
   expect(lines).toBeLessThanOrEqual(2);
-  const moveUp = rows.last().getByTitle("Move waypoint up");
+  const moveUp = rows.last().getByTitle("Move stop up");
   await expect(moveUp).toBeInViewport({ ratio: 1 });
   const box = await moveUp.boundingBox();
   expect(Math.min(box.width, box.height)).toBeGreaterThanOrEqual(44);
   await moveUp.tap();
   await expect(coords).toHaveText(original.reverse());
-  await expect(rows.first().getByTitle("Remove waypoint")).toBeInViewport({ ratio: 1 });
+  await expect(rows.first().getByTitle("Remove stop")).toBeInViewport({ ratio: 1 });
   await coords.first().tap();
   await expect(page.locator("#planner")).toBeHidden();
   await page.getByRole("button", { name: "Open planner" }).tap();
