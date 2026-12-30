@@ -156,9 +156,9 @@ test.describe("touch", () => {
   test("while an avoid area is drawn, a tap on a stop places a corner", async ({ page }) => {
     const tracker = await openRoute(page);
     await page.getByRole("button", { name: "Tools", exact: true }).tap();
-    await page.getByRole("button", { name: "Avoid a polygon" }).tap();
+    await page.getByRole("button", { name: /^(Avoid a polygon|Draw area to avoid)$/ }).tap();
     await pins(page).nth(1).tap();
-    await expect(page.locator(".nogo-floating-pill")).toContainText("1 pts");
+    await expect(page.locator(".nogo-floating-pill")).toContainText(/\b1 (pts|corner)\b/);
     await expect(popup(page)).toHaveCount(0);
     await expect(pins(page)).toHaveCount(3);
     tracker.assertNoErrors();
