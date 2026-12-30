@@ -18,6 +18,24 @@ async function waitSummary(page, expected, timeout = 20_000) {
   await expect(page.locator(".map-loading-pill")).toHaveCount(0);
 }
 
+// On the small CI map, alternatives and profiles can produce the same route. Give each request
+// URL its own length so the summary always tells which route is shown.
+async function labelRoutes(page) {
+  const lengths = new Map();
+  await page.route(ROUTE_CALL, async (route) => {
+    const url = route.request().url();
+    if (!lengths.has(url)) lengths.set(url, 2000 + lengths.size * 500);
+    try {
+      const response = await route.fetch();
+      const json = await response.json();
+      json.features[0].properties["track-length"] = String(lengths.get(url));
+      await route.fulfill({ response, json });
+    } catch {
+      await route.abort().catch(() => {});
+    }
+  });
+}
+
 function countProfileRequests(page, predicate) {
   const state = { count: 0 };
   const handler = (req) => {
@@ -35,9 +53,10 @@ test.describe("11 · Route cache reuse & invalidation", () => {
     page,
   }) => {
     const tracker = await setupPage(page);
+    await labelRoutes(page);
     await openApp(page, TEST_ROUTE.hash);
-    const initialSummary = (await page.locator(".nav-stat-strong").textContent())?.trim();
     await waitForRouteSummary(page);
+    const initialSummary = await routeSummary(page);
     await openPlanner(page);
 
     // Each alternative is requested once, then switching back to either is a cache hit.
@@ -165,6 +184,7 @@ test.describe("11 · Route cache reuse & invalidation", () => {
     context,
   }) => {
     const tracker = await setupPage(page);
+    await labelRoutes(page);
     await openApp(page, TEST_ROUTE.hash);
     await waitForRouteSummary(page);
     const mainSummary = await routeSummary(page);
@@ -179,6 +199,7 @@ test.describe("11 · Route cache reuse & invalidation", () => {
     const alt1Summary = await routeSummary(page);
     expect(alt1Summary).not.toBe(mainSummary);
 
+    await page.unroute(ROUTE_CALL);
     await context.setOffline(true);
     const requests = countProfileRequests(page, () => true);
     await page.getByRole("button", { name: "Main route" }).click();
@@ -225,10 +246,15 @@ test.describe("11 · Route cache reuse & invalidation", () => {
       `#map=${TEST_ROUTE.zoom}/${TEST_ROUTE.mid.lat}/${TEST_ROUTE.mid.lon}` +
       `&lonlats=${TEST_ROUTE.a.lon},${TEST_ROUTE.a.lat};${TEST_ROUTE.b.lon},${TEST_ROUTE.b.lat}` +
       `&profile=${customId}`;
+    // The cost differs between the two profiles even where the small CI map has only one route.
+    const cost = async (response) => (await response.json()).features[0].properties.cost;
+    const directUrl =
+      `/brouter?lonlats=${TEST_ROUTE.a.lon},${TEST_ROUTE.a.lat}|${TEST_ROUTE.b.lon},${TEST_ROUTE.b.lat}` +
+      `&profile=${customId}&alternativeidx=0&format=geojson&timode=0`;
+    const costBefore = await cost(await request.get(directUrl));
     await openApp(page, hash);
     await waitForRouteSummary(page);
     await openPlanner(page);
-    const before = parseDistanceMeters(await routeSummary(page));
 
     upload = await request.post(`/brouter/profile/${customId}`, {
       data: fastProfile,
@@ -249,18 +275,14 @@ test.describe("11 · Route cache reuse & invalidation", () => {
     );
     await page.getByTitle("Undo (Ctrl+Z)").click();
     expect((await undoResponse).status()).toBe(200);
+    expect(await cost(await undoResponse)).not.toBe(costBefore);
     await waitForRouteSummary(page);
     const after = parseDistanceMeters(await routeSummary(page));
-    const expected = await request.get(
-      `/brouter?lonlats=${TEST_ROUTE.a.lon},${TEST_ROUTE.a.lat}|${TEST_ROUTE.b.lon},${TEST_ROUTE.b.lat}` +
-        `&profile=${customId}&alternativeidx=0&format=geojson&timode=0`
-    );
+    const expected = await request.get(directUrl);
     const trackLength = Number(
       (await expected.json()).features?.[0]?.properties?.["track-length"]
     );
-    expect(after).not.toBe(before);
     expect(Math.abs(after - trackLength)).toBeLessThanOrEqual(15);
-    expect(Math.abs(after - before)).toBeGreaterThan(10);
 
     tracker.assertNoErrors();
   });
