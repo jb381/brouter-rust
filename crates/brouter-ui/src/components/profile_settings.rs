@@ -97,9 +97,11 @@ fn ProfileSetting(state: UiState, index: usize, meta: ProfileParamMeta) -> impl 
     let name = StoredValue::new(meta.name.clone());
     let default_number = setting_number(&default);
     let set = move |value: Option<String>| {
+        // The default needs no entry, neither in the link nor for "Reset all". An edited script
+        // can have other defaults than the ones shown here, so there every value is sent.
+        let edited = state.custom_profile_id.with_untracked(Option::is_some);
         state.param_overrides.update(|m| {
-            // The default needs no entry, neither in the link nor for "Reset all".
-            match value.filter(|value| setting_number(value) != default_number) {
+            match value.filter(|value| edited || setting_number(value) != default_number) {
                 Some(value) => m.insert(name.get_value(), value),
                 None => m.remove(&name.get_value()),
             };

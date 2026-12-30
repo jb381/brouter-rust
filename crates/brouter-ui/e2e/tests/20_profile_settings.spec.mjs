@@ -112,6 +112,32 @@ test("going back to a default by hand leaves nothing to reset", async ({ page })
   tracker.assertNoErrors();
 });
 
+test("with an edited script, a value equal to the usual default is still sent", async ({ page }) => {
+  const tracker = await openSettings(page, TEST_ROUTE.hash);
+  await waitForRouteSummary(page);
+  await page.getByRole("button", { name: "Edit .brf" }).click();
+  const dialog = page.getByRole("dialog", { name: "Profile editor" });
+  const source = dialog.getByLabel("Profile source");
+  await expect(source).toHaveValue(/uphillcost/);
+  // The edited script has another default than the settings know.
+  const edited = (await source.inputValue()).replace(/(assign\s+uphillcost\s*=?\s*)64/, "$190");
+  expect(edited).not.toBe(await source.inputValue());
+  await source.fill(edited);
+  await dialog.getByRole("button", { name: "Compile and apply" }).click();
+  await expect(page.locator(".custom-badge-row")).toContainText("Active: custom_");
+
+  const cost = page.getByRole("spinbutton", { name: "Uphill cost", exact: true });
+  await cost.fill("65");
+  await cost.press("Tab");
+  const request = page.waitForRequest((r) => r.url().includes("/brouter?") && r.url().includes("uphillcost=64"));
+  await cost.fill("64");
+  await cost.press("Tab");
+  await request;
+  await page.getByRole("button", { name: "Reset all" }).click();
+  await expect(page).not.toHaveURL(/profile:/);
+  tracker.assertNoErrors();
+});
+
 for (const viewport of [{ width: 390, height: 780 }, { width: 320, height: 640 }]) {
   test(`fits a ${viewport.width} px phone with large controls`, async ({ page }) => {
     await page.setViewportSize(viewport);
