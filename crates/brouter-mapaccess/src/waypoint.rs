@@ -246,6 +246,7 @@ pub struct WaypointMatcherImpl<'a> {
     any_update: bool,
     use_as_start_way: bool,
     max_distance: f64,
+    state_version: u64,
 }
 
 /// Returns whether waypoint `idx` borders at least one routed leg (or is a non-direct single query)
@@ -313,6 +314,7 @@ impl<'a> WaypointMatcherImpl<'a> {
             any_update: false,
             use_as_start_way: true,
             max_distance,
+            state_version: 0,
         };
         matcher.recompute_union();
         matcher
@@ -526,6 +528,7 @@ impl WaypointMatcher for WaypointMatcherImpl<'_> {
         if !self.any_update {
             return;
         }
+        self.state_version = self.state_version.wrapping_add(1);
         let start_c = RawCoord::new(self.lon_start, self.lat_start);
         let target_c = RawCoord::new(self.lon_target, self.lat_target);
 
@@ -584,6 +587,10 @@ impl WaypointMatcher for WaypointMatcherImpl<'_> {
                 }
             }
         }
+    }
+
+    fn state_version(&self) -> u64 {
+        self.state_version
     }
 }
 

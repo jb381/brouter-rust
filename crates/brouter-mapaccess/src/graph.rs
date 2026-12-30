@@ -1238,6 +1238,21 @@ struct CachedOsmFile {
     canonical_name: String,
 }
 
+/// Matcher state after replaying one tile in the current matching epoch.
+#[derive(Debug, Clone)]
+struct MatchedTileState {
+    epoch: u64,
+    /// Matcher state version after this tile's replay. A repeat replay from the same state is
+    /// a no-op (including equal-radius ties), so it can be skipped.
+    version: u64,
+    /// Whether this tile was loaded with `resolve_reverse = true` and its pending reverse
+    /// targets were resolved (or are being resolved).
+    resolved_reverse: bool,
+    /// Reverse-link targets dropped by a recursive `resolve_reverse = false` load; a later
+    /// normal load must still resolve them even when the tile replay itself is skipped.
+    unresolved_reverse: Vec<RawCoord>,
+}
+
 /// Per-degree-square bitset of woven sub-tiles (inline `[u64; 16]` for standard `divisor == 32`).
 #[derive(Debug)]
 enum WovenTileBits {
@@ -1300,6 +1315,10 @@ pub struct NodesCache {
     /// after [`Self::reset_graph`] load them again.
     tiles: HashMap<(i32, i32, usize), Arc<DecodedTile>, FastBuildHasher>,
     tiles_bytes: usize,
+    /// Epoch of the active waypoint-matching pass; tiles matched in the same pass are not
+    /// replayed again for the same matcher while its state is unchanged.
+    match_epoch: u64,
+    tile_match_state: HashMap<(i32, i32, usize), MatchedTileState, FastBuildHasher>,
     pub arena: GraphArena,
     pub first_file_access_failed: bool,
     pub first_file_access_name: Option<String>,
@@ -1320,6 +1339,8 @@ impl NodesCache {
             weave_scratch: WeaveScratch::default(),
             tiles: HashMap::default(),
             tiles_bytes: 0,
+            match_epoch: 0,
+            tile_match_state: HashMap::default(),
             arena: GraphArena::new(),
             first_file_access_failed: false,
             first_file_access_name: None,
@@ -1342,6 +1363,7 @@ impl NodesCache {
         }
         self.first_file_access_failed = false;
         self.first_file_access_name = None;
+        self.tile_match_state.clear();
     }
 
     #[inline]
@@ -1449,33 +1471,79 @@ impl NodesCache {
         if was_woven && !force_rematch {
             return Ok(true);
         }
-
-        let osmf = Arc::clone(&self.osm_files.get(&(lon_degree, lat_degree)).unwrap().file);
-        let Some(tile) = self.read_tile(&osmf, sub_idx)? else {
-            self.mark_woven(lon_degree, lat_degree, sub_idx, divisor);
-            return Ok(true);
-        };
-
-        way_eval.set_decode_forbidden(self.detailed);
+        let tile_key = (lon_degree, lat_degree, sub_idx);
+        let had_matcher = matcher.is_some();
         let mut unresolved_reverse: Vec<RawCoord> = Vec::new();
-        let tile_matcher = matcher.as_mut().map(|m| &mut **m as &mut dyn WaypointMatcher);
-        if was_woven {
-            // Already woven; run waypoint matcher pass over tile while resolving reverse geometry from arena
-            let mut visitor = MatchOnlyVisitor {
-                arena: &self.arena,
-                scratch: &mut self.weave_scratch,
-                unresolved_reverse: &mut unresolved_reverse,
-            };
-            tile.replay(way_eval, tile_matcher, &mut visitor)?;
+        let mut skipped_replay = false;
+        // A repeat replay from the exact same matcher state (same radii, crosspoints and
+        // candidate lists) cannot improve or tie anything, because the first replay already
+        // processed every link against this state. Equal-radius ties would otherwise depend on
+        // which tile was visited last. If a recursive `resolve_reverse = false` load dropped
+        // reverse targets, preserve them and resolve them on the next normal load.
+        if was_woven
+            && force_rematch
+            && self.match_epoch != 0
+            && let Some(m) = matcher.as_ref()
+            && let Some(state) = self.tile_match_state.get(&tile_key)
+            && state.epoch == self.match_epoch
+            && state.version == m.state_version()
+        {
+            skipped_replay = true;
+            if resolve_reverse && !state.resolved_reverse {
+                unresolved_reverse = state.unresolved_reverse.clone();
+            }
+        }
+        if skipped_replay {
+            if resolve_reverse
+                && let Some(state) = self.tile_match_state.get_mut(&tile_key)
+            {
+                state.resolved_reverse = true;
+                state.unresolved_reverse.clear();
+            }
         } else {
-            let mut visitor = DirectWeaveVisitor {
-                arena: &mut self.arena,
-                scratch: &mut self.weave_scratch,
-                unresolved_reverse: &mut unresolved_reverse,
-                cell_size,
+            let osmf = Arc::clone(&self.osm_files.get(&(lon_degree, lat_degree)).unwrap().file);
+            let Some(tile) = self.read_tile(&osmf, sub_idx)? else {
+                self.mark_woven(lon_degree, lat_degree, sub_idx, divisor);
+                return Ok(true);
             };
-            tile.replay(way_eval, tile_matcher, &mut visitor)?;
-            self.mark_woven(lon_degree, lat_degree, sub_idx, divisor);
+
+            way_eval.set_decode_forbidden(self.detailed);
+            let tile_matcher = matcher.as_mut().map(|m| &mut **m as &mut dyn WaypointMatcher);
+            if was_woven {
+                // Already woven; run waypoint matcher pass over tile while resolving reverse geometry from arena
+                let mut visitor = MatchOnlyVisitor {
+                    arena: &self.arena,
+                    scratch: &mut self.weave_scratch,
+                    unresolved_reverse: &mut unresolved_reverse,
+                };
+                tile.replay(way_eval, tile_matcher, &mut visitor)?;
+            } else {
+                let mut visitor = DirectWeaveVisitor {
+                    arena: &mut self.arena,
+                    scratch: &mut self.weave_scratch,
+                    unresolved_reverse: &mut unresolved_reverse,
+                    cell_size,
+                };
+                tile.replay(way_eval, tile_matcher, &mut visitor)?;
+                self.mark_woven(lon_degree, lat_degree, sub_idx, divisor);
+            }
+            if had_matcher && self.match_epoch != 0 {
+                let version = matcher.as_ref().map_or(0, |m| m.state_version());
+                let pending = if resolve_reverse {
+                    Vec::new()
+                } else {
+                    unresolved_reverse.clone()
+                };
+                self.tile_match_state.insert(
+                    tile_key,
+                    MatchedTileState {
+                        epoch: self.match_epoch,
+                        version,
+                        resolved_reverse: resolve_reverse,
+                        unresolved_reverse: pending,
+                    },
+                );
+            }
         }
 
         if resolve_reverse
@@ -1588,6 +1656,7 @@ impl NodesCache {
             return Ok(true);
         }
 
+        self.match_epoch = self.match_epoch.wrapping_add(1).max(1);
         let wp_coords: Vec<RawCoord> = waypoints.iter().map(|w| w.waypoint).collect();
         let use_dynamic = max_distance < 0.0;
 
@@ -1724,6 +1793,121 @@ mod tests {
             self.transfers.push((ilon, ilat));
         }
         fn end(&mut self) {}
+    }
+
+    #[test]
+    fn recursive_reverse_load_preserves_pending_reverse_targets() {
+        use crate::rd5_diff::write_rd5_container_with_minor;
+        use crate::source::MemorySegmentSource;
+        use brouter_expressions::{CompiledProfile, LookupMetadata, WayEvaluator};
+        use brouter_codec::MicroCacheBuilder;
+
+        #[derive(Default)]
+        struct StartedMatcher {
+            starts: Vec<RawCoord>,
+        }
+        impl WaypointMatcher for StartedMatcher {
+            fn start(&mut self, ilon_start: i32, ilat_start: i32, _: i32, _: i32, _: bool) -> bool {
+                self.starts.push(RawCoord::new(ilon_start, ilat_start));
+                true
+            }
+            fn transfer_node(&mut self, _: i32, _: i32) {}
+            fn end(&mut self) {}
+        }
+
+        let lookups = LookupMetadata::from_file(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/profiles2/lookups.dat"
+        ))
+        .unwrap();
+        let profile = Arc::new(
+            CompiledProfile::compile(
+                "dummy",
+                include_str!("../../../fixtures/profiles2/dummy.brf"),
+                Arc::new(lookups.clone()),
+                &HashMap::new(),
+                false,
+            )
+            .unwrap(),
+        );
+        let mut way_eval = WayEvaluator::new(profile);
+
+        let mut ld = lookups.way.new_lookup_data();
+        lookups
+            .way
+            .add_tag_to_data("highway", "residential", &mut ld);
+        let tags = lookups.way.encode(&ld).unwrap();
+
+        let divisor = 32i32;
+        let cell = 1_000_000 / divisor;
+        let lon_deg = 180i32;
+        let lat_deg = 90i32;
+        let coord = |sub_x: i32, sub_y: i32| {
+            RawCoord::new(
+                (lon_deg * divisor + sub_x) * cell + 1000,
+                (lat_deg * divisor + sub_y) * cell + 1000,
+            )
+        };
+        let node_a = coord(10, 10);
+        let node_b = coord(11, 10);
+        let node_c = coord(12, 10);
+
+        let make_tile = |sub_x: i32, sub_y: i32, node: RawCoord, links: &[(RawCoord, bool)]| {
+            let mut b =
+                MicroCacheBuilder::new(lon_deg * divisor + sub_x, lat_deg * divisor + sub_y, divisor);
+            {
+                let w = b.writer_mut();
+                w.write_bool(false);
+                w.write_i16(0);
+                w.write_var_bytes(None);
+                for &(target, is_reverse) in links {
+                    let ph = w.write_size_placeholder();
+                    w.write_var_i32(target.ilon - node.ilon);
+                    w.write_var_i32(target.ilat - node.ilat);
+                    w.write_mode_and_desc(is_reverse, Some(&tags));
+                    w.inject_size(ph);
+                }
+            }
+            b.finish_node(node.pack_id());
+            b.finish().encode().unwrap()
+        };
+
+        let mut subs = vec![None; 1024];
+        subs[(10 * divisor + 10) as usize] = Some(make_tile(10, 10, node_a, &[(node_b, true)]));
+        subs[(10 * divisor + 11) as usize] = Some(make_tile(11, 10, node_b, &[(node_c, true)]));
+        subs[(10 * divisor + 12) as usize] = Some(make_tile(12, 10, node_c, &[(node_b, false)]));
+        let mut degrees: [Option<Vec<Option<Vec<u8>>>>; 25] = std::array::from_fn(|_| None);
+        degrees[0] = Some(subs);
+        let bytes = write_rd5_container_with_minor(11, 0, 1_700_000_000, 3, &degrees);
+        let mut mem = MemorySegmentSource::new();
+        mem.insert("E0_N0", bytes);
+        let source: Arc<dyn SegmentSource> = Arc::new(mem);
+        let mut cache = NodesCache::new(source, 11, true);
+        cache.match_epoch = 1;
+
+        let mut matcher = StartedMatcher::default();
+        // Center tile A recursively loads B with resolve_reverse = false, dropping B's target C.
+        cache
+            .load_tile_for(
+                node_a.ilon,
+                node_a.ilat,
+                &mut way_eval,
+                Some(&mut matcher),
+                true,
+            )
+            .unwrap();
+        assert!(!matcher.starts.contains(&node_c));
+        // A later normal load of B must still resolve B's pending reverse target C.
+        cache
+            .load_tile_for(
+                node_b.ilon,
+                node_b.ilat,
+                &mut way_eval,
+                Some(&mut matcher),
+                true,
+            )
+            .unwrap();
+        assert!(matcher.starts.contains(&node_c));
     }
 
     #[test]

@@ -33,4 +33,10 @@ pub trait WaypointMatcher {
     fn transfer_node(&mut self, ilon: i32, ilat: i32);
 
     fn end(&mut self);
+
+    /// Monotonic version of persistent matcher state (waypoint radii, crosspoints and candidate
+    /// lists). Repeat tile replays may only be skipped while this stays unchanged.
+    fn state_version(&self) -> u64 {
+        0
+    }
 }
