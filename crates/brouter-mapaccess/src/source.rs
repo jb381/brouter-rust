@@ -308,7 +308,7 @@ mod native {
     use super::*;
     use std::fs::File;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Mutex, RwLock};
     use std::time::SystemTime;
 
@@ -387,6 +387,14 @@ mod native {
     }
 
     impl SegFileStamp {
+        fn describes(&self, opened: &FileStamp) -> bool {
+            #[cfg(unix)]
+            if (self.dev, self.ino) != (opened.dev, opened.ino) {
+                return false;
+            }
+            self.len == opened.len && self.modified == opened.modified
+        }
+
         fn from_meta(meta: &std::fs::Metadata) -> Self {
             Self {
                 len: meta.len(),
@@ -404,6 +412,7 @@ mod native {
     #[derive(Debug, Clone)]
     struct CachedSegmentsList {
         scanned_at: std::time::Instant,
+        stamps_validated_at: std::time::Instant,
         dir_stamp: Option<DirStamp>,
         epoch: u64,
         revision: u64,
@@ -411,6 +420,16 @@ mod native {
         /// Per-file `(filename, stamp)` pairs so in-place overwrites/deletes invalidate
         /// the cached listing even when the parent directory mtime does not change.
         files: Arc<Vec<(String, SegFileStamp)>>,
+    }
+
+    /// Per-file stamp checks are throttled to this interval on hot route-cache lookups;
+    /// directory stamps are still checked on every call.
+    const SEGMENT_STAMP_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+    enum CachedEntryState {
+        Fresh(CachedSegmentsList),
+        Stale(CachedSegmentsList),
+        Invalid,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -703,6 +722,8 @@ mod native {
         segments_list_cache: Arc<RwLock<Option<CachedSegmentsList>>>,
         segments_list_epoch: Arc<AtomicU64>,
         segments_list_revision: Arc<AtomicU64>,
+        segments_list_refreshing: Arc<AtomicBool>,
+        segments_list_scan: Arc<Mutex<()>>,
     }
 
     impl FileSegmentSource {
@@ -715,6 +736,8 @@ mod native {
                 segments_list_cache: Arc::new(RwLock::new(None)),
                 segments_list_epoch: Arc::new(AtomicU64::new(0)),
                 segments_list_revision: Arc::new(AtomicU64::new(1)),
+                segments_list_refreshing: Arc::new(AtomicBool::new(false)),
+                segments_list_scan: Arc::new(Mutex::new(())),
             }
         }
 
@@ -727,38 +750,117 @@ mod native {
             }
         }
 
-        fn cached_entry_if_valid(&self, epoch: u64) -> Option<CachedSegmentsList> {
+        /// Drops the cached listing if it does not describe the file that was just opened, so
+        /// its revision never stands for map data that differs from what routes read.
+        fn check_listing_covers(&self, base_name: &str, opened: &FileStamp) {
+            let outdated = self.segments_list_cache.read().is_ok_and(|guard| {
+                guard.as_ref().is_some_and(|entry| {
+                    !entry.files.iter().any(|(name, stamp)| {
+                        name.strip_suffix(".rd5") == Some(base_name) && stamp.describes(opened)
+                    })
+                })
+            });
+            if outdated {
+                self.invalidate_segments_list();
+            }
+        }
+
+        fn cached_entry_state(&self, epoch: u64, force_stamp_check: bool) -> CachedEntryState {
             let entry = {
-                let guard = self.segments_list_cache.read().ok()?;
-                let entry = guard.as_ref()?;
-                // Some mounted filesystems do not change the directory stamp on add.
-                if entry.epoch != epoch || entry.scanned_at.elapsed().as_secs() >= 30 {
-                    return None;
+                let guard = match self.segments_list_cache.read() {
+                    Ok(guard) => guard,
+                    Err(_) => return CachedEntryState::Invalid,
+                };
+                let Some(entry) = guard.as_ref() else {
+                    return CachedEntryState::Invalid;
+                };
+                if entry.epoch != epoch {
+                    return CachedEntryState::Invalid;
                 }
                 entry.clone()
             };
             let current_dir_stamp = DirStamp::from_path(&self.primary_dir);
             if entry.dir_stamp != current_dir_stamp {
-                return None;
+                return CachedEntryState::Invalid;
             }
-            for (name, expected) in entry.files.iter() {
-                let path = self.primary_dir.join(name);
-                let Ok(meta) = std::fs::metadata(&path) else {
-                    return None;
-                };
-                if !meta.is_file() || SegFileStamp::from_meta(&meta) != *expected {
-                    return None;
+            let now = std::time::Instant::now();
+            if force_stamp_check
+                || entry.stamps_validated_at.elapsed() >= SEGMENT_STAMP_CHECK_INTERVAL
+            {
+                for (name, expected) in entry.files.iter() {
+                    let path = self.primary_dir.join(name);
+                    let Ok(meta) = std::fs::metadata(&path) else {
+                        return CachedEntryState::Invalid;
+                    };
+                    if !meta.is_file() || SegFileStamp::from_meta(&meta) != *expected {
+                        return CachedEntryState::Invalid;
+                    }
+                }
+                if let Ok(mut guard) = self.segments_list_cache.write()
+                    && let Some(current) = guard.as_mut()
+                    && current.epoch == epoch
+                    && current.revision == entry.revision
+                {
+                    current.stamps_validated_at = now;
                 }
             }
-            Some(entry)
+            // Some mounted filesystems do not change the directory stamp on add; the listing
+            // TTL bounds how long a newly added tile can remain invisible.
+            if entry.scanned_at.elapsed().as_secs() >= 30 {
+                CachedEntryState::Stale(entry)
+            } else {
+                CachedEntryState::Fresh(entry)
+            }
         }
 
         /// Fast non-scanning check: returns the cached segment list and revision if the
         /// directory/file metadata stamps and invalidation epoch still match.
         pub fn try_cached_segments_list(&self) -> Option<(Arc<[SegmentBounds]>, u64)> {
             let epoch = self.segments_list_epoch.load(Ordering::Acquire);
-            let entry = self.cached_entry_if_valid(epoch)?;
-            Some((entry.list, entry.revision))
+            let seen_revision = self.segments_list_revision.load(Ordering::Acquire);
+            match self.cached_entry_state(epoch, true) {
+                CachedEntryState::Fresh(entry) => Some((entry.list, entry.revision)),
+                CachedEntryState::Stale(_) => None,
+                CachedEntryState::Invalid => {
+                    // Force the caller's following list_segments_cached() to rescan synchronously
+                    // instead of trusting a valid-looking stamp timestamp. A listing that
+                    // another thread installed meanwhile stays.
+                    if let Ok(mut guard) = self.segments_list_cache.write()
+                        && guard.as_ref().is_some_and(|entry| entry.revision <= seen_revision)
+                    {
+                        // A scan that is still running may have seen the old files.
+                        self.segments_list_epoch.fetch_add(1, Ordering::AcqRel);
+                        *guard = None;
+                    }
+                    None
+                }
+            }
+        }
+
+        fn spawn_segments_list_refresh(&self, epoch: u64) {
+            if self.segments_list_refreshing.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            struct ResetOnDrop(Arc<AtomicBool>);
+            impl Drop for ResetOnDrop {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let reset = ResetOnDrop(Arc::clone(&self.segments_list_refreshing));
+            let source = self.clone();
+            let _ = std::thread::Builder::new()
+                .name("segment-list-refresh".into())
+                .spawn(move || {
+                    let _reset = reset;
+                    let _scan = source
+                        .segments_list_scan
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if source.segments_list_epoch.load(Ordering::Acquire) == epoch {
+                        let _ = source.scan_and_install_segments_list(epoch);
+                    }
+                });
         }
 
         fn scan_segments_dir(&self) -> Option<SegmentScan> {
@@ -794,6 +896,52 @@ mod native {
             out.sort_by(|a, b| a.name.cmp(&b.name));
             files.sort_by(|a, b| a.0.cmp(&b.0));
             Some((out, files))
+        }
+
+        fn scan_and_install_segments_list(&self, epoch: u64) -> (Arc<[SegmentBounds]>, Option<u64>) {
+            let dir_stamp = DirStamp::from_path(&self.primary_dir);
+            let Some((scanned_vec, files_vec)) = self.scan_segments_dir() else {
+                // Never cache a transient read_dir/entry failure as an empty listing.
+                return (Arc::from([]), None);
+            };
+            let scanned: Arc<[SegmentBounds]> = Arc::from(scanned_vec);
+            let files = Arc::new(files_vec);
+            let post_epoch = self.segments_list_epoch.load(Ordering::Acquire);
+            let post_stamp = DirStamp::from_path(&self.primary_dir);
+            if post_epoch == epoch
+                && post_stamp == dir_stamp
+                && let Ok(mut guard) = self.segments_list_cache.write()
+            {
+                // Re-check the epoch under the write lock so a racing invalidation can
+                // never be overwritten by a stale scan, and allocate the revision while
+                // holding the lock so revisions are monotonic with cache install order.
+                if self.segments_list_epoch.load(Ordering::Acquire) == epoch {
+                    if let Some(existing) = guard.as_mut()
+                        && existing.epoch == epoch
+                        && existing.dir_stamp == dir_stamp
+                        && existing.files.as_slice() == files.as_slice()
+                    {
+                        // Keep the revision stable on identical periodic or concurrent scans.
+                        let now = std::time::Instant::now();
+                        existing.scanned_at = now;
+                        existing.stamps_validated_at = now;
+                        return (Arc::clone(&existing.list), Some(existing.revision));
+                    }
+                    let revision = self.segments_list_revision.fetch_add(1, Ordering::AcqRel) + 1;
+                    let now = std::time::Instant::now();
+                    *guard = Some(CachedSegmentsList {
+                        scanned_at: now,
+                        stamps_validated_at: now,
+                        dir_stamp,
+                        epoch,
+                        revision,
+                        list: Arc::clone(&scanned),
+                        files,
+                    });
+                    return (scanned, Some(revision));
+                }
+            }
+            (scanned, None)
         }
 
         /// Configures the maximum byte budget for the cross-request 1/32° micro-tile CLOCK cache.
@@ -962,6 +1110,7 @@ mod native {
                 && let Some(cached) = guard.osm.get(&key)
                 && cached.stamp == stamp
             {
+                self.check_listing_covers(&base, &stamp);
                 return cached.open(expected_lookup_version).map(Some);
             }
             let mut guard = self
@@ -974,10 +1123,12 @@ mod native {
             if let Some(cached) = guard.osm.get(&key)
                 && cached.stamp == stamp
             {
+                self.check_listing_covers(&base, &stamp);
                 return cached.open(expected_lookup_version).map(Some);
             }
             let (actual_stamp, pf) =
                 Self::load_physical_locked(&mut guard, &base, &stamp, expected_lookup_version)?;
+            self.check_listing_covers(&base, &actual_stamp);
             let osmf = Arc::new(OsmFile::open(&pf, lon_degree, lat_degree)?);
             osmf.tile_cache_owner
                 .store(self.cache_id, Ordering::Release);
@@ -1029,49 +1180,28 @@ mod native {
 
         fn list_segments_cached(&self) -> (Arc<[SegmentBounds]>, Option<u64>) {
             let epoch = self.segments_list_epoch.load(Ordering::Acquire);
-            if let Some(entry) = self.cached_entry_if_valid(epoch) {
-                return (entry.list, Some(entry.revision));
-            }
-            let dir_stamp = DirStamp::from_path(&self.primary_dir);
-
-            let Some((scanned_vec, files_vec)) = self.scan_segments_dir() else {
-                // Never cache a transient read_dir/entry failure as an empty listing.
-                return (Arc::from([]), None);
-            };
-            let scanned: Arc<[SegmentBounds]> = Arc::from(scanned_vec);
-            let files = Arc::new(files_vec);
-            let post_epoch = self.segments_list_epoch.load(Ordering::Acquire);
-            let post_stamp = DirStamp::from_path(&self.primary_dir);
-            if post_epoch == epoch
-                && post_stamp == dir_stamp
-                && let Ok(mut guard) = self.segments_list_cache.write()
-            {
-                // Re-check the epoch under the write lock so a racing invalidation can
-                // never be overwritten by a stale scan, and allocate the revision while
-                // holding the lock so revisions are monotonic with cache install order.
-                if self.segments_list_epoch.load(Ordering::Acquire) == epoch {
-                    if let Some(existing) = guard.as_mut()
-                        && existing.epoch == epoch
-                        && existing.dir_stamp == dir_stamp
-                        && existing.files.as_slice() == files.as_slice()
-                    {
-                        // Keep the revision stable on identical periodic or concurrent scans.
-                        existing.scanned_at = std::time::Instant::now();
-                        return (Arc::clone(&existing.list), Some(existing.revision));
+            match self.cached_entry_state(epoch, false) {
+                CachedEntryState::Fresh(entry) => (entry.list, Some(entry.revision)),
+                CachedEntryState::Stale(entry) => {
+                    // Keep serving the previous revision while one background thread refreshes.
+                    self.spawn_segments_list_refresh(epoch);
+                    (entry.list, Some(entry.revision))
+                }
+                CachedEntryState::Invalid => {
+                    // Requests that arrive together share one scan of a slow mounted bucket.
+                    let _scan = self
+                        .segments_list_scan
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let epoch = self.segments_list_epoch.load(Ordering::Acquire);
+                    match self.cached_entry_state(epoch, false) {
+                        CachedEntryState::Fresh(entry) | CachedEntryState::Stale(entry) => {
+                            (entry.list, Some(entry.revision))
+                        }
+                        CachedEntryState::Invalid => self.scan_and_install_segments_list(epoch),
                     }
-                    let revision = self.segments_list_revision.fetch_add(1, Ordering::AcqRel) + 1;
-                    *guard = Some(CachedSegmentsList {
-                        scanned_at: std::time::Instant::now(),
-                        dir_stamp,
-                        epoch,
-                        revision,
-                        list: Arc::clone(&scanned),
-                        files,
-                    });
-                    return (scanned, Some(revision));
                 }
             }
-            (scanned, None)
         }
     }
 
@@ -1093,12 +1223,54 @@ mod native {
         };
         expire();
         assert!(source.try_cached_segments_list().is_none());
-        let (files, next_rev) = source.list_segments_cached();
+        // The expired listing is served while a background refresh scans the directory.
+        let (stale_files, stale_rev) = source.list_segments_cached();
+        assert_eq!(stale_rev, rev);
+        assert!(stale_files.is_empty());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let (files, next_rev) = loop {
+            let (files, next_rev) = source.list_segments_cached();
+            if next_rev != rev {
+                break (files, next_rev);
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "background listing refresh did not finish"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
         assert_ne!(rev, next_rev);
         assert_eq!(files[0].size_bytes, 3);
         expire();
         assert_eq!(source.list_segments_cached().1, next_rev);
-        assert!(source.try_cached_segments_list().is_some());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while source.try_cached_segments_list().is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "background listing refresh did not refresh the same revision"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(source.list_segments_cached().1, next_rev);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn replaced_tile_invalidates_cached_listing_immediately() {
+        let dir = std::env::temp_dir().join(format!("segment-replace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("E5_N50.rd5"), vec![1u8; 10]).unwrap();
+        let source = FileSegmentSource::new(&dir);
+        let (initial, rev) = source.list_segments_cached();
+        assert_eq!(initial[0].size_bytes, 10);
+        std::fs::write(dir.join("E5_N50.rd5"), vec![2u8; 20]).unwrap();
+        // The strict fast path checks per-file stamps immediately; the following cached call
+        // rescans synchronously instead of serving the old snapshot.
+        assert!(source.try_cached_segments_list().is_none());
+        let (replaced, next_rev) = source.list_segments_cached();
+        assert_eq!(replaced[0].size_bytes, 20);
+        assert_ne!(next_rev, rev);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
@@ -1145,6 +1317,34 @@ mod tests {
         assert_eq!(removed.as_ptr(), repl_ptr, "insert from Vec<u8> must be zero-copy");
         assert_eq!(src.total_bytes(), 0);
         assert!(src.segment_size("E5_N50").is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn opening_a_replaced_or_new_tile_changes_the_listing_revision_at_once() {
+        let tile = |payload_len: usize| {
+            let mut tiles: [Option<Vec<Option<Vec<u8>>>>; 25] = std::array::from_fn(|_| None);
+            let mut cells = vec![None; 1024];
+            cells[0] = Some(vec![0; payload_len]);
+            tiles[0] = Some(cells);
+            crate::rd5_diff::write_rd5_container(11, 1_700_000_000, 3, &tiles)
+        };
+        let dir = std::env::temp_dir().join(format!("segment-open-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("E5_N50.rd5"), tile(16)).unwrap();
+        let src = FileSegmentSource::new(&dir);
+        let first = src.list_segments_cached().1.expect("listed");
+        src.open_osm_file(185, 140, None).unwrap().expect("tile");
+        assert_eq!(src.list_segments_cached().1, Some(first), "unchanged tile");
+
+        // Same directory entry, new content: neither the directory stamp nor the throttled
+        // file check notices this yet.
+        std::fs::write(dir.join("E5_N50.rd5"), tile(32)).unwrap();
+        src.open_osm_file(185, 140, None).unwrap().expect("tile");
+        let second = src.list_segments_cached().1.expect("listed");
+        assert!(second > first, "a replaced tile must not keep the old revision");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

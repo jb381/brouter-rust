@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Finished-route cache**: `/brouter` and MCP reuse the finished track for identical requests, so repeated downloads and GPX/KML/GeoJSON/CSV exports of the same route no longer recompute the search, and higher alternatives reuse earlier alternatives' reference node sets. Bounded by bytes (`--route-cache-mb`, default 64 MiB, `0` disables), LRU, keyed by the parsed request, profile source snapshot and segment revision, and invalidated when either changes (segment listings are cached for 30 s so new tiles appear within 30 s, and file stamps are checked at most once per second; listing refresh runs in the background) (`brouter-service`, `brouter-core`, `brouter-mapaccess`, `brouter-server`, `brouter-mcp`).
+
 ### Changed
 - **Faster `brouter check`**: The default `brouter check` now streams `.rd5` files in large chunks and verifies top-level/trailer metadata, sub-index CRCs and offset bounds, and every micro-tile CRC32 without decoding payloads, so checking the six Central Europe tiles takes under a second instead of ~29 s. It still accepts trailerless legacy containers and reports the same checksum/structure errors. `brouter check --deep` keeps the previous full decode for detecting micro-tiles whose CRC32 is valid but whose encoded contents are malformed (`brouter-mapaccess`, `brouter-server`).
 - **Faster offline tile uploads in the browser**: Loading local `.rd5` tiles into the WebAssembly worker now uses the same checksum-only verification instead of decoding every micro-tile and discarding it, so two large tiles load in about a second instead of ~24 s. Damaged files are still rejected at load time with the same CRC/index errors (micro-tile payloads are also verified again on first decode during routing), and peak WASM memory is slightly lower. As with `brouter check`, a micro-tile whose CRC32 is valid but whose encoded contents are malformed is only detected when routed rather than at upload (`brouter-ui`).
@@ -15,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Production tile cache**: Cloud Run now runs with `--tile-cache-mb=512`, so more decoded map data stays in memory. Routes in an area an instance has already loaded take about 20% less time; the first route in an area is unchanged. The CLI default stays 128 MiB (`deploy.yml`).
 
 ### Fixed
-- **Squadrats overlay freeze when zooming out**: Dense visited grids no longer build one huge canvas path per tile; tiny cells are averaged into pixel coverage and larger cells are merged into runs or bounded rect batches, keeping zooming and panning responsive with hundreds of thousands of tiles (`brouter-ui`).
+- **More custom profiles**: The server now keeps up to 20,000 uploaded profiles instead of 1,024. After that, every new upload failed for everyone until old profiles expired. Uploads also no longer count all stored profiles each time (`brouter-service`).
 
 ## [1.1.0] - Faster routing, shared service layer, persistent profile storage, and Cloud Run sizing
 
