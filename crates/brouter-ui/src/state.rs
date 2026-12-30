@@ -109,6 +109,8 @@ pub struct UiState {
     pub wasm_status: RwSignal<Option<String>>,
     pub backend_user_gen: RwSignal<u64>,
     pub skip_next_route_calc: RwSignal<bool>,
+    /// Calculates the same route again without rebuilding the stop list.
+    pub route_retry: Trigger,
     pub selected_profile: RwSignal<String>,
     pub custom_profile_id: RwSignal<Option<String>>,
     pub param_overrides: RwSignal<HashMap<String, String>>,
@@ -237,6 +239,7 @@ impl UiState {
             wasm_status: RwSignal::new(None),
             backend_user_gen: RwSignal::new(0),
             skip_next_route_calc: RwSignal::new(false),
+            route_retry: Trigger::new(),
             selected_profile: RwSignal::new("tretvieh".to_owned()),
             custom_profile_id: RwSignal::new(None),
             param_overrides: RwSignal::new(HashMap::new()),
@@ -491,7 +494,7 @@ impl UiState {
 
     pub fn retry_route(&self) {
         self.error.set(None);
-        self.waypoints.notify();
+        self.route_retry.notify();
     }
 
     pub fn clear_route_preview(&self) {

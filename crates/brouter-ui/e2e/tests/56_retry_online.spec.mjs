@@ -108,6 +108,43 @@ test("a failed round trip beside a finished route is not replaced", async ({ pag
   await expect(page.locator(".roundtrip-popover")).toBeVisible();
 });
 
+test("typed text and the keyboard focus in the stop list survive", async ({ page }) => {
+  await loseConnection(page);
+  await openPlanner(page);
+  const add = page.getByLabel("Add a stop");
+  await add.fill("market");
+  const remove = page.locator(".wpt-row").last().getByRole("button", { name: /^Remove/ });
+  await remove.focus();
+
+  await page.unroute(ROUTE_CALL);
+  await connectionReturns(page);
+  await waitForRouteSummary(page);
+  await expect(add).toHaveValue("market");
+  await expect(remove).toBeFocused();
+});
+
+test("a stop can still be dropped when the connection returns during the drag", async ({ page }) => {
+  await loseConnection(page);
+  await openPlanner(page);
+  const stops = page.locator(".wpt-row .wpt-jump");
+  const names = await stops.allInnerTexts();
+  const [from, to] = [await stops.first().boundingBox(), await stops.last().boundingBox()];
+  await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(to.x + to.width / 2, to.y + to.height / 2, { steps: 5 });
+  await expect(page.locator(".wpt-row.wpt-dragging")).toHaveCount(1);
+
+  await page.unroute(ROUTE_CALL);
+  await connectionReturns(page);
+  await waitForRouteSummary(page);
+  await expect(page.locator(".wpt-row.wpt-dragging")).toHaveCount(1);
+  await page.mouse.up();
+  const coords = (text) => text.split("\n").at(-1);
+  await expect
+    .poll(async () => (await stops.allInnerTexts()).map(coords))
+    .toEqual(names.map(coords).reverse());
+});
+
 test("a free leg between race segments gets its route back", async ({ page }) => {
   await setupPage(page);
   await page.route(ROUTE_CALL, (route) => route.abort("internetdisconnected"));
@@ -123,6 +160,8 @@ test("a free leg between race segments gets its route back", async ({ page }) =>
   );
   await page.getByRole("button", { name: "Plan", exact: true }).last().click();
   await expect(retry(page)).toBeVisible();
+  const add = page.getByLabel("Add a stop");
+  await add.fill("market");
 
   await page.unroute(ROUTE_CALL);
   const calls = countRoutes(page);
@@ -131,4 +170,6 @@ test("a free leg between race segments gets its route back", async ({ page }) =>
   await expect(alert(page)).toHaveCount(0);
   await expect(page.locator(".leg-error-msg")).toHaveCount(0);
   expect(calls).toHaveLength(1);
+  await expect(add).toHaveValue("market");
+  await expect(add).toBeFocused();
 });

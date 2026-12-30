@@ -776,6 +776,7 @@ pub fn App() -> impl IntoView {
 
     // Reactive route computation supporting both Server API (with AbortController) and Local WASM
     Effect::new(move |_| {
+        state.route_retry.track();
         let wpts = state.waypoints.get();
         let nogos = state.nogos.get();
         let polys = state.nogo_polygons.get();
