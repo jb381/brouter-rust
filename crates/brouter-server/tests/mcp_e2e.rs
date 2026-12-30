@@ -910,6 +910,7 @@ async fn mcp_streamable_http_compresses_json_but_not_sse() {
                 profiles: Arc::clone(&profiles),
                 concurrency: Arc::new(Semaphore::new(2)),
                 max_running_time: Duration::from_secs(30),
+                route_cache_bytes: 64 * 1024 * 1024,
                 use_rfc_mime_type: false,
                 ui_dist_dir: None,
                 mcp: Some(McpHttpConfig {
