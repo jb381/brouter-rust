@@ -2049,42 +2049,58 @@ pub fn parse_roundtrip_geojson(raw: &str) -> Result<(ComputedRoute, Vec<Waypoint
     Ok((route, list.waypoints))
 }
 
-fn tag_palette_color(key: &str, value: &str, rank: usize) -> &'static str {
-    const FALLBACK: [&str; 6] = [
-        "#2563eb", "#10b981", "#f59e0b", "#8b5cf6", "#ec4899", "#64748b",
-    ];
+/// Clearly different colors, so no two entries of one bar look alike.
+const TAG_PALETTE: [&str; 9] = [
+    "#2563eb", "#22d3ee", "#a78bfa", "#059669", "#dc2626", "#f97316", "#92400e", "#84cc16",
+    "#831843",
+];
+
+const TAG_UNSPECIFIED_COLOR: &str = "#94a3b8";
+
+/// The color a tag value has in every bar, unless a longer entry of the bar has it already.
+fn usual_tag_color(key: &str, value: &str) -> Option<&'static str> {
+    let [blue, cyan, violet, green, red, orange, brown, lime, _] = TAG_PALETTE;
     if value == "unspecified" {
-        return "#94a3b8";
+        return Some(TAG_UNSPECIFIED_COLOR);
     }
-    let mapped = if key == "surface" {
+    Some(if key == "surface" {
         match value {
-            "asphalt" | "paved" => Some("#2563eb"),
-            "concrete" | "concrete:plates" | "paving_stones" => Some("#0284c7"),
-            "compacted" | "fine_gravel" => Some("#f59e0b"),
-            "gravel" | "pebblestone" => Some("#d97706"),
-            "unpaved" | "dirt" | "earth" | "ground" | "grass" | "mud" | "sand" => Some("#16a34a"),
-            "cobblestone" | "sett" => Some("#7c3aed"),
-            _ => None,
+            "asphalt" | "paved" => blue,
+            "concrete" | "concrete:plates" | "paving_stones" => cyan,
+            "compacted" | "fine_gravel" => orange,
+            "gravel" | "pebblestone" => brown,
+            "unpaved" | "dirt" | "earth" | "ground" | "grass" | "mud" | "sand" => green,
+            "cobblestone" | "sett" => violet,
+            _ => return None,
         }
     } else {
         match value {
-            "cycleway" => Some("#059669"),
-            "path" | "footway" | "bridleway" => Some("#16a34a"),
-            "track" => Some("#ca8a04"),
-            "residential" | "living_street" | "service" => Some("#3b82f6"),
-            "unclassified" | "tertiary" | "tertiary_link" => Some("#6366f1"),
-            "secondary" | "secondary_link" => Some("#f97316"),
-            "primary" | "primary_link" | "trunk" | "motorway" => Some("#dc2626"),
-            _ => None,
-        }
-    };
-    mapped.unwrap_or_else(|| {
-        if key == "surface" && rank.is_multiple_of(6) {
-            "#0ea5e9"
-        } else {
-            FALLBACK[rank % FALLBACK.len()]
+            "cycleway" => green,
+            "path" | "footway" | "bridleway" => lime,
+            "track" => brown,
+            "residential" | "living_street" | "service" => blue,
+            "unclassified" | "tertiary" | "tertiary_link" => violet,
+            "secondary" | "secondary_link" => orange,
+            "primary" | "primary_link" | "trunk" | "motorway" => red,
+            _ => return None,
         }
     })
+}
+
+/// One color per entry, none twice. Usual colors come first, so that a stand-in never takes the
+/// usual color of an entry further down.
+fn tag_colors<'a>(key: &str, values: impl Iterator<Item = &'a str>) -> Vec<&'static str> {
+    let mut colors = Vec::new();
+    for value in values {
+        let usual = usual_tag_color(key, value).filter(|color| !colors.contains(&Some(*color)));
+        colors.push(usual);
+    }
+    for i in 0..colors.len() {
+        if colors[i].is_none() {
+            colors[i] = TAG_PALETTE.into_iter().rev().find(|color| !colors.contains(&Some(*color)));
+        }
+    }
+    colors.into_iter().map(|color| color.unwrap_or(TAG_UNSPECIFIED_COLOR)).collect()
 }
 
 /// Aggregates distance shares by `key=value` from GeoJSON `messages` rows (col 3 = Distance, col 9 = WayTags).
@@ -2131,17 +2147,17 @@ pub fn aggregate_message_tag_breakdown(
     let mut items: Vec<(String, i32)> = totals.into_iter().collect();
     items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
+    let colors = tag_colors(key, items.iter().take(limit).map(|(label, _)| label.as_str()));
     let mut out = Vec::new();
     let mut other_dist = 0i32;
     for (idx, (label, dist)) in items.into_iter().enumerate() {
         if idx < limit {
             let pct = ((f64::from(dist) / f64::from(denom)) * 1000.0).round() / 10.0;
-            let color = tag_palette_color(key, &label, idx);
             out.push(TagShare {
                 label,
                 distance_m: dist,
                 percent: pct,
-                color: Cow::Borrowed(color),
+                color: Cow::Borrowed(colors[idx]),
             });
         } else {
             other_dist = other_dist.saturating_add(dist);
@@ -2909,6 +2925,36 @@ mod tests {
         assert_eq!(shares[2].label, "gravel");
         assert_eq!(shares[3].label, "other");
         assert_eq!(shares[3].distance_m, 200);
+        assert_eq!(shares.iter().map(|s| s.distance_m).sum::<i32>(), 1000);
+    }
+
+    #[test]
+    fn tag_breakdown_never_repeats_a_color() {
+        for (key, tags) in [
+            ("surface", ["asphalt", "paved", "concrete", "paving_stones", "sett", "cobblestone"]),
+            ("highway", ["tertiary", "unclassified", "path", "footway", "pedestrian", "steps"]),
+        ] {
+            let mut rows: Vec<Vec<String>> = tags
+                .iter()
+                .map(|tag| {
+                    let mut row = vec!["0".to_owned(); 10];
+                    row[3] = "100".into();
+                    row[9] = format!("{key}={tag}");
+                    row
+                })
+                .collect();
+            rows.push(rows[0].clone());
+            let shares = aggregate_message_tag_breakdown(&rows, key, 750, 6);
+            assert_eq!(shares.len(), 7);
+            let colors: std::collections::HashSet<_> = shares.iter().map(|s| &s.color).collect();
+            assert_eq!(colors.len(), shares.len());
+        }
+        // Path and track keep their usual colors although others need a stand-in before them.
+        let values = ["tertiary", "unclassified", "path", "footway", "track"];
+        let colors = tag_colors("highway", values.into_iter());
+        for i in [0, 2, 4] {
+            assert_eq!(Some(colors[i]), usual_tag_color("highway", values[i]));
+        }
     }
 
     #[test]
