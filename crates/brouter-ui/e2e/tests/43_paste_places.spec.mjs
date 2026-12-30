@@ -61,7 +61,7 @@ test.describe("43 · Paste a position", () => {
       await field.fill(text);
       await field.press("Enter");
       await expect.poll(() => searches.length).toBe(i + 1);
-      await expect(page.getByText("No matching places found.")).toBeVisible();
+      await expect(page.locator(".map-search-box .search-err")).toHaveText("No matching places found.");
     }
     expect(searches).toEqual(queries);
   });
