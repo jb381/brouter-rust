@@ -203,13 +203,7 @@ impl OpenQueue {
         if first != 0 {
             return Some(start_word * 64 + first.trailing_zeros() as usize);
         }
-        for word in (start_word + 1)..BIT_WORDS {
-            let bits = self.bits[word];
-            if bits != 0 {
-                return Some(word * 64 + bits.trailing_zeros() as usize);
-            }
-        }
-        for word in 0..start_word {
+        for word in (start_word + 1..BIT_WORDS).chain(0..start_word) {
             let bits = self.bits[word];
             if bits != 0 {
                 return Some(word * 64 + bits.trailing_zeros() as usize);
