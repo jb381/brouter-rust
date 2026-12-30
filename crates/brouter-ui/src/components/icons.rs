@@ -141,10 +141,6 @@ svg_icons! {
         <path d="M21 12a9 9 0 1 1-3-6.7L21 8" />
         <polyline points="21 3 21 8 16 8" />
     },
-    IconCpu("ui-icon-sm", "2") => {
-        <rect x="6" y="6" width="12" height="12" rx="2" />
-        <path d="M9 1v5M15 1v5M9 18v5M15 18v5M1 9h5M1 15h5M18 9h5M18 15h5" />
-    },
     IconUndo("ui-icon", "2") => {
         <path d="M3 7v6h6" />
         <path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13" />

@@ -1,13 +1,14 @@
-//! Road segments / Data tables and routing engine backend controls.
+//! Offline routing: where routes are calculated, loaded `.rd5` files and data tables.
 
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::api::SegmentInfo;
-use crate::components::icons::IconCpu;
 use crate::state::{EngineBackend, UiState};
-use crate::wasm_client::{WasmRouterClient, file_list_to_vec, load_rd5_files_into_wasm};
+use crate::wasm_client::{
+    WasmRouterClient, file_list_to_vec, format_file_size, load_rd5_files_into_wasm,
+};
 use crate::wasm_engine::{MAX_WASM_TILES_BYTES, WARN_WASM_TILES_BYTES};
 
 const PAGE_SIZE: usize = 150;
@@ -67,11 +68,7 @@ fn SegmentTable(
                     let limit = visible_segments.get().min(total.get());
                     segments.with(|segs| {
                         segs.iter().take(limit).map(|s| {
-                            let size_str = if s.size_bytes >= 1_048_576 {
-                                format!("{:.1} MB", s.size_bytes as f64 / 1_048_576.0)
-                            } else {
-                                format!("{:.1} KB", s.size_bytes as f64 / 1024.0)
-                            };
+                            let size_str = format_file_size(s.size_bytes);
                             let name = s.name.clone();
                             let bounds = format!(
                                 "{}..{}°E, {}..{}°N",
@@ -89,7 +86,7 @@ fn SegmentTable(
                                             <td style="text-align:right; width:24px;">
                                                 <button
                                                     class="icon-btn"
-                                                    title="Remove tile"
+                                                    title="Remove file"
                                                     aria-label=aria
                                                     on:click=move |_| cb.run(name_for_btn.clone())
                                                 >"×"</button>
@@ -131,7 +128,6 @@ pub fn DataTab(
             file_list_to_vec(&files),
             state,
             wasm_client.with_value(Clone::clone),
-            Some(wasm_status),
         );
     };
 
@@ -141,46 +137,41 @@ pub fn DataTab(
         let removed_name = name.clone();
         spawn_local(async move {
             let (segs, _) = client.remove_segment(name).await;
-            // A "Clear tiles" bump supersedes this removal; ignore its stale tile list.
+            // A "Remove all files" bump supersedes this removal; ignore its stale tile list.
             if state.wasm_upload_gen.get_untracked() != op_gen {
                 return;
             }
             state.local_segments.set(segs);
-            wasm_status.set(Some(format!("Removed {removed_name} from browser WASM memory.")));
+            wasm_status.set(Some(format!("Removed {removed_name}.")));
         });
     });
 
     view! {
-        <div class="tab-section">
+        <div class="tab-section offline-tab">
             <div class="subcard">
-                <div class="subcard-header">
-                    <span class="subcard-title" style="display:inline-flex;align-items:center;gap:6px;">
-                        <IconCpu />
-                        <span>"Routing engine"</span>
-                    </span>
-                </div>
-                <div class="wasm-mode-toggle" role="group" aria-label="Routing Engine Backend">
-                    <button
-                        class:active=move || state.engine_backend.get() == EngineBackend::Server
-                        on:click=move |_| {
-                            state.backend_user_gen.update(|g| *g += 1);
-                            state.engine_backend.set(EngineBackend::Server);
-                        }
-                    >"Server API"</button>
-                    <button
-                        class:active=move || state.engine_backend.get() == EngineBackend::LocalWasm
-                        on:click=move |_| {
-                            state.backend_user_gen.update(|g| *g += 1);
-                            state.engine_backend.set(EngineBackend::LocalWasm);
-                        }
-                    >"Local (WASM)"</button>
-                </div>
-                <p class="hint-sub" style="margin:6px 0;">
-                    {move || match state.engine_backend.get() {
-                        EngineBackend::Server => "Routes are calculated by the BRouter server.",
-                        EngineBackend::LocalWasm => "Routes are calculated in this browser using your local .rd5 tiles.",
-                    }}
+                <p>"Load .rd5 files to calculate routes without a connection. The map pictures and the place search still need one, and reloading the page removes the files."</p>
+                <p class="hint-sub">
+                    "Get the files for your area from "
+                    <a href="https://brouter.de/brouter/segments4/" target="_blank" rel="noopener noreferrer">"brouter.de"</a>
+                    ". E5_N50.rd5 covers 5° to 10° east and 50° to 55° north."
                 </p>
+                <span class="field-title">"Calculate routes"</span>
+                <div class="wasm-mode-toggle" role="group" aria-label="Calculate routes">
+                    {[(EngineBackend::Server, "Online"), (EngineBackend::LocalWasm, "On this device")]
+                        .into_iter()
+                        .map(|(backend, label)| {
+                            let active = move || state.engine_backend.get() == backend;
+                            view! {
+                                <button class:active=active aria-pressed=move || active().to_string()
+                                    on:click=move |_| {
+                                        state.backend_user_gen.update(|g| *g += 1);
+                                        state.engine_backend.set(backend);
+                                    }
+                                >{label}</button>
+                            }
+                        })
+                        .collect_view()}
+                </div>
                 <input
                     type="file"
                     accept=".rd5"
@@ -205,7 +196,7 @@ pub fn DataTab(
                                 el.click();
                             }
                         }
-                    >"Load .rd5 tiles"</button>
+                    >"Load .rd5 files"</button>
                     {move || (!state.local_segments.read().is_empty()).then(|| view! {
                         <button
                             class="danger"
@@ -215,14 +206,12 @@ pub fn DataTab(
                                 wasm_client.with_value(|c| c.clear_segments(epoch));
                                 state.local_segments.set(Vec::new());
                                 state.local_exports.set(None);
-                                wasm_status.set(Some("Cleared local WASM tiles.".to_owned()));
+                                wasm_status.set(Some("Removed all files.".to_owned()));
                             }
-                        >"Clear tiles"</button>
+                        >"Remove all files"</button>
                     })}
                 </div>
-                {move || wasm_status.get().map(|msg| view! {
-                    <p class="hint-sub" style="margin-top:6px;">{msg}</p>
-                })}
+                <p class="offline-status" role="status">{move || wasm_status.get()}</p>
                 {move || {
                     let segs = state.local_segments.get();
                     if segs.is_empty() {
@@ -234,83 +223,86 @@ pub fn DataTab(
                     let warn = total_bytes > WARN_WASM_TILES_BYTES;
                     Some(view! {
                         <p class="hint-sub" style=if warn { "margin-top:4px; color:#b45309; font-weight:600;" } else { "margin-top:4px;" }>
-                            {format!("Browser WASM tile memory: {used_mb:.1} / {limit_mb:.0} MB")}
+                            {format!("{used_mb:.1} of {limit_mb:.0} MB used")}
                         </p>
                     })
                 }}
                 <SegmentTable
-                    name_heading="Local WASM Tile"
+                    name_heading="Loaded file"
                     segments=state.local_segments
                     margin_top=true
                     on_remove=remove_local_tile
                 />
             </div>
 
-            <div class="subcard" style="margin-top:10px;">
-                <div class="subcard-title">
-                    {move || format!("Server tiles ({})", state.segments.read().len())}
-                </div>
-                <p class="hint-sub" style="margin-bottom:6px;">
-                    "Choose “Installed .rd5 Segments” in map layers to see tile boundaries."
-                </p>
-                <SegmentTable name_heading="Segment" segments=state.segments />
-            </div>
-
-            {move || {
-                let limit_req = visible_rows.get();
-                let rendered = state.route.with(|route_opt| {
-                    let route = route_opt.as_ref()?;
-                    let total = route.message_rows.len();
-                    let limit = limit_req.min(total);
-                    let rows = route
-                        .message_rows
-                        .iter()
-                        .take(limit)
-                        .map(|cols| {
-                            let dist = cols
-                                .get(3)
-                                .map(|s| s.trim())
-                                .filter(|s| !s.is_empty())
-                                .map_or_else(String::new, |s| format!("{s} m"));
-                            let tags = cols.get(9).cloned().unwrap_or_default();
-                            (dist, tags)
-                        })
-                        .collect::<Vec<_>>();
-                    Some((limit, total, rows))
-                });
-                let Some((limit, total, rows)) = rendered else {
-                    return view! {
-                        <div class="empty-hint" style="margin-top:10px;">
-                            "Plan a route to see road segments and tags."
-                        </div>
-                    }.into_any();
-                };
-
-                view! {
-                    <div class="subcard" style="margin-top:10px;">
-                        <div class="subcard-title">
-                            {format!("Road segments ({limit} / {total})")}
-                        </div>
-                        <table class="data-table">
-                            <thead>
-                                <tr>
-                                    <th style="text-align:right;">"Dist"</th>
-                                    <th>"OSM Way Tags"</th>
-                                </tr>
-                            </thead>
-                            <tbody>
-                                {rows.into_iter().map(|(dist, tags)| view! {
-                                    <tr>
-                                        <td style="text-align:right; white-space:nowrap;">{dist}</td>
-                                        <td class="mono way-tags-cell">{tags}</td>
-                                    </tr>
-                                }).collect_view()}
-                            </tbody>
-                        </table>
-                        <LoadMoreBar visible_count=visible_rows total=road_row_total.into() />
+            <details class="data-details">
+                <summary>"Technical details"</summary>
+                <div class="subcard">
+                    <div class="subcard-title">
+                        {move || format!("Files on the server ({})", state.segments.read().len())}
                     </div>
-                }.into_any()
-            }}
+                    <p class="hint-sub" style="margin-bottom:6px;">
+                        "Choose “Installed .rd5 Segments” in map layers to see tile boundaries."
+                    </p>
+                    <SegmentTable name_heading="File" segments=state.segments />
+                </div>
+
+                {move || {
+                    let limit_req = visible_rows.get();
+                    let rendered = state.route.with(|route_opt| {
+                        let route = route_opt.as_ref()?;
+                        let total = route.message_rows.len();
+                        let limit = limit_req.min(total);
+                        let rows = route
+                            .message_rows
+                            .iter()
+                            .take(limit)
+                            .map(|cols| {
+                                let dist = cols
+                                    .get(3)
+                                    .map(|s| s.trim())
+                                    .filter(|s| !s.is_empty())
+                                    .map_or_else(String::new, |s| format!("{s} m"));
+                                let tags = cols.get(9).cloned().unwrap_or_default();
+                                (dist, tags)
+                            })
+                            .collect::<Vec<_>>();
+                        Some((limit, total, rows))
+                    });
+                    let Some((limit, total, rows)) = rendered else {
+                        return view! {
+                            <div class="empty-hint" style="margin-top:10px;">
+                                "Plan a route to see road segments and tags."
+                            </div>
+                        }.into_any();
+                    };
+
+                    view! {
+                        <div class="subcard">
+                            <div class="subcard-title">
+                                {format!("Road segments ({limit} / {total})")}
+                            </div>
+                            <table class="data-table">
+                                <thead>
+                                    <tr>
+                                        <th style="text-align:right;">"Dist"</th>
+                                        <th>"OSM Way Tags"</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    {rows.into_iter().map(|(dist, tags)| view! {
+                                        <tr>
+                                            <td style="text-align:right; white-space:nowrap;">{dist}</td>
+                                            <td class="mono way-tags-cell">{tags}</td>
+                                        </tr>
+                                    }).collect_view()}
+                                </tbody>
+                            </table>
+                            <LoadMoreBar visible_count=visible_rows total=road_row_total.into() />
+                        </div>
+                    }.into_any()
+                }}
+            </details>
         </div>
     }
 }

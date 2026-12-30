@@ -284,6 +284,12 @@ impl UiState {
         self.sidebar_open.set(true);
     }
 
+    pub fn open_offline_panel(&self) {
+        self.ride_tab.set(None);
+        self.sidebar_tab.set(SidebarTab::Data);
+        self.sidebar_open.set(true);
+    }
+
     /// On narrow screens the planner covers the map instead of sitting beside it.
     pub fn reveal_map(&self) {
         if self.ride_tab.get_untracked().is_some()

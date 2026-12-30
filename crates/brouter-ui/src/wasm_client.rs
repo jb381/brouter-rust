@@ -884,30 +884,26 @@ pub fn file_list_to_vec(files: &web_sys::FileList) -> Vec<web_sys::File> {
 
 /// Reads `.rd5` files and transfers their `ArrayBuffer`s zero-copy into the dedicated Web Worker
 /// for CRC32 integrity validation and storage, updating `local_segments` and auto-switching to
-/// `EngineBackend::LocalWasm` unless the user manually toggled backend.
+/// `EngineBackend::LocalWasm` unless the user manually toggled backend. The result is reported in
+/// `wasm_status`, which the offline routing panel shows.
 pub fn load_rd5_files_into_wasm(
     rd5_files: Vec<web_sys::File>,
     state: UiState,
     wasm_client: WasmRouterClient,
-    status_out: Option<leptos::prelude::RwSignal<Option<String>>>,
 ) {
     if rd5_files.is_empty() {
         return;
     }
     #[cfg(not(target_arch = "wasm32"))]
     let _ = &wasm_client;
-    state.wasm_status.set(None);
     let upload_gen = state.wasm_upload_gen.get_untracked();
     let backend_gen = state.backend_user_gen.get_untracked();
-    if let Some(sig) = status_out {
-        sig.try_set(Some(format!(
-            "Loading & verifying {} .rd5 file(s) in background…",
-            rd5_files.len()
-        )));
-    }
+    state
+        .wasm_status
+        .set(Some(format!("Loading and checking {}…", file_count(rd5_files.len()))));
     spawn_local(async move {
-        let mut loaded = 0usize;
-        let mut last_err = None;
+        let mut loaded: Vec<SegmentInfo> = Vec::new();
+        let mut errors = Vec::new();
         let mut last_warn: Option<String> = None;
         let mut latest_segments: Option<Vec<SegmentInfo>> = None;
 
@@ -938,7 +934,7 @@ pub fn load_rd5_files_into_wasm(
                     };
 
                     if state.wasm_upload_gen.get_untracked() != upload_gen {
-                        // A "Clear tiles" happened while this file was validating in the worker.
+                        // "Remove all files" happened while this file was validating in the worker.
                         // The clear's epoch/request already prevents stale tiles from reappearing;
                         // just discard this superseded upload result.
                         return;
@@ -946,52 +942,59 @@ pub fn load_rd5_files_into_wasm(
 
                     match res {
                         Ok(reply) => {
-                            loaded += 1;
+                            loaded.push(reply.info);
                             latest_segments = Some(reply.segments);
                             if let Some(w) = reply.memory_warning {
                                 last_warn = Some(w);
                             }
                         }
                         Err(e) => {
-                            if status_out.is_none() {
-                                state.error.set(Some(e.clone()));
-                            }
-                            last_err = Some(e);
+                            let reason = e.trim_end_matches('.');
+                            errors.push(format!("{name} was not loaded: {reason}."));
                         }
                     }
                 }
-                Err(_) => {
-                    let msg = format!("Could not read .rd5 file {name}");
-                    if status_out.is_none() {
-                        state.error.set(Some(msg.clone()));
-                    }
-                    last_err = Some(msg);
-                }
+                Err(_) => errors.push(format!("{name} was not loaded: the file could not be read.")),
             }
         }
-        if state.wasm_upload_gen.get_untracked() != upload_gen {
-            return;
-        }
-        if loaded > 0 || status_out.is_some() {
-            if let Some(segs) = latest_segments {
-                state.local_segments.set(segs);
-            }
-            if loaded > 0 && state.backend_user_gen.get_untracked() == backend_gen {
+        if let Some(segs) = latest_segments {
+            state.local_segments.set(segs);
+            if state.backend_user_gen.get_untracked() == backend_gen {
                 state.engine_backend.set(EngineBackend::LocalWasm);
             }
-            if status_out.is_none() && loaded > 0 && last_err.is_none() {
-                state.error.set(None);
-            }
         }
-        if let Some(sig) = status_out {
-            let msg = match (last_err, last_warn) {
-                (Some(err), _) => format!("Loaded {loaded}; error: {err}"),
-                (None, Some(warn)) => {
-                    format!("Loaded {loaded} .rd5 tile(s) into browser WASM memory. {warn}")
+        let mut parts = Vec::new();
+        if !loaded.is_empty() {
+            let bytes = loaded.iter().map(|s| s.size_bytes).sum();
+            let names: Vec<_> = loaded.iter().map(|s| s.name.as_str()).collect();
+            parts.push(format!(
+                "Loaded {} ({}): {}.",
+                file_count(loaded.len()),
+                format_file_size(bytes),
+                names.join(", "),
+            ));
+            parts.push(
+                match state.engine_backend.get_untracked() {
+                    EngineBackend::LocalWasm => "Routes are now calculated on this device.",
+                    EngineBackend::Server => "Choose “On this device” to use them.",
                 }
-                (None, None) => format!("Loaded {loaded} .rd5 tile(s) into browser WASM memory."),
-            };
-            sig.try_set(Some(msg));
+                .to_owned(),
+            );
         }
+        parts.extend(errors);
+        parts.extend(last_warn);
+        state.wasm_status.set(Some(parts.join(" ")));
     });
+}
+
+fn file_count(count: usize) -> String {
+    format!("{count} {}", if count == 1 { "file" } else { "files" })
+}
+
+pub fn format_file_size(bytes: u64) -> String {
+    if bytes >= 1_048_576 {
+        format!("{:.1} MB", bytes as f64 / 1_048_576.0)
+    } else {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    }
 }

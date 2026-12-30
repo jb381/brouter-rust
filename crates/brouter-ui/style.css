@@ -246,7 +246,7 @@ h1 { font: 650 20px/1.3 var(--font); letter-spacing: -.035em; }
 }
 .nav-profile-icon { left: 10px; color: var(--muted); }
 .nav-profile-icon svg { width: 20px; height: 20px; }
-.nav-profile-wrap::after, .avoid summary::after {
+.nav-profile-wrap::after, .avoid summary::after, .data-details summary::after {
   content: "";
   right: 18px;
   width: 7px;
@@ -388,8 +388,8 @@ h1 { font: 650 20px/1.3 var(--font); letter-spacing: -.035em; }
 .icon-del { border: none; background: transparent; font-size: 18px; color: var(--muted); padding: 2px 7px; }
 .wpt-direct-btn { font-size: 11px; padding: 4px 6px; }
 .wpt-direct-btn.active { color: var(--accent); background: var(--accent-soft); }
-.avoid { border-block: 1px solid var(--border); }
-.avoid summary {
+.avoid, .data-details { border-block: 1px solid var(--border); }
+.avoid summary, .data-details summary {
   display: flex;
   align-items: center;
   gap: 10px;
@@ -398,8 +398,8 @@ h1 { font: 650 20px/1.3 var(--font); letter-spacing: -.035em; }
   font-weight: 550;
   cursor: pointer;
 }
-.avoid summary::after { margin-left: auto; margin-right: 5px; transform: translateY(-2px) rotate(45deg); }
-.avoid[open] summary::after { transform: rotate(225deg); }
+.avoid summary::after, .data-details summary::after { margin-left: auto; margin-right: 5px; transform: translateY(-2px) rotate(45deg); }
+.avoid[open] summary::after, .data-details[open] summary::after { transform: rotate(225deg); }
 .avoid .subcard { padding: 4px 0 20px; }
 .roundtrip-link, .more-links button {
   gap: 10px;
@@ -1114,6 +1114,10 @@ h1 { font: 650 20px/1.3 var(--font); letter-spacing: -.035em; }
 }
 
 /* ---------- Tables ---------- */
+.offline-tab a { color: var(--accent); }
+.offline-status { font-weight: 600; overflow-wrap: anywhere; }
+.offline-status:empty { margin-top: -10px; }
+.data-details .subcard { padding-bottom: 20px; }
 .data-table { width: 100%; border-collapse: collapse; font-size: 12px; }
 .data-table th, .data-table td {
   text-align: left;
@@ -1798,6 +1802,7 @@ button.tools-toggle[aria-expanded="true"] { color: white; background: var(--acce
   .explore-tab :is(.explore-btn, .explore-radius-options label, .weather-datetime-input, .btn-compact, .icon-del, .weather-cp-row),
   .sidebar :is(.nav-alt-btn, .wpt-jump, .icon-del, .clear-stops, .wasm-mode-toggle button) { min-height: 44px; }
   .sidebar .icon-del { min-width: 44px; }
+  .offline-tab button { min-width: 44px; min-height: 44px; }
   .wpt-move button { width: 44px; height: 44px; }
   .wpt-direct-btn { min-height: 36px; }
   .leg-wpt-list { container-type: inline-size; }
