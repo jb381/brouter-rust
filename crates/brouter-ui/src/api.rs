@@ -2914,30 +2914,6 @@ mod tests {
     }
 
     #[test]
-    fn place_search_sends_only_a_coarse_position() {
-        let (photon, nominatim) = place_search_urls("Am Markt", Some((17, 50.1109, 8.6821)));
-        assert_eq!(
-            photon,
-            "https://photon.komoot.io/api/?q=Am%20Markt&limit=6\
-             &lat=50.1&lon=8.7&zoom=12&location_bias_scale=0.55"
-        );
-        assert!(nominatim.ends_with("&q=Am%20Markt&viewbox=8.2,50.6,9.2,49.6"), "{nominatim}");
-
-        for (lat, lon, viewbox) in [
-            (-16.8, 179.8, "179.3,-16.3,180.0,-17.3"),
-            (89.9, -179.9, "-180.0,90.0,-179.4,89.4"),
-            (-89.9, 0.0, "-0.5,-89.4,0.5,-90.0"),
-        ] {
-            let (_, nominatim) = place_search_urls("Suva", Some((8, lat, lon)));
-            assert!(nominatim.ends_with(&format!("&viewbox={viewbox}")), "{nominatim}");
-        }
-
-        let (photon, nominatim) = place_search_urls("Wien", None);
-        assert!(photon.ends_with("?q=Wien&limit=6"));
-        assert!(nominatim.ends_with("&q=Wien"));
-    }
-
-    #[test]
     fn parse_lat_lon_query_handles_valid_and_invalid_inputs() {
         assert_eq!(parse_lat_lon_query("50.1109, 8.6821"), Some((8.6821, 50.1109)));
         assert_eq!(parse_lat_lon_query("  -33.8688  151.2093 "), Some((151.2093, -33.8688)));
@@ -3278,6 +3254,30 @@ mod tests {
                 .unwrap_err()
                 .starts_with("JSON decode error:")
         );
+    }
+
+    #[test]
+    fn place_search_sends_only_a_coarse_position() {
+        let (photon, nominatim) = place_search_urls("Am Markt", Some((17, 50.1109, 8.6821)));
+        assert_eq!(
+            photon,
+            "https://photon.komoot.io/api/?q=Am%20Markt&limit=6\
+             &lat=50.1&lon=8.7&zoom=12&location_bias_scale=0.55"
+        );
+        assert!(nominatim.ends_with("&q=Am%20Markt&viewbox=8.2,50.6,9.2,49.6"), "{nominatim}");
+
+        for (lat, lon, viewbox) in [
+            (-16.8, 179.8, "179.3,-16.3,180.0,-17.3"),
+            (89.9, -179.9, "-180.0,90.0,-179.4,89.4"),
+            (-89.9, 0.0, "-0.5,-89.4,0.5,-90.0"),
+        ] {
+            let (_, nominatim) = place_search_urls("Suva", Some((8, lat, lon)));
+            assert!(nominatim.ends_with(&format!("&viewbox={viewbox}")), "{nominatim}");
+        }
+
+        let (photon, nominatim) = place_search_urls("Wien", None);
+        assert!(photon.ends_with("?q=Wien&limit=6"));
+        assert!(nominatim.ends_with("&q=Wien"));
     }
 
     #[test]
