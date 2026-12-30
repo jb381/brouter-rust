@@ -40,7 +40,8 @@ pub fn second_radius_km(radius_km: f64, wanted_km: f64, actual_km: f64) -> Optio
 
 /// Tells the user when even the closest loop is far from the wanted length.
 pub fn length_note(wanted_km: f64, actual_km: f64) -> Option<String> {
-    ((actual_km - wanted_km).abs() > 0.2 * wanted_km)
+    // 1 km is fine on a short loop, as for the second run.
+    ((actual_km - wanted_km).abs() > (0.2 * wanted_km).max(1.0))
         .then(|| format!("Closest loop found: {actual_km:.0} km"))
 }
 
@@ -125,6 +126,7 @@ mod tests {
     fn note_appears_only_when_the_loop_is_far_off() {
         assert_eq!(length_note(40.0, 48.0), None);
         assert_eq!(length_note(40.0, 32.0), None);
+        assert_eq!(length_note(2.0, 2.45), None);
         assert_eq!(
             length_note(40.0, 51.7).as_deref(),
             Some("Closest loop found: 52 km")
