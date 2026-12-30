@@ -441,7 +441,7 @@ mod tests {
 
     use crate::profiles::{ProfileStore, ProfileStoreError, ProfileSummary};
     use crate::repository::{ProfileRepository, ProfileSourceVersion};
-    use crate::worker::{JobLimits, WorkerPool};
+    use crate::worker::{JobClass, JobLimits, WorkerPool};
 
     #[derive(Debug)]
     struct RevisionedSource {
@@ -528,6 +528,7 @@ mod tests {
             let routes = service.clone();
             workers
                 .run(
+                    JobClass::Normal,
                     JobLimits::new(Duration::from_secs(10)),
                     std::future::pending(),
                     move |job| {
@@ -679,6 +680,7 @@ mod tests {
         tokio::runtime::Runtime::new()
             .unwrap()
             .block_on(workers.run(
+                JobClass::Normal,
                 JobLimits::new(Duration::from_secs(10)),
                 std::future::pending(),
                 move |job| {
@@ -835,6 +837,7 @@ mod tests {
                 let routes = service.clone();
                 workers
                     .run(
+                        JobClass::Normal,
                         JobLimits::new(Duration::from_secs(10)),
                         std::future::pending(),
                         move |job| {
