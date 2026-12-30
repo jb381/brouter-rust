@@ -628,10 +628,11 @@ mod tests {
                 async {
                     let _ = cancelled.await;
                 },
-                |_| ()
+                // Still running when `run` is polled first, finished when it is polled again.
+                |_| std::thread::sleep(Duration::from_millis(100))
             ),
             async {
-                std::thread::sleep(Duration::from_millis(60));
+                std::thread::sleep(Duration::from_millis(300));
                 let _ = cancel.send(());
             }
         );
