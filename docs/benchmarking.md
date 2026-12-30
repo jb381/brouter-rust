@@ -31,13 +31,22 @@ cargo build --release -p brouter-server --bin brouter
 ./target/release/brouter download --output segments-full \
   E5_N45 E5_N50 E10_N45 E10_N50
 
-# Verify CRC32 checksums and .rd5 container structure
+# Verify CRC32 checksums and .rd5 container structure (fast; does not decode payloads)
 ./target/release/brouter check segments-full
+
+# Also decode every micro-tile payload (slow; catches CRC-valid malformed content)
+./target/release/brouter check --deep segments-full
 ```
 
 `brouter download` writes tiles atomically and verifies their streaming CRC32; existing
 valid tiles are skipped unless `--force` is passed. `brouter check <path>` accepts a
-single `.rd5` file or a directory and prints `OK: ...` per valid tile.
+single `.rd5` file or a directory and prints `OK: ...` per valid tile. By default it
+checks the top index/trailer, every 1°×1° sub-index CRC and offset bounds, and every
+micro-tile CRC32 in a single sequential pass without decoding payloads. It does not
+catch a micro-tile whose CRC32 trailer is valid but whose encoded payload is malformed;
+`--deep` performs that full decode. The fast default is what CI cache verification and
+ordinary download checks use because it detects storage, cache, and container corruption
+without decoding every block.
 
 ## 3. Route Suite Presets & Corpus
 
@@ -472,8 +481,8 @@ How the primary `benchmark` job works:
 
 1. Builds release `brouter` and the native `route_suite` example.
 2. Restores `segments-full` from an `actions/cache@v4` cache keyed statically for the
-   four tiles, verifies cached tiles with `brouter check`, and otherwise downloads
-   the tiles with a 4-attempt retry loop followed by `brouter check`.
+   four tiles, verifies cached tiles with the default fast `brouter check`, and otherwise
+   downloads the tiles with a 4-attempt retry loop followed by `brouter check`.
 3. Runs the native `route_suite` with `--preset`, `--trials`, `--warmup`,
    `--cache-mode`, `--threads`, optional `--category`/`--profile`, and writes
    `route-suite-report.json` and `route-suite-report.md`.
