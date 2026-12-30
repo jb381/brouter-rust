@@ -130,7 +130,7 @@ impl CompiledContext {
 }
 
 /// Complete, immutable, `Send + Sync` compiled `.brf` profile ready for concurrent routing.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct CompiledProfile {
     pub name: String,
     pub lookups: Arc<LookupMetadata>,
@@ -142,6 +142,25 @@ pub struct CompiledProfile {
     pub declared_params: Vec<ProfileParamMeta>,
     /// Pre-resolved `estimated_crossing_class` lookup table for zero-alloc A* crossing checks.
     pub crossing_class_lookup: Option<CrossingClassLookup>,
+    pub(crate) way_eval_cache: Arc<std::sync::Mutex<crate::eval::SharedWayCache>>,
+}
+
+impl Clone for CompiledProfile {
+    fn clone(&self) -> Self {
+        Self {
+            name: self.name.clone(),
+            lookups: Arc::clone(&self.lookups),
+            model_class: self.model_class.clone(),
+            way: self.way.clone(),
+            node: self.node.clone(),
+            node_uses_way_outputs: self.node_uses_way_outputs,
+            declared_params: self.declared_params.clone(),
+            crossing_class_lookup: self.crossing_class_lookup.clone(),
+            way_eval_cache: Arc::new(std::sync::Mutex::new(
+                crate::eval::SharedWayCache::default(),
+            )),
+        }
+    }
 }
 
 impl CompiledProfile {
@@ -228,6 +247,9 @@ impl CompiledProfile {
             node_uses_way_outputs,
             declared_params,
             crossing_class_lookup,
+            way_eval_cache: Arc::new(std::sync::Mutex::new(
+                crate::eval::SharedWayCache::default(),
+            )),
         })
     }
 
