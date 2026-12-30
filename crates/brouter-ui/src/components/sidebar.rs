@@ -4,7 +4,7 @@ use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::PointerEvent;
 
-use crate::api::{ParamType, TagShare, fetch_profile_source, reverse_waypoints};
+use crate::api::{TagShare, fetch_profile_source, reverse_waypoints};
 use crate::components::explore_panel::ExplorePanel;
 use crate::components::export_panel::ExportPanel;
 use crate::components::icons::{
@@ -14,6 +14,7 @@ use crate::components::icons::{
 };
 use crate::components::instructions::DataTab;
 use crate::components::parcours_panel::ParcoursPanel;
+use crate::components::profile_settings::ProfileSettings;
 use crate::components::version_footer::VersionFooter;
 use crate::components::waypoint_list::WaypointList;
 use crate::map_bridge;
@@ -489,146 +490,22 @@ pub fn Sidebar(
 
                 {move || match active_tab() {
                     SidebarTab::Profile => view! {
-                        <div class="tab-section">
+                        <div class="tab-section profile-tab">
                             <ProfilePicker state=state />
                             <div class="subcard">
                                 <div class="subcard-header">
                                     <span class="subcard-title">"Profile script"</span>
-                                    <button class="primary" node_ref=edit_button on:click=open_editor>"Edit .brf"</button>
+                                    <button node_ref=edit_button on:click=open_editor>"Edit .brf"</button>
                                 </div>
-                                {move || match state.custom_profile_id.get() {
-                                    Some(cid) => view! {
-                                        <div class="custom-badge-row">
-                                            <span class="mono">{format!("Active: {cid}")}</span>
-                                            <button on:click=move |_| state.custom_profile_id.set(None)>"Reset"</button>
-                                        </div>
-                                    }.into_any(),
-                                    None => view! {
-                                        <p class="hint-sub">
-                                            {move || format!("Edit {}.brf to customize how routes are calculated.", state.selected_profile.get())}
-                                        </p>
-                                    }.into_any(),
-                                }}
-                            </div>
-
-                            {move || active_meta().filter(|m| !m.params.is_empty()).map(|meta| {
-                                view! {
-                                    <div class="subcard">
-                                        <div class="subcard-header">
-                                            <span class="subcard-title">"Parameters"</span>
-                                            {move || (!state.param_overrides.read().is_empty()).then(|| view! {
-                                                <button on:click=move |_| state.param_overrides.update(|m| m.clear())>"Reset"</button>
-                                            })}
-                                        </div>
-                                        <div class="params-list">
-                                            {meta.params.into_iter().map(|pm| {
-                                                let pname = pm.name;
-                                                let pdesc = if pm.description.is_empty() { pname.clone() } else { pm.description };
-                                                let default_val = pm.default_value;
-                                                let p_read = pname.clone();
-                                                let p_write = pname.clone();
-                                                let set_val = move |val: String| {
-                                                    state.param_overrides.update(|m| {
-                                                        m.insert(p_write.clone(), val);
-                                                    });
-                                                };
-                                                let control = match pm.param_type {
-                                                    ParamType::Boolean => view! {
-                                                        <input
-                                                            type="checkbox"
-                                                            prop:checked=move || {
-                                                                state.param_overrides.with(|m| {
-                                                                    m.get(&p_read)
-                                                                        .and_then(|s| s.parse::<f32>().ok())
-                                                                        .unwrap_or(default_val)
-                                                                        != 0.0
-                                                                })
-                                                            }
-                                                            on:change=move |ev| {
-                                                                set_val(if event_target_checked(&ev) { "1" } else { "0" }.to_owned());
-                                                            }
-                                                        />
-                                                    }.into_any(),
-                                                    ParamType::Number => {
-                                                        let p_write_num = pname.clone();
-                                                        view! {
-                                                            <input
-                                                                type="number"
-                                                                step="any"
-                                                                prop:value=move || {
-                                                                    state.param_overrides.with(|m| {
-                                                                        m.get(&p_read)
-                                                                            .cloned()
-                                                                            .unwrap_or_else(|| format!("{default_val}"))
-                                                                    })
-                                                                }
-                                                                on:change=move |ev| {
-                                                                    let raw = event_target_value(&ev);
-                                                                    let trimmed = raw.trim();
-                                                                    let valid = !trimmed.is_empty()
-                                                                        && trimmed.parse::<f64>().is_ok_and(f64::is_finite);
-                                                                    state.param_overrides.update(|m| {
-                                                                        if valid {
-                                                                            m.insert(p_write_num.clone(), trimmed.to_owned());
-                                                                        } else {
-                                                                            m.remove(&p_write_num);
-                                                                        }
-                                                                    });
-                                                                }
-                                                            />
-                                                        }.into_any()
-                                                    }
-                                                    ParamType::Choice { options } => {
-                                                        let ui_default = if pname == "turnInstructionMode" {
-                                                            "3".to_owned()
-                                                        } else {
-                                                            format!("{}", default_val as i32)
-                                                        };
-                                                        let ui_def_sel = ui_default.clone();
-                                                        let p_opt_base = pname.clone();
-                                                        view! {
-                                                            <select
-                                                                prop:value=move || {
-                                                                    state.param_overrides.with(|m| {
-                                                                        m.get(&p_read)
-                                                                            .cloned()
-                                                                            .unwrap_or_else(|| ui_def_sel.clone())
-                                                                    })
-                                                                }
-                                                                on:change=move |ev| set_val(event_target_value(&ev))
-                                                            >
-                                                                {options.into_iter().map(|(val, desc)| {
-                                                                    let val_sel = val.clone();
-                                                                    let p_opt = p_opt_base.clone();
-                                                                    let opt_default = ui_default.clone();
-                                                                    view! {
-                                                                        <option
-                                                                            value=val
-                                                                            selected=move || {
-                                                                                state.param_overrides.with(|m| {
-                                                                                    m.get(&p_opt)
-                                                                                        .map(String::as_str)
-                                                                                        .unwrap_or(opt_default.as_str())
-                                                                                        == val_sel.as_str()
-                                                                                })
-                                                                            }
-                                                                        >{desc}</option>
-                                                                    }
-                                                                }).collect_view()}
-                                                            </select>
-                                                        }.into_any()
-                                                    }
-                                                };
-                                                view! {
-                                                    <div class="param-item">
-                                                        <label title=pdesc>{pname}</label>
-                                                        {control}
-                                                    </div>
-                                                }
-                                            }).collect_view()}
-                                        </div>
+                                {move || state.custom_profile_id.get().map(|cid| view! {
+                                    <div class="custom-badge-row">
+                                        <span class="mono">{format!("Active: {cid}")}</span>
+                                        <button on:click=move |_| state.custom_profile_id.set(None)>"Reset"</button>
                                     </div>
-                                }
+                                })}
+                            </div>
+                            {move || active_meta().filter(|m| !m.params.is_empty()).map(|meta| view! {
+                                <ProfileSettings state=state params=meta.params />
                             })}
                         </div>
                     }.into_any(),
