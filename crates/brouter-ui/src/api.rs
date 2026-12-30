@@ -2439,24 +2439,37 @@ pub fn find_via_insert_index(
     let mut at: Vec<(usize, f64)> = (0..=last_stop).map(|i| (i, 0.0)).collect();
     at[last_stop] = (last_segment, 1.0);
     if has_route {
-        // Per via stop: the smallest total so far, and the segments where it got smaller.
-        let mut found = vec![(f64::INFINITY, Vec::<u32>::new()); last_stop - 1];
+        // Per via stop: the smallest total so far, and the places where it got smaller. The flag
+        // says that the stop before lies on the same segment.
+        let mut found = vec![(f64::INFINITY, Vec::<(u32, f64, bool)>::new()); last_stop - 1];
         for i in 0..=last_segment {
-            let mut before = 0.0;
-            for (stop, (best, segments)) in stops[1..last_stop].iter().zip(&mut found) {
-                let total = before + nearest(*stop, i, 0.0, 1.0).0;
+            // The stops before are all on earlier segments, or the last of them is on this one.
+            let mut earlier = 0.0;
+            let mut here = None;
+            for (stop, (best, places)) in stops[1..last_stop].iter().zip(&mut found) {
+                let (d, t) = nearest(*stop, i, 0.0, 1.0);
+                let (mut total, mut place) = (earlier + d, (i as u32, t, false));
+                if let Some((before, from)) = here {
+                    let (d, t) = nearest(*stop, i, from, 1.0);
+                    if before + d < total {
+                        (total, place) = (before + d, (i as u32, t, true));
+                    }
+                }
+                earlier = *best;
+                here = None;
                 if total < *best - SAME {
                     *best = total;
-                    segments.push(i as u32);
+                    places.push(place);
+                    here = Some((total, place.1));
                 }
-                before = *best;
             }
         }
         let mut until = last_segment;
-        for (stop, (_, segments)) in (1..last_stop).zip(&found).rev() {
-            if let Some(&i) = segments.iter().rfind(|i| **i as usize <= until) {
-                until = i as usize;
-                at[stop] = (until, nearest(stops[stop], until, 0.0, 1.0).1);
+        for (stop, (_, places)) in (1..last_stop).zip(&found).rev() {
+            if let Some(&(i, t, same)) = places.iter().rfind(|place| place.0 as usize <= until) {
+                let i = i as usize;
+                at[stop] = (i, t);
+                until = if same { i } else { i.saturating_sub(1) };
             }
         }
     }
@@ -2697,6 +2710,21 @@ mod tests {
         assert_eq!(insert_index(&stops, &route, (8.05, 49.9999)), 1);
         assert_eq!(insert_index(&stops, &route, (8.2, 49.9999)), 2);
         assert_eq!(insert_index(&stops, &route, (8.2, 50.0002)), 3);
+    }
+
+    #[test]
+    fn via_insert_index_keeps_stops_in_order_on_one_straight_segment() {
+        // The way to stop 1 already passes stop 2, which comes after a detour.
+        let stops = [(8.0, 0.0), (8.08, 0.0), (8.02, 0.0), (8.02, 0.05)];
+        let route = [(8.0, 0.0), (8.08, 0.0), (8.05, 0.005), (8.02, 0.0), (8.02, 0.05)];
+        assert_eq!(insert_index(&stops, &route, (8.05, 0.005)), 2);
+        assert_eq!(insert_index(&stops, &route, (8.05, 0.0)), 1);
+        assert_eq!(insert_index(&stops, &route, (8.02, 0.03)), 3);
+        // Two stops in riding order on the same segment.
+        let stops = [(8.0, 0.0), (8.02, 0.0), (8.06, 0.0), (8.08, 0.0)];
+        for (leg, lon) in [8.01, 8.04, 8.07].into_iter().enumerate() {
+            assert_eq!(insert_index(&stops, &route[..2], (lon, 0.0001)), leg + 1);
+        }
     }
 
     #[test]
