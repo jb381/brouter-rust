@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::fs::TempFileGuard;
-use crate::repository::ProfileRepository;
+use crate::repository::{ProfileRepository, ProfileSourceVersion};
 
 pub const CUSTOM_PREFIX: &str = "custom_";
 pub const SHARED_PREFIX: &str = "shared_";
@@ -181,6 +181,22 @@ enum SourceVersion {
     Memory(u64),
 }
 
+impl From<SourceVersion> for ProfileSourceVersion {
+    fn from(version: SourceVersion) -> Self {
+        match version {
+            SourceVersion::Disk(stamp) => Self::Disk {
+                len: stamp.len,
+                modified: stamp.modified,
+                #[cfg(unix)]
+                dev: stamp.dev,
+                #[cfg(unix)]
+                ino: stamp.ino,
+            },
+            SourceVersion::Memory(gen_id) => Self::Memory(gen_id),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct CacheEntry {
     version: SourceVersion,
@@ -244,7 +260,7 @@ fn collect_known_override_keys(profile: &CompiledProfile) -> HashSet<String> {
 
 #[derive(Debug, Clone)]
 enum FlightOutcome {
-    Ok(Arc<CompiledProfile>),
+    Ok(Arc<CompiledProfile>, SourceVersion),
     Failed,
 }
 
@@ -278,6 +294,11 @@ impl CompileFlight {
 }
 
 type FlightKey = (CacheKey, SourceVersion);
+type BaseCompiled = (
+    Arc<CompiledProfile>,
+    Arc<HashSet<String>>,
+    SourceVersion,
+);
 
 struct FlightGuard<'a> {
     in_flight: &'a Mutex<HashMap<FlightKey, Arc<CompileFlight>>>,
@@ -733,9 +754,9 @@ impl ProfileStore {
         key: CacheKey,
         version: SourceVersion,
         compile_fn: F,
-    ) -> Result<Arc<CompiledProfile>, ProfileStoreError>
+    ) -> Result<(Arc<CompiledProfile>, SourceVersion), ProfileStoreError>
     where
-        F: FnOnce() -> Result<Arc<CompiledProfile>, ProfileStoreError>,
+        F: FnOnce() -> Result<(Arc<CompiledProfile>, SourceVersion), ProfileStoreError>,
     {
         let flight_key = (key, version);
         let (flight, is_leader) = {
@@ -753,8 +774,8 @@ impl ProfileStore {
         };
 
         if !is_leader {
-            if let FlightOutcome::Ok(profile) = flight.wait() {
-                return Ok(profile);
+            if let FlightOutcome::Ok(profile, version) = flight.wait() {
+                return Ok((profile, version));
             }
             // Leader errored or panicked; execute once directly to surface exact typed error.
             return compile_fn();
@@ -767,9 +788,9 @@ impl ProfileStore {
             finished: false,
         };
         match compile_fn() {
-            Ok(profile) => {
-                guard.finish(FlightOutcome::Ok(Arc::clone(&profile)));
-                Ok(profile)
+            Ok((profile, version)) => {
+                guard.finish(FlightOutcome::Ok(Arc::clone(&profile), version.clone()));
+                Ok((profile, version))
             }
             Err(e) => {
                 guard.finish(FlightOutcome::Failed);
@@ -783,7 +804,7 @@ impl ProfileStore {
         clean: &str,
         disk_path: Option<&Path>,
         current_ver: &SourceVersion,
-    ) -> Result<(Arc<CompiledProfile>, Arc<HashSet<String>>), ProfileStoreError> {
+    ) -> Result<BaseCompiled, ProfileStoreError> {
         if let Ok(guard) = self.base_cache.read()
             && let Some(entry) = guard.get(clean)
             && &entry.version == current_ver
@@ -793,6 +814,7 @@ impl ProfileStore {
             return Ok((
                 Arc::clone(&entry.profile),
                 Arc::clone(&entry.known_override_keys),
+                entry.version.clone(),
             ));
         }
 
@@ -800,43 +822,46 @@ impl ProfileStore {
             name: clean.to_owned(),
             overrides: Vec::new(),
         };
-        let compiled = self.singleflight_compile(base_key, current_ver.clone(), || {
-            // Re-check cache in case another thread finished just before we entered singleflight
-            if let Ok(guard) = self.base_cache.read()
-                && let Some(entry) = guard.get(clean)
-                && &entry.version == current_ver
-            {
-                return Ok(Arc::clone(&entry.profile));
-            }
-            let (src, version) = self.read_source_for_info(clean, disk_path, current_ver)?;
-            let empty = HashMap::new();
-            let compiled = Arc::new(CompiledProfile::compile(
-                clean,
-                &src,
-                Arc::clone(&self.lookups),
-                &empty,
-                false,
-            )?);
-            if let Ok(Some(latest_ver)) = self.current_source_version(clean)
-                && latest_ver == version
-            {
-                self.insert_base_entry(clean, version, Arc::clone(&compiled));
-            }
-            Ok(compiled)
-        })?;
+        let (compiled, version) =
+            self.singleflight_compile(base_key, current_ver.clone(), || {
+                // Re-check cache in case another thread finished just before we entered singleflight
+                if let Ok(guard) = self.base_cache.read()
+                    && let Some(entry) = guard.get(clean)
+                    && &entry.version == current_ver
+                {
+                    return Ok((Arc::clone(&entry.profile), entry.version.clone()));
+                }
+                let (src, version) = self.read_source_for_info(clean, disk_path, current_ver)?;
+                let empty = HashMap::new();
+                let compiled = Arc::new(CompiledProfile::compile(
+                    clean,
+                    &src,
+                    Arc::clone(&self.lookups),
+                    &empty,
+                    false,
+                )?);
+                if let Ok(Some(latest_ver)) = self.current_source_version(clean)
+                    && latest_ver == version
+                {
+                    self.insert_base_entry(clean, version.clone(), Arc::clone(&compiled));
+                }
+                Ok((compiled, version))
+            })?;
 
         if let Ok(guard) = self.base_cache.read()
             && let Some(entry) = guard.get(clean)
             && Arc::ptr_eq(&entry.profile, &compiled)
+            && entry.version == version
         {
             return Ok((
                 Arc::clone(&entry.profile),
                 Arc::clone(&entry.known_override_keys),
+                entry.version.clone(),
             ));
         }
 
         let known = Arc::new(collect_known_override_keys(&compiled));
-        Ok((compiled, known))
+        Ok((compiled, known, version))
     }
 
     fn get_or_compile_override(
@@ -845,12 +870,12 @@ impl ProfileStore {
         disk_path: Option<&Path>,
         current_ver: &SourceVersion,
         key: CacheKey,
-    ) -> Result<Arc<CompiledProfile>, ProfileStoreError> {
+    ) -> Result<(Arc<CompiledProfile>, SourceVersion), ProfileStoreError> {
         if let Ok(mut guard) = self.override_cache.lock()
             && let Some(entry) = guard.get_lru(&key)
             && &entry.version == current_ver
         {
-            return Ok(Arc::clone(&entry.profile));
+            return Ok((Arc::clone(&entry.profile), entry.version.clone()));
         }
 
         self.singleflight_compile(key.clone(), current_ver.clone(), || {
@@ -858,7 +883,7 @@ impl ProfileStore {
                 && let Some(entry) = guard.get_lru(&key)
                 && &entry.version == current_ver
             {
-                return Ok(Arc::clone(&entry.profile));
+                return Ok((Arc::clone(&entry.profile), entry.version.clone()));
             }
             let (src, version) = self.read_source_for_info(clean, disk_path, current_ver)?;
             let filtered_map: HashMap<String, String> = key.overrides.iter().cloned().collect();
@@ -878,12 +903,12 @@ impl ProfileStore {
                 guard.insert(
                     key.clone(),
                     CacheEntry {
-                        version,
+                        version: version.clone(),
                         profile: Arc::clone(&compiled),
                     },
                 );
             }
-            Ok(compiled)
+            Ok((compiled, version))
         })
     }
 
@@ -893,6 +918,16 @@ impl ProfileStore {
         name: &str,
         overrides: &HashMap<String, String>,
     ) -> Result<Arc<CompiledProfile>, ProfileStoreError> {
+        self.get_compiled_with_version(name, overrides)
+            .map(|(profile, _)| profile)
+    }
+
+    /// Loads or retrieves a cached [`CompiledProfile`] and the exact source snapshot it came from.
+    fn get_compiled_with_version(
+        &self,
+        name: &str,
+        overrides: &HashMap<String, String>,
+    ) -> Result<(Arc<CompiledProfile>, SourceVersion), ProfileStoreError> {
         let clean = Self::validate_id(name)?;
         let Some((disk_path, current_ver)) = self.current_source_info(clean)? else {
             return Err(ProfileStoreError::NotFound(clean.to_owned()));
@@ -901,12 +936,12 @@ impl ProfileStore {
         if overrides.is_empty() {
             return self
                 .get_or_compile_base(clean, disk_path.as_deref(), &current_ver)
-                .map(|(profile, _)| profile);
+                .map(|(profile, _, version)| (profile, version));
         }
 
         // Always resolve/cache the base profile first (shared RwLock read on hit, singleflight on miss).
         match self.get_or_compile_base(clean, disk_path.as_deref(), &current_ver) {
-            Ok((base_profile, known_keys)) => {
+            Ok((base_profile, known_keys, base_version)) => {
                 Self::validate_override_values(clean, overrides)?;
                 // Filter out unknown `profile:*` keys using cached base profile metadata so
                 // arbitrary query params cannot thrash the override LRU or trigger compiles.
@@ -916,7 +951,7 @@ impl ProfileStore {
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect();
                 if filtered_sorted.is_empty() {
-                    return Ok(base_profile);
+                    return Ok((base_profile, base_version));
                 }
                 filtered_sorted.sort();
                 let key = CacheKey {
@@ -939,7 +974,7 @@ impl ProfileStore {
                     overrides: sorted_all,
                 };
                 match self.get_or_compile_override(clean, disk_path.as_deref(), &current_ver, key) {
-                    Ok(profile) => Ok(profile),
+                    Ok(out) => Ok(out),
                     Err(e) => Err(match e {
                         ProfileStoreError::Compile(_) => e,
                         _ => base_err,
@@ -1239,6 +1274,25 @@ impl ProfileRepository for ProfileStore {
         overrides: &HashMap<String, String>,
     ) -> Result<Arc<CompiledProfile>, ProfileStoreError> {
         ProfileStore::get_compiled(self, name, overrides)
+    }
+
+    fn source_version(
+        &self,
+        name: &str,
+    ) -> Result<Option<ProfileSourceVersion>, ProfileStoreError> {
+        let clean = ProfileStore::validate_id(name)?;
+        Ok(self
+            .current_source_version(clean)?
+            .map(ProfileSourceVersion::from))
+    }
+
+    fn get_compiled_with_version(
+        &self,
+        name: &str,
+        overrides: &HashMap<String, String>,
+    ) -> Result<(Arc<CompiledProfile>, Option<ProfileSourceVersion>), ProfileStoreError> {
+        ProfileStore::get_compiled_with_version(self, name, overrides)
+            .map(|(profile, version)| (profile, Some(ProfileSourceVersion::from(version))))
     }
 
     fn validate_source(&self, source: &str) -> Result<ProfileSummary, ProfileStoreError> {
