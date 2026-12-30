@@ -1278,7 +1278,11 @@ button.tools-toggle[aria-expanded="true"] { color: white; background: var(--acce
   .map-search { max-width: calc(100% - 84px); }
   .map-search .search-input-row { padding-right: 4px; }
   .search-go-btn, .search-icon-btn { width: 40px; height: 40px; }
-  .gpx-ref-pill { bottom: 100px; max-width: calc(100% - 90px); left: var(--inset); transform: none; }
+  .gpx-ref-pill { bottom: 100px; max-width: calc(100% - 90px); left: var(--inset); transform: none; border-radius: 24px; padding: 2px 48px 2px 14px; gap: 2px 8px; }
+  .gpx-ref-pill button { min-height: 44px; min-width: 44px; padding-inline: 10px; border-radius: var(--radius); }
+  .gpx-ref-name { flex: 1 1 90px; white-space: normal; }
+  .gpx-ref-name:has(+ .gpx-ref-btn + .gpx-ref-btn) { flex-basis: calc(100% - 17px); }
+  .gpx-ref-pill .gpx-ref-close { position: absolute; top: 2px; right: 2px; padding: 0; }
   .map-search .search-dropdown { max-height: min(290px, calc(100dvh - 100px)); }
   .search-result-main, .search-add-btn { min-height: 44px; }
   .roundtrip-fields input { font-size: 16px; }
@@ -1392,6 +1396,12 @@ button.tools-toggle[aria-expanded="true"] { color: white; background: var(--acce
   color: var(--accent-hover);
 }
 .batch-status-row button { margin-left: auto; }
+/* An empty status must exist to be announced later, but must not add a gap. */
+.race-status:empty { position: absolute; }
+/* Stays in view while the list is scrolled, without moving the list. */
+.parcours-undo { position: sticky; bottom: -20px; z-index: 1; }
+.parcours-undo-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.parcours-undo .icon-del { margin-left: 0; }
 .parcours-actions-grid { gap: 7px; }
 .parcours-actions-grid button { padding: 7px 10px; font-size: 12px; }
 .full-race-export-btn {
@@ -1410,10 +1420,10 @@ button.tools-toggle[aria-expanded="true"] { color: white; background: var(--acce
   border: 1px solid var(--border-strong);
   border-radius: 12px;
   padding: 9px 10px;
-  transition: opacity 0.15s, border-color 0.15s, box-shadow 0.15s;
+  transition: border-color 0.15s, box-shadow 0.15s;
 }
 .parcours-card:hover { border-color: #b7c3db; box-shadow: 0 2px 8px rgba(15, 23, 42, 0.06); }
-.parcours-card.hidden-seg { opacity: 0.56; background: var(--surface-subtle); }
+.parcours-card.hidden-seg { background: var(--surface-subtle); }
 .parcours-card-main { display: flex; align-items: center; gap: 6px; }
 .parcours-jump {
   flex: 1;
@@ -1553,6 +1563,17 @@ button.tools-toggle[aria-expanded="true"] { color: white; background: var(--acce
 .active-leg-banner-text span { font-size: 11.5px; color: var(--muted); }
 .wpt-lock-icon { display: inline-flex; align-items: center; justify-content: center; color: var(--muted); padding: 4px 7px; }
 .wpt-lock-icon .ui-icon-sm { width: 14px; height: 14px; }
+@media (max-width: 768px), (max-height: 560px) {
+  .parcours-tab button, .active-leg-banner button { min-width: 44px; min-height: 44px; }
+  .active-leg-editor .nav-profile-select { height: 44px; }
+  .active-leg-foot button { white-space: nowrap; }
+  .parcours-card { padding-block: 2px; }
+  .parcours-card-main { flex-wrap: wrap; gap: 0; }
+  .parcours-jump { flex-basis: 100%; }
+  .parcours-seg-controls { flex: 1; }
+  .parcours-seg-controls button { flex: 1; }
+  .seg-icon-btn :is(.ui-icon, .ui-icon-sm) { width: 18px; height: 18px; }
+}
 
 /* ============================================================================
  * Explore & Data Enrichment (OSM POIs, Weather/Daylight & Map Popups)

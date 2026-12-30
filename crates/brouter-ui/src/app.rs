@@ -20,7 +20,7 @@ use crate::components::icons::{
     IconCheck, IconFit, IconGrid, IconLayers, IconLoop, IconMapPin, IconPolygon,
     IconRedo, IconSettings, IconShare, IconTrash, IconUndo, IconUpload,
 };
-use crate::components::parcours_panel::import_gpx_files;
+use crate::components::parcours_panel::{ParcoursUndo, import_gpx_files};
 use crate::components::profile_editor::ProfileEditorModal;
 use crate::components::search_box::SearchBox;
 use crate::components::sidebar::{Sidebar, format_distance};
@@ -1447,6 +1447,7 @@ pub fn App() -> impl IntoView {
                                     <button
                                         class="gpx-ref-close"
                                         title="Remove imported GPX parcours"
+                                        aria-label="Remove imported GPX parcours"
                                         on:click=move |_| state.clear_parcours()
                                     >"×"</button>
                                 </div>
@@ -1474,11 +1475,14 @@ pub fn App() -> impl IntoView {
                                     <button
                                         class="gpx-ref-close"
                                         title="Clear all parcours segments"
+                                        aria-label="Clear all parcours segments"
                                         on:click=move |_| state.clear_parcours()
                                     >"×"</button>
                                 </div>
                             }.into_any()),
                         }}
+
+                        <ParcoursUndo state=state on_map=true />
 
                         {move || state.gpx_dragging.get().then(|| view! {
                             <div class="gpx-drop-overlay">
