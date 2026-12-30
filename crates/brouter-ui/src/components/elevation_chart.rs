@@ -158,7 +158,8 @@ fn visible_profile(points: &[RoutePoint], start: f64, end: f64) -> VisibleProfil
     }
 }
 
-/// Finger movement in px that still counts as a tap.
+/// Movement in px that still counts as a click or tap. A finger is less steady than a mouse.
+const CLICK_SLOP: u32 = 5;
 const TAP_SLOP: u32 = 8;
 
 #[derive(Clone, Copy)]
@@ -689,12 +690,13 @@ pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoVi
                         // returning to the anchor must never trigger click-to-pan.
                         let dx = ev.client_x().abs_diff(active.start_x);
                         let dy = ev.client_y().abs_diff(active.start_y);
-                        if touch && !active.moved && dy >= TAP_SLOP && dy > dx {
+                        let slop = if touch { TAP_SLOP } else { CLICK_SLOP };
+                        if touch && !active.moved && dy >= slop && dy > dx {
                             // A vertical swipe scrolls. It neither selects nor taps.
                             drag.set_value(None);
                             return;
                         }
-                        active.moved |= dx >= TAP_SLOP;
+                        active.moved |= dx >= slop;
                         drag.set_value((!finished).then_some(active));
                         if active.moved {
                             let start = active.start_m.min(distance);
@@ -719,7 +721,7 @@ pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoVi
                                 });
                             }
                         } else if finished && let Some(pt) = points.get(nearest()) {
-                            let shown = state.hovered_point_idx.get_untracked()
+                            let shown = touch && state.hovered_point_idx.get_untracked()
                                 .and_then(|idx| points.get(idx))
                                 .is_some_and(|p| {
                                     let px = (p.cum_dist_m - distance).abs() / width_m
@@ -727,7 +729,7 @@ pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoVi
                                     px < 12.0
                                 });
                             clear_selection();
-                            if touch && shown {
+                            if shown {
                                 set_hovered(None);
                                 return;
                             }
