@@ -12,7 +12,7 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 use crate::api::{
     ComputedRoute, NogoPolygon, PermalinkState, ProfileSummary, WaypointPt,
     build_roundtrip_url, build_route_url, extract_missing_segment, fetch_profiles, fetch_roundtrip,
-    fetch_route, fetch_segments, find_via_insert_index, format_permalink_hash, is_retryable_error,
+    fetch_route, fetch_segments, format_permalink_hash, is_retryable_error,
     parse_permalink_hash, preview_overrides,
 };
 use crate::components::elevation_chart::ElevationChart;
@@ -464,20 +464,7 @@ pub fn App() -> impl IntoView {
                 });
             },
             move |lon, lat| {
-                handle_draw_click(state, lon, lat, || {
-                    // Click on route line inserts a via-point into the matching leg
-                    let insert_at = state.waypoints.with_untracked(|wpts| {
-                        state.route.with_untracked(|r| match r {
-                            Some(r) => find_via_insert_index(wpts, &r.points, lon, lat),
-                            None => wpts.len().saturating_sub(1),
-                        })
-                    });
-                    state.push_history();
-                    state.waypoints.update(|v| {
-                        let pos = insert_at.min(v.len());
-                        v.insert(pos, WaypointPt::new(lon, lat));
-                    });
-                });
+                handle_draw_click(state, lon, lat, || state.insert_via_point_smart(lon, lat));
             },
             move |from_id, to_id| {
                 if let Some((start, end)) = state.select_free_leg((from_id, to_id)) {
@@ -550,6 +537,9 @@ pub fn App() -> impl IntoView {
         if state.roundtrip_open.get() {
             state.squadrats_popover_open.set(false);
         }
+    });
+    Effect::new(move |_| {
+        map_bridge::set_drawing(state.draw_mode.get() == DrawMode::NogoPolygon);
     });
     // Clear any in-progress polygon draft when leaving polygon draw mode
     Effect::new(move |_| {

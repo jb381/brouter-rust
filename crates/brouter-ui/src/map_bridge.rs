@@ -161,6 +161,11 @@ pub fn sync_draft_polygon(points: &[(f64, f64)]) {
     send_json("setDraftPolygon", points);
 }
 
+/// While corners of an avoid area are placed, clicks on route lines belong to the area.
+pub fn set_drawing(on: bool) {
+    call_bridge("setDrawing", &Array::of1(&JsValue::from_bool(on)));
+}
+
 /// Transfers route polyline & slope runs to Leaflet via `Float64Array`/`Uint8Array`/`Uint32Array`
 /// (zero JSON serialization or parsing).
 pub fn sync_route(route: Option<&ComputedRoute>, use_slope: bool) {

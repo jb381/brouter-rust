@@ -2383,71 +2383,99 @@ fn from_hex(b: u8) -> Option<u8> {
 }
 
 /// Computes the insertion index inside `waypoints` when the user clicks `(click_lon, click_lat)`
-/// on the rendered route polyline. Walks the route polyline monotonically to locate each waypoint
-/// along the track, then inserts the new via-point into the leg containing the nearest track vertex.
+/// on the rendered route, or on the lines between the stops while there is no route.
+///
+/// Every stop is first placed on the route: in order, and with the smallest total distance, so a
+/// road ridden twice cannot pull a stop onto the wrong pass. The new stop then goes into the leg
+/// that runs closest to the click. The first pass wins where both use the same road.
 pub fn find_via_insert_index(
     waypoints: &[WaypointPt],
     route_points: &[RoutePoint],
     click_lon: f64,
     click_lat: f64,
 ) -> usize {
-    if waypoints.len() < 2 {
-        return waypoints.len();
-    }
-    if route_points.len() < 2 {
-        return waypoints.len() - 1;
+    /// Differences below this (in square metres) are rounding noise, not a closer line.
+    const SAME: f64 = 0.01;
+    const M_PER_DEG: f64 = 111_320.0;
+
+    let last_stop = waypoints.len().saturating_sub(1);
+    if last_stop < 2 {
+        return waypoints.len().min(1);
     }
 
+    // Planar metres around the click.
     let cos_lat = click_lat.to_radians().cos().max(0.1);
-    let sq_dist = |lon1: f64, lat1: f64, lon2: f64, lat2: f64| -> f64 {
-        let dx = (lon1 - lon2) * cos_lat;
-        let dy = lat1 - lat2;
-        dx * dx + dy * dy
+    let planar = |lon: f64, lat: f64| {
+        (
+            (lon - click_lon) * cos_lat * M_PER_DEG,
+            (lat - click_lat) * M_PER_DEG,
+        )
+    };
+    let stops: Vec<_> = waypoints.iter().map(|w| planar(w.lon, w.lat)).collect();
+    let has_route = route_points.len() >= 2;
+    let line: Vec<_> = if has_route {
+        route_points.iter().map(|p| planar(p.lon, p.lat)).collect()
+    } else {
+        stops.clone()
     };
 
-    // Find nearest point on the route polyline to the click
-    let mut best_click_idx = 0usize;
-    let mut best_click_d = f64::INFINITY;
-    for (idx, pt) in route_points.iter().enumerate() {
-        let d = sq_dist(pt.lon, pt.lat, click_lon, click_lat);
-        if d < best_click_d {
-            best_click_d = d;
-            best_click_idx = idx;
-        }
-    }
+    // Squared distance from `p` to the part `from..=to` (0..=1) of segment `i`, and where on it.
+    let nearest = |p: (f64, f64), i: usize, from: f64, to: f64| -> (f64, f64) {
+        let (a, b) = (line[i], line[i + 1]);
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let len2 = dx * dx + dy * dy;
+        let along = if len2 > 0.0 {
+            ((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len2
+        } else {
+            0.0
+        };
+        let t = along.max(from).min(to);
+        let (ex, ey) = (a.0 + t * dx - p.0, a.1 + t * dy - p.1);
+        (ex * ex + ey * ey, t)
+    };
 
-    // Locate each waypoint monotonically along the route polyline
-    let mut wp_track_indices = Vec::with_capacity(waypoints.len());
-    let mut search_start = 0usize;
-    for (w_idx, wp) in waypoints.iter().enumerate() {
-        if w_idx == 0 {
-            wp_track_indices.push(0);
-            continue;
-        }
-        if w_idx == waypoints.len() - 1 {
-            wp_track_indices.push(route_points.len() - 1);
-            continue;
-        }
-        let mut best_i = search_start;
-        let mut best_d = f64::INFINITY;
-        for (i, pt) in route_points.iter().enumerate().skip(search_start) {
-            let d = sq_dist(pt.lon, pt.lat, wp.lon, wp.lat);
-            if d < best_d {
-                best_d = d;
-                best_i = i;
+    // Position of each stop on the line as segment index + fraction.
+    let last_segment = line.len() - 2;
+    let mut at: Vec<(usize, f64)> = (0..=last_stop).map(|i| (i, 0.0)).collect();
+    at[last_stop] = (last_segment, 1.0);
+    if has_route {
+        // Per via stop: the smallest total so far, and the segments where it got smaller.
+        let mut found = vec![(f64::INFINITY, Vec::<u32>::new()); last_stop - 1];
+        for i in 0..=last_segment {
+            let mut before = 0.0;
+            for (stop, (best, segments)) in stops[1..last_stop].iter().zip(&mut found) {
+                let total = before + nearest(*stop, i, 0.0, 1.0).0;
+                if total < *best - SAME {
+                    *best = total;
+                    segments.push(i as u32);
+                }
+                before = *best;
             }
         }
-        wp_track_indices.push(best_i);
-        search_start = best_i;
-    }
-
-    // Find the leg [wp_i, wp_{i+1}] that contains `best_click_idx`
-    for i in 0..(wp_track_indices.len() - 1) {
-        if best_click_idx <= wp_track_indices[i + 1] {
-            return i + 1;
+        let mut until = last_segment;
+        for (stop, (_, segments)) in (1..last_stop).zip(&found).rev() {
+            if let Some(&i) = segments.iter().rfind(|i| **i as usize <= until) {
+                until = i as usize;
+                at[stop] = (until, nearest(stops[stop], until, 0.0, 1.0).1);
+            }
         }
     }
-    waypoints.len() - 1
+
+    let mut leg = 0;
+    let mut leg_d = f64::INFINITY;
+    for (idx, ends) in at.windows(2).enumerate() {
+        let ((from, from_t), (to, to_t)) = (ends[0], ends[1]);
+        for i in from..=to {
+            let lo = if i == from { from_t } else { 0.0 };
+            let hi = if i == to { to_t } else { 1.0 };
+            let (d, _) = nearest((0.0, 0.0), i, lo, hi);
+            if d < leg_d - SAME {
+                leg = idx;
+                leg_d = d;
+            }
+        }
+    }
+    leg + 1
 }
 
 /// Detects a missing `.rd5` datafile name from a `brouter-server` error string.
@@ -2638,6 +2666,70 @@ mod tests {
         assert_eq!(find_via_insert_index(&wpts, &pts, 8.2, 50.0), 1);
         // Click near 8.8 -> between wpt 1 (8.5) and wpt 2 (9.0) => insert at index 2
         assert_eq!(find_via_insert_index(&wpts, &pts, 8.8, 50.0), 2);
+    }
+
+    fn insert_index(stops: &[(f64, f64)], route: &[(f64, f64)], click: (f64, f64)) -> usize {
+        let stops: Vec<_> = stops.iter().map(|p| WaypointPt::new(p.0, p.1)).collect();
+        let route: Vec<_> = route
+            .iter()
+            .map(|p| RoutePoint { lon: p.0, lat: p.1, ele: None, cum_dist_m: 0.0, grade_pct: 0.0 })
+            .collect();
+        find_via_insert_index(&stops, &route, click.0, click.1)
+    }
+
+    #[test]
+    fn via_insert_index_measures_to_the_line_of_a_straight_leg() {
+        // A straight leg of two points, then a leg with many points that turns back beside it.
+        let stops = [(8.0, 50.0), (8.4, 50.0), (8.2, 50.05)];
+        let mut route = vec![(8.0, 50.0)];
+        route.extend((0..=20).map(|i| (8.4 - f64::from(i) * 0.01, 50.0 + f64::from(i) * 0.0025)));
+        assert_eq!(insert_index(&stops, &route, (8.2, 50.001)), 1);
+        assert_eq!(insert_index(&stops, &route, (8.25, 50.036)), 2);
+    }
+
+    #[test]
+    fn via_insert_index_keeps_stops_in_order_on_out_and_back_routes() {
+        // Out along the road and back, where the way back passes stop 1 a little closer.
+        let stops = [(8.0, 50.0), (8.1, 50.0001), (8.3, 50.0), (8.0, 50.0)];
+        let out = (0..=30).map(|i| (8.0 + f64::from(i) * 0.01, 50.0));
+        let back = (0..30).map(|i| (8.29 - f64::from(i) * 0.01, 50.00002));
+        let route: Vec<_> = out.chain(back).collect();
+        assert_eq!(insert_index(&stops, &route, (8.05, 49.9999)), 1);
+        assert_eq!(insert_index(&stops, &route, (8.2, 49.9999)), 2);
+        assert_eq!(insert_index(&stops, &route, (8.2, 50.0002)), 3);
+    }
+
+    #[test]
+    fn via_insert_index_prefers_the_first_pass_on_a_shared_road() {
+        let stops = [(8.0, 50.0), (8.3, 50.0), (8.0, 50.0)];
+        let route: Vec<_> = (0..=60)
+            .map(|i: i32| (8.0 + f64::from(30 - (i - 30).abs()) * 0.01, 50.0))
+            .collect();
+        for lon in [8.005, 8.113, 8.29] {
+            assert_eq!(insert_index(&stops, &route, (lon, 50.0003)), 1);
+        }
+    }
+
+    #[test]
+    fn via_insert_index_follows_a_loop_back_to_the_start() {
+        let stops = [(8.0, 50.0), (8.1, 50.0), (8.1, 50.1), (8.0, 50.1), (8.0, 50.0)];
+        let clicks = [(8.05, 49.999), (8.101, 50.05), (8.05, 50.101), (7.999, 50.05)];
+        for (leg, click) in clicks.into_iter().enumerate() {
+            assert_eq!(insert_index(&stops, &stops, click), leg + 1);
+            // Without a route the lines between the stops decide.
+            assert_eq!(insert_index(&stops, &[], click), leg + 1);
+        }
+    }
+
+    #[test]
+    fn via_insert_index_handles_short_lists_and_long_routes() {
+        assert_eq!(insert_index(&[], &[], (8.0, 50.0)), 0);
+        assert_eq!(insert_index(&[(8.0, 50.0)], &[], (8.0, 50.0)), 1);
+        assert_eq!(insert_index(&[(8.0, 50.0), (9.0, 50.0)], &[], (9.5, 50.0)), 1);
+
+        let route: Vec<_> = (0..100_000).map(|i| (8.0 + f64::from(i) * 1e-5, 50.0)).collect();
+        let stops: Vec<_> = (0..=20).map(|i| (8.0 + f64::from(i) * 0.05, 50.0)).collect();
+        assert_eq!(insert_index(&stops, &route, (8.523, 50.0001)), 11);
     }
 
     #[test]
