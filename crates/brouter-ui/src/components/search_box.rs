@@ -1,6 +1,7 @@
 //! Floating map address & coordinate search control (OSM Photon + Nominatim fallback + offline `lat, lon`).
 
 use leptos::prelude::*;
+use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::KeyboardEvent;
 
@@ -17,7 +18,8 @@ pub fn SearchBox(
 ) -> impl IntoView {
     let placeholder = match stop {
         Some("A") => "Choose a starting point",
-        Some(_) => "Choose a destination",
+        Some("B") => "Choose a destination",
+        Some(_) => "Add a stop",
         None => "Search places or coordinates",
     };
     let waiting_for_start = move || stop == Some("B") && state.waypoints.read().is_empty();
@@ -65,6 +67,9 @@ pub fn SearchBox(
                     search_err.set(Some(e));
                 }
             }
+            if stop.is_some() {
+                reveal_results();
+            }
         });
     };
 
@@ -96,9 +101,10 @@ pub fn SearchBox(
     };
 
     view! {
-        <div class=if stop.is_some() { "stop-search" } else { "map-search-box" }>
+        <div class=if stop.is_some() { "stop-search" } else { "map-search-box" } class:stop-add=stop == Some("+")>
             <div class="search-input-row">
                 {match stop {
+                    Some("+") => view! { <span class="search-leading-icon"><IconPlus /></span> }.into_any(),
                     Some(tag) => view! { <span class="wpt-dot" class:start=tag=="A" class:end=tag=="B">{tag}</span> }.into_any(),
                     None => view! { <span class="search-leading-icon"><IconSearch /></span> }.into_any(),
                 }}
@@ -175,7 +181,7 @@ pub fn SearchBox(
                                         type="button"
                                         class="search-result-main"
                                         title=if stop.is_some() { "Set waypoint" } else { "Center map here" }
-                                        on:click=move |_| {
+                                        on:click=move |ev| {
                                             open.set(false);
                                             if stop.is_none() {
                                                 query.set(String::new());
@@ -186,6 +192,9 @@ pub fn SearchBox(
                                             }
                                             if stop.is_some() {
                                                 add_stop(&item);
+                                                if stop == Some("+") {
+                                                    focus_next_field(&ev);
+                                                }
                                             }
                                         }
                                     >
@@ -219,4 +228,33 @@ pub fn SearchBox(
             })}
         </div>
     }
+}
+
+// Below a long list the results can open outside the visible part of the planner.
+fn reveal_results() {
+    request_animation_frame(|| {
+        if let Ok(Some(results)) = document().query_selector(".stop-search .search-dropdown") {
+            let options = web_sys::ScrollIntoViewOptions::new();
+            options.set_block(web_sys::ScrollLogicalPosition::Nearest);
+            results.scroll_into_view_with_scroll_into_view_options(&options);
+        }
+    });
+}
+
+// The list is rebuilt with an empty field. Keep typing there, but do not bring up the
+// on-screen keyboard again: it would cover the stop that was just added.
+fn focus_next_field(ev: &web_sys::MouseEvent) {
+    let touch = ev
+        .dyn_ref::<web_sys::PointerEvent>()
+        .is_some_and(|ev| ev.pointer_type() == "touch");
+    if touch {
+        return;
+    }
+    request_animation_frame(|| {
+        if let Ok(Some(input)) = document().query_selector(".stop-add input")
+            && let Ok(input) = input.dyn_into::<web_sys::HtmlElement>()
+        {
+            let _ = input.focus();
+        }
+    });
 }

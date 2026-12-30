@@ -161,6 +161,8 @@ pub fn WaypointList(
                         }
                     };
                     view! {
+                        // A race leg ends at a fixed point, so a new stop goes before it.
+                        {(locked && last).then(|| view! { <SearchBox state=state stop="+" /> })}
                         <div class=if leg { "leg-wpt-row" } else { "wpt-row" }
                             class:locked=fixed data-waypoint=i
                             class:wpt-dragging=move || source.get() == Some(i)
@@ -265,7 +267,7 @@ pub fn WaypointList(
                     }
                 }).collect_view()}
                 {(!locked && len == 0).then(|| view! { <SearchBox state=state stop="A" /> })}
-                {(!locked && len < 2).then(|| view! { <SearchBox state=state stop="B" /> })}
+                {(!locked).then(|| view! { <SearchBox state=state stop=if len < 2 { "B" } else { "+" } /> })}
             </div>
         }
     }
