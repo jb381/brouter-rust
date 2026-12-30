@@ -82,6 +82,13 @@ test.describe("on a phone", () => {
     // Closing the message leaves the reason on the leg that failed.
     await alert.getByRole("button", { name: "Dismiss error" }).tap();
     await expect(page.locator(".leg-error-msg")).toContainText(MESSAGE);
+
+    // Routing all legs sums up. The open leg still says why it failed.
+    await page.getByRole("button", { name: "Route all legs" }).tap();
+    await expect(page.getByRole("alert").filter({ visible: true })).toContainText(
+      "1 free leg(s) could not be routed. See the error on each leg."
+    );
+    await expect(page.locator(".leg-error-msg")).toHaveText([new RegExp(MESSAGE)]);
   });
 });
 

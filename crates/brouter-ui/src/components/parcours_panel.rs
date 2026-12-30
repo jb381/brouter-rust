@@ -244,7 +244,7 @@ pub fn ParcoursPanel(
             }
             if failed > 0 {
                 state.error.set(Some(format!(
-                    "{failed} free leg(s) could not be routed — check leg error details or installed .rd5 tiles."
+                    "{failed} free leg(s) could not be routed. See the error on each leg."
                 )));
             }
         });
@@ -692,15 +692,13 @@ fn FreeLegCard(state: UiState, key: FreeLegKey) -> impl IntoView {
                 r.as_ref()
                     .map(|r| (r.distance_m, r.filtered_ascend_m, r.total_time_s))
             });
-            let live_err = state.error.get();
             let metrics = live_metrics.or(saved_metrics);
-            let error = live_err.or(saved_err);
             FreeLegSummary {
                 has_route: metrics.is_some(),
                 distance_m: metrics.map_or(0, |m| m.0),
                 filtered_ascend_m: metrics.map_or(0, |m| m.1),
                 total_time_s: metrics.map_or(0, |m| m.2),
-                error,
+                error: saved_err,
                 profile,
                 via_count,
                 has_saved_data,
