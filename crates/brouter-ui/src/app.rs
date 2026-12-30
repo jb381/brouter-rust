@@ -1217,18 +1217,14 @@ pub fn App() -> impl IntoView {
             if !open && state.ride_tab.get_untracked().is_some() {
                 state.ride_tab.set(None);
             }
-            // An empty plan starts with typing. On touch that would bring up the keyboard.
-            if *open
-                && state.sidebar_tab.get_untracked() == SidebarTab::Waypoints
-                && state.waypoints.read_untracked().is_empty()
-                && !touch_device()
-            {
-                focus_stop_field();
-                return;
-            }
             let target = if *open { planner_close } else { planner_launch };
             if let Some(button) = target.get_untracked() {
                 let _ = button.focus();
+            }
+            // An empty plan starts with typing. On touch that would bring up the keyboard.
+            // The button keeps the focus if the panel shows no stop field.
+            if *open && state.waypoints.read_untracked().is_empty() && !touch_device() {
+                focus_stop_field();
             }
         },
         false,

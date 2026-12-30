@@ -74,6 +74,10 @@ pub fn SearchBox(
     };
 
     let on_keydown = move |ev: KeyboardEvent| {
+        // Enter also confirms a word typed with an input method. Safari then only sets the code.
+        if ev.is_composing() || ev.key_code() == 229 {
+            return;
+        }
         let Some(field) = input_ref.get_untracked() else {
             return;
         };
@@ -94,6 +98,8 @@ pub fn SearchBox(
                 ev.prevent_default();
                 ev.stop_propagation();
                 let _ = field.focus();
+                seq.update(|s| *s += 1);
+                searching.set(false);
                 open.set(false);
             }
             key @ ("ArrowDown" | "ArrowUp") => {
@@ -278,7 +284,7 @@ fn result_in(parent: &web_sys::Element) -> Option<web_sys::HtmlElement> {
 }
 
 fn first_result(field: &web_sys::Element) -> Option<web_sys::HtmlElement> {
-    result_in(&field.closest(".search-input-row").ok()??.next_element_sibling()?)
+    result_in(&field.closest(".stop-search, .map-search-box").ok()??)
 }
 
 /// Where an arrow key leads. Up from the first result goes back to the field.

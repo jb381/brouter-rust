@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { TEST_ROUTE, openApp, openPlanner, setupPage } from "./helpers.mjs";
+import { TEST_ROUTE, openApp, openPlanner, setupPage, waitForRouteSummary } from "./helpers.mjs";
 
 const { a, b, mid, hash } = TEST_ROUTE;
 const MAP_VIEW = hash.split("&")[0];
@@ -124,6 +124,67 @@ test.describe("41 · Search with the keyboard", () => {
     tracker.assertNoErrors();
   });
 
+  test("Escape stops a running search, and the next Enter starts a new one", async ({ page }) => {
+    const { tracker, asked, hold } = await setup(page);
+    await openApp(page, MAP_VIEW);
+    await openPlanner(page);
+    await page.getByLabel(START).fill("place");
+    const answer = hold();
+    await page.keyboard.press("Enter");
+    await expect(page.locator(".search-dropdown")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await page.keyboard.press("Enter");
+    await expect.poll(() => asked.length).toBe(2);
+    answer();
+    await expect(results(page)).toHaveCount(3);
+    tracker.assertNoErrors();
+  });
+
+  test("an Enter that ends typing with an input method neither searches nor picks", async ({ page }) => {
+    const { tracker, asked } = await setup(page);
+    await openApp(page, MAP_VIEW);
+    await openPlanner(page);
+    const field = page.getByLabel(START);
+    const confirm = async () => {
+      for (const init of [{ isComposing: true }, { keyCode: 229 }]) {
+        await field.dispatchEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, ...init });
+      }
+    };
+    await field.fill("place");
+    await confirm();
+    await page.keyboard.press("Enter");
+    await expect(results(page)).toHaveCount(3);
+    expect(asked).toEqual(["place"]);
+    await confirm();
+    await expect(results(page)).toHaveCount(3);
+    await expect(names(page)).toHaveCount(0);
+    tracker.assertNoErrors();
+  });
+
+  test("a ride panel without a stop field takes the focus on its close button", async ({ page }) => {
+    const { tracker } = await setup(page);
+    // The shortcuts below the map need a narrow window. Without touch the start field gets the focus.
+    await page.setViewportSize({ width: 600, height: 760 });
+    await page.route(/engineMode=4/, async (route) => {
+      const url = new URL(route.request().url());
+      url.searchParams.set("roundtripDistance", "250");
+      const response = await route.fetch({ url: url.href });
+      const json = await response.json();
+      // The loop alone, without its stops, leaves the plan empty.
+      json.features.length = 1;
+      json.features[0].properties["track-length"] = "40000";
+      await route.fulfill({ response, json });
+    });
+    await openApp(page, MAP_VIEW);
+    await page.getByRole("button", { name: "Tools", exact: true }).click();
+    await page.getByRole("button", { name: "Plan a round trip" }).click();
+    await page.getByRole("button", { name: "Generate route" }).click();
+    await waitForRouteSummary(page);
+    await page.getByRole("button", { name: "Places", exact: true }).click();
+    await expect(page.getByRole("button", { name: "Close panel" })).toBeFocused();
+    tracker.assertNoErrors();
+  });
+
   test("in the map search Enter centers the map and adds no stop", async ({ page }) => {
     const { tracker } = await setup(page);
     await openApp(page, MAP_VIEW);
@@ -163,7 +224,7 @@ test.describe("41 · Search with the keyboard", () => {
       await results(page).first().click();
       await expect(names(page)).toHaveText(["place 1"]);
       // The focus would move one frame after the pick.
-      await page.waitForTimeout(100);
+      await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
       await expect(page.getByLabel("Choose a destination")).not.toBeFocused();
       tracker.assertNoErrors();
     });
