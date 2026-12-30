@@ -155,7 +155,16 @@ impl RouteService {
         req: &mut RoutingRequest,
         lookup: RouteLookup,
     ) -> Result<RoutedJob, RouteError> {
-        // Another request may have filled the cache while this job waited for a worker.
+        let mut lookup = lookup;
+        // The profile or a map file may have changed while this job waited for a worker.
+        if lookup
+            .base
+            .as_ref()
+            .is_some_and(|base| !self.versions_match(profile, base))
+        {
+            lookup.base = self.prepare_lookup_base_key(profile, overrides, req)?;
+        }
+        // Another request may have filled the cache in the meantime.
         if let Some(base) = &lookup.base
             && let Some(routed) = self.lookup_cached_blocking(profile, req, base)
         {
@@ -650,6 +659,41 @@ mod tests {
         ) -> Result<(String, ProfileSummary), ProfileStoreError> {
             self.inner.save_custom(existing_id, source, before_commit)
         }
+    }
+
+    #[test]
+    fn a_map_change_while_waiting_for_a_worker_is_noticed() {
+        let dir = temp_dir("queued");
+        let (lookups, profiles_dir) = copy_base_profile(&dir, "trekking");
+        let store = Arc::new(ProfileStore::new(&lookups, &profiles_dir, None, None).unwrap());
+        let source = Arc::new(RevisionedSource::new(1));
+        let service = make_service(store, source.clone(), 1 << 20);
+        let mut req = direct_request(false);
+        let RouteCacheLookup::Miss(lookup) = service.prepare_lookup("trekking", &HashMap::new(), &req)
+        else {
+            panic!("nothing is cached yet");
+        };
+        source.bump();
+        let workers = service.workers().clone();
+        let routes = service.clone();
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(workers.run(
+                JobLimits::new(Duration::from_secs(10)),
+                std::future::pending(),
+                move |job| {
+                    routes.route_with_lookup(job, "trekking", &HashMap::new(), &mut req, lookup)
+                },
+            ))
+            .unwrap()
+            .unwrap();
+        // The result is remembered for the current map, not lost or filed under the old one.
+        let req = direct_request(false);
+        assert!(matches!(
+            service.prepare_lookup("trekking", &HashMap::new(), &req),
+            RouteCacheLookup::Hit(_)
+        ));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

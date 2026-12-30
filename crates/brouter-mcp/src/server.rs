@@ -348,11 +348,11 @@ impl BrouterMcpServer {
         let alt = req.alternative_idx;
         let has_heading = req.heading.is_some();
 
-        let prepared = match self
-            .routes
-            .lookup_route_cache(&profile_name, &overrides, &req)
-            .await
-        {
+        let lookup = tokio::select! {
+            lookup = self.routes.lookup_route_cache(&profile_name, &overrides, &req) => lookup,
+            () = ctx.ct.cancelled() => return Err("request cancelled".to_owned()),
+        };
+        let prepared = match lookup {
             brouter_service::RouteCacheLookup::Hit(routed) => {
                 let metadata_workers = self.metadata_workers.clone();
                 let config_url = config.ui_base_url.clone();

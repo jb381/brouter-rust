@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use brouter_mapaccess::{MatchedWaypoint, WaypointType};
+use brouter_mapaccess::MatchedWaypoint;
 use brouter_util::RawCoord;
 
 use crate::config::RoutingConfig;
@@ -279,7 +279,7 @@ impl LegCacheKey {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use brouter_mapaccess::WaypointCandidate;
+    use brouter_mapaccess::{WaypointCandidate, WaypointType};
     use brouter_util::RawCoord;
 
     use crate::config::{RoutingConfig, TurnInstructionMode};
