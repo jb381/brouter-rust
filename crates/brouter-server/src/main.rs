@@ -5,6 +5,9 @@ use tracing_subscriber::EnvFilter;
 
 use brouter_server::cli::{Cli, run_cli};
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()

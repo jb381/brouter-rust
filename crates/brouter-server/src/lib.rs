@@ -1,8 +1,5 @@
 //! BRouter HTTP server (Axum) and CLI library.
 
-#[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
-
 pub mod bench_stats;
 pub mod cli;
 pub mod docs;
