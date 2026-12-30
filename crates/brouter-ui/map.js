@@ -8,6 +8,7 @@
   let nogoPolygonLayer = null;
   let draftPolygonLayer = null;
   let routeLayer = null;
+  let previewLayer = null;
   let routeHitLine = null;
   let routeCache = null;
   let selection = null;
@@ -966,6 +967,7 @@
       nogoPolygonLayer = L.layerGroup().addTo(map);
       draftPolygonLayer = L.layerGroup().addTo(map);
       routeLayer = L.layerGroup().addTo(map);
+      previewLayer = L.layerGroup().addTo(map);
       selection = null;
       poiLayer = L.layerGroup().addTo(map);
       weatherLayer = L.layerGroup().addTo(map);
@@ -1272,6 +1274,31 @@
       // Keep any active selection and hover marker stacked above the route.
       selection?.group.bringToFront();
       hoverMarker?.bringToFront();
+    },
+
+    // A preview replaces the previous route on the map until the final route arrives.
+    setRoutePreview(coordsFlat) {
+      if (!map || !routeLayer || !previewLayer) return;
+      previewLayer.clearLayers();
+      if (!coordsFlat || coordsFlat.length < 4) {
+        if (!map.hasLayer(routeLayer)) {
+          routeLayer.addTo(map);
+          selection?.group.bringToFront();
+          hoverMarker?.bringToFront();
+        }
+        return;
+      }
+      routeLayer.remove();
+      const latlngs = flatToLatLngs(coordsFlat, 0, coordsFlat.length >> 1);
+      const line = { interactive: false, renderer: vectorRenderer, ...LINE_CAPS };
+      L.polyline(latlngs, { ...line, color: "#ffffff", weight: 7, opacity: 0.85 }).addTo(previewLayer);
+      L.polyline(latlngs, {
+        ...line,
+        color: "#315bee",
+        weight: 4,
+        opacity: 0.8,
+        dashArray: "2 9",
+      }).addTo(previewLayer);
     },
 
     setRouteColorMode(useSlope) {
