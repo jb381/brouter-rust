@@ -699,7 +699,7 @@ pub fn Sidebar(
                                 </div>
                             </details>
                             {move || state.route.read().as_ref().map(|r| view! {
-                                <div class="subcard route-summary">
+                                <div class="subcard route-summary" aria-busy=move || state.loading.get().to_string()>
                                     <BreakdownBar title="Road types" items=r.highway_breakdown.clone() />
                                     <BreakdownBar title="Surfaces" items=r.surface_breakdown.clone() />
                                 </div>

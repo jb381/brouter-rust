@@ -561,7 +561,7 @@ pub fn ElevationChart(
                 </div>
                 <div class="route-actions">
                     {move || state.route.read().as_ref().map(|route| view! {
-                        <div class="nav-stats">
+                        <div class="nav-stats" aria-busy=move || state.loading.get().to_string()>
                             <span>
                                 <small>"Distance"</small>
                                 <strong class="nav-stat-strong">{format_distance(route.distance_m)}</strong>
