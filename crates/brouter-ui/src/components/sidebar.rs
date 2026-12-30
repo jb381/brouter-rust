@@ -674,7 +674,7 @@ pub fn Sidebar(
                             <div hidden=move || state.waypoints.read().len() < 2 && state.alternative_idx.get() == 0>
                                 <AlternativesSelector state=state aria_label="Alternative Route" main_label="Main route" />
                             </div>
-                            <button class="roundtrip-link" hidden=move || { state.waypoints.read().len() >= 2 }
+                            <button class="roundtrip-link" hidden=move || state.active_leg.get().is_some()
                                 on:click=move |_| {
                                     state.draw_mode.set(DrawMode::Waypoint);
                                     state.roundtrip_open.set(true);

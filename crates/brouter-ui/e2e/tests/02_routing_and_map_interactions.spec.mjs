@@ -33,7 +33,7 @@ test.describe("02 · Routing, Profiles, Alternatives, Direct Legs & Undo/Redo", 
     expect(distM).toBeGreaterThan(TEST_ROUTE.minDistM);
     expect(distM).toBeLessThan(TEST_ROUTE.maxDistM);
 
-    await expect(page.locator("#planner").getByRole("button", { name: "Create round trip" })).toBeHidden();
+    await expect(page.locator("#planner").getByRole("button", { name: "Create round trip" })).toBeVisible();
     await expect(page.getByRole("button", { name: "Main route" })).toHaveAttribute("aria-pressed", "true");
 
     // Compact route stats & route summary breakdowns rendered
