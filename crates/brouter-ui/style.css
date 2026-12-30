@@ -1789,7 +1789,7 @@ button.tools-toggle[aria-expanded="true"] { color: white; background: var(--acce
 /* Weather & Daylight */
 .weather-controls { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; }
 .weather-controls .explore-btn { flex: 1 0 124px; min-height: 36px; }
-.weather-dep-label { gap: 4px; flex: 1 1 210px; }
+.weather-dep-label { gap: 4px; flex: 1 1 270px; }
 .weather-datetime-input { width: 100%; height: 36px; padding: 0 8px; font-size: 12px; border-radius: 8px; font-variant-numeric: tabular-nums; }
 .daylight-card {
   gap: 5px;
