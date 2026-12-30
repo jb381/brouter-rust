@@ -1238,18 +1238,14 @@ struct CachedOsmFile {
     canonical_name: String,
 }
 
-/// Matcher state after replaying one tile in the current matching epoch.
-#[derive(Debug, Clone)]
-struct MatchedTileState {
-    epoch: u64,
-    /// Matcher state version after this tile's replay. A repeat replay from the same state is
-    /// a no-op (including equal-radius ties), so it can be skipped.
+/// Tiles already replayed for one [`WaypointMatcher`], keyed by degree and sub-tile index.
+type TileReplays = HashMap<(i32, i32, usize), TileReplay, FastBuildHasher>;
+
+#[derive(Debug)]
+struct TileReplay {
+    /// Matcher state after the replay. Replaying again from the same state changes nothing.
     version: u64,
-    /// Whether this tile was loaded with `resolve_reverse = true` and its pending reverse
-    /// targets were resolved (or are being resolved).
-    resolved_reverse: bool,
-    /// Reverse-link targets dropped by a recursive `resolve_reverse = false` load; a later
-    /// normal load must still resolve them even when the tile replay itself is skipped.
+    /// Reverse-link targets this replay left for the next load that resolves them.
     unresolved_reverse: Vec<RawCoord>,
 }
 
@@ -1315,10 +1311,6 @@ pub struct NodesCache {
     /// after [`Self::reset_graph`] load them again.
     tiles: HashMap<(i32, i32, usize), Arc<DecodedTile>, FastBuildHasher>,
     tiles_bytes: usize,
-    /// Epoch of the active waypoint-matching pass; tiles matched in the same pass are not
-    /// replayed again for the same matcher while its state is unchanged.
-    match_epoch: u64,
-    tile_match_state: HashMap<(i32, i32, usize), MatchedTileState, FastBuildHasher>,
     pub arena: GraphArena,
     pub first_file_access_failed: bool,
     pub first_file_access_name: Option<String>,
@@ -1339,8 +1331,6 @@ impl NodesCache {
             weave_scratch: WeaveScratch::default(),
             tiles: HashMap::default(),
             tiles_bytes: 0,
-            match_epoch: 0,
-            tile_match_state: HashMap::default(),
             arena: GraphArena::new(),
             first_file_access_failed: false,
             first_file_access_name: None,
@@ -1363,7 +1353,6 @@ impl NodesCache {
         }
         self.first_file_access_failed = false;
         self.first_file_access_name = None;
-        self.tile_match_state.clear();
     }
 
     #[inline]
@@ -1437,15 +1426,18 @@ impl NodesCache {
         matcher: Option<&mut dyn WaypointMatcher>,
         force_rematch: bool,
     ) -> Result<bool> {
-        self.load_tile_for_inner(ilon, ilat, way_eval, matcher, force_rematch, true)
+        self.load_tile_for_inner(ilon, ilat, way_eval, matcher, None, force_rematch, true)
     }
 
+    /// `replays` must only ever be used with the same `matcher`.
+    #[allow(clippy::too_many_arguments)]
     fn load_tile_for_inner(
         &mut self,
         ilon: i32,
         ilat: i32,
         way_eval: &mut WayEvaluator,
         mut matcher: Option<&mut dyn WaypointMatcher>,
+        mut replays: Option<&mut TileReplays>,
         force_rematch: bool,
         resolve_reverse: bool,
     ) -> Result<bool> {
@@ -1472,33 +1464,15 @@ impl NodesCache {
             return Ok(true);
         }
         let tile_key = (lon_degree, lat_degree, sub_idx);
-        let had_matcher = matcher.is_some();
+        let version = matcher.as_ref().map_or(0, |m| m.state_version());
         let mut unresolved_reverse: Vec<RawCoord> = Vec::new();
-        let mut skipped_replay = false;
-        // A repeat replay from the exact same matcher state (same radii, crosspoints and
-        // candidate lists) cannot improve or tie anything, because the first replay already
-        // processed every link against this state. Equal-radius ties would otherwise depend on
-        // which tile was visited last. If a recursive `resolve_reverse = false` load dropped
-        // reverse targets, preserve them and resolve them on the next normal load.
-        if was_woven
-            && force_rematch
-            && self.match_epoch != 0
-            && let Some(m) = matcher.as_ref()
-            && let Some(state) = self.tile_match_state.get(&tile_key)
-            && state.epoch == self.match_epoch
-            && state.version == m.state_version()
-        {
-            skipped_replay = true;
-            if resolve_reverse && !state.resolved_reverse {
-                unresolved_reverse = state.unresolved_reverse.clone();
-            }
-        }
-        if skipped_replay {
-            if resolve_reverse
-                && let Some(state) = self.tile_match_state.get_mut(&tile_key)
-            {
-                state.resolved_reverse = true;
-                state.unresolved_reverse.clear();
+        let same_replay = replays
+            .as_deref_mut()
+            .and_then(|replays| replays.get_mut(&tile_key))
+            .filter(|replay| was_woven && replay.version == version);
+        if let Some(replay) = same_replay {
+            if resolve_reverse {
+                unresolved_reverse = std::mem::take(&mut replay.unresolved_reverse);
             }
         } else {
             let osmf = Arc::clone(&self.osm_files.get(&(lon_degree, lat_degree)).unwrap().file);
@@ -1527,19 +1501,16 @@ impl NodesCache {
                 tile.replay(way_eval, tile_matcher, &mut visitor)?;
                 self.mark_woven(lon_degree, lat_degree, sub_idx, divisor);
             }
-            if had_matcher && self.match_epoch != 0 {
-                let version = matcher.as_ref().map_or(0, |m| m.state_version());
+            if let (Some(replays), Some(m)) = (replays.as_deref_mut(), matcher.as_ref()) {
                 let pending = if resolve_reverse {
                     Vec::new()
                 } else {
                     unresolved_reverse.clone()
                 };
-                self.tile_match_state.insert(
+                replays.insert(
                     tile_key,
-                    MatchedTileState {
-                        epoch: self.match_epoch,
-                        version,
-                        resolved_reverse: resolve_reverse,
+                    TileReplay {
+                        version: m.state_version(),
                         unresolved_reverse: pending,
                     },
                 );
@@ -1563,6 +1534,7 @@ impl NodesCache {
                     tlat,
                     way_eval,
                     Some(&mut *m as &mut dyn WaypointMatcher),
+                    replays.as_deref_mut(),
                     true,
                     false,
                 )?;
@@ -1656,18 +1628,28 @@ impl NodesCache {
             return Ok(true);
         }
 
-        self.match_epoch = self.match_epoch.wrapping_add(1).max(1);
         let wp_coords: Vec<RawCoord> = waypoints.iter().map(|w| w.waypoint).collect();
         let use_dynamic = max_distance < 0.0;
 
         {
             let mut matcher = WaypointMatcherImpl::new(waypoints, max_distance, island_pairs);
+            let mut replays = TileReplays::default();
             for (idx, &wp) in wp_coords.iter().enumerate() {
                 if !needs_snap[idx] {
                     continue;
                 }
                 let mut visited = HashSet::new();
-                self.preload_position(idx, wp, 12_500, 1, false, way_eval, &mut matcher, &mut visited)?;
+                self.preload_position(
+                    idx,
+                    wp,
+                    12_500,
+                    1,
+                    false,
+                    way_eval,
+                    &mut matcher,
+                    &mut replays,
+                    &mut visited,
+                )?;
                 if matcher.needs_retry(idx, RETRY_RANGE) {
                     let cell_size = 1_000_000 / 32;
                     let max_scale = if use_dynamic { MAX_DYNAMIC_CATCHES } else { 2 };
@@ -1679,6 +1661,7 @@ impl NodesCache {
                         use_dynamic,
                         way_eval,
                         &mut matcher,
+                        &mut replays,
                         &mut visited,
                     )?;
                 }
@@ -1711,6 +1694,7 @@ impl NodesCache {
         use_dynamic_range: bool,
         way_eval: &mut WayEvaluator,
         matcher: &mut WaypointMatcherImpl<'_>,
+        replays: &mut TileReplays,
         visited: &mut HashSet<(i32, i32)>,
     ) -> Result<()> {
         let cell_size = 1_000_000 / 32;
@@ -1720,7 +1704,15 @@ impl NodesCache {
         if visited.insert(center_key) {
             self.first_file_access_failed = false;
             self.first_file_access_name = None;
-            self.load_tile_for(clon, clat, way_eval, Some(matcher), true)?;
+            self.load_tile_for_inner(
+                clon,
+                clat,
+                way_eval,
+                Some(matcher),
+                Some(replays),
+                true,
+                true,
+            )?;
             if self.first_file_access_failed {
                 return Err(MapAccessError::DatafileNotFound(
                     self.first_file_access_name
@@ -1740,7 +1732,15 @@ impl NodesCache {
                             .clamp(0, 179_999_999) as i32;
                         let key = (lon / cell_size, lat / cell_size);
                         if visited.insert(key) {
-                            self.load_tile_for(lon, lat, way_eval, Some(matcher), true)?;
+                            self.load_tile_for_inner(
+                                lon,
+                                lat,
+                                way_eval,
+                                Some(matcher),
+                                Some(replays),
+                                true,
+                                true,
+                            )?;
                         }
                     }
                 }
@@ -1786,6 +1786,10 @@ mod tests {
     }
 
     impl WaypointMatcher for RecordingMatcher {
+        fn state_version(&self) -> u64 {
+            0
+        }
+
         fn start(&mut self, _: i32, _: i32, _: i32, _: i32, _: bool) -> bool {
             true
         }
@@ -1807,6 +1811,10 @@ mod tests {
             starts: Vec<RawCoord>,
         }
         impl WaypointMatcher for StartedMatcher {
+            fn state_version(&self) -> u64 {
+                0
+            }
+
             fn start(&mut self, ilon_start: i32, ilat_start: i32, _: i32, _: i32, _: bool) -> bool {
                 self.starts.push(RawCoord::new(ilon_start, ilat_start));
                 true
@@ -1883,27 +1891,31 @@ mod tests {
         mem.insert("E0_N0", bytes);
         let source: Arc<dyn SegmentSource> = Arc::new(mem);
         let mut cache = NodesCache::new(source, 11, true);
-        cache.match_epoch = 1;
+        let mut replays = TileReplays::default();
 
         let mut matcher = StartedMatcher::default();
         // Center tile A recursively loads B with resolve_reverse = false, dropping B's target C.
         cache
-            .load_tile_for(
+            .load_tile_for_inner(
                 node_a.ilon,
                 node_a.ilat,
                 &mut way_eval,
                 Some(&mut matcher),
+                Some(&mut replays),
+                true,
                 true,
             )
             .unwrap();
         assert!(!matcher.starts.contains(&node_c));
         // A later normal load of B must still resolve B's pending reverse target C.
         cache
-            .load_tile_for(
+            .load_tile_for_inner(
                 node_b.ilon,
                 node_b.ilat,
                 &mut way_eval,
                 Some(&mut matcher),
+                Some(&mut replays),
+                true,
                 true,
             )
             .unwrap();

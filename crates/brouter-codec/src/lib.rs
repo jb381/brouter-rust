@@ -34,9 +34,7 @@ pub trait WaypointMatcher {
 
     fn end(&mut self);
 
-    /// Monotonic version of persistent matcher state (waypoint radii, crosspoints and candidate
-    /// lists). Repeat tile replays may only be skipped while this stays unchanged.
-    fn state_version(&self) -> u64 {
-        0
-    }
+    /// A number that changes whenever the matcher's result so far changes. Replaying a tile again
+    /// while it stays the same has no effect.
+    fn state_version(&self) -> u64;
 }
