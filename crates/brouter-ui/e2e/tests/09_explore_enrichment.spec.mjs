@@ -523,4 +523,61 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather & Overlays)", () => {
     await expect(panel.locator(".sq-trophies")).toBeVisible();
     tracker.assertNoErrors();
   });
+
+  test("paints dense Squadrats grids linearly with union coverage", async ({ page }) => {
+    const tracker = await setupPage(page);
+    await openApp(page, TEST_ROUTE.hash);
+    await waitForRouteSummary(page);
+    const result = await page.evaluate(async () => {
+      const cx = 8587, cy = 5547, side = Math.ceil(Math.sqrt(50_000));
+      const x0 = cx - Math.floor(side / 2), y0 = cy - Math.floor(side / 2);
+      const z14 = new Uint32Array(side * side * 2);
+      let k = 0;
+      for (let i = 0; i < side; i++) {
+        for (let j = 0; j < side; j++) {
+          z14[k++] = x0 + i;
+          z14[k++] = y0 + j;
+        }
+      }
+      const empty = new Uint32Array(0);
+      const meta = JSON.stringify({ z14_uber: null, z17_uber: null, z17_locked: false });
+      const map = window.__brouterMap;
+      const options = {
+        visible: false,
+        grid_mode: "auto",
+        opacity: 0.5,
+        show_grid: false,
+        show_yard: false,
+        show_uber: false,
+        show_targets: false,
+        show_route_new: false,
+      };
+      map.setSquadratsData(z14, empty, empty, empty, empty, empty, meta);
+      map.setSquadratsOptions(JSON.stringify(options));
+      map.setView(8.682, 50.109, 5);
+      const raf = () => new Promise((resolve) => requestAnimationFrame(resolve));
+      await raf();
+      await raf();
+      const start = performance.now();
+      map.setSquadratsOptions(JSON.stringify({ ...options, visible: true }));
+      await raf();
+      await raf();
+      const paintMs = performance.now() - start;
+      let maxAlpha = 0;
+      for (const canvas of document.querySelectorAll(".leaflet-squadrats-pane canvas")) {
+        const ctx = canvas.getContext("2d");
+        const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+        for (let i = 3; i < data.length; i += 4) {
+          if (data[i] > maxAlpha) maxAlpha = data[i];
+        }
+      }
+      return { paintMs, maxAlpha };
+    });
+    // 50k cells at z5 must paint in one frame, and overlapping subpixel rects
+    // must union to opacity 0.5 instead of accumulating per cell.
+    expect(result.paintMs).toBeLessThan(1500);
+    expect(result.maxAlpha).toBeGreaterThan(120);
+    expect(result.maxAlpha).toBeLessThan(136);
+    tracker.assertNoErrors();
+  });
 });
