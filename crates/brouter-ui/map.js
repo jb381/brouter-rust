@@ -982,7 +982,8 @@
         el("button", {
           type: "button",
           class: "poi-popup-btn",
-          onClick: () => callbacks.onWaypointRightClick?.(index),
+          // A second click while the popup fades out must not remove the next stop.
+          onClick: () => stopPopup === popup && callbacks.onWaypointRightClick?.(index),
         }, "Remove stop")
       )
     );
@@ -992,6 +993,7 @@
       maxWidth: 200,
       offset: [0, -12],
       closeOnClick: false,
+      closeOnEscapeKey: false,
       autoPanPaddingTopLeft: [12, 76],
       autoPanPaddingBottomRight: [64, 96],
     });
@@ -1020,14 +1022,6 @@
     stopPopup?.close();
     return open;
   }
-
-  document.addEventListener("keydown", (ev) => {
-    const at = document.activeElement;
-    if (ev.key !== "Escape" || (at !== document.body && !map?.getContainer().contains(at))) return;
-    if (!closeStopPopup()) return;
-    ev.preventDefault();
-    ev.stopPropagation();
-  }, true);
 
   function onStopClick(tapped, ev) {
     const at = map.mouseEventToLatLng(ev.originalEvent);
@@ -1781,6 +1775,8 @@
         }).addTo(draftPolygonLayer);
       });
     },
+
+    closeStopPopup,
 
     setDrawing(on) {
       drawing = on;

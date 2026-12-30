@@ -34,17 +34,10 @@ fn bridge_obj() -> Option<JsValue> {
     }
 }
 
-fn call_bridge(method: &str, args: &Array) {
-    let Some(obj) = bridge_obj() else {
-        return;
-    };
-    let Ok(func_val) = Reflect::get(&obj, &JsValue::from_str(method)) else {
-        return;
-    };
-    let Some(func) = func_val.dyn_ref::<Function>() else {
-        return;
-    };
-    let _ = func.apply(&obj, args);
+fn call_bridge(method: &str, args: &Array) -> Option<JsValue> {
+    let obj = bridge_obj()?;
+    let func = Reflect::get(&obj, &JsValue::from_str(method)).ok()?;
+    func.dyn_ref::<Function>()?.apply(&obj, args).ok()
 }
 
 fn send_json<T: Serialize + ?Sized>(method: &str, value: &T) {
@@ -159,6 +152,11 @@ pub fn sync_nogo_polygons(polygons: &[NogoPolygon]) {
 
 pub fn sync_draft_polygon(points: &[(f64, f64)]) {
     send_json("setDraftPolygon", points);
+}
+
+/// Closes the popup of a stop. False when none was open.
+pub fn close_stop_popup() -> bool {
+    call_bridge("closeStopPopup", &Array::new()).is_some_and(|open| open.is_truthy())
 }
 
 /// While corners of an avoid area are placed, clicks on route lines belong to the area.
