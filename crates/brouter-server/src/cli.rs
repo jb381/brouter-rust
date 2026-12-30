@@ -165,9 +165,17 @@ pub enum Commands {
     },
 
     /// Verify CRC32 checksums and container structure of `.rd5` file(s)
+    ///
+    /// The default check streams the file in large chunks and verifies the top index/trailer,
+    /// every 1°×1° sub-index CRC and offset bounds, and every micro-tile CRC32 without decoding
+    /// payloads. It does not catch a micro-tile whose CRC32 is valid but whose encoded contents
+    /// are malformed; use `--deep` for that.
     Check {
         /// Path to a single `.rd5` file or directory of `.rd5` files
         path: PathBuf,
+        /// Also decode every micro-tile payload to validate its encoded contents (much slower)
+        #[arg(long)]
+        deep: bool,
     },
 
     /// Download and CRC32-verify 5°×5° `.rd5` routing segments by tile name or bounding box
@@ -491,7 +499,7 @@ pub async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        Commands::Check { path } => {
+        Commands::Check { path, deep } => {
             let mut files = Vec::new();
             if path.is_dir() {
                 for entry in fs::read_dir(&path)? {
@@ -509,7 +517,11 @@ pub async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
             for f in files {
                 let pf = PhysicalFile::open(read_segment_file(&f)?, None)?;
-                pf.check_integrity()?;
+                if deep {
+                    pf.check_integrity()?;
+                } else {
+                    pf.check_integrity_fast()?;
+                }
                 println!("OK: {}", f.display());
             }
         }
@@ -833,6 +845,7 @@ mod tests {
         run_cli(Cli {
             command: Commands::Check {
                 path: out_dir.clone(),
+                deep: false,
             },
         })
         .await
