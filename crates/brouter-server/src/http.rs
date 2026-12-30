@@ -689,12 +689,15 @@ async fn execute_route(state: RouterState, raw_params: HashMap<String, String>) 
     let job_profile = profile.clone();
     let overrides = parsed.profile_overrides;
     let mut req = parsed.request;
-    let result = match routes
-        .lookup_route_cache(&job_profile, &overrides, &req)
-        .await
-    {
-        brouter_service::RouteCacheLookup::Hit(routed) => Ok(Ok((routed, Duration::ZERO))),
-        brouter_service::RouteCacheLookup::Miss(prepared) => {
+    let lookup = tokio::time::timeout(
+        state.app.max_running_time.saturating_sub(started.elapsed()),
+        routes.lookup_route_cache(&job_profile, &overrides, &req),
+    )
+    .await;
+    let result = match lookup {
+        Err(_) => Err(JobError::DeadlineExceeded(state.app.max_running_time)),
+        Ok(brouter_service::RouteCacheLookup::Hit(routed)) => Ok(Ok((routed, Duration::ZERO))),
+        Ok(brouter_service::RouteCacheLookup::Miss(prepared)) => {
             state
                 .routes
                 .workers()

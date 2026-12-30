@@ -1744,4 +1744,31 @@ fn cached_alternative_refs_match_independent_routes_byte_for_byte() {
         )
         .expect("multi alt1");
     assert_eq!(multi1.formatted, multi_baseline[1].formatted);
+
+    // A via point inside a hard no-go area is dropped, so the route has fewer legs than the
+    // request has gaps. References of that shape are reused; any other shape is ignored.
+    let nogo_req = |alt_idx: u8| {
+        let mut req = RoutingRequest::new(vec![
+            WaypointInput::from_coord("from", coords[0]),
+            WaypointInput::from_coord("via", coords[3]),
+            WaypointInput::from_coord("to", coords[6]),
+        ]);
+        req.nogos = vec![NogoArea::circle("nogo".to_owned(), coords[3], 15.0, None)];
+        req.alternative_idx = alt_idx;
+        req.format = OutputFormat::GeoJson;
+        req
+    };
+    let route = |alt_idx: u8, refs: Option<&AltRefCache>| {
+        RoutingEngine::new(Arc::clone(&source), Arc::clone(&profile))
+            .route_with_alt_refs(&nogo_req(alt_idx), Arc::new(AtomicBool::new(false)), refs)
+            .expect("route around the dropped via point")
+    };
+    let (_, refs0) = route(0, None);
+    let refs0 = refs0.expect("cacheable");
+    assert_eq!(refs0.alternatives[0].len(), 1, "one leg after the drop");
+    let expected = route(1, None).0.formatted;
+    assert_eq!(route(1, Some(&refs0)).0.formatted, expected);
+    let mut two_legs = refs0;
+    two_legs.alternatives[0].push(Vec::new());
+    assert_eq!(route(1, Some(&two_legs)).0.formatted, expected);
 }
