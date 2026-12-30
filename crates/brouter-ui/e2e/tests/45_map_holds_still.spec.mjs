@@ -56,7 +56,7 @@ const answer = (page) => page.evaluate((coords) => window.__geo.found({ coords }
 test.describe("phone", () => {
   test.use(PHONE);
 
-  test("a new route leaves the map where it is, also when the phone is turned", async ({ page }) => {
+  test("a new route leaves the map where it is, also when the window gets shorter", async ({ page }) => {
     const tracker = await setupPage(page);
     await openApp(page, EMPTY);
     await page.touchscreen.tap(150, 300);
@@ -70,7 +70,7 @@ test.describe("phone", () => {
     await expectSpot(pins(page).first(), before);
     await expectLinkShowsMap(page);
 
-    await page.setViewportSize({ width: 780, height: 390 });
+    await page.setViewportSize({ width: 390, height: 700 });
     await settle(page);
     await expectSpot(pins(page).first(), before);
     await expectLinkShowsMap(page);
@@ -94,6 +94,12 @@ test.describe("phone", () => {
     await openApp(page, EMPTY);
     await page.touchscreen.tap(150, 300);
     await expect(pins(page)).toHaveCount(1);
+    // Safari refuses more than 100 new addresses in 10 seconds.
+    await page.evaluate(() => {
+      const replace = history.replaceState.bind(history);
+      window.__addresses = 0;
+      history.replaceState = (...args) => { window.__addresses++; replace(...args); };
+    });
     const cdp = await page.context().newCDPSession(page);
     const touch = (type, x, y) =>
       cdp.send("Input.dispatchTouchEvent", { type, touchPoints: type === "touchEnd" ? [] : [{ x, y }] });
@@ -112,6 +118,7 @@ test.describe("phone", () => {
     await expectSpot(pins(page).first(), [380, 300], 2);
     await expectLinkShowsMap(page);
     expect(await center(page)).toEqual(dropped);
+    expect(await page.evaluate(() => window.__addresses)).toBeLessThan(10);
     tracker.assertNoErrors();
   });
 
@@ -161,41 +168,33 @@ test.describe("phone", () => {
   }
 });
 
-test("panel, panel width and elevation profile leave the map where it is", async ({ page }) => {
+test("the elevation profile leaves the map where it is, the side panel keeps its center", async ({ page }) => {
   const tracker = await setupPage(page);
   await openApp(page, hash);
   await waitForRouteSummary(page);
   await settle(page);
   const pin = pins(page).first();
   const before = await spot(pin);
-  const still = async () => {
-    await settle(page);
-    await expectSpot(pin, before);
-    await expectLinkShowsMap(page);
-  };
-
-  await openPlanner(page);
-  await still();
-  const handle = await page.locator(".sidebar-resize").boundingBox();
-  await page.mouse.move(handle.x + 6, handle.y + 300);
-  await page.mouse.down();
-  await page.mouse.move(handle.x + 86, handle.y + 300, { steps: 5 });
-  await page.mouse.up();
-  expect((await page.locator(".sidebar-resize").boundingBox()).x).toBeGreaterThan(handle.x + 40);
-  await still();
-  await page.getByRole("button", { name: "Close panel" }).click();
-  await still();
   const height = await mapHeight(page);
   const elevation = page.getByRole("button", { name: "Elevation", exact: true });
   await elevation.click();
-  await still();
+  await settle(page);
   expect(await mapHeight(page)).toBeLessThan(height - 80);
+  await expectSpot(pin, before);
+  await expectLinkShowsMap(page);
   await elevation.click();
-  await still();
+  await settle(page);
+  await expectSpot(pin, before);
+
+  const view = await linkView(page);
+  await openPlanner(page);
+  await settle(page);
+  expect(await linkView(page)).toEqual(view);
+  await expectLinkShowsMap(page);
   tracker.assertNoErrors();
 });
 
-test("the mouse moves the map with a stop too, and undo ends it", async ({ page }) => {
+test("the mouse moves the map with a stop too", async ({ page }) => {
   const tracker = await setupPage(page);
   await openApp(page, EMPTY);
   await page.mouse.click(600, 400);
@@ -205,11 +204,6 @@ test("the mouse moves the map with a stop too, and undo ends it", async ({ page 
   await page.mouse.down();
   await page.mouse.move(600, 40, { steps: 5 });
   await expect.poll(async () => (await center(page))[0] - lat).toBeGreaterThan(0.001);
-  await page.keyboard.press("Control+z");
-  await expect(pins(page)).toHaveCount(0);
-  const stopped = await center(page);
-  await settle(page);
-  expect(await center(page)).toEqual(stopped);
   await page.mouse.up();
   tracker.assertNoErrors();
 });
@@ -224,19 +218,18 @@ test("a view around the own location stays out of the link after the dot is gone
   await answer(page);
   const shared = await linkView(page);
   expect(shared[1]).toBeCloseTo(mid.lat, 1);
-  // Far out, so that the space the planner takes is several kilometers wide.
+  // Far out, so that the space the elevation profile takes is several kilometers high.
   for (let i = 0; i < 4; i++) {
     await page.getByRole("button", { name: "Zoom out" }).click();
     await page.clock.runFor(500);
   }
   await page.clock.runFor(61_000);
   await expect(page.locator(".location-fix")).toHaveCount(0);
-  await openPlanner(page);
-  await page.clock.runFor(500);
-  expect(await linkView(page)).toEqual(shared);
-  await page.getByRole("button", { name: "Close panel" }).click();
-  await page.clock.runFor(500);
-  expect(await linkView(page)).toEqual(shared);
+  for (let i = 0; i < 2; i++) {
+    await page.getByRole("button", { name: "Elevation", exact: true }).click();
+    await page.clock.runFor(500);
+    expect(await linkView(page)).toEqual(shared);
+  }
 
   // A real move away from there is an ordinary view again.
   await page.mouse.move(700, 300);

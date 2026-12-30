@@ -44,12 +44,9 @@
   let resizeObserver = null;
   let resizeRaf = null;
   let resizing = false;
-  let mapLeft = 0;
-  // Until the first input the view comes from the link, and its center stays the center.
+  // The route of an opened link shrinks the map too. Without this, each reload moves its view.
   let untouched = true;
-  for (const type of ["pointerdown", "wheel", "keydown"]) {
-    window.addEventListener(type, () => { untouched = false; }, { capture: true, passive: true, once: true });
-  }
+  window.addEventListener("pointerdown", () => { untouched = false; }, { capture: true, once: true });
 
   const BASE_LAYER_KEY = "brouter_base_layer";
 
@@ -217,26 +214,26 @@
     return {
       destroy,
       keepView,
-      // More or less room for the map moves its center, but nobody has left the fix.
-      privateView(center, resized) {
-        if (!fix) return false;
-        isPrivate = center.distanceTo(fix) < 1000 || (resized && isPrivate);
-        if (!isPrivate && !marker) fix = null;
+      // A resize moves the center, kilometers when zoomed out, but nobody has left the fix.
+      privateView(center) {
+        isPrivate = fix !== null && (center.distanceTo(fix) < 1000 || (resizing && isPrivate));
         return isPrivate;
       },
     };
   }
 
-  function reportView(resized) {
+  function reportView() {
     if (!callbacks.onViewChange || !map) return;
     const c = map.getCenter();
     const [lon, lat] = lonLat(c);
-    callbacks.onViewChange(map.getZoom(), lat, lon, locationControl.privateView(c, resized));
+    callbacks.onViewChange(map.getZoom(), lat, lon, locationControl.privateView(c));
   }
 
+  // A new width keeps the center. When only the height changes, nothing on the map moves.
   function fitContainer() {
+    if (!map) return;
     resizing = true;
-    map?.invalidateSize({ pan: untouched });
+    map.invalidateSize({ pan: untouched || map.getContainer().clientWidth !== map.getSize().x });
     resizing = false;
   }
 
@@ -1436,19 +1433,10 @@
         if (callbacks.onMapClick) callbacks.onMapClick(...lonLat(e.latlng));
       });
 
-      // A stop held at the edge moves the map in every frame. Its drop reports the view once.
+      // A stop held at the edge moves the map in every frame, and Safari refuses more than
+      // 100 new addresses in 10 seconds. So the drop reports the view, once.
       map.on("moveend", () => {
-        if (!resizing && !L.Draggable._dragging) reportView(false);
-      });
-      mapLeft = container.getBoundingClientRect().left;
-      map.on("resize", () => {
-        // The side panel moves the left edge of the map. Places stay where they are on the screen.
-        const left = container.getBoundingClientRect().left;
-        if (!untouched && left !== mapLeft) {
-          map.panBy([left - mapLeft, 0], { animate: false, noMoveStart: true });
-        }
-        mapLeft = left;
-        reportView(true);
+        if (!L.Draggable._dragging) reportView();
       });
       map.on("moveend zoomend resize", refreshSelectionOnViewChange);
 
@@ -1483,8 +1471,6 @@
       // Remove surplus markers if the waypoint list shrank
       while (waypointMarkers.length > count) {
         const rec = waypointMarkers.pop();
-        // Undo can take away a stop that is held at the edge. Leaflet would keep panning for it.
-        L.Util.cancelAnimFrame(rec.marker.dragging?._panRequest);
         waypointLayer.removeLayer(rec.marker);
       }
 
@@ -1577,7 +1563,7 @@
           });
           marker.on("dragstart", closeStopPopup);
           marker.on("dragend", (ev) => {
-            reportView(false);
+            reportView();
             if (marker._wptLocked) return;
             const position = lonLat(ev.target.getLatLng());
             if (callbacks.onWaypointDrag) callbacks.onWaypointDrag(marker._wptIdx, ...position);
