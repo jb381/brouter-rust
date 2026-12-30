@@ -1149,6 +1149,22 @@
       map?.fitBounds([[south, west], [north, east]], { padding: [40, 40], maxZoom: 17 });
     },
 
+    // The search bar covers the top of the map. The first route opens a summary below it, which
+    // then takes 55 px, on phones 115, and with the elevation profile 264 or 343.
+    showStops(west, south, east, north) {
+      if (!map) return;
+      const { x, y } = map.getSize();
+      const summary = document.querySelector(".elevation-drawer");
+      const [closed, open] = x < 550 ? [115, 343] : [55, 264];
+      const below = !summary.hidden ? 0 : summary.matches(".elevation-collapsed") ? closed : open;
+      const safe = L.bounds([40, 84], [x - 40, Math.max(y - below - 30, 124)]);
+      const [topLeft, bottomRight] = [[north, west], [south, east]];
+      if ([topLeft, bottomRight].every((p) => safe.contains(map.latLngToContainerPoint(p)))) return;
+      map.fitBounds([topLeft, bottomRight], {
+        paddingTopLeft: safe.min, paddingBottomRight: map.getSize().subtract(safe.max), maxZoom: 17,
+      });
+    },
+
     setView(lon, lat, zoom) {
       map?.setView([lat, lon], zoom, { animate: false });
     },

@@ -1,13 +1,17 @@
 import { test, expect } from "@playwright/test";
-import { TEST_ROUTE, openApp, openPlanner, setupPage, waitForRouteSummary } from "./helpers.mjs";
+import {
+  TEST_ROUTE,
+  addWaypointByCoords,
+  openApp,
+  openPlanner,
+  setupPage,
+  waitForRouteSummary,
+} from "./helpers.mjs";
 
-const { a, b, hash, zoom } = TEST_ROUTE;
-const MAP_VIEW = hash.split("&")[0];
+const { a, b, hash } = TEST_ROUTE;
 // Close to the start, so the destination is out of view.
 const CLOSE_TO_START = `#map=17/${a.lat}/${a.lon}`;
-// Straight below the start. On a phone the two nearly fill the height of the map.
-const south = { lat: a.lat - 0.0075, lon: a.lon };
-const PLACES = { start: a, end: b, south };
+const PLACES = { start: a, end: b };
 
 async function setup(page) {
   const tracker = await setupPage(page);
@@ -32,63 +36,80 @@ async function pick(page, label, query, button = ".search-result-main") {
   await page.locator(button).click();
 }
 
+const markers = (page) => page.locator(".brouter-wpt-icon");
 const view = (page) => page.evaluate(() => location.hash.match(/#map=([^&]*)/)[1]);
+const setView = (page, { lon, lat }, zoom) =>
+  page.evaluate(([x, y, z]) => window.__brouterMap.setView(x, y, z), [lon, lat, zoom]);
 
 /** Every stop marker lies inside the map. */
 async function expectStopsInView(page, count) {
-  const markers = page.locator(".brouter-wpt-icon");
-  await expect(markers).toHaveCount(count);
-  for (let i = 0; i < count; i++) await expect(markers.nth(i)).toBeInViewport({ ratio: 1 });
+  await expect(markers(page)).toHaveCount(count);
+  for (let i = 0; i < count; i++) await expect(markers(page).nth(i)).toBeInViewport({ ratio: 1 });
+}
+
+/** Counts every movement of the map from now on. */
+async function watchMap(page) {
+  await page.evaluate(() => {
+    window.mapMoves = 0;
+    new MutationObserver(() => window.mapMoves++).observe(document.querySelector(".leaflet-map-pane"), {
+      attributeFilter: ["style", "class"],
+    });
+  });
+  return () => page.evaluate(() => window.mapMoves);
 }
 
 test.describe("42 · Search shows the whole plan", () => {
-  for (const phone of [false, true]) {
-    test.describe(phone ? "phone" : "desktop", () => {
-      if (phone) test.use({ hasTouch: true, isMobile: true, viewport: { width: 390, height: 780 } });
+  test("start and destination are both in view after the second pick", async ({ page }) => {
+    const tracker = await setup(page);
+    await openApp(page, CLOSE_TO_START);
+    await openPlanner(page);
+    await addWaypointByCoords(page, a.lat, a.lon, "A");
+    await expect.poll(() => view(page)).toBe(`17/${a.lat.toFixed(4)}/${a.lon.toFixed(4)}`);
+    await addWaypointByCoords(page, b.lat, b.lon, "B");
+    await waitForRouteSummary(page);
+    await expectStopsInView(page, 2);
+    tracker.assertNoErrors();
+  });
 
-      test("start and destination are both in view after the second pick", async ({ page }) => {
+  // At zoom 17 a degree of latitude is about 145000 px high here.
+  for (const [name, size, expanded, step] of [
+    ["under the search bar", [390, 780], false, 370],
+    ["where the summary will be", [390, 780], false, -350],
+    ["far away", [390, 780], false, -1130],
+    ["far away, with the elevation profile open", [390, 780], true, -1130],
+    ["far away on a phone held sideways", [844, 390], true, -1130],
+  ]) {
+    test.describe("phone", () => {
+      test.use({ hasTouch: true, isMobile: true, viewport: { width: size[0], height: size[1] } });
+
+      test(`no stop is covered: destination ${name}`, async ({ page }) => {
         const tracker = await setup(page);
-        await openApp(page, CLOSE_TO_START);
-        await openPlanner(page);
-        await pick(page, "Choose a starting point", "start");
-        await expect.poll(() => view(page)).toBe(`17/${a.lat.toFixed(4)}/${a.lon.toFixed(4)}`);
-        await pick(page, "Choose a destination", "end");
+        await openApp(page, hash);
         await waitForRouteSummary(page);
-        await expectStopsInView(page, 2);
+        if (expanded) await page.getByRole("button", { name: "Elevation", exact: true }).tap();
+        const summary = (await page.locator(".elevation-drawer").boundingBox()).height;
+        await openPlanner(page);
+        await page.getByRole("button", { name: "Clear", exact: true }).tap();
+        await expect(markers(page)).toHaveCount(0);
+        // The first route opens the summary. It stays away here, only its room counts.
+        await page.route("**/brouter?**", () => {});
+        await setView(page, a, 17);
+        await addWaypointByCoords(page, a.lat, a.lon, "A");
+        await addWaypointByCoords(page, a.lat + step / 145_000, a.lon, "B");
+        await expect(markers(page)).toHaveCount(2);
+
+        const covered = () =>
+          page.evaluate((summaryHeight) => {
+            const top = document.querySelector(".map-search").getBoundingClientRect().bottom;
+            return [...document.querySelectorAll(".brouter-wpt-icon")]
+              .map((marker) => marker.getBoundingClientRect())
+              .filter((r) => r.top < top || r.bottom > innerHeight - summaryHeight).length;
+          }, summary);
+        await expect.poll(covered).toBe(0);
         tracker.assertNoErrors();
       });
     });
   }
-
-  test.describe("phone", () => {
-    test.use({ hasTouch: true, isMobile: true, viewport: { width: 390, height: 780 } });
-
-    test("neither the search bar nor the route summary covers a stop", async ({ page }) => {
-      const tracker = await setup(page);
-      // Any route opens the summary, and this one exists in every set of test data.
-      await page.route("**/brouter?**", (route) => {
-        const url = new URL(route.request().url());
-        url.searchParams.set("lonlats", `${a.lon},${a.lat}|${b.lon},${b.lat}`);
-        route.continue({ url: url.href });
-      });
-      await openApp(page, CLOSE_TO_START);
-      await openPlanner(page);
-      await pick(page, "Choose a starting point", "start");
-      await pick(page, "Choose a destination", "south");
-      await waitForRouteSummary(page);
-      await expectStopsInView(page, 2);
-      const onTop = await page.locator(".brouter-wpt-icon").evaluateAll((markers) =>
-        markers.map((marker) => {
-          const { x, y, width, height } = marker.getBoundingClientRect();
-          return [y + 4, y + height - 4].every((at) =>
-            marker.contains(document.elementFromPoint(x + width / 2, at))
-          );
-        })
-      );
-      expect(onTop).toEqual([true, true]);
-      tracker.assertNoErrors();
-    });
-  });
 
   test("a stop that is already in view does not move the map", async ({ page }) => {
     const tracker = await setup(page);
@@ -96,14 +117,29 @@ test.describe("42 · Search shows the whole plan", () => {
     await openPlanner(page);
     await waitForRouteSummary(page);
     await expectStopsInView(page, 2);
-    const before = await view(page);
+    const moves = await watchMap(page);
+    const routed = page.waitForResponse((r) => r.url().includes("/brouter?"));
     // In view, but not in the middle of the map.
     await pick(page, "Add a stop", "start");
-    await expect(page.locator(".stops .wpt-row")).toHaveCount(3);
+    await routed;
+    await expect(markers(page)).toHaveCount(3);
     await waitForRouteSummary(page);
-    // Longer than a map animation.
-    await page.waitForTimeout(500);
-    expect(await view(page)).toBe(before);
+    expect(await moves()).toBe(0);
+    tracker.assertNoErrors();
+  });
+
+  test("the same place picked twice is shown like a single stop", async ({ page }) => {
+    const tracker = await setup(page);
+    // Without an answer, no route summary changes the size of the map.
+    await page.route("**/brouter?**", () => {});
+    await openApp(page, `#map=14/${b.lat}/${b.lon}`);
+    await openPlanner(page);
+    await pick(page, "Choose a starting point", "start");
+    await expect(markers(page)).toHaveCount(1);
+    await setView(page, { lon: b.lon - 1, lat: b.lat }, 14);
+    await pick(page, "Choose a destination", "start");
+    await expect(markers(page)).toHaveCount(2);
+    await expect.poll(() => view(page)).toBe(`14/${a.lat.toFixed(4)}/${a.lon.toFixed(4)}`);
     tracker.assertNoErrors();
   });
 
@@ -116,7 +152,7 @@ test.describe("42 · Search shows the whole plan", () => {
     await waitForRouteSummary(page);
     await expectStopsInView(page, 2);
 
-    await page.evaluate(({ lon, lat }) => window.__brouterMap.setView(lon, lat, 17), a);
+    await setView(page, a, 17);
     await pick(page, label, "end");
     await expect.poll(() => view(page)).toBe(`17/${b.lat.toFixed(4)}/${b.lon.toFixed(4)}`);
     tracker.assertNoErrors();
@@ -124,17 +160,17 @@ test.describe("42 · Search shows the whole plan", () => {
 
   test("stops set by clicking the map never move it", async ({ page }) => {
     const tracker = await setup(page);
-    await openApp(page, MAP_VIEW);
-    const before = await view(page);
-    for (const x of [300, 700, 1000]) {
-      await page.locator("#brouter-map").click({ position: { x, y: 400 } });
+    await openApp(page, hash);
+    await waitForRouteSummary(page);
+    const moves = await watchMap(page);
+    for (const [i, y] of [200, 650].entries()) {
+      await page.locator("#brouter-map").click({ position: { x: 1000, y } });
+      await expect(markers(page)).toHaveCount(3 + i);
       // Leaflet takes two quick clicks for a double click.
       await page.waitForTimeout(400);
     }
-    await expect(page.locator(".brouter-wpt-icon")).toHaveCount(3);
     await waitForRouteSummary(page);
-    expect(before.startsWith(`${zoom}/`)).toBe(true);
-    expect(await view(page)).toBe(before);
+    expect(await moves()).toBe(0);
     tracker.assertNoErrors();
   });
 });

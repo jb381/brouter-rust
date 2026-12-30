@@ -5,7 +5,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::KeyboardEvent;
 
-use crate::api::{SearchResult, WaypointPt, search_places, stop_bounds};
+use crate::api::{SearchResult, compute_geo_bounds, search_places};
 use crate::components::icons::{IconArrow, IconClose, IconMapPin, IconPlus, IconSearch};
 use crate::map_bridge;
 use crate::state::UiState;
@@ -126,7 +126,12 @@ pub fn SearchBox(
             state.name_stop(place.lon, place.lat, name.clone());
         }
         state.add_waypoint_point(place.lon, place.lat);
-        show_stops(&state.waypoints.read_untracked());
+        let stops = state.waypoints.read_untracked();
+        match compute_geo_bounds(stops.iter().map(|p| (p.lon, p.lat))) {
+            Some((w, s, e, n)) if w < e || s < n => map_bridge::show_stops(w, s, e, n),
+            // The only stop, or the same place twice.
+            _ => map_bridge::pan_to_zoom(place.lon, place.lat, 13),
+        }
     };
 
     view! {
@@ -277,21 +282,6 @@ pub fn SearchBox(
                 }
             }}</span>
         </div>
-    }
-}
-
-/// Goes close to the only stop. Moves for further ones only if a stop is out of view.
-fn show_stops(stops: &[WaypointPt]) {
-    if let [stop] = stops {
-        map_bridge::pan_to_zoom(stop.lon, stop.lat, 13);
-    } else if let Some((w, s, e, n)) = stop_bounds(stops)
-        && !map_bridge::get_map_bounds()
-            .is_some_and(|v| v.west <= w && v.south <= s && e <= v.east && n <= v.north)
-    {
-        // Room for the search bar above and for the route summary, which opens later and
-        // makes the map lower.
-        let height = n - s;
-        map_bridge::fit_geo_bounds(w, s - 0.08 * height, e, n + 0.2 * height);
     }
 }
 
