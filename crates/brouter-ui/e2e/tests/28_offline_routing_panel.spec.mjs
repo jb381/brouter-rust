@@ -78,6 +78,55 @@ test.describe("28 · Offline routing panel", () => {
       });
     }
 
+    test("loading several files calculates the route once", async ({ page }) => {
+      await setupPage(page);
+      await page.addInitScript(() => {
+        window.localRoutes = 0;
+        const post = Worker.prototype.postMessage;
+        Worker.prototype.postMessage = function (message, ...rest) {
+          if (typeof message === "string" && message.includes('"preview":false')) window.localRoutes += 1;
+          return post.call(this, message, ...rest);
+        };
+      });
+      await openApp(page, DREIEICH);
+      await waitForRouteSummary(page);
+      const input = page.locator('input[type="file"][accept*=".gpx"]');
+      await input.setInputFiles(files);
+      for (const count of [1, 2]) {
+        await expect(status(page)).toContainText("Routes are now calculated on this device.");
+        await waitForRouteSummary(page);
+        await page.waitForTimeout(300);
+        expect(await page.evaluate(() => window.localRoutes)).toBe(count);
+        // The second time the files are replaced while this device already calculates.
+        if (count === 1) await input.setInputFiles(files);
+      }
+    });
+
+    test("a file that fails while the panel is closed is reported on the map", async ({ page }) => {
+      await setupPage(page);
+      await openApp(page, DREIEICH);
+      await waitForRouteSummary(page);
+      await page.locator('input[type="file"][accept*=".gpx"]').setInputFiles(files);
+      await expect(status(page)).toContainText("Loaded 2 files");
+      const broken = { name: "E5_N55.rd5", mimeType: "application/octet-stream", buffer: Buffer.alloc(4096, 7) };
+      const input = page.locator('input[type="file"][accept=".rd5"]');
+      await input.setInputFiles(broken);
+      await expect(status(page)).toContainText("E5_N55.rd5 was not loaded");
+      await expect(page.getByRole("alert")).toHaveCount(0);
+
+      // Closing the panel in the same moment, before the file has been checked.
+      await page.evaluate(() => {
+        const bytes = new Uint8Array(4096).fill(7);
+        const files = new DataTransfer();
+        files.items.add(new File([bytes], "E5_N55.rd5"));
+        const input = document.querySelector('input[type="file"][accept=".rd5"]');
+        input.files = files.files;
+        input.dispatchEvent(new Event("change", { bubbles: true }));
+        document.querySelector(".sidebar-close-btn").click();
+      });
+      await expect(page.getByRole("alert")).toContainText("E5_N55.rd5 was not loaded");
+    });
+
     test("without a connection routes work, and a missing file is named", async ({ page, context }) => {
       await setupPage(page);
       await openApp(page, DREIEICH);
@@ -102,6 +151,8 @@ test.describe("28 · Offline routing panel", () => {
       await context.setOffline(false);
       await page.evaluate((hash) => (location.hash = hash), DREIEICH);
       await engine(page, "Online").click();
+      // Nothing may still say that this device calculates.
+      await expect(status(page)).toBeEmpty();
       await waitForRouteSummary(page);
       await expect(alert).toHaveCount(0);
     });

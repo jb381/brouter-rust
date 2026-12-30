@@ -87,6 +87,8 @@ pub struct UiState {
     pub profiles: RwSignal<Vec<ProfileSummary>>,
     pub segments: RwSignal<Vec<SegmentInfo>>,
     pub local_segments: RwSignal<Vec<SegmentInfo>>,
+    /// Changes once per finished load or removal, so several files cause one new route.
+    pub local_files_rev: RwSignal<u64>,
     pub engine_backend: RwSignal<EngineBackend>,
     pub local_exports: RwSignal<Option<LocalExportHandle>>,
     pub wasm_upload_gen: RwSignal<u64>,
@@ -198,6 +200,7 @@ impl UiState {
             profiles: RwSignal::new(Vec::new()),
             segments: RwSignal::new(Vec::new()),
             local_segments: RwSignal::new(Vec::new()),
+            local_files_rev: RwSignal::new(0),
             engine_backend: RwSignal::new(EngineBackend::Server),
             local_exports: RwSignal::new(None),
             wasm_upload_gen: RwSignal::new(0),

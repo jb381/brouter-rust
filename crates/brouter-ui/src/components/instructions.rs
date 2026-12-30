@@ -142,6 +142,7 @@ pub fn DataTab(
                 return;
             }
             state.local_segments.set(segs);
+            state.local_files_rev.update(|rev| *rev += 1);
             wasm_status.set(Some(format!("Removed {removed_name}.")));
         });
     });
@@ -165,6 +166,8 @@ pub fn DataTab(
                                 <button class:active=active aria-pressed=move || active().to_string()
                                     on:click=move |_| {
                                         state.backend_user_gen.update(|g| *g += 1);
+                                        // It may say who calculated the routes until now.
+                                        state.wasm_status.set(None);
                                         state.engine_backend.set(backend);
                                     }
                                 >{label}</button>
@@ -205,6 +208,7 @@ pub fn DataTab(
                                 state.wasm_upload_gen.set(epoch);
                                 wasm_client.with_value(|c| c.clear_segments(epoch));
                                 state.local_segments.set(Vec::new());
+                                state.local_files_rev.update(|rev| *rev += 1);
                                 state.local_exports.set(None);
                                 wasm_status.set(Some("Removed all files.".to_owned()));
                             }

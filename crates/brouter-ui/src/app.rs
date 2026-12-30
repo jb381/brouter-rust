@@ -269,6 +269,7 @@ pub fn App() -> impl IntoView {
             }
             state.local_exports.set(None);
             state.local_segments.set(Vec::new());
+            state.local_files_rev.update(|rev| *rev += 1);
         });
     });
 
@@ -725,7 +726,7 @@ pub fn App() -> impl IntoView {
         let alt = state.alternative_idx.get();
         let backend = state.engine_backend.get();
         if backend == EngineBackend::LocalWasm {
-            state.local_segments.track();
+            state.local_files_rev.track();
         }
 
         // Skip redundant recalculation immediately after committing a freshly generated roundtrip

@@ -15,14 +15,14 @@ use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
 use brouter_core::OutputFormat;
-use leptos::prelude::{GetUntracked, Set};
+use leptos::prelude::{GetUntracked, Set, Update};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 
 use crate::api::{
     ComputedRoute, NogoCircle, NogoPolygon, SegmentInfo, WaypointPt, fetch_profile_source,
 };
 use crate::enrichment::PinnedPoi;
-use crate::state::{EngineBackend, UiState};
+use crate::state::{EngineBackend, SidebarTab, UiState};
 use crate::wasm_engine::{LocalExports, WasmRouterStore, embedded_profile_source};
 use crate::worker_protocol::InsertRd5Reply;
 
@@ -957,6 +957,9 @@ pub fn load_rd5_files_into_wasm(
                 Err(_) => errors.push(format!("{name} was not loaded: the file could not be read.")),
             }
         }
+        if !loaded.is_empty() {
+            state.local_files_rev.update(|rev| *rev += 1);
+        }
         if !loaded.is_empty() && state.backend_user_gen.get_untracked() == backend_gen {
             state.engine_backend.set(EngineBackend::LocalWasm);
         }
@@ -977,6 +980,12 @@ pub fn load_rd5_files_into_wasm(
                 }
                 .to_owned(),
             );
+        }
+        let panel_visible = state.sidebar_open.get_untracked()
+            && state.ride_tab.get_untracked().is_none()
+            && state.sidebar_tab.get_untracked() == SidebarTab::Data;
+        if !errors.is_empty() && !panel_visible {
+            state.error.set(Some(errors.join(" ")));
         }
         parts.extend(errors);
         parts.extend(last_warn);
