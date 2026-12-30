@@ -604,6 +604,8 @@ impl SearchModel for KinematicSearchModel<'_> {
 pub const NO_PARENT: u32 = u32::MAX;
 /// Sentinel for absent `LinkId` in compact `PathState` slots.
 pub const NO_LINK: u32 = u32::MAX;
+/// Sentinel for the end of a directed link's holder chain.
+pub const NO_HOLDER: u32 = u32::MAX;
 
 /// Flat track-element and detour-message collector passed to [`advance_link`] during
 /// deterministic linear detail replay (eliminates `Arc<ChainNode>` and recursive drops).
@@ -884,14 +886,15 @@ impl<'a> PreparedLink<'a> {
         let link = arena.link(link_id);
         let target_id = link.target(source_id);
         let is_reverse = link.is_reverse(source_id);
-        let desc = arena.link_description(link)?;
-
-        let wb = way_eval.evaluate_by_id(
-            ctx.inverse_direction ^ is_reverse,
-            arena.generation(),
-            link.desc_id(),
-            desc,
-        );
+        let direction = ctx.inverse_direction ^ is_reverse;
+        let desc_id = link.desc_id();
+        let wb = match way_eval.try_evaluate_by_id_cached(direction, arena.generation(), desc_id) {
+            Some(wb) => wb,
+            None => {
+                let desc = arena.link_description(link)?;
+                way_eval.evaluate_by_id(direction, arena.generation(), desc_id, desc)
+            }
+        };
         if wb.cost_factor > 9998.0 {
             return None;
         }
@@ -972,21 +975,41 @@ impl<'a> PreparedLink<'a> {
             return None;
         }
 
-        let target_node_eval = if !reached_endpoint
-            && let Some(node_desc) = arena.node_description(target_node)
-        {
+        let target_node_eval = if !reached_endpoint {
             let node_access_granted = !model.is_kinematic() && wb.node_access_granted != 0.0;
-            let nb = node_eval.evaluate_by_id(
+            let node_desc_id = target_node.desc_id();
+            let arena_gen = arena.generation();
+            let cached = node_eval.try_evaluate_by_id_cached(
                 node_access_granted,
-                arena.generation(),
-                target_node.desc_id(),
-                node_desc,
+                arena_gen,
+                node_desc_id,
                 Some(way_eval.current_outputs()),
             );
-            if nb.initial_cost >= 1_000_000.0 {
-                return None;
+            match cached {
+                Some(nb) => {
+                    if nb.initial_cost >= 1_000_000.0 {
+                        return None;
+                    }
+                    Some(nb)
+                }
+                None => {
+                    if let Some(node_desc) = arena.node_description(target_node) {
+                        let nb = node_eval.evaluate_by_id(
+                            node_access_granted,
+                            arena_gen,
+                            node_desc_id,
+                            node_desc,
+                            Some(way_eval.current_outputs()),
+                        );
+                        if nb.initial_cost >= 1_000_000.0 {
+                            return None;
+                        }
+                        Some(nb)
+                    } else {
+                        None
+                    }
+                }
             }
-            Some(nb)
         } else {
             None
         };
@@ -1340,16 +1363,26 @@ fn advance_link_impl<M: SearchModel, const RECORD_DETAIL: bool>(
     let target_id = link.target(source_id);
     let is_reverse = link.is_reverse(source_id);
 
-    let desc = arena.link_description(link)?;
-
     let permissive_detour = RECORD_DETAIL && detail.as_deref().is_some_and(|d| d.permissive_detour);
 
-    let wb = way_eval.evaluate_by_id(
-        ctx.inverse_direction ^ is_reverse,
-        arena.generation(),
-        link.desc_id(),
-        desc,
-    );
+    let direction = ctx.inverse_direction ^ is_reverse;
+    let desc_id = link.desc_id();
+    let detail_desc = if RECORD_DETAIL {
+        Some(arena.link_description(link)?)
+    } else {
+        None
+    };
+    let wb = if let Some(desc) = detail_desc {
+        way_eval.evaluate_by_id(direction, arena.generation(), desc_id, desc)
+    } else {
+        match way_eval.try_evaluate_by_id_cached(direction, arena.generation(), desc_id) {
+            Some(wb) => wb,
+            None => {
+                let desc = arena.link_description(link)?;
+                way_eval.evaluate_by_id(direction, arena.generation(), desc_id, desc)
+            }
+        }
+    };
     let cost_factor = wb.cost_factor;
     if cost_factor > 9998.0 && !permissive_detour {
         return None;
@@ -1455,17 +1488,19 @@ fn advance_link_impl<M: SearchModel, const RECORD_DETAIL: bool>(
             ctx.profile
                 .lookups
                 .way
-                .key_value_description(ctx.inverse_direction ^ is_reverse, desc),
+                .key_value_description(direction, detail_desc.unwrap_or(&[])),
         )
     });
-    let source_node_desc = arena.node_description(source_node);
+    let need_source_desc = RECORD_DETAIL
+        || (ctx.config.bike_mode && ctx.config.consider_crossing && last_prio > 0);
+    let source_node_desc = need_source_desc.then(|| arena.node_description(source_node)).flatten();
     let crossing_possible = !RECORD_DETAIL
         && ctx.config.bike_mode
         && ctx.config.consider_crossing
         && last_prio > 0
         && last_prio >= ctx.config.crossing_prio_h
         && path.priority_classifier <= ctx.config.crossing_prio_l
-        && source_node_desc.is_some()
+        && source_node.has_description()
         && (ctx.config.cost_to_left_from_h.iter().any(|&c| c != 0)
             || ctx.config.cost_to_right_from_h.iter().any(|&c| c != 0));
     // `StdModel` only looks at the degrees for messages and crossing costs.
@@ -1736,7 +1771,38 @@ fn advance_link_impl<M: SearchModel, const RECORD_DETAIL: bool>(
     }
 
     // Target node cost evaluation
-    if let Some(node_desc) = arena.node_description(target_node) {
+    if !RECORD_DETAIL {
+        let node_access_granted = !model.is_kinematic() && wb.node_access_granted != 0.0;
+        let node_desc_id = target_node.desc_id();
+        let arena_gen = arena.generation();
+        let nb = match node_eval.try_evaluate_by_id_cached(
+            node_access_granted,
+            arena_gen,
+            node_desc_id,
+            Some(way_eval.current_outputs()),
+        ) {
+            Some(nb) => Some(nb),
+            None => arena.node_description(target_node).map(|node_desc| {
+                node_eval.evaluate_by_id(
+                    node_access_granted,
+                    arena_gen,
+                    node_desc_id,
+                    node_desc,
+                    Some(way_eval.current_outputs()),
+                )
+            }),
+        };
+        if let Some(nb) = nb {
+            if nb.initial_cost >= 1_000_000.0 {
+                return None;
+            }
+            if f64::from(nb.initial_cost) + f64::from(path.cost) >= 2_000_000_000.0 {
+                return None;
+            }
+            model.apply_target_node(&mut path.model_state, nb.max_speed, None);
+            path.cost += nb.initial_cost as i32;
+        }
+    } else if let Some(node_desc) = arena.node_description(target_node) {
         let node_access_granted = !model.is_kinematic() && wb.node_access_granted != 0.0;
         let nb = node_eval.evaluate_by_id(
             node_access_granted,

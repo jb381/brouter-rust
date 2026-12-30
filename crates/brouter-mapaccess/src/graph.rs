@@ -141,6 +141,12 @@ impl OsmNode {
     pub fn desc_id(&self) -> Option<u32> {
         self.desc.interned_id()
     }
+
+    /// Returns true if this node carries a tag description (without resolving its bytes).
+    #[inline]
+    pub fn has_description(&self) -> bool {
+        self.desc.is_some()
+    }
 }
 
 /// Shared undirected/bidirectional link connecting `n1` (forward source) to `n2` (forward target).
