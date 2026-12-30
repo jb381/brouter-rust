@@ -7,6 +7,7 @@ mod components;
 mod enrichment;
 mod map_bridge;
 mod parcours;
+mod place_query;
 mod round_trip;
 mod route_cache;
 mod squadrats;
