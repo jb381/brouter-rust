@@ -174,9 +174,9 @@ test("25 · offline round trips use the length too", async ({ page }) => {
   await openApp(page, "#map=15/50.0000/8.7222&lonlats=8.720897,50.002515&profile=tretvieh");
   await openPlanner(page);
   await page.getByRole("navigation", { name: "Planner" }).getByRole("button", { name: "More" }).click();
-  await page.getByRole("button", { name: "Offline maps & data" }).click();
+  await page.getByRole("button", { name: /^Offline (maps & data|routing)$/ }).click();
   await page.locator('input[type="file"][accept=".rd5"]').setInputFiles(smallTiles);
-  await expect(page.getByRole("button", { name: "Local (WASM)" })).toHaveClass(/active/);
+  await expect(page.getByRole("button", { name: /^(Local \(WASM\)|On this device)$/ })).toHaveClass(/active/);
   let serverCalls = 0;
   await page.route(/\/brouter\?/, (route) => {
     serverCalls += 1;
