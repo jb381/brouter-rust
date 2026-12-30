@@ -51,7 +51,7 @@ test("Enter opens the stop, Escape closes it, and focus stays with the stops", a
 test("dragging a stop does not open it and a right-click still removes it", async ({ page }) => {
   const tracker = await openRoute(page);
   await pins(page).nth(1).click();
-  await expect(popup(page)).toBeVisible();
+  await expect(popup(page).locator(".poi-popup-title")).toHaveText("Via 1");
   const [x, y] = await center(pins(page).nth(1));
   await page.mouse.move(x, y);
   await page.mouse.down();

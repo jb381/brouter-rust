@@ -962,20 +962,20 @@
 
   // Tooltips take HTML, so the same text is read as HTML here.
   function stopText(rec) {
-    const text = el("div", { class: "poi-popup-title" });
+    const text = el("div");
     text.innerHTML = rec.tip;
-    return text;
+    return text.textContent;
   }
 
   // What the stop is, without the hint how to use it.
-  const stopName = (rec) => stopText(rec).textContent.replace(/ \((?:drag|anchored)[^)]*\)$/, "");
+  const stopName = (rec) => stopText(rec).replace(/ \((?:drag|anchored)[^)]*\)$/, "");
 
   function openStopPopup(rec, byKeyboard) {
     const index = waypointMarkers.indexOf(rec);
     const content = el(
       "div",
       { class: "poi-popup" },
-      stopText(rec),
+      el("div", { class: "poi-popup-title" }, rec.locked ? stopText(rec) : stopName(rec)),
       !rec.locked && el(
         "div",
         { class: "poi-popup-actions" },
