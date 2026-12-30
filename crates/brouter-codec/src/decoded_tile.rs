@@ -485,6 +485,10 @@ mod tests {
     }
 
     impl WaypointMatcher for TestMatcher {
+        fn state_version(&self) -> u64 {
+            0
+        }
+
         fn start(&mut self, a: i32, b: i32, c: i32, d: i32, start: bool) -> bool {
             self.calls.push(format!("start {a} {b} {c} {d} {start}"));
             // Decline every third link.

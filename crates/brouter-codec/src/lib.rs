@@ -33,4 +33,8 @@ pub trait WaypointMatcher {
     fn transfer_node(&mut self, ilon: i32, ilat: i32);
 
     fn end(&mut self);
+
+    /// A number that changes whenever the matcher's result so far changes. Replaying a tile again
+    /// while it stays the same has no effect.
+    fn state_version(&self) -> u64;
 }
