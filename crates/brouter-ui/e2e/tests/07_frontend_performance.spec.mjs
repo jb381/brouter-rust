@@ -432,17 +432,17 @@ test("measures boot, online routing, elevation hover, offline WASM & canvas/over
     await openPlanner(page);
     const nav = page.getByRole("navigation", { name: "Planner" });
     await nav.getByRole("button", { name: "More" }).click();
-    await page.getByRole("button", { name: "Offline maps & data" }).click();
+    await page.getByRole("button", { name: "Offline routing" }).click();
 
     const rd5Input = page.locator('input[type="file"][accept=".rd5"]');
     const tUpload0 = performance.now();
     await rd5Input.setInputFiles(offlineFixtures.tile_paths);
     await expect(page.locator(".sidebar")).toContainText(
-      `Loaded ${offlineFixtures.tile_count} .rd5 tile(s) into browser WASM memory.`,
+      `Loaded ${offlineFixtures.tile_count} file`,
       { timeout: 30_000 }
     );
     const uploadWallMs = performance.now() - tUpload0;
-    await expect(page.getByRole("button", { name: "Local (WASM)" })).toHaveClass(
+    await expect(page.getByRole("button", { name: "On this device" })).toHaveClass(
       /active/
     );
     await waitForRafs(page, 2);

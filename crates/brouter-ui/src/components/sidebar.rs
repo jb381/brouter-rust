@@ -498,7 +498,7 @@ pub fn Sidebar(
                     SidebarTab::Export => "Export",
                     SidebarTab::Parcours => "Parcours & race",
                     SidebarTab::Profile => "Advanced profile",
-                    SidebarTab::Data => "Routing data",
+                    SidebarTab::Data => "Offline routing",
                     SidebarTab::More => "More",
                     SidebarTab::About => "About",
                 }}</h1>
@@ -717,7 +717,7 @@ pub fn Sidebar(
                                     <IconSettings />"Advanced profile"<IconArrow />
                                 </button>
                                 <button on:click=move |_| state.sidebar_tab.set(SidebarTab::Data)>
-                                    <IconDatabase />"Offline maps & data"<IconArrow />
+                                    <IconDatabase />"Offline routing"<IconArrow />
                                 </button>
                                 <button on:click=move |_| state.sidebar_tab.set(SidebarTab::Parcours)>
                                     <IconFlag />"Parcours & race"<IconArrow />

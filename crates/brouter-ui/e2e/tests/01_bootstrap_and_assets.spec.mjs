@@ -44,8 +44,8 @@ test.describe("01 · Bootstrap, Assets & Responsive Layout", () => {
 
     // Data tab lists installed .rd5 segments from /api/segments
     await nav.getByRole("button", { name: "More" }).click();
-    await page.getByRole("button", { name: "Offline maps & data" }).click();
-    await expect(page.locator(".sidebar .planner-heading h1")).toHaveText("Routing data");
+    await page.getByRole("button", { name: "Offline routing" }).click();
+    await expect(page.locator(".sidebar .planner-heading h1")).toHaveText("Offline routing");
     await expect(page.locator(".sidebar")).toContainText(".rd5");
     await page.keyboard.press("Escape");
     await expect(page.getByRole("button", { name: "Open planner" })).toBeFocused();

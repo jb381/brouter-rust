@@ -186,10 +186,11 @@ test.describe("03 · Elevation Chart, Slope Toggle & Data Tab", () => {
 
     // Data tab shows engine toggle, installed segments, and route message rows
     await nav.getByRole("button", { name: "More" }).click();
-    await page.getByRole("button", { name: "Offline maps & data" }).click();
-    await expect(page.locator(".sidebar .planner-heading h1")).toHaveText("Routing data");
-    await expect(page.getByRole("button", { name: "Server API" })).toHaveClass(/active/);
-    await expect(page.getByRole("button", { name: "Local (WASM)" })).toBeVisible();
+    await page.getByRole("button", { name: "Offline routing" }).click();
+    await expect(page.locator(".sidebar .planner-heading h1")).toHaveText("Offline routing");
+    await expect(page.getByRole("button", { name: "Online" })).toHaveClass(/active/);
+    await expect(page.getByRole("button", { name: "On this device" })).toBeVisible();
+    await page.getByText("Technical details").click();
     await expect(page.locator(".sidebar table.data-table tbody tr").first()).toBeVisible();
 
     tracker.assertNoErrors();

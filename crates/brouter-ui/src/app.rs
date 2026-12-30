@@ -251,7 +251,7 @@ pub fn App() -> impl IntoView {
         client.set_failure_callback(move |detail| {
             state.wasm_upload_gen.update(|g| *g += 1);
             let message = format!(
-                "Local WASM worker stopped ({detail}). Loaded tiles were cleared. Reload tiles to continue offline routing."
+                "Offline routing stopped ({detail}). The loaded .rd5 files were removed. Load them again to continue."
             );
             if state.engine_backend.get_untracked() == EngineBackend::LocalWasm {
                 // Ignore pending replies and suppress the route triggered by clearing
@@ -269,6 +269,7 @@ pub fn App() -> impl IntoView {
             }
             state.local_exports.set(None);
             state.local_segments.set(Vec::new());
+            state.local_files_rev.update(|rev| *rev += 1);
         });
     });
 
@@ -726,7 +727,7 @@ pub fn App() -> impl IntoView {
         let alt = state.alternative_idx.get();
         let backend = state.engine_backend.get();
         if backend == EngineBackend::LocalWasm {
-            state.local_segments.track();
+            state.local_files_rev.track();
         }
 
         // Skip redundant recalculation immediately after committing a freshly generated roundtrip
@@ -925,12 +926,11 @@ pub fn App() -> impl IntoView {
                 gpx_files.push(f);
             }
         }
-        load_rd5_files_into_wasm(
-            rd5_files,
-            state,
-            wasm_client.with_value(Clone::clone),
-            None,
-        );
+        if !rd5_files.is_empty() {
+            // The panel confirms what was loaded and that the routes come from this device.
+            state.open_offline_panel();
+        }
+        load_rd5_files_into_wasm(rd5_files, state, wasm_client.with_value(Clone::clone));
         if let Some(sq_file) = squadrats_files.into_iter().last() {
             import_squadrats_file(state, sq_file, true);
         }
@@ -1507,14 +1507,21 @@ pub fn App() -> impl IntoView {
                         })}
 
                         {move || state.error.get().map(|err| {
-                            let missing_tile = extract_missing_segment(&err).map(ToOwned::to_owned);
+                            let missing_tile = extract_missing_segment(&err).is_some();
+                            let missing_file = err.contains(".rd5")
+                                && state.engine_backend.get_untracked() == EngineBackend::LocalWasm;
                             let can_retry = is_retryable_error(&err)
                                 && state.route.read_untracked().is_none()
                                 && state.waypoints.read_untracked().len() >= 2;
                             view! {
                                 <div class="map-error-toast" role="alert">
                                     <span class="map-error-msg">{err}</span>
-                                    {missing_tile.map(|_| view! {
+                                    {missing_file.then(|| view! {
+                                        <button class="map-error-action"
+                                            on:click=move |_| state.open_offline_panel()
+                                        >"Offline routing"</button>
+                                    })}
+                                    {missing_tile.then(|| view! {
                                         <button
                                             class="map-error-action"
                                             title="Show installed .rd5 tile boundaries on the map"
