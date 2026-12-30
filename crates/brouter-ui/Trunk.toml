@@ -33,7 +33,8 @@ function reloadElement(old, attr, n) {
     el.dataset.bootCss = "loading";
     el.addEventListener("load", function () { el.dataset.bootCss = "loaded"; resolve(); }, { once: true });
     el.addEventListener("error", function () { el.dataset.bootCss = "error"; reject(new Error("failed: " + url)); }, { once: true });
-    el.setAttribute(attr, retryUrl(url, n));
+    // The plain URL has already failed once, so even the first repeat needs a new one.
+    el.setAttribute(attr, retryUrl(url, n + 1));
     old.replaceWith(el);
   });
 }
