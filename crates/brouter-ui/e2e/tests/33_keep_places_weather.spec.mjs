@@ -128,6 +128,45 @@ test.describe("33 · Places and weather survive route changes", () => {
     tracker.assertNoErrors();
   });
 
+  test("a race leg that fails while more legs follow keeps its places", async ({ page }) => {
+    const { requests } = await openExplore(page);
+    await page.locator('input[type="file"][accept*=".rd5"][accept*=".gpx"]').setInputFiles(
+      [a, b, a].map(({ lat, lon }, i) => ({
+        name: `${i + 1}.gpx`,
+        mimeType: "application/gpx+xml",
+        buffer: Buffer.from(`<gpx><trk><trkseg><trkpt lat="${lat}" lon="${lon}"/>
+          <trkpt lat="${lat}" lon="${lon + 0.0001}"/></trkseg></trk></gpx>`),
+      }))
+    );
+    await page.locator(".free-leg-card").first().getByRole("button", { name: "Plan", exact: true }).click();
+    await waitForRouteSummary(page);
+    await navTab(page, "Explore").click();
+    await page.getByRole("button", { name: "Along route" }).click();
+    await expect(rows(page)).toHaveCount(4);
+
+    await navTab(page, "More").click();
+    await page.getByRole("button", { name: "Parcours & race" }).click();
+    await page.getByRole("button", { name: "Route all legs" }).click();
+    await expect(page.getByRole("button", { name: "Re-route all" })).toBeEnabled({ timeout: 20_000 });
+
+    let legs = 0;
+    let release;
+    const second = new Promise((resolve) => (release = resolve));
+    await page.route(/\/brouter\?/, async (route) => {
+      legs += 1;
+      if (legs === 2) await second;
+      await route.fulfill({ status: 503, body: "" });
+    });
+    await page.getByRole("button", { name: "Re-route all" }).click();
+    // The open leg has failed and the next one is still running.
+    await expect.poll(() => legs).toBe(2);
+    await page.waitForTimeout(200);
+    release();
+    await navTab(page, "Explore").click();
+    await expect(rows(page)).toHaveCount(4);
+    expect(requests).toEqual({ places: 1, weather: 0 });
+  });
+
   test("marks an old forecast and hides its wind until it is refreshed", async ({ page }) => {
     const { requests, tracker } = await openExplore(page);
     await page.getByRole("group", { name: "Explore" }).getByRole("button", { name: "Weather" }).click();

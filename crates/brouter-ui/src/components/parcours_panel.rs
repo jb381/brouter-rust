@@ -214,12 +214,14 @@ pub fn ParcoursPanel(
                     Err(err) => {
                         failed += 1;
                         leg.clear_route();
-                        leg.error = Some(err);
+                        leg.error = Some(err.clone());
                         state.free_legs.update(|map| {
                             map.insert(key, leg);
                         });
                         // Otherwise the next snapshot would save the old route again.
                         if state.active_leg.get_untracked() == Some(key) {
+                            // Tells a failed route from a removed one, which clears the places.
+                            state.error.set(Some(err));
                             state.local_exports.set(None);
                             state.route.set(None);
                         }

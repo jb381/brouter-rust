@@ -665,10 +665,16 @@ impl UiState {
     pub fn show_found_places(&self) {
         let shown = self.poi_found.with_untracked(|found| {
             let found = found.as_ref()?;
-            let pois = self.route.with_untracked(|route| found.for_route(route.as_deref()));
-            Some((found.status(pois.len()), pois))
+            Some(self.route.with_untracked(|route| {
+                let route = route.as_deref();
+                let pois = found.for_route(route);
+                // Nothing on the old route says nothing about the new one.
+                let unknown = found.pois.is_empty()
+                    && route.is_some_and(|route| found.search.scope.misses_parts_of(route));
+                ((!unknown).then(|| found.status(pois.len())), pois)
+            }))
         });
-        let (status, pois) = shown.map_or_else(|| (None, Rc::from([])), |(s, p)| (Some(s), p));
+        let (status, pois) = shown.unwrap_or_else(|| (None, Rc::from([])));
         if !self.poi_loading.get_untracked() {
             self.poi_status.set(status);
         }
@@ -677,7 +683,7 @@ impl UiState {
         }
     }
 
-    /// The search behind the shown places, or the last one if it found nothing, when it followed
+    /// The search behind the shown places, or the last one if none has finished, when it followed
     /// a route that is not the current one any more.
     pub fn outdated_poi_search(&self) -> Option<PoiSearch> {
         let route = self.route.get()?;
@@ -732,12 +738,10 @@ impl UiState {
         if failed {
             return;
         }
-        if self.poi_search.with_untracked(|search| search.as_ref().is_some_and(obsolete)) {
-            self.poi_search.set(None);
-        }
-        if self.poi_found.with_untracked(|found| found.as_ref().is_some_and(|f| obsolete(&f.search))) {
-            self.poi_found.set(None);
-        }
+        self.poi_search
+            .maybe_update(|search| search.take_if(|search| obsolete(search)).is_some());
+        self.poi_found
+            .maybe_update(|found| found.take_if(|found| obsolete(&found.search)).is_some());
         self.show_found_places();
     }
 
@@ -1260,6 +1264,13 @@ mod tests {
             assert!(outdated());
             change(Some(Arc::clone(&first)), None);
             assert!(!outdated());
+
+            // Nothing found along the old route says nothing about the new one.
+            state.poi_found.set(Some(FoundPlaces { search: search(corridor(&first)), pois: Rc::from([]) }));
+            change(Some(Arc::clone(&second)), None);
+            assert!(status().is_empty() && outdated());
+            change(Some(Arc::clone(&first)), None);
+            assert_eq!(status(), "No matching places within 500 m of the route.");
 
             // A running search along the old route is dropped, but can be repeated.
             let seq = state.poi_seq.get_untracked();
