@@ -33,9 +33,7 @@ use crate::squadrats::{
     analyze_route_impact, import_squadrats_file, is_squadrats_filename, save_prefs as save_squadrats_prefs,
     sync_squadrats_uid,
 };
-use crate::state::{
-    DrawMode, EngineBackend, MIN_AREA_CORNERS, RouteColorMode, SidebarTab, UiState,
-};
+use crate::state::{DrawMode, EngineBackend, RouteColorMode, SidebarTab, UiState};
 use crate::wasm_client::{
     LocalExportHandle, LocalRouteArgs, RouteCallOutcome, WasmRouterClient, file_list_to_vec,
     load_rd5_files_into_wasm, sleep_ms,
@@ -1391,7 +1389,7 @@ pub fn App() -> impl IntoView {
                                         hidden=move || corners() == 0
                                         on:click=move |_| state.undo_area_corner()
                                     >"Undo corner"</button>
-                                    <button class="primary" hidden=move || { corners() < MIN_AREA_CORNERS }
+                                    <button class="primary" hidden=move || { corners() < crate::state::MIN_AREA_CORNERS }
                                         on:click=move |_| state.finish_area()
                                     >"Finish"</button>
                                 </div>
