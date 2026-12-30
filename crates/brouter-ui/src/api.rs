@@ -591,7 +591,9 @@ fn place_search_urls(query: &str, view: Option<(u8, f64, f64)>) -> (String, Stri
         // comes before Wien. From 0.7 on, or with a zoom of 10 or less, a street nearby comes
         // after one in another country.
         photon += &format!("&lat={lat:.1}&lon={lon:.1}&zoom=12&location_bias_scale=0.55");
-        let (w, n, e, s) = (lon - 0.5, lat + 0.5, lon + 0.5, lat - 0.5);
+        // Kept on the globe near the date line and the poles.
+        let (w, e) = ((lon - 0.5).max(-180.0), (lon + 0.5).min(180.0));
+        let (n, s) = ((lat + 0.5).min(90.0), (lat - 0.5).max(-90.0));
         nominatim += &format!("&viewbox={w:.1},{n:.1},{e:.1},{s:.1}");
     }
     (photon, nominatim)
@@ -2920,6 +2922,15 @@ mod tests {
              &lat=50.1&lon=8.7&zoom=12&location_bias_scale=0.55"
         );
         assert!(nominatim.ends_with("&q=Am%20Markt&viewbox=8.2,50.6,9.2,49.6"), "{nominatim}");
+
+        for (lat, lon, viewbox) in [
+            (-16.8, 179.8, "179.3,-16.3,180.0,-17.3"),
+            (89.9, -179.9, "-180.0,90.0,-179.4,89.4"),
+            (-89.9, 0.0, "-0.5,-89.4,0.5,-90.0"),
+        ] {
+            let (_, nominatim) = place_search_urls("Suva", Some((8, lat, lon)));
+            assert!(nominatim.ends_with(&format!("&viewbox={viewbox}")), "{nominatim}");
+        }
 
         let (photon, nominatim) = place_search_urls("Wien", None);
         assert!(photon.ends_with("?q=Wien&limit=6"));
