@@ -1095,7 +1095,7 @@
     }
     const atStart = selectionPointAt(points, clampedStart);
     const atEnd = selectionPointAt(points, clampedEnd);
-    const bounds = reveal ? selectionBounds(points, clampedStart, clampedEnd) : null;
+    const bounds = reveal && !previewShown ? selectionBounds(points, clampedStart, clampedEnd) : null;
     const willFit = Boolean(bounds && !map.getBounds().contains(bounds));
     // Update the same SVG paths while dragging, including both endpoint dots.
     if (!selection) {

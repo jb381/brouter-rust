@@ -84,13 +84,20 @@ test.describe("12 · Preview for long routes", () => {
       window.__brouterMap.setRoutePreview(new Float64Array([50.11, 8.68, 49.9, 9.3, 49.79, 9.93]))
     );
     await expect(selected).toHaveCount(0);
-    // Dragging on the elevation chart, which still shows the previous route, draws nothing.
+    // The elevation chart still shows the previous route. Selecting there draws nothing and
+    // does not move the map.
+    await page.evaluate(() => window.__brouterMap.setView(8.0, 50.5, 13));
+    await page.waitForTimeout(1000);
+    const mapPane = page.locator(".leaflet-map-pane");
+    const position = await mapPane.getAttribute("style");
     await page.evaluate(() => {
-      window.__brouterMap.setRouteSelection(2, 6, false);
+      window.__brouterMap.setRouteSelection(2, 6, true);
       window.__brouterMap.setHoverMarker(9.3, 49.9, true);
     });
     await expect(selected).toHaveCount(0);
     await expect(page.locator('path[fill="#f59e0b"]')).toHaveCount(0);
+    await page.waitForTimeout(500);
+    expect(await mapPane.getAttribute("style")).toBe(position);
 
     await page.evaluate(() => window.__brouterMap.setRoutePreview(new Float64Array()));
     await expect(selected).toHaveCount(1);
