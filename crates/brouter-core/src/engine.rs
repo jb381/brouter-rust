@@ -32,9 +32,9 @@ use crate::format::{
     export_filename, format_track, format_waypoints_geojson, format_waypoints_gpx,
 };
 use crate::model::{
-    DetailCollector, KinematicModelState, KinematicSearchModel, NO_PARENT, PathModel, PathState,
-    PrePath, PreparedLink, SearchModel, SearchModelState, SectionGeoEval, StdModelState,
-    StdSearchModel, advance_link, advance_prepared_link,
+    DetailCollector, KinematicModelState, KinematicSearchModel, NO_HOLDER, NO_PARENT, PathModel,
+    PathState, PrePath, PreparedLink, SearchModel, SearchModelState, SectionGeoEval,
+    StdModelState, StdSearchModel, advance_link, advance_prepared_link,
 };
 use crate::open_queue::OpenQueue;
 use crate::track::{MessageData, OsmTrack, PathElement};
@@ -42,8 +42,6 @@ use crate::voice_hints::process_voice_hints;
 
 const MAX_NODES_ISLAND_CHECK: usize = 500;
 const MAX_DYNAMIC_RANGE: f64 = 60_000.0;
-
-const NO_HOLDER: u32 = u32::MAX;
 
 #[inline]
 fn is_dead_end_target(arena: &GraphArena, source: NodeId, target: NodeId) -> bool {
@@ -61,91 +59,85 @@ fn directed_link_idx(arena: &GraphArena, lid: LinkId, target: NodeId) -> usize {
     (lid.0 as usize) * 2 + rev
 }
 
-#[derive(Debug)]
-struct ClosedBitset {
-    words: Vec<u64>,
-    touched_words: Vec<usize>,
+#[inline]
+fn directed_link_idx_rev(lid: LinkId, is_reverse: bool) -> usize {
+    (lid.0 as usize) * 2 + usize::from(is_reverse)
 }
 
-impl ClosedBitset {
-    fn new() -> Self {
-        Self {
-            words: Vec::new(),
-            touched_words: Vec::new(),
-        }
-    }
+/// Sentinel stored in [`LinkStates::states`] for a closed directed link with no open holders.
+const LINK_CLOSED: u32 = u32::MAX - 1;
 
-    fn clear(&mut self) {
-        for &w in &self.touched_words {
-            self.words[w] = 0;
-        }
-        self.touched_words.clear();
-    }
-
-    #[inline]
-    fn get(&self, idx: usize) -> bool {
-        let w = idx >> 6;
-        w < self.words.len() && ((self.words[w] >> (idx & 63)) & 1) != 0
-    }
-
-    #[inline]
-    fn set(&mut self, idx: usize) {
-        let w = idx >> 6;
-        if w >= self.words.len() {
-            self.words.resize((w + 1).next_power_of_two().max(64), 0);
-        }
-        let word = &mut self.words[w];
-        if *word == 0 {
-            self.touched_words.push(w);
-        }
-        *word |= 1u64 << (idx & 63);
-    }
-}
-
+/// Single sparse array indexed by directed link combining the open-holder chain head and the
+/// closed flag (state is either `NO_HOLDER`, `LINK_CLOSED`, or a holder slot index), so the
+/// successor loop touches one array instead of separate heads and bitset arrays.
 #[derive(Debug)]
-struct LinkHeads {
-    heads: Vec<u32>,
+struct LinkStates {
+    states: Vec<u32>,
     touched_dirs: Vec<usize>,
 }
 
-impl LinkHeads {
+impl LinkStates {
     fn new() -> Self {
         Self {
-            heads: Vec::new(),
+            states: Vec::new(),
             touched_dirs: Vec::new(),
         }
     }
 
     fn clear(&mut self) {
         for &d in &self.touched_dirs {
-            self.heads[d] = NO_HOLDER;
+            self.states[d] = NO_HOLDER;
         }
         self.touched_dirs.clear();
     }
 
     #[inline]
+    fn ensure_capacity(&mut self, d_idx: usize) {
+        if d_idx >= self.states.len() {
+            let grown = self.states.len().saturating_add(self.states.len() / 2);
+            self.states
+                .resize((d_idx + 1).max(grown).max(1024), NO_HOLDER);
+        }
+    }
+
+    #[inline]
     fn get(&self, d_idx: usize) -> u32 {
-        self.heads.get(d_idx).copied().unwrap_or(NO_HOLDER)
+        self.states.get(d_idx).copied().unwrap_or(NO_HOLDER)
     }
 
     #[inline]
-    fn take(&mut self, d_idx: usize) -> u32 {
-        if let Some(slot) = self.heads.get_mut(d_idx) {
-            let h = *slot;
-            *slot = NO_HOLDER;
-            h
-        } else {
-            NO_HOLDER
+    fn is_closed(&self, d_idx: usize) -> bool {
+        self.get(d_idx) == LINK_CLOSED
+    }
+
+    /// Returns the current head holder chain and marks the directed link closed.
+    #[inline]
+    fn take_and_close(&mut self, d_idx: usize) -> u32 {
+        self.ensure_capacity(d_idx);
+        let slot = &mut self.states[d_idx];
+        let h = *slot;
+        if h == NO_HOLDER {
+            self.touched_dirs.push(d_idx);
+        }
+        *slot = LINK_CLOSED;
+        if h == LINK_CLOSED { NO_HOLDER } else { h }
+    }
+
+    /// Marks the directed link closed only if it currently has no open holders.
+    #[inline]
+    fn close_if_open(&mut self, d_idx: usize) {
+        self.ensure_capacity(d_idx);
+        let slot = &mut self.states[d_idx];
+        if *slot == NO_HOLDER {
+            self.touched_dirs.push(d_idx);
+            *slot = LINK_CLOSED;
         }
     }
 
     #[inline]
-    fn set(&mut self, d_idx: usize, head: u32) {
-        if d_idx >= self.heads.len() {
-            let grown = self.heads.len().saturating_add(self.heads.len() / 2);
-            self.heads.resize((d_idx + 1).max(grown).max(1024), NO_HOLDER);
-        }
-        let slot = &mut self.heads[d_idx];
+    fn set_head(&mut self, d_idx: usize, head: u32) {
+        self.ensure_capacity(d_idx);
+        let slot = &mut self.states[d_idx];
         if *slot == NO_HOLDER && head != NO_HOLDER {
             self.touched_dirs.push(d_idx);
         }
@@ -155,7 +147,7 @@ impl LinkHeads {
 
 #[derive(Debug)]
 struct SearchBuffers {
-    outgoing: Vec<(LinkId, NodeId)>,
+    outgoing: Vec<(LinkId, NodeId, usize)>,
     holder_buf: Vec<(u32, u32)>,
     transfer_buf: Vec<TransferNode>,
     pre_transfer_buf: Vec<TransferNode>,
@@ -232,11 +224,13 @@ impl SearchBuffers {
 struct SearchScratch<S: SearchModelState> {
     open_slab: Vec<PathState<S>>,
     next_holder: Vec<u32>,
+    /// Per-slot generation tags; bumped when a slot is recycled so stale queue entries can be
+    /// rejected without touching `open_slab`.
+    slot_gens: Vec<u32>,
     free_slots: Vec<u32>,
     closed_trace: Vec<SearchTraceNode>,
     open_set: OpenQueue,
-    link_heads: LinkHeads,
-    closed_links: ClosedBitset,
+    link_states: LinkStates,
     buffers: SearchBuffers,
 }
 
@@ -245,20 +239,20 @@ impl<S: SearchModelState> SearchScratch<S> {
         Self {
             open_slab: Vec::new(),
             next_holder: Vec::new(),
+            slot_gens: Vec::new(),
             free_slots: Vec::new(),
             closed_trace: Vec::new(),
             open_set: OpenQueue::default(),
-            link_heads: LinkHeads::new(),
-            closed_links: ClosedBitset::new(),
+            link_states: LinkStates::new(),
             buffers: SearchBuffers::new(),
         }
     }
 
     fn prepare(&mut self, node_limit: Option<usize>) {
-        self.link_heads.clear();
-        self.closed_links.clear();
+        self.link_states.clear();
         self.open_slab.clear();
         self.next_holder.clear();
+        self.slot_gens.clear();
         self.free_slots.clear();
         self.closed_trace.clear();
         self.open_set.clear();
@@ -273,6 +267,9 @@ impl<S: SearchModelState> SearchScratch<S> {
         }
         if self.next_holder.capacity() < slot_hint {
             self.next_holder.reserve(slot_hint);
+        }
+        if self.slot_gens.capacity() < slot_hint {
+            self.slot_gens.reserve(slot_hint);
         }
         let free_hint = (slot_hint / 4).max(32);
         if self.free_slots.capacity() < free_hint {
@@ -321,30 +318,29 @@ impl EngineScratch {
 fn alloc_open_slot<M: SearchModelState>(
     open_slab: &mut Vec<PathState<M>>,
     next_holder: &mut Vec<u32>,
+    slot_gens: &mut Vec<u32>,
     free_slots: &mut Vec<u32>,
     state: PathState<M>,
     next_h: u32,
-) -> u32 {
+) -> u64 {
     if let Some(slot) = free_slots.pop() {
         let idx = slot as usize;
         open_slab[idx] = state;
         next_holder[idx] = next_h;
-        slot
+        (u64::from(slot_gens[idx]) << 32) | u64::from(slot)
     } else {
         let slot = open_slab.len() as u32;
         open_slab.push(state);
         next_holder.push(next_h);
-        slot
+        slot_gens.push(0);
+        u64::from(slot)
     }
 }
 
 #[inline]
-fn recycle_open_slot<M: SearchModelState>(
-    open_slab: &mut [PathState<M>],
-    free_slots: &mut Vec<u32>,
-    slot: u32,
-) {
-    open_slab[slot as usize].airdistance = -1;
+fn recycle_open_slot(slot_gens: &mut [u32], free_slots: &mut Vec<u32>, slot: u32) {
+    let tag = &mut slot_gens[slot as usize];
+    *tag = tag.wrapping_add(1);
     free_slots.push(slot);
 }
 
@@ -1902,7 +1898,9 @@ impl RoutingEngine {
             if step_idx > 0 && model.is_kinematic() && cur_state.origin_lon != -1 {
                 cache.expand_hollow_targets(cur_node, way_eval)?;
                 outgoing.clear();
-                outgoing.extend(cache.arena.links_of(cur_node).map(|(l, _, t, _)| (l, t)));
+                outgoing.extend(cache.arena.links_of(cur_node).map(|(l, _, t, is_rev)| {
+                    (l, t, directed_link_idx_rev(l, is_rev))
+                }));
                 let src_prev = prev_node.unwrap_or(cur_node);
                 compute_kinematic_prepaths(
                     &cache.arena,
@@ -2225,7 +2223,9 @@ impl RoutingEngine {
             pre_paths.clear();
             if step_idx > 0 {
                 outgoing.clear();
-                outgoing.extend(cache.arena.links_of(cur_node).map(|(l, _, t, _)| (l, t)));
+                outgoing.extend(cache.arena.links_of(cur_node).map(|(l, _, t, is_rev)| {
+                    (l, t, directed_link_idx_rev(l, is_rev))
+                }));
                 let src_prev = prev_node.unwrap_or(cur_node);
                 if model.is_kinematic() && cur_state.origin_lon != -1 {
                     compute_kinematic_prepaths(
@@ -2246,7 +2246,7 @@ impl RoutingEngine {
                 // winning route itself strictly validated below).
                 if ctx.config.turn_instruction_mode.code() > 0 {
                     let cur_id64 = cache.arena.node(cur_node).coord.pack_id();
-                    for &(out_lid, out_nid) in outgoing.iter() {
+                    for &(out_lid, out_nid, _) in outgoing.iter() {
                         if out_lid == lid || out_nid == src_prev {
                             continue;
                         }
@@ -2468,11 +2468,11 @@ impl RoutingEngine {
         let SearchScratch {
             open_slab,
             next_holder,
+            slot_gens,
             free_slots,
             closed_trace,
             open_set,
-            link_heads,
-            closed_links,
+            link_states,
             buffers,
         } = scratch;
         let SearchBuffers {
@@ -2514,17 +2514,18 @@ impl RoutingEngine {
 
         let mut next_seq = 0u32;
 
-        // Keep depth-1/0 start seeds isolated from `link_head` and `closed_links` so a legal
+        // Keep depth-1/0 start seeds isolated from `link_states` so a legal
         // loop (e.g. around a oneway block) can re-enter the starting segment at `depth >= 2`
         // without being closed, drained, or dominated by the partial start seed.
         for sp in [start_path1, start_path2].into_iter().flatten() {
             let f_cost = sp
                 .cost
                 .saturating_add((f64::from(sp.airdistance) * air_distance_cost_factor) as i32);
-            let idx = alloc_open_slot(open_slab, next_holder, free_slots, sp, NO_HOLDER);
+            let payload =
+                alloc_open_slot(open_slab, next_holder, slot_gens, free_slots, sp, NO_HOLDER);
             let seq = next_seq;
             next_seq = next_seq.wrapping_add(1);
-            open_set.push(f_cost, seq, idx);
+            open_set.push(f_cost, seq, payload);
         }
 
         let max_total_cost: i32 = cost_cutting_guide
@@ -2535,7 +2536,7 @@ impl RoutingEngine {
         let mut nodes_visited = 0usize;
         let prune_dead_ends = node_limit.is_none() && !self.profile.depends_on_order();
 
-        while let Some(path_idx) = open_set.pop() {
+        while let Some(payload) = open_set.pop() {
             if (nodes_visited & 1023) == 0 {
                 self.check_cancel_and_timeout(
                     ctx,
@@ -2551,7 +2552,14 @@ impl RoutingEngine {
                 return Ok(AstarOutcome::NodeLimitReached);
             }
 
+            let path_idx = payload as u32;
+            let payload_gen = (payload >> 32) as u32;
             let entry_idx = path_idx as usize;
+            // Stale queue entries (drained holders or freed slots) are rejected from the
+            // compact generation array without touching the 60/64-byte `PathState`.
+            if slot_gens[entry_idx] != payload_gen {
+                continue;
+            }
             let (
                 cur_link,
                 source_node,
@@ -2564,12 +2572,8 @@ impl RoutingEngine {
                 path_on_dest,
             ) = {
                 let p = &open_slab[entry_idx];
-                if p.airdistance == -1 {
-                    recycle_open_slot(open_slab, free_slots, path_idx);
-                    continue;
-                }
                 let Some(cl) = p.link_id() else {
-                    recycle_open_slot(open_slab, free_slots, path_idx);
+                    recycle_open_slot(slot_gens, free_slots, path_idx);
                     continue;
                 };
                 let sn = cache.arena.link(cl).target(p.target_node);
@@ -2587,10 +2591,6 @@ impl RoutingEngine {
             };
 
             let d_idx = directed_link_idx(&cache.arena, cur_link, current_node);
-            if path_depth > 1 && closed_links.get(d_idx) {
-                recycle_open_slot(open_slab, free_slots, path_idx);
-                continue;
-            }
 
             nodes_visited += 1;
             let source_id64 = cache.arena.node(source_node).coord.pack_id();
@@ -2625,15 +2625,12 @@ impl RoutingEngine {
             // depth-1 start seeds remain isolated so loops can re-enter the starting segment).
             holder_buf.clear();
             if path_depth > 1 {
-                let mut h = link_heads.take(d_idx);
+                let mut h = link_states.take_and_close(d_idx);
                 while h != NO_HOLDER {
-                    open_slab[h as usize].airdistance = -1;
                     holder_buf.push((h, NO_PARENT));
                     h = next_holder[h as usize];
                 }
-                closed_links.set(d_idx);
             } else {
-                open_slab[entry_idx].airdistance = -1;
                 holder_buf.push((path_idx, NO_PARENT));
             }
 
@@ -2664,13 +2661,13 @@ impl RoutingEngine {
 
             if path_depth > 1 && !ctx.config.consider_turn_restrictions {
                 let rev_idx = d_idx ^ 1;
-                if link_heads.get(rev_idx) == NO_HOLDER {
-                    closed_links.set(rev_idx);
-                }
+                link_states.close_if_open(rev_idx);
             }
 
             if i64::from(path_cost) + i64::from(path_airdist) > i64::from(max_total_cost) + 100 {
-                recycle_open_slot(open_slab, free_slots, path_idx);
+                for &(hi, _) in holder_buf.iter() {
+                    recycle_open_slot(slot_gens, free_slots, hi);
+                }
                 continue;
             }
 
@@ -2694,7 +2691,9 @@ impl RoutingEngine {
 
             // Collect outgoing links into reusable scratch buffer
             outgoing.clear();
-            outgoing.extend(cache.arena.links_of(current_node).map(|(lid, _, t, _)| (lid, t)));
+            outgoing.extend(cache.arena.links_of(current_node).map(|(lid, _, t, is_rev)| {
+                (lid, t, directed_link_idx_rev(lid, is_rev))
+            }));
 
             // Pre-compute PrePaths for kinematic crossing slowdown using the FIRST section's point
             pre_paths.clear();
@@ -2717,17 +2716,15 @@ impl RoutingEngine {
 
             let enqueue_limit: i64 = i64::from(max_total_cost);
 
-            for &(lid, next_nid) in outgoing.iter() {
+            for &(lid, next_nid, next_d_idx) in outgoing.iter() {
                 if next_nid == source_node {
+                    continue;
+                }
+                if link_states.is_closed(next_d_idx) {
                     continue;
                 }
                 let next_node = cache.arena.node(next_nid);
                 if next_node.is_hollow() || !next_node.has_links() {
-                    continue;
-                }
-
-                let next_d_idx = directed_link_idx(&cache.arena, lid, next_nid);
-                if closed_links.get(next_d_idx) {
                     continue;
                 }
 
@@ -2851,12 +2848,12 @@ impl RoutingEngine {
                     }
 
                     // Check domination against existing paths on `next_d_idx`
-                    let head = link_heads.get(next_d_idx);
+                    let head = link_states.get(next_d_idx);
                     let mut dominated = false;
                     let mut dom_idx = head;
                     while dom_idx != NO_HOLDER {
                         let dp = &open_slab[dom_idx as usize];
-                        if dp.airdistance != -1 && best.definitely_worse_than(dp) {
+                        if best.definitely_worse_than(dp) {
                             dominated = true;
                             break;
                         }
@@ -2871,17 +2868,27 @@ impl RoutingEngine {
                     let f_cost = best
                         .cost
                         .saturating_add((f64::from(best.airdistance) * air_distance_cost_factor) as i32);
-                    let idx = alloc_open_slot(open_slab, next_holder, free_slots, best, head);
-                    link_heads.set(next_d_idx, idx);
+                    let payload = alloc_open_slot(
+                        open_slab,
+                        next_holder,
+                        slot_gens,
+                        free_slots,
+                        best,
+                        head,
+                    );
+                    link_states.set_head(next_d_idx, payload as u32);
                     let seq = next_seq;
                     next_seq = next_seq.wrapping_add(1);
-                    open_set.push(f_cost, seq, idx);
+                    open_set.push(f_cost, seq, payload);
                 }
             }
 
-            // Recycle the popped slot. Other holders on `d_idx` stay marked `airdistance == -1`
-            // and are recycled once their stale entry pops from `open_set` (preventing ABA reuse).
-            recycle_open_slot(open_slab, free_slots, path_idx);
+            // Recycle the popped slot and every drained holder on this directed link. Their
+            // still-queued entries will see a bumped generation tag and be skipped without
+            // touching `open_slab`.
+            for &(hi, _) in holder_buf.iter() {
+                recycle_open_slot(slot_gens, free_slots, hi);
+            }
         }
 
         // If cost-cutting pruned the suffix, splice best matching prefix onto `cost_cutting_guide`
@@ -2939,7 +2946,7 @@ fn compute_kinematic_prepaths(
     source_node: NodeId,
     origin_lon: i32,
     origin_lat: i32,
-    outgoing: &[(LinkId, NodeId)],
+    outgoing: &[(LinkId, NodeId, usize)],
     inverse_direction: bool,
     way_eval: &mut WayEvaluator,
     pre_transfer_buf: &mut Vec<TransferNode>,
@@ -2947,7 +2954,7 @@ fn compute_kinematic_prepaths(
 ) {
     let cur_node_ref = arena.node(current_node);
     let cur_coord = cur_node_ref.coord;
-    for &(lid, next_nid) in outgoing {
+    for &(lid, next_nid, _) in outgoing {
         if next_nid == source_node {
             continue;
         }
@@ -2956,14 +2963,16 @@ fn compute_kinematic_prepaths(
             continue;
         }
         let link = arena.link(lid);
-        if let Some(desc) = arena.link_description(link) {
-            let is_rev = link.is_reverse(current_node);
-            let wb = way_eval.evaluate_by_id(
-                inverse_direction ^ is_rev,
-                arena.generation(),
-                link.desc_id(),
-                desc,
-            );
+        let is_rev = link.is_reverse(current_node);
+        let direction = inverse_direction ^ is_rev;
+        let desc_id = link.desc_id();
+        let wb = match way_eval.try_evaluate_by_id_cached(direction, arena.generation(), desc_id) {
+            Some(wb) => Some(wb),
+            None => arena
+                .link_description(link)
+                .map(|desc| way_eval.evaluate_by_id(direction, arena.generation(), desc_id, desc)),
+        };
+        if let Some(wb) = wb {
             let first_coord = if let Some(geom) = arena.link_geometry(link) {
                 pre_transfer_buf.clear();
                 if brouter_mapaccess::decode_geometry(
@@ -3301,35 +3310,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sparse_link_heads_and_closed_bitset_reset_cleanly_across_searches() {
-        let mut heads = LinkHeads::new();
-        let mut closed = ClosedBitset::new();
+    fn sparse_link_states_reset_cleanly_across_searches() {
+        let mut states = LinkStates::new();
 
         for round in 0u32..4 {
-            heads.clear();
-            closed.clear();
+            states.clear();
 
             for &d in &[0usize, 1, 63, 64, 500, 5000] {
-                assert_eq!(heads.get(d), NO_HOLDER);
-                assert!(!closed.get(d));
+                assert_eq!(states.get(d), NO_HOLDER);
+                assert!(!states.is_closed(d));
             }
 
-            heads.set(5000, round * 10 + 1);
-            heads.set(5000, round * 10 + 2);
-            heads.set(64, round * 10 + 3);
-            assert_eq!(heads.get(5000), round * 10 + 2);
-            assert_eq!(heads.take(64), round * 10 + 3);
-            assert_eq!(heads.get(64), NO_HOLDER);
+            states.set_head(5000, round * 10 + 1);
+            states.set_head(5000, round * 10 + 2);
+            states.set_head(64, round * 10 + 3);
+            assert_eq!(states.get(5000), round * 10 + 2);
+            assert_eq!(states.take_and_close(64), round * 10 + 3);
+            assert!(states.is_closed(64));
 
-            closed.set(0);
-            closed.set(63);
-            closed.set(64);
-            closed.set(5000);
-            assert!(closed.get(0));
-            assert!(closed.get(63));
-            assert!(closed.get(64));
-            assert!(closed.get(5000));
-            assert!(!closed.get(65));
+            states.close_if_open(0);
+            states.close_if_open(63);
+            states.close_if_open(5000);
+            assert!(states.is_closed(0));
+            assert!(states.is_closed(63));
+            assert!(states.is_closed(64));
+            assert_eq!(states.get(5000), round * 10 + 2);
+            assert!(!states.is_closed(65));
         }
     }
 }

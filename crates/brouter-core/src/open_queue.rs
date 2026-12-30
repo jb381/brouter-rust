@@ -11,51 +11,52 @@ const ARITY: usize = 4;
 pub(crate) struct OpenQueue {
     /// Upper 32 bits: sign-flipped `f_cost`; lower 32 bits: `seq`.
     keys: Vec<u64>,
-    path_indices: Vec<u32>,
+    /// Opaque payload accompanying each key (slot index and generation tag).
+    payloads: Vec<u64>,
 }
 
 impl OpenQueue {
     pub(crate) fn clear(&mut self) {
         self.keys.clear();
-        self.path_indices.clear();
+        self.payloads.clear();
     }
 
     /// Grows the backing storage to hold at least `total` entries.
     pub(crate) fn ensure_capacity(&mut self, total: usize) {
         self.keys.reserve(total.saturating_sub(self.keys.len()));
-        self.path_indices
-            .reserve(total.saturating_sub(self.path_indices.len()));
+        self.payloads
+            .reserve(total.saturating_sub(self.payloads.len()));
     }
 
     #[inline]
-    pub(crate) fn push(&mut self, f_cost: i32, seq: u32, path_idx: u32) {
+    pub(crate) fn push(&mut self, f_cost: i32, seq: u32, payload: u64) {
         let key = (u64::from((f_cost as u32) ^ 0x8000_0000) << 32) | u64::from(seq);
         let mut pos = self.keys.len();
         self.keys.push(key);
-        self.path_indices.push(path_idx);
+        self.payloads.push(payload);
         while pos > 0 {
             let parent = (pos - 1) / ARITY;
             if self.keys[parent] <= key {
                 break;
             }
             self.keys[pos] = self.keys[parent];
-            self.path_indices[pos] = self.path_indices[parent];
+            self.payloads[pos] = self.payloads[parent];
             pos = parent;
         }
         self.keys[pos] = key;
-        self.path_indices[pos] = path_idx;
+        self.payloads[pos] = payload;
     }
 
-    /// Removes the entry with the smallest `(f_cost, seq)` and returns its `path_idx`.
+    /// Removes the entry with the smallest `(f_cost, seq)` and returns its payload.
     #[inline]
-    pub(crate) fn pop(&mut self) -> Option<u32> {
+    pub(crate) fn pop(&mut self) -> Option<u64> {
         let key = self.keys.pop()?;
-        let path_idx = self.path_indices.pop()?;
+        let payload = self.payloads.pop()?;
         let len = self.keys.len();
         if len == 0 {
-            return Some(path_idx);
+            return Some(payload);
         }
-        let top = self.path_indices[0];
+        let top = self.payloads[0];
         let mut pos = 0;
         loop {
             let first = pos * ARITY + 1;
@@ -75,11 +76,11 @@ impl OpenQueue {
                 break;
             }
             self.keys[pos] = best_key;
-            self.path_indices[pos] = self.path_indices[first + best];
+            self.payloads[pos] = self.payloads[first + best];
             pos = first + best;
         }
         self.keys[pos] = key;
-        self.path_indices[pos] = path_idx;
+        self.payloads[pos] = payload;
         Some(top)
     }
 }
@@ -102,9 +103,9 @@ mod tests {
         ];
         let mut queue = OpenQueue::default();
         for (i, &(f_cost, seq)) in cases.iter().enumerate().rev() {
-            queue.push(f_cost, seq, i as u32);
+            queue.push(f_cost, seq, i as u64);
         }
-        for i in 0..cases.len() as u32 {
+        for i in 0..cases.len() as u64 {
             assert_eq!(queue.pop(), Some(i));
         }
         assert_eq!(queue.pop(), None);
@@ -119,8 +120,9 @@ mod tests {
             state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             // Few distinct costs, so that ties are common.
             let f_cost = (state >> 16) as i32 % 97 - 48;
-            queue.push(f_cost, seq, !seq);
-            reference.insert((f_cost, seq), !seq);
+            let payload = u64::from(!seq);
+            queue.push(f_cost, seq, payload);
+            reference.insert((f_cost, seq), payload);
             if state & 0x300 == 0 {
                 for _ in 0..3 {
                     assert_eq!(queue.pop(), reference.pop_first().map(|(_, v)| v));

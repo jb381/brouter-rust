@@ -290,6 +290,36 @@ impl WayEvaluator {
         index
     }
 
+    /// Cache-only direct lookup keyed by `desc_id` that never resolves description bytes.
+    /// Returns `None` on an `id_cache` miss or when `desc_id` is absent.
+    #[inline]
+    pub fn try_evaluate_by_id_cached(
+        &mut self,
+        inverse_direction: bool,
+        arena_gen: usize,
+        desc_id: Option<u32>,
+    ) -> Option<WayBuiltins> {
+        let id = desc_id?;
+        if self.id_cache_gen != arena_gen {
+            self.id_cache.clear();
+            self.id_cache_gen = arena_gen;
+            return None;
+        }
+        let cached = *self.id_cache.get(id as usize)?;
+        if cached == UNSET_ENTRY {
+            return None;
+        }
+        let idx = cached as usize;
+        self.last_entry = Some(idx);
+        self.last_offset = if inverse_direction { self.n_outputs } else { 0 };
+        let entry = &self.entries[idx];
+        Some(if inverse_direction {
+            entry.rev
+        } else {
+            entry.fwd
+        })
+    }
+
     /// Evaluates the way expression using an O(1) direct array lookup keyed by `GraphArena`'s
     /// dense interned `desc_id` (falling back to `evaluate` when `desc_id` is `None`).
     #[inline]
@@ -585,6 +615,36 @@ impl NodeEvaluator {
             id_cache: Vec::new(),
             foreign_cache: HashMap::with_hasher(FastBuildHasher),
         }
+    }
+
+    /// Cache-only direct lookup keyed by `desc_id` that never resolves description bytes.
+    /// Returns `None` on an `id_cache` or `foreign_cache` miss or when `desc_id` is absent.
+    #[inline]
+    pub fn try_evaluate_by_id_cached(
+        &mut self,
+        node_access_granted: bool,
+        arena_gen: usize,
+        desc_id: Option<u32>,
+        way_outputs: Option<&[f32]>,
+    ) -> Option<NodeBuiltins> {
+        let id = desc_id?;
+        if !self.cacheable_context {
+            return None;
+        }
+        if self.id_cache_gen != arena_gen {
+            self.id_cache.clear();
+            self.id_cache_gen = arena_gen;
+            return None;
+        }
+        let cached = *self.id_cache.get(id as usize)?;
+        if cached == UNSET_ENTRY {
+            return None;
+        }
+        if self.foreign_var_count == 0 {
+            return Some(self.entries[cached as usize][usize::from(node_access_granted)]);
+        }
+        let key = self.extract_foreign_key(cached, node_access_granted, way_outputs);
+        self.foreign_cache.get(&key).copied()
     }
 
     /// Evaluates node tags using an O(1) direct array lookup keyed by `GraphArena`'s dense
