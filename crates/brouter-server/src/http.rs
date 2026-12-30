@@ -643,6 +643,12 @@ fn job_limits(state: &RouterState) -> JobLimits {
     JobLimits::new(state.app.max_running_time).with_max_queue_wait(MAX_QUEUE_WAIT)
 }
 
+/// Like [`job_limits`], minus the time already spent since `started`.
+fn remaining_job_limits(state: &RouterState, started: Instant) -> JobLimits {
+    let remaining = state.app.max_running_time.saturating_sub(started.elapsed());
+    JobLimits::new(remaining).with_max_queue_wait(MAX_QUEUE_WAIT)
+}
+
 async fn execute_route(state: RouterState, raw_params: HashMap<String, String>) -> Response {
     let started = Instant::now();
     let parsed = match parse_route_params(&raw_params) {
@@ -672,7 +678,7 @@ async fn execute_route(state: RouterState, raw_params: HashMap<String, String>) 
             state
                 .routes
                 .workers()
-                .run(job_limits(&state), std::future::pending(), move |job| {
+                .run(remaining_job_limits(&state, started), std::future::pending(), move |job| {
                     routes
                         .route_with_lookup(job, &job_profile, &overrides, &mut req, prepared)
                         .map(|routed| (routed, job.queue_time()))

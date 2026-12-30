@@ -364,7 +364,12 @@ impl CacheInner {
         generation
     }
 
+    /// Drops outdated order entries once they outnumber the live ones, so a lookup does not walk
+    /// the whole cache. Eviction skips outdated entries by itself.
     fn compact_order(&mut self) {
+        if self.order.len() <= (self.routes.len() + self.refs.len()).saturating_mul(4) + 64 {
+            return;
+        }
         let routes = &self.routes;
         let refs = &self.refs;
         self.order.retain(|(key, generation)| match key {
@@ -375,9 +380,6 @@ impl CacheInner {
                 .get(key)
                 .is_some_and(|entry| entry.generation == *generation),
         });
-        if self.order.len() > (self.routes.len() + self.refs.len()).saturating_mul(4) + 64 {
-            self.order.shrink_to_fit();
-        }
     }
 
     fn evict_one(&mut self) -> bool {
