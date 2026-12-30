@@ -72,6 +72,15 @@ pub struct HistorySnapshot {
 }
 
 const MAX_HISTORY: usize = 50;
+pub const MIN_AREA_CORNERS: usize = 3;
+
+/// Distance on the screen between two nearby places, in CSS pixels.
+fn screen_distance_px(a: (f64, f64), b: (f64, f64), zoom: u8) -> f64 {
+    let px_per_degree = 256.0 * f64::from(zoom).exp2() / 360.0;
+    let dx = (a.0 - b.0) * px_per_degree;
+    let dy = (a.1 - b.1) * px_per_degree / a.1.to_radians().cos();
+    dx.hypot(dy)
+}
 
 #[derive(Debug, Clone)]
 pub struct NormalPlannerSnapshot {
@@ -110,6 +119,8 @@ pub struct UiState {
     pub nogos: RwSignal<Vec<NogoCircle>>,
     pub nogo_polygons: RwSignal<Vec<NogoPolygon>>,
     pub draft_polygon: RwSignal<Vec<(f64, f64)>>,
+    /// Set for a moment after an area was finished.
+    pub area_just_finished: StoredValue<bool>,
     pub draw_mode: RwSignal<DrawMode>,
     pub roundtrip_open: RwSignal<bool>,
     pub roundtrip_length_km: RwSignal<f64>,
@@ -236,6 +247,7 @@ impl UiState {
             nogos: RwSignal::new(Vec::new()),
             nogo_polygons: RwSignal::new(Vec::new()),
             draft_polygon: RwSignal::new(Vec::new()),
+            area_just_finished: StoredValue::new(false),
             draw_mode: RwSignal::new(DrawMode::Waypoint),
             roundtrip_open: RwSignal::new(false),
             roundtrip_length_km: RwSignal::new(40.0),
@@ -406,6 +418,50 @@ impl UiState {
         let _ = self
             .route_cache
             .try_with_value(|cache| cache.borrow_mut().clear());
+    }
+
+    pub fn start_area(&self) {
+        self.roundtrip_open.set(false);
+        // On a phone it would cover the guidance.
+        self.roundtrip_note.set(None);
+        self.draw_mode.set(DrawMode::NogoPolygon);
+    }
+
+    pub fn drawing_area(&self) -> bool {
+        self.draw_mode.get_untracked() == DrawMode::NogoPolygon
+    }
+
+    /// Adds a corner to the drawn area. Tapping the first corner again finishes the area.
+    pub fn add_area_corner(&self, lon: f64, lat: f64) {
+        let first = self.draft_polygon.with_untracked(|corners| {
+            (corners.len() >= MIN_AREA_CORNERS).then(|| corners[0])
+        });
+        let zoom = self.map_view.get_untracked().map(|(zoom, _, _)| zoom);
+        if let (Some(first), Some(zoom)) = (first, zoom)
+            && screen_distance_px(first, (lon, lat), zoom) <= 14.0
+        {
+            self.finish_area();
+        } else {
+            self.draft_polygon.update(|corners| corners.push((lon, lat)));
+        }
+    }
+
+    pub fn undo_area_corner(&self) {
+        self.draft_polygon.update(|corners| {
+            corners.pop();
+        });
+    }
+
+    pub fn finish_area(&self) {
+        let points = self.draft_polygon.get_untracked();
+        if points.len() < MIN_AREA_CORNERS {
+            return;
+        }
+        self.push_history();
+        self.nogo_polygons
+            .update(|areas| areas.push(NogoPolygon { points }));
+        self.draft_polygon.set(Vec::new());
+        self.draw_mode.set(DrawMode::Waypoint);
     }
 
     /// Aborts any in-flight single-leg HTTP route request and invalidates pending responses.
@@ -1027,6 +1083,34 @@ mod tests {
             ascent_m: 50,
             descent_m: 10,
         }
+    }
+
+    #[test]
+    fn drawing_an_area_undoes_corners_and_closes_at_the_first_one() {
+        Owner::new().with(|| {
+            let state = UiState::new();
+            state.map_view.set(Some((13, 50.0, 8.0)));
+            state.start_area();
+            state.undo_area_corner(); // nothing to undo yet
+            for corner in [(8.0, 50.0), (8.02, 50.0), (8.5, 50.5)] {
+                state.add_area_corner(corner.0, corner.1);
+            }
+            state.undo_area_corner();
+            state.finish_area(); // two corners are not enough
+            assert!(state.drawing_area());
+            assert_eq!(state.draft_polygon.get_untracked().len(), 2);
+
+            state.add_area_corner(8.02, 50.02);
+            state.add_area_corner(8.0, 50.02); // about 180 px away from the first corner
+            assert_eq!(state.draft_polygon.get_untracked().len(), 4);
+            state.add_area_corner(8.001, 50.0005); // about 7 px away
+            assert!(!state.drawing_area());
+            assert!(state.draft_polygon.get_untracked().is_empty());
+            assert_eq!(state.nogo_polygons.get_untracked()[0].points.len(), 4);
+
+            state.undo();
+            assert!(state.nogo_polygons.get_untracked().is_empty());
+        });
     }
 
     #[test]

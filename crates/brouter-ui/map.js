@@ -1570,7 +1570,7 @@
           dashArray: "6 4",
           renderer: vectorRenderer,
         }).addTo(nogoLayer);
-        circle.bindTooltip(`Nogo ${Math.round(n.radius)} m (right-click to remove)`, {
+        circle.bindTooltip(`Avoided circle, ${Math.round(n.radius)} m (right-click to remove)`, {
           sticky: true,
         });
         bindRightClick(circle, "onNogoRightClick", idx);
@@ -1593,7 +1593,7 @@
           renderer: vectorRenderer,
         }).addTo(nogoPolygonLayer);
         poly.bindTooltip(
-          `Nogo polygon (${p.points.length} vertices — right-click to remove)`,
+          `Avoided area, ${p.points.length} corners (right-click to remove)`,
           { sticky: true }
         );
         bindRightClick(poly, "onNogoPolygonRightClick", idx);

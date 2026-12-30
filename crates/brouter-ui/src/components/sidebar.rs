@@ -589,6 +589,15 @@ pub fn Sidebar(
                                     let count = state.nogos.read().len() + state.nogo_polygons.read().len();
                                     if count > 0 { format!("Avoid areas ({count})") } else { "Avoid areas".to_owned() }
                                 }}</summary>
+                                <div class="avoid-draw">
+                                    <button on:click=move |_| {
+                                        state.start_area();
+                                        state.reveal_map();
+                                    }><IconPolygon />"Draw area"</button>
+                                    <p class="hint-sub" hidden=move || !state.nogo_polygons.read().is_empty()>
+                                        "Routes go around the areas you draw."
+                                    </p>
+                                </div>
                                 // Keep circles from existing permalinks removable.
                                 <div class="subcard" hidden=move || state.nogos.read().is_empty()>
                                     <div class="subcard-header">
@@ -596,7 +605,7 @@ pub fn Sidebar(
                                             {move || format!("Circles ({})", state.nogos.read().len())}
                                         </span>
                                         <button
-                                            class="danger"
+                                            class="danger" aria-label="Clear circles"
                                             on:click=move |_| {
                                                 state.push_history();
                                                 state.nogos.set(Vec::new());
@@ -620,7 +629,7 @@ pub fn Sidebar(
                                                     </button>
                                                     <button
                                                         class="icon-del"
-                                                        title="Remove nogo"
+                                                        title="Remove circle" aria-label=format!("Remove circle {}", i + 1)
                                                         on:click=move |_| {
                                                             state.push_history();
                                                             state.nogos.update(|list| {
@@ -636,69 +645,58 @@ pub fn Sidebar(
                                     </div>
                                 </div>
 
-                                <div class="subcard">
+                                <div class="subcard" hidden=move || state.nogo_polygons.read().is_empty()>
                                     <div class="subcard-header">
                                         <span class="subcard-title">
-                                            {move || format!("Polygons ({})", state.nogo_polygons.read().len())}
+                                            {move || format!("Areas ({})", state.nogo_polygons.read().len())}
                                         </span>
                                         <button
-                                            class="danger"
-                                            disabled=move || state.nogo_polygons.read().is_empty() && state.draft_polygon.read().is_empty()
+                                            class="danger" aria-label="Clear areas"
                                             on:click=move |_| {
                                                 state.push_history();
                                                 state.nogo_polygons.set(Vec::new());
-                                                state.draft_polygon.set(Vec::new());
                                             }
                                         >"Clear"</button>
                                     </div>
-                                    {move || state.nogo_polygons.with(|polys| {
-                                        if polys.is_empty() {
-                                            return view! {
-                                                <p class="hint-sub">"Use the polygon tool to draw a custom boundary."</p>
-                                            }.into_any();
-                                        }
-                                        view! {
-                                            <div class="wpt-list">
-                                                {polys.iter().enumerate().map(|(i, p)| {
-                                                    let count = p.points.len();
-                                                    let centroid = if count > 0 {
-                                                        let (sx, sy) = p.points.iter().fold((0.0, 0.0), |(ax, ay), &(x, y)| (ax + x, ay + y));
-                                                        Some((sx / count as f64, sy / count as f64))
-                                                    } else {
-                                                        None
-                                                    };
-                                                    view! {
-                                                        <div class="wpt-row nogo-row">
-                                                            <button
-                                                                class="wpt-jump"
-                                                                on:click=move |_| {
-                                                                    if let Some((lon, lat)) = centroid {
-                                                                        state.reveal_map();
-                                                                        map_bridge::pan_to(lon, lat);
-                                                                    }
+                                    <div class="wpt-list">
+                                        {move || state.nogo_polygons.with(|polys| polys.iter().enumerate().map(|(i, p)| {
+                                            let count = p.points.len();
+                                            let centroid = if count > 0 {
+                                                let (sx, sy) = p.points.iter().fold((0.0, 0.0), |(ax, ay), &(x, y)| (ax + x, ay + y));
+                                                Some((sx / count as f64, sy / count as f64))
+                                            } else {
+                                                None
+                                            };
+                                            view! {
+                                                <div class="wpt-row nogo-row">
+                                                    <button
+                                                        class="wpt-jump"
+                                                        on:click=move |_| {
+                                                            if let Some((lon, lat)) = centroid {
+                                                                state.reveal_map();
+                                                                map_bridge::pan_to(lon, lat);
+                                                            }
+                                                        }
+                                                    >
+                                                        <span class="nogo-row-icon"><IconPolygon /></span>
+                                                        <span class="mono">{format!("Area {} ({count} corners)", i + 1)}</span>
+                                                    </button>
+                                                    <button
+                                                        class="icon-del"
+                                                        title="Remove area" aria-label=format!("Remove area {}", i + 1)
+                                                        on:click=move |_| {
+                                                            state.push_history();
+                                                            state.nogo_polygons.update(|list| {
+                                                                if i < list.len() {
+                                                                    list.remove(i);
                                                                 }
-                                                            >
-                                                                <span class="nogo-row-icon"><IconPolygon /></span>
-                                                                <span class="mono">{format!("Polygon #{} ({count} vertices)", i + 1)}</span>
-                                                            </button>
-                                                            <button
-                                                                class="icon-del"
-                                                                title="Remove polygon"
-                                                                on:click=move |_| {
-                                                                    state.push_history();
-                                                                    state.nogo_polygons.update(|list| {
-                                                                        if i < list.len() {
-                                                                            list.remove(i);
-                                                                        }
-                                                                    });
-                                                                }
-                                                            >"×"</button>
-                                                        </div>
-                                                    }
-                                                }).collect_view()}
-                                            </div>
-                                        }.into_any()
-                                    })}
+                                                            });
+                                                        }
+                                                    >"×"</button>
+                                                </div>
+                                            }
+                                        }).collect_view())}
+                                    </div>
                                 </div>
                             </details>
                             {move || state.route.read().as_ref().map(|r| view! {

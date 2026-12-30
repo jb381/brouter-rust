@@ -267,7 +267,7 @@ test.describe("02 · Routing, Profiles, Alternatives, Direct Legs & Undo/Redo", 
     tracker.assertNoErrors();
   });
 
-  test("focuses search and fits the route from the map, and cancels polygon drawing", async ({ page }) => {
+  test("focuses search and fits the route from the map, and cancels drawing an area", async ({ page }) => {
     const tracker = await setupPage(page);
     await openApp(page, TEST_ROUTE.hash);
     await openPlanner(page);
@@ -289,10 +289,10 @@ test.describe("02 · Routing, Profiles, Alternatives, Direct Legs & Undo/Redo", 
     await expect(page).not.toHaveURL(zoomedUrl);
 
     await page.getByRole("button", { name: "Tools", exact: true }).click();
-    await page.getByRole("button", { name: "Avoid a polygon" }).click();
+    await page.getByRole("button", { name: "Draw area to avoid" }).click();
     await map.click({ position: { x: 650, y: 180 } });
     const drawing = page.locator(".nogo-floating-pill");
-    await expect(drawing).toContainText("1 pts");
+    await expect(drawing).toContainText("1 corner");
     await page.keyboard.press("Escape");
     await expect(drawing).toBeHidden();
     await expect(page.locator(".stops .wpt-row")).toHaveCount(2);
