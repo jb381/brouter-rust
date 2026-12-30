@@ -17,8 +17,6 @@ pub const EXPRESS_MAX_BEELINE_M: f64 = 5_000.0;
 pub const EXPRESS_MAX_WAYPOINTS: usize = 8;
 /// Maximum number of points in a `GetElev`/`GetInfo` request.
 pub const EXPRESS_MAX_POINT_QUERY_POINTS: usize = 5;
-/// Maximum roundtrip radius (metres) before it counts as a full route.
-pub const EXPRESS_MAX_ROUNDTRIP_DISTANCE_M: f64 = 2_000.0;
 
 /// Classifies a parsed request from its parameters alone, before any routing work starts.
 #[must_use]
@@ -46,12 +44,21 @@ pub fn classify_route_request(req: &RoutingRequest) -> JobClass {
             }
         }
         EngineMode::Roundtrip => {
+            // The engine routes a loop through a polygon on a circle, or out and back. The same
+            // limits as for an ordinary route apply to what it will actually calculate.
             let radius = req.roundtrip_distance_m.unwrap_or(1_500.0);
+            let (waypoints, beeline_m) = if req.allow_same_way_back {
+                (3, 2.0 * radius)
+            } else {
+                let corners = req.roundtrip_points.unwrap_or(5).clamp(3, 12);
+                let side = 2.0 * radius * (std::f64::consts::PI / corners as f64).sin();
+                (corners + 1, corners as f64 * side)
+            };
             if req.waypoints.len() == 1
                 && req.nogos.is_empty()
                 && req.alternative_idx == 0
-                && radius.is_finite()
-                && (0.0..=EXPRESS_MAX_ROUNDTRIP_DISTANCE_M).contains(&radius)
+                && waypoints <= EXPRESS_MAX_WAYPOINTS
+                && (0.0..EXPRESS_MAX_BEELINE_M).contains(&beeline_m)
             {
                 JobClass::Express
             } else {
@@ -178,15 +185,31 @@ mod tests {
     }
 
     #[test]
-    fn roundtrips_are_classified_by_radius_and_nogos() {
-        let mut req = request(EngineMode::Roundtrip, &[(8.72, 50.00)]);
-        req.roundtrip_distance_m = Some(1_500.0);
-        assert_eq!(classify_route_request(&req), JobClass::Express);
-        req.roundtrip_distance_m = Some(5_000.0);
-        assert_eq!(classify_route_request(&req), JobClass::Normal);
+    fn roundtrips_are_classified_by_the_loop_they_expand_to() {
+        let loop_of = |radius: f64, points: Option<usize>, same_way_back: bool| {
+            let mut req = request(EngineMode::Roundtrip, &[(8.72, 50.00)]);
+            req.roundtrip_distance_m = Some(radius);
+            req.roundtrip_points = points;
+            req.allow_same_way_back = same_way_back;
+            req
+        };
+        for (radius, points, same_way_back, expected) in [
+            (800.0, None, false, JobClass::Express),    // 4.7 km around
+            (1_500.0, None, false, JobClass::Normal),   // 8.8 km around
+            (100.0, Some(12), false, JobClass::Normal), // 13 waypoints
+            (2_000.0, None, true, JobClass::Express),   // 4 km out and back
+            (2_500.0, None, true, JobClass::Normal),
+            (-1.0, None, false, JobClass::Normal),
+            (f64::NAN, None, false, JobClass::Normal),
+        ] {
+            assert_eq!(
+                classify_route_request(&loop_of(radius, points, same_way_back)),
+                expected,
+                "radius {radius}, points {points:?}, same way back {same_way_back}"
+            );
+        }
 
-        let mut req = request(EngineMode::Roundtrip, &[(8.72, 50.00)]);
-        req.roundtrip_distance_m = Some(1_500.0);
+        let mut req = loop_of(800.0, None, false);
         req.nogos.push(NogoArea::circle(
             "nogo0".to_owned(),
             RawCoord::from_lon_lat(8.725, 50.005),

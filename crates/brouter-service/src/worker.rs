@@ -280,10 +280,17 @@ impl WorkerPool {
         let mut client_cancelled = std::pin::pin!(client_cancelled);
 
         let admission = async {
+            // Closing the normal lane shuts down the whole pool, spare permits included.
+            if self.semaphore.is_closed() {
+                return Err(JobError::ShuttingDown);
+            }
             if let Some(lane) = self.try_acquire_lane(class) {
                 return Ok(lane);
             }
             let lane = self.acquire_lane(class).await?;
+            if self.semaphore.is_closed() {
+                return Err(JobError::ShuttingDown);
+            }
             // A busy runtime may deliver the permit after the limit but before the timer.
             if started.elapsed() >= queue_wait {
                 return Err(JobError::QueueTimeout(queue_wait));
@@ -736,6 +743,22 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn semaphore_permit_yielder_reacquires_on_multi_thread_runtime() {
         exercise_yielder_reacquire_after_contention().await;
+    }
+
+    #[tokio::test]
+    async fn closed_pool_refuses_every_lane() {
+        let semaphore = Arc::new(Semaphore::new(1));
+        let pool = WorkerPool::from_semaphore(Arc::clone(&semaphore));
+        semaphore.close();
+        for class in [JobClass::Normal, JobClass::Express, JobClass::Upload] {
+            let res = pool
+                .run(class, limits(5_000), std::future::pending(), |_| ())
+                .await;
+            assert!(
+                matches!(res, Err(JobError::ShuttingDown)),
+                "{class:?}: {res:?}"
+            );
+        }
     }
 
     #[tokio::test]
