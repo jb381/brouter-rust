@@ -23,7 +23,8 @@ use crate::api::{
 use crate::worker_protocol::{ExportPoi, InsertRd5Reply};
 
 const EMBEDDED_LOOKUPS: &str = include_str!("../../../fixtures/profiles2/lookups.dat");
-const WASM_ROUTE_TIMEOUT_MS: u64 = 15_000;
+/// Slow phones need more than 15 s per search pass for routes over about 100 km.
+const WASM_ROUTE_TIMEOUT_MS: u64 = 60_000;
 
 /// Soft warning threshold (256 MiB) for total `.rd5` bytes retained in 32-bit WASM linear memory.
 pub const WARN_WASM_TILES_BYTES: u64 = 256 * 1024 * 1024;
