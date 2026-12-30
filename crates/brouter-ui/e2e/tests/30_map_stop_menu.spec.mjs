@@ -48,6 +48,26 @@ test("Enter opens the stop, Escape closes it, and focus stays with the stops", a
   tracker.assertNoErrors();
 });
 
+test("Escape closes the tools before the stop, and a double click removes one stop", async ({ page }) => {
+  const tracker = await openRoute(page);
+  await pins(page).nth(1).click();
+  await page.getByRole("button", { name: "Tools", exact: true }).click();
+  await page.evaluate(() => document.activeElement.blur());
+  await expect(page.locator("#map-tools")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.locator("#map-tools")).toBeHidden();
+  await expect(popup(page)).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(popup(page)).toHaveCount(0);
+
+  await pins(page).nth(1).click();
+  await remove(page).dblclick();
+  await expect(pins(page)).toHaveCount(2);
+  await page.waitForTimeout(300);
+  await expect(pins(page)).toHaveCount(2);
+  tracker.assertNoErrors();
+});
+
 test("dragging a stop does not open it and a right-click still removes it", async ({ page }) => {
   const tracker = await openRoute(page);
   await pins(page).nth(1).click();
