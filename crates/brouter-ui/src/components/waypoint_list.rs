@@ -13,6 +13,8 @@ use crate::state::UiState;
 struct Drag {
     pointer: i32,
     from: usize,
+    // A finger on the name scrolls the list. It drags a stop only by its circle.
+    grabbed: bool,
     x: i32,
     y: i32,
     moved: bool,
@@ -87,6 +89,11 @@ pub fn WaypointList(
                 drag.set_value(Some(Drag {
                     pointer: ev.pointer_id(),
                     from,
+                    grabbed: ev.pointer_type() != "touch"
+                        || ev
+                            .target()
+                            .and_then(|el| el.dyn_into::<Element>().ok())
+                            .is_some_and(|el| el.matches(".wpt-dot").unwrap_or(false)),
                     x: ev.client_x(),
                     y: ev.client_y(),
                     moved: false,
@@ -100,6 +107,10 @@ pub fn WaypointList(
             let (x, y) = (ev.client_x(), ev.client_y());
             if !active.moved {
                 if active.x.abs_diff(x).max(active.y.abs_diff(y)) < 5 {
+                    return;
+                }
+                if !active.grabbed {
+                    drag.set_value(None);
                     return;
                 }
                 active.moved = true;
@@ -208,7 +219,7 @@ pub fn WaypointList(
                                     }.into_any()
                                 } else {
                                     view! {
-                                        <span class="wpt-dot" class:start=first class:end=last class:via=!first && !last>{badge}</span>
+                                        <span class="wpt-dot" class:start=first class:end=last && !first class:via=!first && !last>{badge}</span>
                                     }.into_any()
                                 }}
                                 {move || match name.get() {
