@@ -1,7 +1,7 @@
 import { test, expect } from "@playwright/test";
 import { TEST_ROUTE, openApp, openPlanner, setupPage } from "./helpers.mjs";
 
-const { a, b, hash } = TEST_ROUTE;
+const { a, b, mid, hash } = TEST_ROUTE;
 const link = (count) => {
   const stops = Array.from({ length: count }, (_, i) => {
     const part = i / (count - 1);
@@ -32,6 +32,23 @@ async function finger(page) {
     up: () => send("touchEnd"),
   };
 }
+async function swipeUp(page, touch, x, y) {
+  await touch.down(x, y);
+  await touch.moveTo(x, y - 150);
+  // Hold still before lifting, so that the list does not coast on.
+  await page.waitForTimeout(200);
+  await touch.moveTo(x, y - 150);
+  await touch.up();
+}
+/** Which corners of a 44 x 44 px area around the circle a finger can drag. */
+const dragArea = (circle) =>
+  circle.evaluate((el) => {
+    const { x, y } = el.getBoundingClientRect();
+    return [x - 15.5, x + 27.5].flatMap((px) =>
+      [y - 9.5, y + 33.5].map((py) => document.elementFromPoint(px, py) === el)
+    );
+  });
+const FINGER = [true, true, true, true];
 const centre = (box) => [box.x + box.width / 2, box.y + box.height / 2];
 
 test.describe("50 · Swipe over the stop list", () => {
@@ -52,27 +69,18 @@ test.describe("50 · Swipe over the stop list", () => {
         const before = await plan(page);
         const touch = await finger(page);
 
-        const [x, y] = centre(await names.nth(4).boundingBox());
-        await touch.down(x, y);
-        await touch.moveTo(x, y - 150);
-        // Hold still before lifting, so that the list does not coast on.
-        await page.waitForTimeout(200);
-        await touch.moveTo(x, y - 150);
-        await touch.up();
-        await expect.poll(() => scrollTop(page)).toBeGreaterThan(20);
-        expect(await plan(page)).toEqual(before);
-        await expect(page.locator("#planner")).toBeVisible();
-        await page.locator(".sidebar-scroll").evaluate((panel) => (panel.scrollTop = 0));
+        // From the middle of the name and from its first pixel.
+        const name = await names.nth(4).boundingBox();
+        const [middle, y] = centre(name);
+        for (const x of [middle, name.x + 1]) {
+          await swipeUp(page, touch, x, y);
+          await expect.poll(() => scrollTop(page)).toBeGreaterThan(20);
+          expect(await plan(page)).toEqual(before);
+          await expect(page.locator("#planner")).toBeVisible();
+          await page.locator(".sidebar-scroll").evaluate((panel) => (panel.scrollTop = 0));
+        }
 
-        // The area for the finger is at least 44 x 44 px and does not reach the next row.
-        const area = await circles.nth(1).evaluate((circle) => {
-          const row = circle.closest(".wpt-row").getBoundingClientRect();
-          const hit = (px, py) => document.elementFromPoint(px, py) === circle;
-          return [2, 43].every((dx) =>
-            [row.height / 2 - 21.5, row.height / 2 + 21.5].every((dy) => hit(row.x + dx, row.y + dy))
-          );
-        });
-        expect(area).toBe(true);
+        expect(await dragArea(circles.nth(1))).toEqual(FINGER);
 
         await touch.down(...centre(await circles.nth(4).boundingBox()));
         await touch.moveTo(...centre(await circles.nth(1).boundingBox()));
@@ -115,6 +123,65 @@ test.describe("50 · Swipe over the stop list", () => {
       await touch.moveTo(...centre(await page.locator(".stops .wpt-dot").last().boundingBox()));
       await touch.up();
       await expect(names).toHaveText([before[0], ...before.slice(2), before[1]]);
+      tracker.assertNoErrors();
+    });
+  });
+
+  test.describe("race leg", () => {
+    test.use({ hasTouch: true, isMobile: true, viewport: { width: 320, height: 640 } });
+
+    test("names scroll, circles drag and the button below stays free", async ({ page }) => {
+      const tracker = await setupPage(page);
+      const gpxFile = (name, { lat, lon }) => ({
+        name: `${name}.gpx`,
+        mimeType: "application/gpx+xml",
+        buffer: Buffer.from(
+          `<gpx><trk><name>${name}</name><trkseg>${[0, 0.0001]
+            .map((d) => `<trkpt lat="${lat}" lon="${lon + d}"><ele>100</ele></trkpt>`)
+            .join("")}</trkseg></trk></gpx>`
+        ),
+      });
+      await openApp(page, hash.split("&")[0]);
+      await page
+        .locator(".map-wrap input[type=file]")
+        .setInputFiles([gpxFile("one", a), gpxFile("two", b)]);
+      await page.locator(".free-leg-card").getByRole("button", { name: "Plan", exact: true }).tap();
+      const list = page.locator(".leg-wpt-list");
+      const names = list.locator(".wpt-jump .mono");
+      const circles = list.locator(".leg-wpt-row .wpt-dot");
+      for (const { lat, lon } of [mid, { lat: mid.lat + 0.001, lon: mid.lon }]) {
+        const count = await names.count();
+        await list.getByLabel("Add a stop").fill(`${lat}, ${lon}`);
+        await list.getByLabel("Add a stop").press("Enter");
+        await list.locator(".search-result-main").tap();
+        await expect(names).toHaveCount(count + 1);
+      }
+      const before = await names.allTextContents();
+      const touch = await finger(page);
+      await circles.nth(1).evaluate((el) => el.scrollIntoView({ block: "center" }));
+
+      const below = await list
+        .locator(".leg-wpt-row")
+        .nth(1)
+        .getByRole("button", { name: "Route", exact: true })
+        .evaluate((el) => {
+          const { x, y, width } = el.getBoundingClientRect();
+          return document.elementFromPoint(x + width / 4, y + 0.5) === el;
+        });
+      expect(below).toBe(true);
+      expect(await dragArea(circles.nth(0))).toEqual(FINGER);
+
+      await touch.down(...centre(await circles.nth(1).boundingBox()));
+      await touch.moveTo(...centre(await circles.nth(0).boundingBox()));
+      await touch.up();
+      const swapped = [before[0], before[2], before[1], before[3]];
+      await expect(names).toHaveText(swapped);
+
+      const name = await names.nth(2).boundingBox();
+      const top = await scrollTop(page);
+      await swipeUp(page, touch, name.x + 1, name.y + name.height / 2);
+      await expect.poll(() => scrollTop(page)).toBeGreaterThan(top + 20);
+      expect(await names.allTextContents()).toEqual(swapped);
       tracker.assertNoErrors();
     });
   });
