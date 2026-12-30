@@ -64,16 +64,19 @@ pub fn WaypointList(
     let drag = StoredValue::new(None::<Drag>);
     let source = RwSignal::new(None::<usize>);
     let target = RwSignal::new(None::<usize>);
+    let leg = leg_number.is_some();
+    let active_leg = Memo::new(move |_| state.active_leg.get());
 
-    move || {
+    // Rebuilt whenever a stop changes. A race leg ends at a fixed point, and that row goes
+    // after the field for new stops.
+    let rows = move |after_field: bool| {
         drag.set_value(None);
         source.set(None);
         target.set(None);
         let points = state.waypoints.get();
         let len = points.len();
         let movable = state.movable_waypoints();
-        let locked = state.active_leg.get().is_some();
-        let leg = leg_number.is_some();
+        let locked = active_leg.get().is_some();
 
         let start = move |ev: PointerEvent, from| {
             if !ev.is_primary() || ev.button() != 0 || drag.get_value().is_some() {
@@ -134,8 +137,8 @@ pub fn WaypointList(
         };
 
         view! {
-            <div class=if leg { "leg-wpt-list" } else { "wpt-list" }>
-                {points.into_iter().enumerate().map(|(i, wp)| {
+            <>
+                {points.into_iter().enumerate().filter(|(i, _)| (locked && i + 1 == len) == after_field).map(|(i, wp)| {
                     let first = i == 0;
                     let last = i + 1 == len;
                     let fixed = locked && (first || last);
@@ -161,8 +164,6 @@ pub fn WaypointList(
                         }
                     };
                     view! {
-                        // A race leg ends at a fixed point, so a new stop goes before it.
-                        {(locked && last).then(|| view! { <SearchBox state=state stop="+" /> })}
                         <div class=if leg { "leg-wpt-row" } else { "wpt-row" }
                             class:locked=fixed data-waypoint=i
                             class:wpt-dragging=move || source.get() == Some(i)
@@ -266,8 +267,22 @@ pub fn WaypointList(
                         </div>
                     }
                 }).collect_view()}
-                {(!locked && len == 0).then(|| view! { <SearchBox state=state stop="A" /> })}
-                {(!locked).then(|| view! { <SearchBox state=state stop=if len < 2 { "B" } else { "+" } /> })}
+            </>
+        }
+    };
+
+    let empty = Memo::new(move |_| state.waypoints.read().is_empty());
+    // The fields stay when the stops change, so typed text and open results are not lost.
+    // Opening or leaving a race leg starts with new ones.
+    move || {
+        let locked = active_leg.get().is_some();
+        let next = Memo::new(move |_| if !locked && state.waypoints.read().len() < 2 { "B" } else { "+" });
+        view! {
+            <div class=if leg { "leg-wpt-list" } else { "wpt-list" }>
+                {move || rows(false)}
+                {move || (!locked && empty.get()).then(|| view! { <SearchBox state=state stop="A" /> })}
+                <SearchBox state=state stop=next />
+                {move || rows(true)}
             </div>
         }
     }

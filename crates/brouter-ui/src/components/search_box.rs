@@ -13,21 +13,23 @@ use crate::state::UiState;
 #[component]
 pub fn SearchBox(
     state: UiState,
-    #[prop(optional)] stop: Option<&'static str>,
+    #[prop(optional, into)] stop: Option<Signal<&'static str>>,
     #[prop(optional)] input_ref: NodeRef<leptos::html::Input>,
 ) -> impl IntoView {
-    let placeholder = match stop {
+    let placeholder = move || match stop.map(|stop| stop.get()) {
         Some("A") => "Choose a starting point",
         Some("B") => "Choose a destination",
         Some(_) => "Add a stop",
         None => "Search places or coordinates",
     };
-    let waiting_for_start = move || stop == Some("B") && state.waypoints.read().is_empty();
+    let waiting_for_start =
+        move || stop.is_some_and(|stop| stop.get() == "B") && state.waypoints.read().is_empty();
     let query = RwSignal::new(String::new());
     let results = RwSignal::new(Vec::<SearchResult>::new());
     let searching = RwSignal::new(false);
     let search_err = RwSignal::new(None::<String>);
     let open = RwSignal::new(false);
+    let shown = move || open.get() && !waiting_for_start();
     let seq = RwSignal::new(0u64);
 
     let run_search = move || {
@@ -135,11 +137,11 @@ pub fn SearchBox(
     };
 
     view! {
-        <div class=if stop.is_some() { "stop-search" } else { "map-search-box" } class:stop-add=stop == Some("+")
+        <div class=if stop.is_some() { "stop-search" } else { "map-search-box" } class:stop-add=move || stop.is_some_and(|stop| stop.get() == "+")
             on:keydown=on_keydown
         >
             <div class="search-input-row">
-                {match stop {
+                {move || match stop.map(|stop| stop.get()) {
                     Some("+") => view! { <span class="search-leading-icon"><IconPlus /></span> }.into_any(),
                     Some(tag) => view! { <span class="wpt-dot" class:start=tag=="A" class:end=tag=="B">{tag}</span> }.into_any(),
                     None => view! { <span class="search-leading-icon"><IconSearch /></span> }.into_any(),
@@ -148,7 +150,7 @@ pub fn SearchBox(
                     type="text"
                     class="search-input"
                     node_ref=input_ref
-                    placeholder=if stop.is_some() { placeholder } else { "Search the map" }
+                    placeholder=move || if stop.is_some() { placeholder() } else { "Search the map" }
                     aria-label=placeholder
                     title=stop.is_none().then_some("Search the map (/ with map focused)")
                     aria-keyshortcuts=stop.is_none().then_some("/")
@@ -175,7 +177,7 @@ pub fn SearchBox(
                 })}
                 <button
                     type="button"
-                    class="search-go-btn" disabled=move || query.read().trim().is_empty()
+                    class="search-go-btn" disabled=move || waiting_for_start() || query.read().trim().is_empty()
                     title="Search address"
                     on:click=move |_| run_search()
                 >
@@ -187,7 +189,7 @@ pub fn SearchBox(
                 </button>
             </div>
 
-            {move || open.get().then(|| {
+            {move || shown().then(|| {
                 let items = results.get();
                 let err = search_err.get();
                 let is_loading = searching.get();
@@ -218,15 +220,14 @@ pub fn SearchBox(
                                         title=if stop.is_some() { "Use as stop" } else { "Center map here" }
                                         on:click=move |ev| {
                                             open.set(false);
-                                            if stop.is_none() {
-                                                query.set(String::new());
-                                                if ev.detail() == 0
-                                                    && let Some(field) = input_ref.get_untracked()
-                                                {
-                                                    let _ = field.focus();
-                                                }
+                                            query.set(String::new());
+                                            if stop.is_none()
+                                                && ev.detail() == 0
+                                                && let Some(field) = input_ref.get_untracked()
+                                            {
+                                                let _ = field.focus();
                                             }
-                                            if stop == Some("B") {
+                                            if stop.is_some_and(|stop| stop.get_untracked() == "B") {
                                                 state.reveal_map();
                                             }
                                             if stop.is_some() {
@@ -265,7 +266,7 @@ pub fn SearchBox(
                 }
             })}
             <span class="visually-hidden" role="status">{move || {
-                if !open.get() {
+                if !shown() {
                     return String::new();
                 }
                 if searching.get() {
@@ -321,14 +322,18 @@ fn reveal_results() {
     });
 }
 
-// The list is rebuilt with an empty field. Keep typing there, but do not bring up the
-// on-screen keyboard again: it would cover the stop that was just added.
+// Keep typing in the emptied field. On a touch screen leave it instead, so that the on-screen
+// keyboard does not cover the stop that was just added.
 fn focus_next_field(ev: &web_sys::MouseEvent) {
     let touch = ev
         .dyn_ref::<web_sys::PointerEvent>()
         .is_some_and(|ev| ev.pointer_type() == "touch");
     if !touch && !touch_device() {
         focus_stop_field();
+    } else if let Some(field) = document().active_element()
+        && let Ok(field) = field.dyn_into::<web_sys::HtmlElement>()
+    {
+        let _ = field.blur();
     }
 }
 
