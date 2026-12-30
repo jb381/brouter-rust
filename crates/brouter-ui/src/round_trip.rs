@@ -22,6 +22,12 @@ const RADIUS_KM: (f64, f64) = (0.1, 100.0);
 /// that needed the fewest second runs for 128 loops of 20 to 120 km.
 const DETOUR: f64 = 1.40;
 
+/// Reads a typed length that is possible. Comma and point both work as the decimal mark.
+pub fn parse_km(typed: &str) -> Option<f64> {
+    let km = typed.trim().replace(',', ".").parse().ok()?;
+    (LENGTH_KM.0..=LENGTH_KM.1).contains(&km).then_some(km)
+}
+
 pub fn first_radius_km(wanted_km: f64, points: usize) -> f64 {
     let n = points as f64;
     let straight_per_radius = 2.0 * n * (PI / n).sin();
@@ -76,6 +82,15 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::task::{Context, Poll, Waker};
+
+    #[test]
+    fn reads_both_decimal_marks_and_rejects_the_rest() {
+        assert_eq!(parse_km("25,5"), Some(25.5));
+        assert_eq!(parse_km(" 25.5 "), Some(25.5));
+        for typed in ["", "abc", "1.000,5", "1.9", "301", "inf", "NaN"] {
+            assert_eq!(parse_km(typed), None, "{typed}");
+        }
+    }
 
     /// Feeds the search with one reply per run. Returns the radii it asked for and its result.
     fn search(

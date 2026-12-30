@@ -39,6 +39,16 @@ const summary = (page) => page.locator(".nav-stat-strong").first();
 const note = (page) => page.locator(".map-note");
 const pill = (page) => page.locator(".map-loading-pill");
 const generate = (page) => popover(page).getByRole("button", { name: "Generate route" });
+const lengthField = (page) => popover(page).getByLabel("Length (km)");
+const openFromTools = async (page) => {
+  await page.getByRole("button", { name: "Tools", exact: true }).click();
+  await page.getByRole("button", { name: "Plan a round trip", exact: true }).click();
+};
+const expectSelected = (field) =>
+  expect.poll(() => field.evaluate((el) => [el.selectionStart, el.selectionEnd - el.value.length])).toEqual([0, 0]);
+// The selection after a click comes with the next frame.
+const nextFrame = (page) =>
+  page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
 
 async function openForm(page, hash = START_HASH) {
   await openApp(page, hash);
@@ -60,11 +70,14 @@ test.describe("25 · Round trip by length", () => {
     await expect(form.getByLabel("Points")).toHaveValue("5");
 
     const length = form.getByLabel("Length (km)");
-    for (const [typed, shown] of [["999", "300"], ["1", "2"], ["", "2"], ["40", "40"]]) {
+    for (const typed of ["999", "1", "abc", ""]) {
       await length.fill(typed);
-      await length.blur();
-      await expect(length).toHaveValue(shown);
+      await generate(page).click();
+      await expect(page.locator(".map-error-toast")).toContainText("The length can be 2 to 300 km.");
+      await expect(length).toHaveValue(typed);
     }
+    expect(radii).toHaveLength(0);
+    await length.fill("40");
     await form.getByLabel("Direction").selectOption("South-west");
     const request = page.waitForRequest(/engineMode=4/);
     await generate(page).click();
@@ -74,6 +87,74 @@ test.describe("25 · Round trip by length", () => {
     await expect(note(page)).toHaveCount(0);
     expect(radii).toHaveLength(1);
     tracker.assertNoErrors();
+  });
+
+  test("typing replaces the length, and Enter uses it", async ({ page }) => {
+    await setupPage(page);
+    const radii = await fakeLoops(page, []);
+    await openForm(page);
+    const length = lengthField(page);
+    await expect(length).toBeFocused();
+    await page.keyboard.type("25,5");
+    await page.keyboard.press("Enter");
+    await expect.poll(() => radii.length).toBe(1);
+    await expect(length).toHaveValue("25.5");
+
+    // The second click lands on the selected value.
+    for (let i = 0; i < 2; i += 1) {
+      await length.click();
+      await expectSelected(length);
+    }
+    await page.keyboard.type("60");
+    // Once the value was edited, a click only places the cursor.
+    await length.click();
+    await nextFrame(page);
+    await page.keyboard.type(".5");
+    await generate(page).click();
+    await expect.poll(() => radii.length).toBe(2);
+    expect(radii[1] / radii[0]).toBeCloseTo(60.5 / 25.5, 2);
+
+    await popover(page).getByText("More options").click();
+    const points = popover(page).getByLabel("Points");
+    await points.click();
+    await nextFrame(page);
+    await page.keyboard.type("7");
+    await expect(points).toHaveValue("7");
+  });
+
+  test("an impossible length stops the running search and is explained", async ({ page }) => {
+    await setupPage(page);
+    const radii = await fakeLoops(page, [40], { delay: 700 });
+    await openForm(page);
+    await generate(page).click();
+    await expect.poll(() => radii.length).toBe(1);
+    await lengthField(page).fill("999");
+    await page.keyboard.press("Enter");
+    await expect(pill(page)).toHaveCount(0);
+    await page.waitForTimeout(1000);
+    await expect(page.locator(".map-error-toast")).toContainText("The length can be 2 to 300 km.");
+    await expect(stops(page)).toHaveCount(1);
+    await expect(lengthField(page)).toBeFocused();
+    await page.keyboard.type("60");
+    await page.keyboard.press("Enter");
+    await expect.poll(() => radii.length).toBe(2);
+    expect(radii[1] / radii[0]).toBeCloseTo(60 / 40, 2);
+  });
+
+  test("Escape closes the form and gives the focus back", async ({ page }) => {
+    await setupPage(page);
+    await openForm(page);
+    await expect(lengthField(page)).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(popover(page)).toBeHidden();
+    await expect(page.getByRole("button", { name: "Create round trip" })).toBeFocused();
+
+    // That button is not there on another tab.
+    await page.getByRole("navigation", { name: "Planner" }).getByRole("button", { name: /Explore/ }).click();
+    await openFromTools(page);
+    await expect(lengthField(page)).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(page.getByRole("button", { name: "Tools", exact: true })).toBeFocused();
   });
 
   test("a second run corrects the length and makes one undo step", async ({ page }) => {
@@ -218,6 +299,25 @@ test("25 · offline round trips use the length too", async ({ page }) => {
 
 test.describe("25 · Round trip form on a small phone", () => {
   test.use({ hasTouch: true, isMobile: true, viewport: { width: 320, height: 640 } });
+
+  test("opening the form leaves the length alone, and a tap selects it", async ({ page }) => {
+    await setupPage(page);
+    const radii = await fakeLoops(page, []);
+    await openApp(page, START_HASH);
+    await page.getByRole("button", { name: "Tools", exact: true }).tap();
+    await page.getByRole("button", { name: "Plan a round trip", exact: true }).tap();
+    await generate(page).waitFor();
+    await nextFrame(page);
+    await expect(lengthField(page)).not.toBeFocused();
+    await generate(page).tap();
+    await expect.poll(() => radii.length).toBe(1);
+    await lengthField(page).tap();
+    await expectSelected(lengthField(page));
+    await page.keyboard.type("60");
+    await generate(page).tap();
+    await expect.poll(() => radii.length).toBe(2);
+    expect(radii[1] / radii[0]).toBeCloseTo(60 / 40, 2);
+  });
 
   test("fits the screen with large touch targets", async ({ page }) => {
     await setupPage(page);
