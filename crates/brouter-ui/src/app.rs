@@ -354,6 +354,18 @@ pub fn App() -> impl IntoView {
     });
     on_cleanup(move || hashchange_handle.remove());
 
+    // A route that got lost with the connection comes back with it.
+    let online_handle = window_event_listener(ev::online, move |_| {
+        if state.can_retry_route()
+            && state.engine_backend.get_untracked() == EngineBackend::Server
+            && !state.loading.get_untracked()
+            && !state.batch_routing_legs.get_untracked()
+        {
+            state.retry_route();
+        }
+    });
+    on_cleanup(move || online_handle.remove());
+
     // Let focused controls handle their own keys before applying planner shortcuts.
     let keydown_handle = window_event_listener(ev::keydown, move |ev: web_sys::KeyboardEvent| {
         if ev.default_prevented() || ev.is_composing() || ev.alt_key() {

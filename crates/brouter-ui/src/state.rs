@@ -10,7 +10,7 @@ use leptos::prelude::*;
 
 use crate::api::{
     ComputedRoute, NogoCircle, NogoPolygon, ProfileSummary, SegmentInfo, WaypointPt,
-    find_via_insert_index,
+    find_via_insert_index, is_retryable_error,
 };
 use crate::enrichment::{
     FoundPlaces, OsmPoi, PinnedPoi, PoiCategory, PoiSearch, RouteWeatherReport, route_areas_touch,
@@ -480,6 +480,18 @@ impl UiState {
     /// True while a round trip runs or after it failed, until another route is calculated.
     pub fn roundtrip_pending(&self) -> bool {
         self.roundtrip_request.get_value().0 == self.route_request_seq.get_untracked()
+    }
+
+    /// True while the stops have no route because the server could not be reached.
+    pub fn can_retry_route(&self) -> bool {
+        self.error.read_untracked().as_deref().is_some_and(is_retryable_error)
+            && self.route.read_untracked().is_none()
+            && self.waypoints.read_untracked().len() >= 2
+    }
+
+    pub fn retry_route(&self) {
+        self.error.set(None);
+        self.waypoints.notify();
     }
 
     pub fn clear_route_preview(&self) {

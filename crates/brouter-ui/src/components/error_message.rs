@@ -2,7 +2,7 @@
 
 use leptos::prelude::*;
 
-use crate::api::{extract_missing_segment, is_retryable_error};
+use crate::api::extract_missing_segment;
 use crate::components::icons::IconLayers;
 use crate::map_bridge;
 use crate::state::{EngineBackend, UiState};
@@ -16,9 +16,7 @@ pub fn ErrorMessage(state: UiState, class: &'static str) -> impl IntoView {
             let missing_tile = extract_missing_segment(&err).is_some();
             let missing_file = err.contains(".rd5")
                 && state.engine_backend.get_untracked() == EngineBackend::LocalWasm;
-            let can_retry = is_retryable_error(&err)
-                && state.route.read_untracked().is_none()
-                && state.waypoints.read_untracked().len() >= 2;
+            let can_retry = state.can_retry_route();
             view! {
                 <div class=class role="alert">
                     <span class="map-error-msg">{err}</span>
@@ -41,12 +39,9 @@ pub fn ErrorMessage(state: UiState, class: &'static str) -> impl IntoView {
                         </button>
                     })}
                     {can_retry.then(|| view! {
-                        <button class="map-error-action"
-                            on:click=move |_| {
-                                state.error.set(None);
-                                state.waypoints.notify();
-                            }
-                        >"Retry"</button>
+                        <button class="map-error-action" on:click=move |_| state.retry_route()>
+                            "Retry"
+                        </button>
                     })}
                     <button
                         class="map-error-dismiss"
