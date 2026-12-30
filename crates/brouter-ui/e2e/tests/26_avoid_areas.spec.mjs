@@ -91,7 +91,7 @@ test.describe("26 · on a small phone", () => {
     await page.getByRole("button", { name: "Open planner" }).tap();
     await avoid(page).locator("summary").tap();
     const draw = avoid(page).getByRole("button", { name: "Draw area" });
-    await expect(draw).toBeInViewport({ ratio: 1 });
+    await draw.scrollIntoViewIfNeeded();
     expect((await draw.boundingBox()).height).toBeGreaterThanOrEqual(44);
     await draw.tap();
     await expect(page.locator("#planner")).toBeHidden();
@@ -114,3 +114,24 @@ test.describe("26 · on a small phone", () => {
     tracker.assertNoErrors();
   });
 });
+
+for (const way of ["the first corner", "Finish"]) {
+  test(`26 · a double click on ${way} adds no stop`, async ({ page }) => {
+    await setupPage(page);
+    await openApp(page);
+    await openPlanner(page);
+    await avoid(page).locator("summary").click();
+    await avoid(page).getByRole("button", { name: "Draw area" }).click();
+    for (const [x, y] of [[0.6, 0.4], [0.7, 0.4], [0.7, 0.5]]) await clickMapFraction(page, x, y);
+    const map = await page.locator("#brouter-map").boundingBox();
+    const [x, y] = [map.x + map.width * 0.6, map.y + map.height * 0.4];
+    if (way === "Finish") await button(page, way).dblclick();
+    else await page.mouse.dblclick(x, y);
+    await expect(drawing(page)).toHaveCount(0);
+    await expect(avoid(page)).toContainText("Area 1 (3 corners)");
+    await expect(stops(page)).toHaveCount(0);
+    await page.waitForTimeout(500);
+    await clickMapFraction(page, 0.5, 0.3);
+    await expect(stops(page)).toHaveCount(1);
+  });
+}

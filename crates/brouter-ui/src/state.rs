@@ -109,6 +109,8 @@ pub struct UiState {
     pub nogos: RwSignal<Vec<NogoCircle>>,
     pub nogo_polygons: RwSignal<Vec<NogoPolygon>>,
     pub draft_polygon: RwSignal<Vec<(f64, f64)>>,
+    /// Set for a moment after an area was finished.
+    pub area_just_finished: StoredValue<bool>,
     pub draw_mode: RwSignal<DrawMode>,
     pub roundtrip_open: RwSignal<bool>,
     pub roundtrip_length_km: RwSignal<f64>,
@@ -225,6 +227,7 @@ impl UiState {
             nogos: RwSignal::new(Vec::new()),
             nogo_polygons: RwSignal::new(Vec::new()),
             draft_polygon: RwSignal::new(Vec::new()),
+            area_just_finished: StoredValue::new(false),
             draw_mode: RwSignal::new(DrawMode::Waypoint),
             roundtrip_open: RwSignal::new(false),
             roundtrip_length_km: RwSignal::new(40.0),

@@ -75,9 +75,26 @@ fn filter_web_profiles(list: Vec<ProfileSummary>) -> Vec<ProfileSummary> {
 
 fn handle_draw_click(state: UiState, lon: f64, lat: f64, on_waypoint: impl FnOnce()) {
     match state.draw_mode.get_untracked() {
+        DrawMode::Waypoint if state.area_just_finished.get_value() => {}
         DrawMode::Waypoint => on_waypoint(),
-        DrawMode::NogoPolygon => state.add_area_corner(lon, lat),
+        DrawMode::NogoPolygon => {
+            state.add_area_corner(lon, lat);
+            if !state.drawing_area() {
+                ignore_second_click(state);
+            }
+        }
     }
+}
+
+/// An area may be finished with a double click. The second click must not add a stop.
+fn ignore_second_click(state: UiState) {
+    state.area_just_finished.set_value(true);
+    set_timeout(
+        move || {
+            let _ = state.area_just_finished.try_set_value(false);
+        },
+        std::time::Duration::from_millis(400),
+    );
 }
 
 /// Moves the map to a link's view, or around its stops when the link has none.
@@ -1390,7 +1407,10 @@ pub fn App() -> impl IntoView {
                                         on:click=move |_| state.undo_area_corner()
                                     >"Undo corner"</button>
                                     <button class="primary" hidden=move || { corners() < crate::state::MIN_AREA_CORNERS }
-                                        on:click=move |_| state.finish_area()
+                                        on:click=move |_| {
+                                            state.finish_area();
+                                            ignore_second_click(state);
+                                        }
                                     >"Finish"</button>
                                 </div>
                             }
