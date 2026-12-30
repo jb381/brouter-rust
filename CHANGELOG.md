@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.1] - Faster routing with the same routes
+
+### How much faster
+
+Measured against 1.3.0 with 2 CPU cores and without the finished-route cache. All 1,528 compared routes were identical.
+
+| Situation | Change |
+|---|---:|
+| Route with several stops, one user | about 24% faster |
+| Three users at once | 10–16% faster |
+| Processor time, long routes | 10% less |
+| Processor time, mixed routes | 16% less |
+
+The server needs more memory at its peak: 159 instead of 98 MiB with one user, 277 instead of 253 MiB with three.
+
+### Changed
+- **Two parts of a route at once**: If a worker is free, a second thread helps with the later parts of a route with several stops. It takes a normal worker slot for each part and lets waiting requests go first, so `--threads` stays the limit. Alternatives and two-point routes work as before (`brouter-core`, `brouter-service`, `brouter-mapaccess`).
+- **Faster memory allocator**: The `brouter` program uses mimalloc, which takes about 6% less processor time on every route and 15–20% more memory at the peak. Building the server now needs a C compiler (`brouter-server`).
+- **Faster map loading**: Nodes are found inside their map tile instead of in one big table, which takes 3–4% less processor time and less memory. Tiles near several stops are no longer read repeatedly, so very short routes are 16–19% faster (`brouter-mapaccess`, `brouter-codec`).
+- **Faster search**: The search keeps its data closer together in memory, finds the next road through cost buckets, and no longer follows roads that lead nowhere. Each of the three saves about 1–2% processor time (`brouter-core`).
+- **Shared road ratings**: Requests with the same profile and settings share their road ratings, which makes short routes 6–15% faster (`brouter-expressions`).
+
 ## [1.3.0] - A planner that works on phones, place names, and clearer menus
 
 ### Added
