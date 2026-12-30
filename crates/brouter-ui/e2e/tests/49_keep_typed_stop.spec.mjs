@@ -82,6 +82,20 @@ test.describe("49 · Keep a typed stop", () => {
     await expect(add).toHaveValue("");
     await expect(add).toBeFocused();
     await expect(result(page)).toHaveCount(0);
+
+    // The same field takes the next stops with the keyboard alone.
+    for (const [count, keys] of [
+      [5, ["Enter"]],
+      [6, ["ArrowDown", "Enter"]],
+    ]) {
+      await page.keyboard.type("market");
+      await page.keyboard.press("Enter");
+      await expect(result(page)).toBeVisible();
+      for (const key of keys) await page.keyboard.press(key);
+      await expect(rows(page)).toHaveCount(count);
+      await expect(add).toHaveValue("");
+      await expect(add).toBeFocused();
+    }
     tracker.assertNoErrors();
   });
 
@@ -150,6 +164,13 @@ test.describe("49 · Keep a typed stop", () => {
     // Still in front of the fixed end.
     expect((await add.boundingBox()).y).toBeLessThan((await rows(page).last().boundingBox()).y);
     await expect(rows(page).last().getByTitle("Anchored to mandatory parcours")).toBeVisible();
+    await add.press("Enter");
+    await expect(rows(page)).toHaveCount(3);
+    await expect(rows(page).nth(1)).toContainText("Marktplatz");
+    await expect(add).toHaveValue("");
+    await expect(add).toBeFocused();
+    await search(add);
+    await expect(result(page)).toBeVisible();
 
     await page.locator(".active-leg-banner").getByRole("button", { name: "Done" }).click();
     await expect(page.locator(".active-leg-banner")).toHaveCount(0);
