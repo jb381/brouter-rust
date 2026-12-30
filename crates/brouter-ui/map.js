@@ -43,6 +43,13 @@
   let hitDistance = HIT_MOUSE;
   let resizeObserver = null;
   let resizeRaf = null;
+  let resizing = false;
+  let mapLeft = 0;
+  // Until the first input the view comes from the link, and its center stays the center.
+  let untouched = true;
+  for (const type of ["pointerdown", "wheel", "keydown"]) {
+    window.addEventListener(type, () => { untouched = false; }, { capture: true, passive: true, once: true });
+  }
 
   const BASE_LAYER_KEY = "brouter_base_layer";
 
@@ -140,26 +147,33 @@
     let fix = null;
     let marker, expiry, messageTimeout, button, status;
     let generation = 0;
+    let follow = false;
+    let isPrivate = false;
 
-    function announce(message) {
+    function keepView() {
+      follow = false;
+    }
+    map.on("movestart click", keepView);
+
+    function announce(message, searching) {
       clearTimeout(messageTimeout);
       status.textContent = message;
-      messageTimeout = setTimeout(() => { status.textContent = ""; }, 5000);
+      if (!searching) messageTimeout = setTimeout(() => { status.textContent = ""; }, 5000);
     }
-    function clearFix() {
+    // The dot goes, but `fix` stays: the map may still be centered on it.
+    function hideDot() {
       clearTimeout(expiry);
       marker?.remove();
       marker = null;
-      fix = null;
     }
     function destroy() {
       generation++;
-      clearFix();
+      hideDot();
       clearTimeout(messageTimeout);
     }
     function showFix(coords, zoom) {
       fix = L.latLng(coords.latitude, coords.longitude);
-      map.setView(fix, zoom, { animate: false });
+      if (follow) map.setView(fix, zoom, { animate: false });
       if (marker) marker.setLatLng(fix);
       else marker = L.circleMarker(fix, {
         className: "location-fix", pane: "locationPane", interactive: false,
@@ -180,14 +194,17 @@
         if (!navigator.geolocation) return announce("Location unavailable.");
         const token = ++generation;
         button.disabled = true;
-        announce("Finding your location…");
+        follow = true;
+        announce("Finding your location…", true);
         navigator.geolocation.getCurrentPosition(({ coords }) => {
           if (token !== generation) return;
           button.disabled = false;
           showFix(coords, Math.max(map.getZoom(), 15));
           clearTimeout(expiry);
-          expiry = setTimeout(clearFix, 60000);
-          announce(`Location snapshot · ±${Math.round(coords.accuracy)} m`);
+          expiry = setTimeout(hideDot, 60000);
+          announce(map.getBounds().contains(fix)
+            ? `Location snapshot · ±${Math.round(coords.accuracy)} m`
+            : "Location found. Press again to go there.");
         }, ({ code }) => {
           if (token !== generation) return;
           button.disabled = false;
@@ -199,8 +216,28 @@
     control.addTo(map);
     return {
       destroy,
-      privateView: (center) => fix !== null && center.distanceTo(fix) < 1000,
+      keepView,
+      // More or less room for the map moves its center, but nobody has left the fix.
+      privateView(center, resized) {
+        if (!fix) return false;
+        isPrivate = center.distanceTo(fix) < 1000 || (resized && isPrivate);
+        if (!isPrivate && !marker) fix = null;
+        return isPrivate;
+      },
     };
+  }
+
+  function reportView(resized) {
+    if (!callbacks.onViewChange || !map) return;
+    const c = map.getCenter();
+    const [lon, lat] = lonLat(c);
+    callbacks.onViewChange(map.getZoom(), lat, lon, locationControl.privateView(c, resized));
+  }
+
+  function fitContainer() {
+    resizing = true;
+    map?.invalidateSize({ pan: untouched });
+    resizing = false;
   }
 
   // XSS-safe DOM builder: strings always become Text nodes; never uses innerHTML.
@@ -1323,7 +1360,11 @@
         layers: [Object.hasOwn(baseLayers, savedBase) ? baseLayers[savedBase] : osmDe],
         zoomControl: false,
         worldCopyJump: true,
+        trackResize: false, // the ResizeObserver below does it
       });
+      // Leaflet rounds only the map's step when a held stop pans it, so the stop would drift
+      // away from the finger. Rounding the shared step keeps both together.
+      map.panBy = (step, options) => L.Map.prototype.panBy.call(map, L.point(step)._round(), options);
       map.on("baselayerchange", ({ name }) => {
         try {
           localStorage.setItem(BASE_LAYER_KEY, name);
@@ -1395,12 +1436,19 @@
         if (callbacks.onMapClick) callbacks.onMapClick(...lonLat(e.latlng));
       });
 
+      // A stop held at the edge moves the map in every frame. Its drop reports the view once.
       map.on("moveend", () => {
-        if (callbacks.onViewChange && map) {
-          const c = map.getCenter();
-          const [lon, lat] = lonLat(c);
-          callbacks.onViewChange(map.getZoom(), lat, lon, locationControl.privateView(c));
+        if (!resizing && !L.Draggable._dragging) reportView(false);
+      });
+      mapLeft = container.getBoundingClientRect().left;
+      map.on("resize", () => {
+        // The side panel moves the left edge of the map. Places stay where they are on the screen.
+        const left = container.getBoundingClientRect().left;
+        if (!untouched && left !== mapLeft) {
+          map.panBy([left - mapLeft, 0], { animate: false, noMoveStart: true });
         }
+        mapLeft = left;
+        reportView(true);
       });
       map.on("moveend zoomend resize", refreshSelectionOnViewChange);
 
@@ -1409,16 +1457,14 @@
           if (resizeRaf !== null) return;
           resizeRaf = requestAnimationFrame(() => {
             resizeRaf = null;
-            if (map) map.invalidateSize(false);
+            fitContainer();
           });
         });
         resizeObserver.observe(container);
       }
     },
 
-    invalidateSize() {
-      if (map) map.invalidateSize(false);
-    },
+    invalidateSize: fitContainer,
 
     showSegmentsOverlay() {
       if (map && segmentLayer && !map.hasLayer(segmentLayer)) {
@@ -1437,6 +1483,8 @@
       // Remove surplus markers if the waypoint list shrank
       while (waypointMarkers.length > count) {
         const rec = waypointMarkers.pop();
+        // Undo can take away a stop that is held at the edge. Leaflet would keep panning for it.
+        L.Util.cancelAnimFrame(rec.marker.dragging?._panRequest);
         waypointLayer.removeLayer(rec.marker);
       }
 
@@ -1511,6 +1559,9 @@
           });
           const marker = L.marker([pt.lat, pt.lon], {
             draggable: !isLockedEnd,
+            autoPan: true,
+            autoPanPadding: [40, 70], // the search box covers the top 64 px
+            autoPanSpeed: 5,
             zIndexOffset: 1000,
             icon,
           }).addTo(waypointLayer);
@@ -1526,6 +1577,7 @@
           });
           marker.on("dragstart", closeStopPopup);
           marker.on("dragend", (ev) => {
+            reportView(false);
             if (marker._wptLocked) return;
             const position = lonLat(ev.target.getLatLng());
             if (callbacks.onWaypointDrag) callbacks.onWaypointDrag(marker._wptIdx, ...position);
@@ -1552,7 +1604,10 @@
           marker.getElement()?.setAttribute("aria-haspopup", "dialog");
         }
       }
-      if (changed) closeStopPopup();
+      if (changed) {
+        closeStopPopup();
+        locationControl?.keepView();
+      }
     },
 
     setNogos(jsonStr) {
