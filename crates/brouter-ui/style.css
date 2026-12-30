@@ -32,6 +32,7 @@ body {
   color: var(--text);
   background: var(--surface);
   overflow: hidden;
+  overscroll-behavior: none;
   -webkit-font-smoothing: antialiased;
 }
 .mono { font-family: ui-monospace, monospace; }
@@ -923,8 +924,9 @@ h1 { font: 650 20px/1.3 var(--font); letter-spacing: -.035em; }
   position: relative;
   min-height: 0;
   cursor: crosshair;
-  touch-action: none;
+  touch-action: pan-y;
 }
+.ele-plot-area:focus-visible { outline: 3px solid #6b90ff; outline-offset: 2px; }
 
 .ele-selection {
   position: absolute;
@@ -963,6 +965,7 @@ h1 { font: 650 20px/1.3 var(--font); letter-spacing: -.035em; }
 
 .ele-tooltip {
   position: absolute;
+  left: calc(var(--x) + 1.2%);
   top: 6px;
   background: rgba(15, 23, 42, 0.92);
   color: #f8fafc;
@@ -972,6 +975,13 @@ h1 { font: 650 20px/1.3 var(--font); letter-spacing: -.035em; }
   white-space: nowrap;
   pointer-events: none;
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
+}
+
+.ele-tooltip.flip { left: auto; right: calc(101.2% - var(--x)); }
+/* No room beside the point: slide along with it, above or below, flush with the plot at both ends. */
+@container (max-width: 560px) {
+  .ele-tooltip, .ele-tooltip.flip { left: var(--x); right: auto; top: 0; transform: translateX(calc(-1 * var(--x))); }
+  .ele-tooltip.below { top: auto; bottom: 0; }
 }
 
 .ele-xaxis {
