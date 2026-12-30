@@ -7,8 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0] - A planner that works on phones, place names, and clearer menus
+
+### Added
+- **Names for stops**: Stops show the name of the place instead of coordinates, for searched places, places from Explore and points set on the map. Points you set on the map yourself are sent to the public Photon service to find their name; opened links, GPX imports, round trips and offline mode never are (`brouter-ui`).
+- **Add a stop**: The stop list keeps an "Add a stop" field, so a third or later address no longer needs the map search (`brouter-ui`).
+- **Remove a stop on the map**: Tap a stop to remove it. Right-click still works, and stops can be opened with the keyboard (`brouter-ui`).
+- **Export tab**: Export has its own tab with "Download GPX" first, a labelled "Copy route link", and a GPX button in the bottom bar on wide screens. Failed downloads now say why (`brouter-ui`).
+- **Kilometres per surface and road type**: The planner shows how many kilometres of each a route has, not only the percentage (`brouter-ui`).
+- **Undo in the race planner**: Clearing the plan, removing a segment and resetting a free leg can be undone, and all buttons are large enough for phones (`brouter-ui`).
+- **Elevation profile on phones**: Tap it to read distance, height and grade at that point. The arrow keys work too (`brouter-ui`).
+
 ### Changed
+- **Round trips by length**: The form asks for the length of the ride and a compass direction instead of a radius and a bearing (`brouter-ui`).
+- **Avoid areas**: "Avoid areas" in the planner has a "Draw area" button, and wrong corners can be undone while drawing (`brouter-ui`).
+- **Profile settings**: Advanced settings show a readable name and explanation, mark changed values with their default, and can be reset one at a time (`brouter-ui`).
+- **Offline routing**: "Offline maps & data" is now "Offline routing". It says what works without a connection, confirms loaded files, and names the file a route is missing (`brouter-ui`).
+- **Places and weather stay**: Places found in Explore and the forecast stay when the route changes. Distances update by themselves, and an old forecast is clearly marked until you refresh it (`brouter-ui`).
 - **Squadrats look like on Squadrats**: Collected tiles are flat orange with one line around the whole area, the Yard is a stronger orange, new route tiles are green and the Übersquadrat has a thin frame. The overlay buttons show their map color (`brouter-ui`).
+
+### Fixed
+- **Clicks beside the route**: Clicks and taps just beside the route add a stop in between instead of moving the destination, and the new stop lands between the right stops on loops and out-and-back routes (`brouter-ui`).
+- **Error messages**: They show once, never cover the round trip form, and can be closed and retried in the planner on phones (`brouter-ui`).
 
 ## [1.2.0] - No repeated route calculations, route preview, and faster start
 
