@@ -344,7 +344,7 @@ pub fn App() -> impl IntoView {
                 && state.ride_tab.get_untracked().is_none()
             {
                 state.draw_mode.set(DrawMode::Waypoint);
-            } else {
+            } else if !map_bridge::close_stop_popup() {
                 return;
             }
             ev.prevent_default();
