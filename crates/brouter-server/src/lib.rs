@@ -106,6 +106,7 @@ mod tests {
             profiles,
             concurrency: Arc::new(Semaphore::new(2)),
             max_running_time: Duration::from_secs(30),
+            route_cache_bytes: 64 * 1024 * 1024,
             use_rfc_mime_type: false,
             ui_dist_dir: None,
             mcp: Some(McpHttpConfig::default()),
@@ -270,6 +271,7 @@ mod tests {
             ),
             concurrency: Arc::new(Semaphore::new(2)),
             max_running_time: Duration::from_secs(30),
+            route_cache_bytes: 64 * 1024 * 1024,
             use_rfc_mime_type: false,
             ui_dist_dir: None,
             mcp: Some(McpHttpConfig {
