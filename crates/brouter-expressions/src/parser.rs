@@ -145,6 +145,12 @@ pub struct CompiledProfile {
 }
 
 impl CompiledProfile {
+    /// Whether evaluating a way or node can depend on the ones evaluated before it, because the
+    /// profile reads a variable before assigning it.
+    pub fn depends_on_order(&self) -> bool {
+        self.way.reads_previous_vars || self.node.reads_previous_vars
+    }
+
     pub fn from_file(
         path: impl AsRef<Path>,
         lookups: Arc<LookupMetadata>,

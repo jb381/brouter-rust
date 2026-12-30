@@ -2330,6 +2330,7 @@ impl RoutingEngine {
         let mut best_splice_est: i32 = max_total_cost;
         let mut match_path: Option<(u32, NodeId, usize)> = None;
         let mut nodes_visited = 0usize;
+        let prune_dead_ends = node_limit.is_none() && !self.profile.depends_on_order();
 
         while let Some(path_idx) = open_set.pop() {
             if (nodes_visited & 1023) == 0 {
@@ -2538,7 +2539,8 @@ impl RoutingEngine {
                 // Only applied without a node limit after MAX_NODES_ISLAND_CHECK visited nodes so
                 // island-check pair accumulation and the `< 500` island decision stay identical
                 // (every skipped pop would have counted as one more node above the threshold).
-                if node_limit.is_none()
+                // Profiles whose results depend on earlier evaluations still evaluate every link.
+                if prune_dead_ends
                     && nodes_visited >= MAX_NODES_ISLAND_CHECK
                     && !is_final_link
                     && is_dead_end_target(&cache.arena, current_node, next_nid)
