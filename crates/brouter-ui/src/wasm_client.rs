@@ -63,6 +63,7 @@ pub struct LocalRouteArgs {
     pub alternative_idx: u8,
     pub roundtrip: Option<(f64, f64, usize)>,
     /// First-pass route that is only drawn, never exported.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub preview: bool,
 }
 

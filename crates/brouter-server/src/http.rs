@@ -694,10 +694,15 @@ async fn execute_route(state: RouterState, raw_params: HashMap<String, String>) 
     let routes = state.routes.clone();
     let job_profile = profile.clone();
     let overrides = parsed.profile_overrides;
-    let class = classify_route_request(&parsed.request);
-    let mut req = parsed.request;
-    // A preview runs next to its full route. It must not take a worker others are waiting for.
+    // A preview runs next to its full route. It must not take a worker others are waiting for,
+    // nor the one kept free for short routes.
     let is_preview = raw_params.get("preview").is_some_and(|v| v == "1");
+    let class = if is_preview {
+        JobClass::Normal
+    } else {
+        classify_route_request(&parsed.request)
+    };
+    let mut req = parsed.request;
     let lookup = tokio::time::timeout(
         state.app.max_running_time.saturating_sub(started.elapsed()),
         routes.lookup_route_cache(&job_profile, &overrides, &req),
