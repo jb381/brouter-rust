@@ -108,7 +108,7 @@ Pass `--auto-download` to `brouter serve` or `brouter mcp` to fetch missing 5Â°Ã
   --output ./segments
 ```
 
-> **Hot-reloading segments:** Adding or atomically replacing `.rd5` files inside `--segments` is picked up automatically without restarting the server.
+> **Hot-reloading segments:** Adding or atomically replacing `.rd5` files inside `--segments` is picked up automatically without restarting the server. Route cache keys use the 30 s cached segment listing and check segment file stamps at most once per second, so replaced files invalidate routes within 1 s while newly added tiles are seen within 30 s.
 
 ## CLI Reference
 

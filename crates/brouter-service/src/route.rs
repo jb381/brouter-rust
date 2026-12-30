@@ -37,6 +37,19 @@ pub struct RoutedJob {
     pub route_time: Duration,
 }
 
+/// Opaque cache lookup key prepared once per request before taking a worker permit.
+#[derive(Debug)]
+pub struct RouteLookup {
+    base: Option<RouteBaseKey>,
+}
+
+/// Result of the cache pre-check: either a finished hit or a prepared lookup for computation.
+#[derive(Debug)]
+pub enum RouteCacheLookup {
+    Hit(RoutedJob),
+    Miss(RouteLookup),
+}
+
 /// Segments, profiles, workers, and finished-route cache behind one routing entry point.
 ///
 /// This is the only server-side code that constructs a [`RoutingEngine`], so swapping or
@@ -94,25 +107,25 @@ impl RouteService {
         self.timeout
     }
 
-    /// Cache-only fast path for callers that want to answer hits without taking a routing
-    /// worker permit. Runs metadata checks and formatting on the blocking pool.
-    pub async fn try_route_cached(
+    /// Cache pre-check for callers that want to answer hits without taking a routing worker
+    /// permit. Runs metadata checks and formatting on the blocking pool and returns the
+    /// prepared lookup key on a miss so it is computed only once per request.
+    pub async fn lookup_route_cache(
         &self,
         profile: &str,
         overrides: &HashMap<String, String>,
         req: &RoutingRequest,
-    ) -> Option<RoutedJob> {
+    ) -> RouteCacheLookup {
         if self.cache.max_bytes() == 0 || !request_uses_route_cache(req) {
-            return None;
+            return RouteCacheLookup::Miss(RouteLookup { base: None });
         }
         let service = self.clone();
         let profile = profile.to_owned();
         let overrides = overrides.clone();
         let req = req.clone();
-        tokio::task::spawn_blocking(move || service.try_cached_blocking(&profile, &overrides, &req))
+        tokio::task::spawn_blocking(move || service.prepare_lookup(&profile, &overrides, &req))
             .await
-            .ok()
-            .flatten()
+            .unwrap_or(RouteCacheLookup::Miss(RouteLookup { base: None }))
     }
 
     /// Compiles `profile` and computes `req` within the job's remaining budget.
@@ -124,9 +137,27 @@ impl RouteService {
         overrides: &HashMap<String, String>,
         req: &mut RoutingRequest,
     ) -> Result<RoutedJob, RouteError> {
-        if self.cache.max_bytes() > 0
-            && request_uses_route_cache(req)
-            && let Some(routed) = self.try_cached_blocking(profile, overrides, req)
+        match self.prepare_lookup(profile, overrides, req) {
+            RouteCacheLookup::Hit(routed) => Ok(routed),
+            RouteCacheLookup::Miss(lookup) => {
+                self.route_with_lookup(job, profile, overrides, req, lookup)
+            }
+        }
+    }
+
+    /// Like [`Self::route`] but reuses the lookup key prepared by [`Self::lookup_route_cache`].
+    /// Must be called from inside [`WorkerPool::run`].
+    pub fn route_with_lookup(
+        &self,
+        job: &JobContext,
+        profile: &str,
+        overrides: &HashMap<String, String>,
+        req: &mut RoutingRequest,
+        lookup: RouteLookup,
+    ) -> Result<RoutedJob, RouteError> {
+        // Another request may have filled the cache while this job waited for a worker.
+        if let Some(base) = &lookup.base
+            && let Some(routed) = self.lookup_cached_blocking(profile, req, base)
         {
             return Ok(routed);
         }
@@ -141,20 +172,10 @@ impl RouteService {
         let profile_time = started.elapsed();
         let engine = RoutingEngine::new(Arc::clone(&self.segments), Arc::clone(&compiled));
 
-        let store_base = if self.cache.max_bytes() > 0 {
-            profile_version.as_ref().and_then(|profile_version| {
-                let segment_revision = self.segments.segment_revision_strict()?;
-                Some(build_route_base_key(
-                    profile,
-                    overrides,
-                    req,
-                    profile_version.clone(),
-                    segment_revision,
-                ))
-            })
-        } else {
-            None
-        };
+        // Reuse the precomputed key when the compiled snapshot is the one it describes.
+        let store_base = lookup
+            .base
+            .filter(|base| profile_version.as_ref().is_some_and(|v| base.profile_version() == v));
 
         req.timeout_ms = Some(millis(job.remaining()).max(1));
         let started = Instant::now();
@@ -227,7 +248,10 @@ impl RouteService {
         let Some(profile_version) = self.profiles.source_version(profile)? else {
             return Ok(None);
         };
-        let Some(segment_revision) = self.segments.segment_revision_strict() else {
+        // Route keys use the existing segment listing cache (30 s TTL): replaced files are
+        // detected through their per-file stamps (checked at most once per second), while a
+        // newly added tile appears after at most 30 s when the directory listing is refreshed.
+        let Some(segment_revision) = self.segments.list_segments_cached().1 else {
             return Ok(None);
         };
         Ok(Some(build_route_base_key(
@@ -239,22 +263,35 @@ impl RouteService {
         )))
     }
 
-    fn try_cached_blocking(
+    fn prepare_lookup(
         &self,
         profile: &str,
         overrides: &HashMap<String, String>,
         req: &RoutingRequest,
+    ) -> RouteCacheLookup {
+        let base = match self.prepare_lookup_base_key(profile, overrides, req) {
+            Ok(Some(base)) => base,
+            _ => return RouteCacheLookup::Miss(RouteLookup { base: None }),
+        };
+        if let Some(routed) = self.lookup_cached_blocking(profile, req, &base) {
+            RouteCacheLookup::Hit(routed)
+        } else {
+            RouteCacheLookup::Miss(RouteLookup { base: Some(base) })
+        }
+    }
+
+    fn lookup_cached_blocking(
+        &self,
+        profile: &str,
+        req: &RoutingRequest,
+        base: &RouteBaseKey,
     ) -> Option<RoutedJob> {
-        let base = self
-            .prepare_lookup_base_key(profile, overrides, req)
-            .ok()
-            .flatten()?;
         let route_key = base.route_key(req.alternative_idx);
         let cached = self.cache.get_route(&route_key)?;
         let started = Instant::now();
         let output = cached_output(&cached, req);
         // Close the race with a profile edit/upload or segment replacement while formatting.
-        if !self.versions_match(profile, &base) {
+        if !self.versions_match(profile, base) {
             return None;
         }
         Some(RoutedJob {
@@ -271,7 +308,7 @@ impl RouteService {
         if &profile_version != base.profile_version() {
             return false;
         }
-        self.segments.segment_revision_strict() == Some(base.segment_revision())
+        self.segments.list_segments_cached().1 == Some(base.segment_revision())
     }
 
     fn store_result(
@@ -409,9 +446,6 @@ mod tests {
                 Arc::<[SegmentBounds]>::from(Vec::<SegmentBounds>::new()),
                 Some(self.revision.load(Ordering::SeqCst)),
             )
-        }
-        fn segment_revision_strict(&self) -> Option<u64> {
-            Some(self.revision.load(Ordering::SeqCst))
         }
     }
 
@@ -713,10 +747,10 @@ mod tests {
             .unwrap();
         let hit = runtime.block_on(async {
             service
-                .try_route_cached("trekking", &HashMap::new(), &req)
+                .lookup_route_cache("trekking", &HashMap::new(), &req)
                 .await
         });
-        assert!(hit.is_some());
+        assert!(matches!(hit, RouteCacheLookup::Hit(_)));
         let _ = fs::remove_dir_all(&dir);
     }
 

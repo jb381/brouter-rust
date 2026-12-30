@@ -348,42 +348,45 @@ impl BrouterMcpServer {
         let alt = req.alternative_idx;
         let has_heading = req.heading.is_some();
 
-        if let Some(routed) = self
+        let prepared = match self
             .routes
-            .try_route_cached(&profile_name, &overrides, &req)
+            .lookup_route_cache(&profile_name, &overrides, &req)
             .await
         {
-            let metadata_workers = self.metadata_workers.clone();
-            let config_url = config.ui_base_url.clone();
-            return metadata_workers
-                .run(
-                    JobLimits::new(self.routes.timeout()),
-                    ctx.ct.cancelled(),
-                    move |_job| {
-                        summarize_route(
-                            routed.output,
-                            &profile_name,
-                            alt,
-                            &permalink_waypoints,
-                            &nogos_input,
-                            &nogo_polygons_input,
-                            &overrides,
-                            has_heading,
-                            has_polylines,
-                            max_turns,
-                            include_gpx,
-                            include_geojson,
-                            config_url.as_deref(),
-                        )
-                    },
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-        }
+            brouter_service::RouteCacheLookup::Hit(routed) => {
+                let metadata_workers = self.metadata_workers.clone();
+                let config_url = config.ui_base_url.clone();
+                return metadata_workers
+                    .run(
+                        JobLimits::new(self.routes.timeout()),
+                        ctx.ct.cancelled(),
+                        move |_job| {
+                            summarize_route(
+                                routed.output,
+                                &profile_name,
+                                alt,
+                                &permalink_waypoints,
+                                &nogos_input,
+                                &nogo_polygons_input,
+                                &overrides,
+                                has_heading,
+                                has_polylines,
+                                max_turns,
+                                include_gpx,
+                                include_geojson,
+                                config_url.as_deref(),
+                            )
+                        },
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            brouter_service::RouteCacheLookup::Miss(prepared) => prepared,
+        };
 
         self.run_routing(ctx, move |job| {
             let output = routes
-                .route(job, &profile_name, &overrides, &mut req)
+                .route_with_lookup(job, &profile_name, &overrides, &mut req, prepared)
                 .map_err(route_error_message)?
                 .output;
             summarize_route(

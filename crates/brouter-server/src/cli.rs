@@ -73,7 +73,9 @@ pub struct CommonRuntimeArgs {
     #[arg(long, default_value_t = 128)]
     pub tile_cache_mb: usize,
     /// Cross-request cache budget for finished routes and alternative references in MiB
-    /// (0 disables; also reads BROUTER_ROUTE_CACHE_MB when omitted)
+    /// (0 disables; also reads BROUTER_ROUTE_CACHE_MB when omitted; segment listings are
+    /// cached for 30 s and stamps checked at most once per second, so new tiles appear
+    /// within 30 s and replaced files invalidate within 1 s)
     #[arg(long)]
     pub route_cache_mb: Option<usize>,
     /// Optional directory where MCP `export_route_gpx` is allowed to write `.gpx` files

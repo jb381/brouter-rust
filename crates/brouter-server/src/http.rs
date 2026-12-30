@@ -663,18 +663,22 @@ async fn execute_route(state: RouterState, raw_params: HashMap<String, String>) 
     let job_profile = profile.clone();
     let overrides = parsed.profile_overrides;
     let mut req = parsed.request;
-    let result = if let Some(routed) = routes.try_route_cached(&job_profile, &overrides, &req).await {
-        Ok(Ok((routed, Duration::ZERO)))
-    } else {
-        state
-            .routes
-            .workers()
-            .run(job_limits(&state), std::future::pending(), move |job| {
-                routes
-                    .route(job, &job_profile, &overrides, &mut req)
-                    .map(|routed| (routed, job.queue_time()))
-            })
-            .await
+    let result = match routes
+        .lookup_route_cache(&job_profile, &overrides, &req)
+        .await
+    {
+        brouter_service::RouteCacheLookup::Hit(routed) => Ok(Ok((routed, Duration::ZERO))),
+        brouter_service::RouteCacheLookup::Miss(prepared) => {
+            state
+                .routes
+                .workers()
+                .run(job_limits(&state), std::future::pending(), move |job| {
+                    routes
+                        .route_with_lookup(job, &job_profile, &overrides, &mut req, prepared)
+                        .map(|routed| (routed, job.queue_time()))
+                })
+                .await
+        }
     };
     let elapsed_ms = started.elapsed().as_millis() as u64;
 

@@ -16,5 +16,5 @@ pub use fs::TempFileGuard;
 pub use profiles::{ProfileStore, ProfileStoreError, ProfileSummary};
 pub use repository::{ProfileRepository, ProfileSourceVersion};
 pub use route_cache::DEFAULT_ROUTE_CACHE_BYTES;
-pub use route::{RouteError, RouteService, RoutedJob};
+pub use route::{RouteCacheLookup, RouteError, RouteLookup, RouteService, RoutedJob};
 pub use worker::{CommitGate, JobContext, JobError, JobLimits, SemaphorePermitYielder, WorkerPool};
