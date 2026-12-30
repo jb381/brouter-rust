@@ -1106,15 +1106,13 @@
         || prev.show_targets !== options.show_targets
         || prev.show_route_new !== options.show_route_new;
       sqOptions = options;
+      if (!options.visible) sqRaster = null;
       if (!map || !squadratsLayer) return;
       if (map.hasLayer(squadratsLayer) !== options.visible) {
         settingVisibility = true;
         try {
           if (options.visible) map.addLayer(squadratsLayer);
-          else {
-            map.removeLayer(squadratsLayer);
-            sqRaster = null;
-          }
+          else map.removeLayer(squadratsLayer);
         } finally {
           settingVisibility = false;
         }
