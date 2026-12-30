@@ -360,8 +360,10 @@ impl WasmRouterStore {
         Ok((canonical, lon_min, lat_min))
     }
 
-    /// Validates header, lookup version, AND full CRC32 integrity of a `.rd5` tile buffer before
-    /// inserting or replacing it in browser memory with zero second byte copy (`Arc<Vec<u8>>`).
+    /// Validates the header, lookup version, and all CRC32 checksums/index bounds of a `.rd5`
+    /// tile buffer (without decoding payloads) before inserting or replacing it in browser memory
+    /// with zero second byte copy (`Arc<Vec<u8>>`). Micro-tile payloads are decoded and their
+    /// CRC32 trailers verified again on first use during routing.
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub fn insert_rd5(&mut self, filename: &str, bytes: Vec<u8>) -> Result<InsertRd5Outcome, String> {
         let size_bytes = bytes.len() as u64;
@@ -376,7 +378,7 @@ impl WasmRouterStore {
         let lookups = embedded_lookups()?;
         let pf = PhysicalFile::open(reader, Some(lookups.lookup_version))
             .map_err(|e| format!("invalid .rd5 file `{filename}`: {e}"))?;
-        pf.check_integrity()
+        pf.check_integrity_fast()
             .map_err(|e| format!("corrupt .rd5 file `{filename}`: {e}"))?;
         drop(pf);
 
@@ -722,6 +724,16 @@ mod tests {
         let payload_pos = 200 + 4096 + 4;
         corrupt[payload_pos] ^= 0xff;
         assert!(store.insert_rd5("E5_N50.rd5", corrupt).is_err());
+        assert_eq!(store.list_segments().len(), 1);
+
+        // Corrupt the top-level trailer checksum too; structure/checksum validation still rejects it.
+        let mut bad_trailer = rd5.clone();
+        let trailer_start =
+            u64::from_be_bytes(bad_trailer[24 * 8..25 * 8].try_into().unwrap())
+                & 0x0000_ffff_ffff_ffff;
+        let trailer_crc = trailer_start as usize + 8;
+        bad_trailer[trailer_crc] ^= 0xff;
+        assert!(store.insert_rd5("E5_N50.rd5", bad_trailer).is_err());
         assert_eq!(store.list_segments().len(), 1);
 
         // Individual tile removal works
