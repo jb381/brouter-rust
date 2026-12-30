@@ -538,13 +538,19 @@ fn photon_street(feature: &serde_json::Value) -> Option<String> {
     })
 }
 
-/// Place name or street address, plus the town.
+/// Place name or street address, plus the town unless the place already says it:
+/// "Frankfurt Hauptbahnhof" needs no "Frankfurt am Main". Short words like "Bad" prove nothing.
 fn photon_stop_name(feature: &serde_json::Value) -> Option<String> {
     let town = photon_text(feature, "city");
-    match (photon_text(feature, "name").or_else(|| photon_street(feature)), town) {
-        (Some(place), Some(town)) if !place.contains(&town) => Some(format!("{place}, {town}")),
-        (place, town) => place.or(town),
-    }
+    let place = photon_text(feature, "name").or_else(|| photon_street(feature));
+    let (Some(place), Some(town)) = (&place, &town) else {
+        return place.or(town);
+    };
+    let known = place.contains(town.as_str())
+        || town.split_whitespace().next().is_some_and(|word| {
+            word.chars().count() > 3 && place.split_whitespace().any(|part| part == word)
+        });
+    Some(if known { place.clone() } else { format!("{place}, {town}") })
 }
 
 /// Names the place at a point, or nothing if there is none close by or Photon does not answer.
@@ -3181,6 +3187,11 @@ mod tests {
         assert_eq!(name(cafe).as_deref(), Some("Café, Bad Vilbel"));
         let station = serde_json::json!({ "name": "Bahnhof Bad Vilbel", "city": town });
         assert_eq!(name(station).as_deref(), Some("Bahnhof Bad Vilbel"));
+        let main_station =
+            serde_json::json!({ "name": "Frankfurt Hauptbahnhof", "city": "Frankfurt am Main" });
+        assert_eq!(name(main_station).as_deref(), Some("Frankfurt Hauptbahnhof"));
+        let street = serde_json::json!({ "street": "Bad Nauheimer Weg", "city": town });
+        assert_eq!(name(street).as_deref(), Some("Bad Nauheimer Weg, Bad Vilbel"));
         assert_eq!(name(serde_json::json!({ "city": town })).as_deref(), Some(town));
         assert_eq!(name(serde_json::json!({ "name": " ", "country": "DE" })), None);
     }

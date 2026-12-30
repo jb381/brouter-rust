@@ -71,8 +71,11 @@ test.describe("23 · Stop names", () => {
     await searchStop(page, "Choose a destination", "market");
     await waitForRouteSummary(page);
     await expect(names(page)).toHaveText([START, END]);
-    await expect(page.locator(".stops .mono").first()).toHaveText(
-      `${a.lat.toFixed(5)}, ${a.lon.toFixed(5)}`
+    // The coordinates stay in the tooltip.
+    await expect(page.locator(".stops .mono")).toHaveCount(0);
+    await expect(page.locator(".wpt-jump").first()).toHaveAttribute(
+      "title",
+      new RegExp(`^${START}\\n${a.lat.toFixed(5)}, ${a.lon.toFixed(5)}\\n`)
     );
     expect(calls.routes).toBe(1);
 
@@ -96,6 +99,54 @@ test.describe("23 · Stop names", () => {
     await expect(names(page)).toHaveText([START, END]);
     expect(calls.reverse).toHaveLength(0);
     tracker.assertNoErrors();
+  });
+
+  test.describe("phone", () => {
+    test.use({ hasTouch: true, isMobile: true, viewport: { width: 320, height: 640 } });
+
+    test("names stay readable on a small phone", async ({ page }) => {
+      const { tracker } = await setup(page);
+      await page.route("https://photon.komoot.io/api/*", (route) =>
+        route.fulfill(
+          new URL(route.request().url()).searchParams.get("q") === "station"
+            ? answer(place(a, { name: "Frankfurt Hauptbahnhof", city: "Frankfurt am Main" }))
+            : answer(
+                place(b, { street: "Braubachstraße", housenumber: "4", city: "Frankfurt am Main" })
+              )
+        )
+      );
+      await openApp(page);
+      const search = page.getByLabel("Search places or coordinates");
+      // The middle row has both arrows and so the least room.
+      for (const query of ["market", "station", "market"]) {
+        await search.fill(query);
+        await search.press("Enter");
+        await page.getByTitle("Add as route waypoint").click();
+      }
+      await openPlanner(page);
+      await expect(names(page)).toHaveCount(3);
+      const rows = await page.locator(".stops .wpt-row").evaluateAll((list) =>
+        list.map((row) => {
+          const name = row.querySelector(".wpt-name");
+          const range = document.createRange();
+          // Everything before the town must be visible, with no word broken in two.
+          const text = name.firstChild;
+          const box = name.getBoundingClientRect();
+          const words = text.data.split(",")[0].split(" ");
+          let at = 0;
+          const readable = words.every((word) => {
+            range.setStart(text, text.data.indexOf(word, at));
+            range.setEnd(text, (at = range.startOffset + word.length));
+            const { height, bottom } = range.getBoundingClientRect();
+            return height < 20 && bottom <= box.bottom + 1;
+          });
+          const targets = [...row.querySelectorAll("button")].map((button) => button.offsetWidth);
+          return { readable, height: row.offsetHeight, target: Math.min(...targets) };
+        })
+      );
+      expect(rows).toEqual(Array(3).fill({ readable: true, height: 50, target: 44 }));
+      tracker.assertNoErrors();
+    });
   });
 
   test("a race leg shows its named stop again after switching legs", async ({ page }) => {

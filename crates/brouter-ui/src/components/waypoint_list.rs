@@ -142,15 +142,15 @@ pub fn WaypointList(
                     let can_move = movable.len() > 1 && movable.contains(&i);
                     let badge = if first { "A".to_string() } else if last { "B".to_string() } else { i.to_string() };
                     let precision = if leg { 4 } else { 5 };
-                    let coords = format!("{:.precision$}, {:.precision$}", wp.lat, wp.lon);
+                    let coords = StoredValue::new(format!("{:.precision$}, {:.precision$}", wp.lat, wp.lon));
                     let direct = wp.direct;
                     // A name can arrive later. It must not rebuild the list under a drag or the focus.
                     let name = Memo::new(move |_| {
                         state.stop_names.read().get(wp.lon, wp.lat).map(ToOwned::to_owned)
                     });
                     let spoken = Memo::new({
-                        let (badge, coords) = (badge.clone(), coords.clone());
-                        move |_| format!("stop {badge}, {}", name.get().unwrap_or_else(|| coords.clone()))
+                        let badge = badge.clone();
+                        move |_| format!("stop {badge}, {}", name.get().unwrap_or_else(|| coords.get_value()))
                     });
                     let jump_hint = if can_move { "Drag to reorder or tap to center the map" } else { "Center map on waypoint" };
                     let (start_idx, end_idx) = (movable.start, movable.end);
@@ -172,7 +172,7 @@ pub fn WaypointList(
                         >
                             <button class="wpt-jump" class:reorderable=can_move
                                 title=move || match name.get() {
-                                    Some(name) => format!("{name}\n{jump_hint}"),
+                                    Some(name) => format!("{name}\n{}\n{jump_hint}", coords.get_value()),
                                     None => jump_hint.to_owned(),
                                 }
                                 on:pointerdown=move |ev| if can_move { start(ev, i); }
@@ -209,10 +209,10 @@ pub fn WaypointList(
                                         <span class="wpt-dot" class:start=first class:end=last class:via=!first && !last>{badge}</span>
                                     }.into_any()
                                 }}
-                                <span class="wpt-text">
-                                    {move || name.get().map(|name| view! { <span class="wpt-name">{name}</span> })}
-                                    <span class="mono">{coords}</span>
-                                </span>
+                                {move || match name.get() {
+                                    Some(name) => view! { <span class="wpt-name">{name}</span> }.into_any(),
+                                    None => view! { <span class="mono">{coords.get_value()}</span> }.into_any(),
+                                }}
                             </button>
                             {(!last).then(|| view! {
                                 <button class="wpt-direct-btn" class:active=direct aria-pressed=direct.to_string()
