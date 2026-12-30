@@ -81,9 +81,11 @@ test("clearing the race plan or part of it can be undone", async ({ page }) => {
     expect(await plan(page)).not.toEqual(before);
     // In reach without scrolling, wherever the removed item was.
     await expect(undo).toBeInViewport({ ratio: 1 });
-    await undo.tap();
+    await undo.press("Enter");
     await expect.poll(() => plan(page)).toEqual(before);
     await expect(status).toBeEmpty();
+    // The button is gone, but the keyboard stays in the race plan.
+    await expect(status).toBeFocused();
   }
 
   // The close button on the map clears the plan too, so the map offers the undo.

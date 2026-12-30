@@ -486,14 +486,29 @@ pub fn ParcoursUndo(state: UiState, #[prop(optional)] on_map: bool) -> impl Into
     } else {
         ("batch-status-row", "parcours-undo-name", "btn-compact", "icon-del")
     };
+    // The buttons disappear when they are used. Without this the keyboard would start over.
+    let region = NodeRef::<leptos::html::Div>::new();
+    let keep_focus = move || {
+        if let Some(el) = region.get_untracked() {
+            let _ = el.focus();
+        }
+    };
     view! {
-        <div class:race-status=!on_map class:parcours-undo=!on_map role="status">
+        <div node_ref=region tabindex="-1" class:race-status=!on_map class:parcours-undo=!on_map role="status">
             {move || what.get().filter(|_| shown()).map(|what| view! {
                 <div class=row>
                     <span class=name>{what}</span>
-                    <button class=undo on:click=move |_| state.undo_parcours_removal()>"Undo"</button>
+                    <button class=undo
+                        on:click=move |_| {
+                            keep_focus();
+                            state.undo_parcours_removal();
+                        }
+                    >"Undo"</button>
                     <button class=close title="Dismiss" aria-label="Dismiss"
-                        on:click=move |_| state.removed_parcours.set(Vec::new())
+                        on:click=move |_| {
+                            keep_focus();
+                            state.removed_parcours.set(Vec::new());
+                        }
                     >"×"</button>
                 </div>
             })}

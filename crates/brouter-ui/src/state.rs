@@ -626,7 +626,8 @@ impl UiState {
         });
     }
 
-    /// Puts back what the last removal took away. Anything added since then stays.
+    /// Puts back what the last removal took away. Segments and legs added since then stay,
+    /// but a leg that was planned again is replaced by the removed one.
     pub fn undo_parcours_removal(&self) {
         let Some(last) = self.removed_parcours.try_update(Vec::pop).flatten() else {
             return;

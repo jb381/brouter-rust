@@ -1400,6 +1400,7 @@ button.tools-toggle[aria-expanded="true"] { color: white; background: var(--acce
 .race-status:empty { position: absolute; }
 /* Stays in view while the list is scrolled, without moving the list. */
 .parcours-undo { position: sticky; bottom: -20px; z-index: 1; }
+.parcours-undo:focus { outline: none; }
 .parcours-undo-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .parcours-undo .icon-del { margin-left: 0; }
 .parcours-actions-grid { gap: 7px; }
