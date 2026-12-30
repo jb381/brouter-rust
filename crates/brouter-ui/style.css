@@ -1286,6 +1286,9 @@ button.tools-toggle[aria-expanded="true"] { color: white; background: var(--acce
   .planner-header { padding: 6px 10px 0 4px; }
   .waypoint-actions button { min-height: 44px; }
   .search-input { font-size: 16px; }
+  .param-item :is(input[type="number"], select) { min-height: 44px; font-size: 16px; }
+  .param-item input[type="checkbox"] { width: 22px; height: 22px; }
+  .profile-tab button { min-height: 44px; min-width: 60px; }
   .map-search { max-width: calc(100% - 84px); }
   .map-search .search-input-row { padding-right: 4px; }
   .search-go-btn, .search-icon-btn { width: 40px; height: 40px; }
@@ -1293,9 +1296,6 @@ button.tools-toggle[aria-expanded="true"] { color: white; background: var(--acce
   .map-search .search-dropdown { max-height: min(290px, calc(100dvh - 100px)); }
   .search-result-main, .search-add-btn { min-height: 44px; }
   .roundtrip-fields input { font-size: 16px; }
-  .param-item :is(input[type="number"], select) { min-height: 44px; font-size: 16px; }
-  .param-item input[type="checkbox"] { width: 22px; height: 22px; }
-  .profile-tab button { min-height: 44px; min-width: 60px; }
   .roundtrip-head button, .nogo-floating-pill button { min-height: 40px; min-width: 40px; }
 }
 @media (max-width: 768px) {
