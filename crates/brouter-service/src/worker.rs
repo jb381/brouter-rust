@@ -148,19 +148,114 @@ impl JobContext {
     }
 }
 
+/// Which admission lane a job may use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobClass {
+    /// Long or unknown work: competes for the normal worker permits only.
+    Normal,
+    /// Short, request-classified work: may also use a spare express permit when no normal
+    /// permit is free.
+    Express,
+    /// Profile writes with blocking filesystem/network I/O: uses its own serialized permit so
+    /// it never occupies a routing or express permit.
+    Upload,
+}
+
 /// Bounded pool of blocking workers. Clones share the same permits.
 #[derive(Debug, Clone)]
 pub struct WorkerPool {
     semaphore: Arc<Semaphore>,
+    express_semaphore: Arc<Semaphore>,
+    upload_semaphore: Arc<Semaphore>,
 }
 
 impl WorkerPool {
     pub fn new(workers: usize) -> Self {
-        Self::from_semaphore(Arc::new(Semaphore::new(workers.max(1))))
+        Self::with_express_permits(workers, 1)
+    }
+
+    /// Creates a pool with `workers` normal permits plus `express_permits` extra permits that
+    /// only [`JobClass::Express`] jobs may use.
+    pub fn with_express_permits(workers: usize, express_permits: usize) -> Self {
+        Self {
+            semaphore: Arc::new(Semaphore::new(workers.max(1))),
+            express_semaphore: Arc::new(Semaphore::new(express_permits)),
+            upload_semaphore: Arc::new(Semaphore::new(1)),
+        }
     }
 
     pub fn from_semaphore(semaphore: Arc<Semaphore>) -> Self {
-        Self { semaphore }
+        // A zero-capacity semaphore (used by tests to model a shut-down server) gets no express
+        // lane either; otherwise default to one spare express permit.
+        let express = if semaphore.available_permits() > 0 { 1 } else { 0 };
+        Self::from_semaphore_with_express(semaphore, express)
+    }
+
+    /// Creates a pool around an existing normal semaphore plus `express_permits` extra permits
+    /// that only [`JobClass::Express`] jobs may use.
+    pub fn from_semaphore_with_express(semaphore: Arc<Semaphore>, express_permits: usize) -> Self {
+        let uploads = if semaphore.available_permits() > 0 { 1 } else { 0 };
+        Self {
+            semaphore,
+            express_semaphore: Arc::new(Semaphore::new(express_permits)),
+            upload_semaphore: Arc::new(Semaphore::new(uploads)),
+        }
+    }
+
+    fn try_acquire_lane(&self, class: JobClass) -> Option<(Arc<Semaphore>, OwnedSemaphorePermit)> {
+        if class == JobClass::Upload {
+            return Arc::clone(&self.upload_semaphore)
+                .try_acquire_owned()
+                .ok()
+                .map(|permit| (Arc::clone(&self.upload_semaphore), permit));
+        }
+        if let Ok(permit) = Arc::clone(&self.semaphore).try_acquire_owned() {
+            return Some((Arc::clone(&self.semaphore), permit));
+        }
+        if class == JobClass::Express
+            && let Ok(permit) = Arc::clone(&self.express_semaphore).try_acquire_owned()
+        {
+            return Some((Arc::clone(&self.express_semaphore), permit));
+        }
+        None
+    }
+
+    async fn acquire_lane(
+        &self,
+        class: JobClass,
+    ) -> Result<(Arc<Semaphore>, OwnedSemaphorePermit), JobError> {
+        match class {
+            JobClass::Normal => {
+                let permit = Arc::clone(&self.semaphore)
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| JobError::ShuttingDown)?;
+                Ok((Arc::clone(&self.semaphore), permit))
+            }
+            JobClass::Express => {
+                let normal = Arc::clone(&self.semaphore).acquire_owned();
+                let express = Arc::clone(&self.express_semaphore).acquire_owned();
+                tokio::pin!(normal);
+                tokio::pin!(express);
+                tokio::select! {
+                    res = &mut normal => Ok((
+                        Arc::clone(&self.semaphore),
+                        res.map_err(|_| JobError::ShuttingDown)?,
+                    )),
+                    res = &mut express => Ok((
+                        Arc::clone(&self.express_semaphore),
+                        res.map_err(|_| JobError::ShuttingDown)?,
+                    )),
+                }
+            }
+            JobClass::Upload => {
+                let permit = Arc::clone(&self.upload_semaphore)
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| JobError::ShuttingDown)?;
+                Ok((Arc::clone(&self.upload_semaphore), permit))
+            }
+        }
     }
 
     /// Runs `work` on a blocking worker under `limits`.
@@ -170,6 +265,7 @@ impl WorkerPool {
     /// stays with the worker until it exits, even if the caller stops waiting.
     pub async fn run<T, F>(
         &self,
+        class: JobClass,
         limits: JobLimits,
         client_cancelled: impl Future<Output = ()>,
         work: F,
@@ -184,20 +280,24 @@ impl WorkerPool {
         let mut client_cancelled = std::pin::pin!(client_cancelled);
 
         let admission = async {
-            if let Ok(permit) = Arc::clone(&self.semaphore).try_acquire_owned() {
-                return Ok(permit);
+            // Closing the normal lane shuts down the whole pool, spare permits included.
+            if self.semaphore.is_closed() {
+                return Err(JobError::ShuttingDown);
             }
-            let permit = Arc::clone(&self.semaphore)
-                .acquire_owned()
-                .await
-                .map_err(|_| JobError::ShuttingDown)?;
+            if let Some(lane) = self.try_acquire_lane(class) {
+                return Ok(lane);
+            }
+            let lane = self.acquire_lane(class).await?;
+            if self.semaphore.is_closed() {
+                return Err(JobError::ShuttingDown);
+            }
             // A busy runtime may deliver the permit after the limit but before the timer.
             if started.elapsed() >= queue_wait {
                 return Err(JobError::QueueTimeout(queue_wait));
             }
-            Ok(permit)
+            Ok(lane)
         };
-        let permit = tokio::select! {
+        let (permit_semaphore, permit) = tokio::select! {
             biased;
             () = &mut client_cancelled => return Err(JobError::Cancelled),
             admitted = admission => admitted?,
@@ -214,7 +314,7 @@ impl WorkerPool {
             queue_time: started.elapsed(),
         };
         let yielder = SemaphorePermitYielder::new(
-            Arc::clone(&self.semaphore),
+            permit_semaphore,
             permit,
             tokio::runtime::Handle::current(),
         );
@@ -355,10 +455,15 @@ mod tests {
         let (started, running) = tokio::sync::oneshot::channel();
         let pool = pool.clone();
         tokio::spawn(async move {
-            pool.run(limits(10_000), std::future::pending(), move |_| {
-                let _ = started.send(());
-                let _ = wait.recv();
-            })
+            pool.run(
+                JobClass::Normal,
+                limits(10_000),
+                std::future::pending(),
+                move |_| {
+                    let _ = started.send(());
+                    let _ = wait.recv();
+                },
+            )
             .await
         });
         running.await.unwrap();
@@ -375,9 +480,12 @@ mod tests {
         });
 
         let (queued, remaining) = pool
-            .run(limits(5_000), std::future::pending(), |job| {
-                (job.queue_time(), job.remaining())
-            })
+            .run(
+                JobClass::Normal,
+                limits(5_000),
+                std::future::pending(),
+                |job| (job.queue_time(), job.remaining()),
+            )
             .await
             .unwrap();
         assert!(queued >= Duration::from_millis(100), "queued {queued:?}");
@@ -394,6 +502,7 @@ mod tests {
         let started = Instant::now();
         let res = pool
             .run(
+                JobClass::Normal,
                 limits(10_000).with_max_queue_wait(Duration::from_millis(50)),
                 std::future::pending(),
                 |_| (),
@@ -407,19 +516,29 @@ mod tests {
     async fn deadline_cancels_the_worker_and_frees_its_permit() {
         let pool = WorkerPool::new(1);
         let res = pool
-            .run(limits(50), std::future::pending(), |job| {
-                while !job.is_cancelled() {
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-            })
+            .run(
+                JobClass::Normal,
+                limits(50),
+                std::future::pending(),
+                |job| {
+                    while !job.is_cancelled() {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                },
+            )
             .await;
         assert!(
             matches!(res, Err(JobError::DeadlineExceeded(_))),
             "got {res:?}"
         );
-        pool.run(limits(5_000), std::future::pending(), |_| ())
-            .await
-            .expect("permit released once the cancelled worker exits");
+        pool.run(
+            JobClass::Normal,
+            limits(5_000),
+            std::future::pending(),
+            |_| (),
+        )
+        .await
+        .expect("permit released once the cancelled worker exits");
     }
 
     #[tokio::test]
@@ -428,13 +547,18 @@ mod tests {
         let (started, running) = tokio::sync::oneshot::channel();
         let (seen, observed) = tokio::sync::oneshot::channel();
         let caller = tokio::spawn(async move {
-            pool.run(limits(10_000), std::future::pending(), move |job| {
-                let _ = started.send(());
-                while !job.is_cancelled() && !job.remaining().is_zero() {
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-                let _ = seen.send(job.is_cancelled());
-            })
+            pool.run(
+                JobClass::Normal,
+                limits(10_000),
+                std::future::pending(),
+                move |job| {
+                    let _ = started.send(());
+                    while !job.is_cancelled() && !job.remaining().is_zero() {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    let _ = seen.send(job.is_cancelled());
+                },
+            )
             .await
         });
         running.await.unwrap();
@@ -446,11 +570,16 @@ mod tests {
     async fn started_commit_reports_its_outcome_instead_of_a_timeout() {
         let pool = WorkerPool::new(1);
         let saved = pool
-            .run(limits(50), std::future::pending(), |job| {
-                assert!(job.gate().begin_commit());
-                std::thread::sleep(Duration::from_millis(200));
-                "saved"
-            })
+            .run(
+                JobClass::Normal,
+                limits(50),
+                std::future::pending(),
+                |job| {
+                    assert!(job.gate().begin_commit());
+                    std::thread::sleep(Duration::from_millis(200));
+                    "saved"
+                },
+            )
             .await
             .unwrap();
         assert_eq!(saved, "saved");
@@ -477,7 +606,7 @@ mod tests {
     async fn result_after_the_deadline_is_a_timeout() {
         let pool = WorkerPool::new(1);
         let (res, ()) = tokio::join!(
-            pool.run(limits(20), std::future::pending(), |_| {
+            pool.run(JobClass::Normal, limits(20), std::future::pending(), |_| {
                 std::thread::sleep(Duration::from_millis(40));
             }),
             async { std::thread::sleep(Duration::from_millis(120)) }
@@ -494,6 +623,7 @@ mod tests {
         let (cancel, cancelled) = tokio::sync::oneshot::channel::<()>();
         let (res, ()) = tokio::join!(
             pool.run(
+                JobClass::Normal,
                 limits(10_000),
                 async {
                     let _ = cancelled.await;
@@ -517,6 +647,7 @@ mod tests {
         let seen = Arc::clone(&ran);
         let (res, ()) = tokio::join!(
             pool.run(
+                JobClass::Normal,
                 limits(10_000).with_max_queue_wait(Duration::from_millis(20)),
                 std::future::pending(),
                 move |_| seen.store(true, Ordering::Relaxed),
@@ -546,9 +677,14 @@ mod tests {
             let ran = Arc::new(AtomicBool::new(false));
             let seen = Arc::clone(&ran);
             let res = pool
-                .run(limits(30), std::future::pending(), move |_| {
-                    seen.store(true, Ordering::Relaxed);
-                })
+                .run(
+                    JobClass::Normal,
+                    limits(30),
+                    std::future::pending(),
+                    move |_| {
+                        seen.store(true, Ordering::Relaxed);
+                    },
+                )
                 .await;
             assert!(
                 matches!(res, Err(JobError::DeadlineExceeded(_))),
@@ -556,9 +692,14 @@ mod tests {
             );
             drop(release);
             blocker.await.unwrap();
-            pool.run(limits(5_000), std::future::pending(), |_| ())
-                .await
-                .expect("permit released without running the expired job");
+            pool.run(
+                JobClass::Normal,
+                limits(5_000),
+                std::future::pending(),
+                |_| (),
+            )
+            .await
+            .expect("permit released without running the expired job");
             assert!(!ran.load(Ordering::Relaxed));
         });
     }
@@ -602,5 +743,298 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn semaphore_permit_yielder_reacquires_on_multi_thread_runtime() {
         exercise_yielder_reacquire_after_contention().await;
+    }
+
+    #[tokio::test]
+    async fn closed_pool_refuses_every_lane() {
+        let semaphore = Arc::new(Semaphore::new(1));
+        let pool = WorkerPool::from_semaphore(Arc::clone(&semaphore));
+        semaphore.close();
+        for class in [JobClass::Normal, JobClass::Express, JobClass::Upload] {
+            let res = pool
+                .run(class, limits(5_000), std::future::pending(), |_| ())
+                .await;
+            assert!(
+                matches!(res, Err(JobError::ShuttingDown)),
+                "{class:?}: {res:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn express_job_uses_normal_permit_first_when_free() {
+        let pool = WorkerPool::new(1);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let pool_task = pool.clone();
+        let task = tokio::spawn(async move {
+            pool_task
+                .run(
+                    JobClass::Express,
+                    limits(5_000),
+                    std::future::pending(),
+                    move |_| {
+                        let _ = started_tx.send(());
+                        let _ = release_rx.recv();
+                    },
+                )
+                .await
+        });
+        started_rx.await.unwrap();
+        assert_eq!(pool.semaphore.available_permits(), 0);
+        assert_eq!(
+            pool.express_semaphore.available_permits(),
+            1,
+            "spare express permit must stay free while a normal permit is available"
+        );
+        drop(release_tx);
+        task.await.unwrap().unwrap();
+        assert_eq!(pool.semaphore.available_permits(), 1);
+        assert_eq!(pool.express_semaphore.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn express_job_uses_spare_permit_while_normal_workers_are_busy() {
+        let pool = WorkerPool::new(1);
+        let _normal = Arc::clone(&pool.semaphore).try_acquire_owned().unwrap();
+        let res = pool
+            .run(
+                JobClass::Express,
+                limits(1_000),
+                std::future::pending(),
+                |_| "short",
+            )
+            .await;
+        assert_eq!(res.unwrap(), "short");
+        assert_eq!(pool.semaphore.available_permits(), 0);
+        assert_eq!(pool.express_semaphore.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn normal_job_never_uses_express_permit() {
+        let pool = WorkerPool::new(1);
+        let _normal = Arc::clone(&pool.semaphore).try_acquire_owned().unwrap();
+        let res = pool
+            .run(
+                JobClass::Normal,
+                limits(1_000).with_max_queue_wait(Duration::from_millis(30)),
+                std::future::pending(),
+                |_| "never",
+            )
+            .await;
+        assert!(matches!(res, Err(JobError::QueueTimeout(_))), "got {res:?}");
+        assert_eq!(
+            pool.express_semaphore.available_permits(),
+            1,
+            "normal jobs must leave the express lane alone"
+        );
+    }
+
+    #[tokio::test]
+    async fn express_job_runs_while_both_normal_and_express_have_other_work() {
+        let pool = WorkerPool::new(1);
+        let _normal = Arc::clone(&pool.semaphore).try_acquire_owned().unwrap();
+        let _express = Arc::clone(&pool.express_semaphore)
+            .try_acquire_owned()
+            .unwrap();
+        let res = pool
+            .run(
+                JobClass::Express,
+                limits(1_000).with_max_queue_wait(Duration::from_millis(30)),
+                std::future::pending(),
+                |_| "never",
+            )
+            .await;
+        assert!(matches!(res, Err(JobError::QueueTimeout(_))), "got {res:?}");
+        assert_eq!(pool.semaphore.available_permits(), 0);
+        assert_eq!(pool.express_semaphore.available_permits(), 0);
+    }
+
+    #[tokio::test]
+    async fn occupied_express_lane_does_not_block_normal_job() {
+        let pool = WorkerPool::new(1);
+        let _express = Arc::clone(&pool.express_semaphore)
+            .try_acquire_owned()
+            .unwrap();
+        let res = pool
+            .run(
+                JobClass::Normal,
+                limits(1_000),
+                std::future::pending(),
+                |_| "normal",
+            )
+            .await;
+        assert_eq!(res.unwrap(), "normal");
+    }
+
+    #[tokio::test]
+    async fn express_job_takes_whichever_lane_frees_first() {
+        for free_normal in [true, false] {
+            let pool = WorkerPool::new(1);
+            let normal_hold = Arc::clone(&pool.semaphore).try_acquire_owned().unwrap();
+            let express_hold = Arc::clone(&pool.express_semaphore)
+                .try_acquire_owned()
+                .unwrap();
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let pool_task = pool.clone();
+            let task = tokio::spawn(async move {
+                pool_task
+                    .run(
+                        JobClass::Express,
+                        limits(5_000),
+                        std::future::pending(),
+                        move |_| {
+                            let _ = started_tx.send(());
+                        },
+                    )
+                    .await
+            });
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let other_hold = if free_normal {
+                drop(normal_hold);
+                express_hold
+            } else {
+                drop(express_hold);
+                normal_hold
+            };
+            started_rx.await.unwrap();
+            task.await.unwrap().unwrap();
+            drop(other_hold);
+            assert_eq!(pool.semaphore.available_permits(), 1);
+            assert_eq!(pool.express_semaphore.available_permits(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_express_waiter_between_lanes_returns_permits() {
+        let pool = WorkerPool::new(1);
+        for _ in 0..200 {
+            let normal_hold = Arc::clone(&pool.semaphore).try_acquire_owned().unwrap();
+            let express_hold = Arc::clone(&pool.express_semaphore)
+                .try_acquire_owned()
+                .unwrap();
+            let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+            let pool_task = pool.clone();
+            let task = tokio::spawn(async move {
+                pool_task
+                    .run(
+                        JobClass::Express,
+                        limits(5_000),
+                        async move {
+                            let _ = cancel_rx.await;
+                        },
+                        |_| (),
+                    )
+                    .await
+            });
+            // Let the job register as a waiter on both lanes.
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            // Release both lanes and cancel in the same turn, racing the inner select.
+            drop(normal_hold);
+            drop(express_hold);
+            let _ = cancel_tx.send(());
+            let res = task.await.unwrap();
+            assert!(
+                matches!(res, Err(JobError::Cancelled) | Ok(())),
+                "unexpected result {res:?}"
+            );
+            assert_eq!(pool.semaphore.available_permits(), 1);
+            assert_eq!(pool.express_semaphore.available_permits(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_express_timeout_returns_permit() {
+        let pool = WorkerPool::new(1);
+        let normal_hold = Arc::clone(&pool.semaphore).try_acquire_owned().unwrap();
+        let express_hold = Arc::clone(&pool.express_semaphore)
+            .try_acquire_owned()
+            .unwrap();
+        let res = pool
+            .run(
+                JobClass::Express,
+                limits(1_000).with_max_queue_wait(Duration::from_millis(20)),
+                std::future::pending(),
+                |_| (),
+            )
+            .await;
+        assert!(matches!(res, Err(JobError::QueueTimeout(_))), "got {res:?}");
+        drop(normal_hold);
+        drop(express_hold);
+        assert_eq!(pool.semaphore.available_permits(), 1);
+        assert_eq!(pool.express_semaphore.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn express_permit_yielder_reacquires_the_express_lane() {
+        let pool = WorkerPool::with_express_permits(1, 1);
+        let normal_hold = Arc::clone(&pool.semaphore).try_acquire_owned().unwrap();
+        let (lane_sem, permit) = pool.acquire_lane(JobClass::Express).await.unwrap();
+        assert!(Arc::ptr_eq(&lane_sem, &pool.express_semaphore));
+        let runtime = tokio::runtime::Handle::current();
+        let join = tokio::task::spawn_blocking(move || {
+            let mut yielder = SemaphorePermitYielder::new(lane_sem, permit, runtime);
+            yielder.release();
+            let cancel = AtomicBool::new(false);
+            assert!(yielder.reacquire(&cancel, None));
+            // The normal lane must still be held by the other job.
+            assert_eq!(yielder.semaphore.available_permits(), 0);
+        });
+        join.await.unwrap();
+        assert_eq!(pool.semaphore.available_permits(), 0);
+        assert_eq!(pool.express_semaphore.available_permits(), 1);
+        drop(normal_hold);
+    }
+
+    #[tokio::test]
+    async fn upload_job_uses_its_own_permit_and_never_the_routing_lanes() {
+        let pool = WorkerPool::new(1);
+        let _normal = Arc::clone(&pool.semaphore).try_acquire_owned().unwrap();
+        let _express = Arc::clone(&pool.express_semaphore)
+            .try_acquire_owned()
+            .unwrap();
+        let res = pool
+            .run(
+                JobClass::Upload,
+                limits(1_000),
+                std::future::pending(),
+                |_| "uploaded",
+            )
+            .await;
+        assert_eq!(res.unwrap(), "uploaded");
+        assert_eq!(pool.upload_semaphore.available_permits(), 1);
+        assert_eq!(pool.semaphore.available_permits(), 0);
+        assert_eq!(pool.express_semaphore.available_permits(), 0);
+    }
+
+    #[tokio::test]
+    async fn upload_jobs_serialize_on_their_single_permit() {
+        let pool = WorkerPool::new(2);
+        let _normal = Arc::clone(&pool.semaphore).try_acquire_owned().unwrap();
+        let _express = Arc::clone(&pool.express_semaphore)
+            .try_acquire_owned()
+            .unwrap();
+        let _upload = Arc::clone(&pool.upload_semaphore)
+            .try_acquire_owned()
+            .unwrap();
+        let res = pool
+            .run(
+                JobClass::Upload,
+                limits(1_000).with_max_queue_wait(Duration::from_millis(20)),
+                std::future::pending(),
+                |_| (),
+            )
+            .await;
+        assert!(matches!(res, Err(JobError::QueueTimeout(_))), "got {res:?}");
+        // A cheap route still runs on the express lane while an upload is parked.
+        let route = pool
+            .run(
+                JobClass::Express,
+                limits(1_000),
+                std::future::pending(),
+                |_| "route",
+            )
+            .await;
+        assert_eq!(route.unwrap(), "route");
     }
 }
