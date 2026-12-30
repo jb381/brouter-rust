@@ -586,7 +586,7 @@ fn place_search_urls(query: &str, view: Option<(u8, f64, f64)>) -> (String, Stri
     let mut nominatim =
         format!("https://nominatim.openstreetmap.org/search?format=jsonv2&limit=6&q={q}");
     if let Some((_, lat, lon)) = view {
-        // One decimal is about 10 km: enough to rank places, too coarse to tell where someone is.
+        // Round the map center to 0.1° (about 10 km) before sending it for ranking.
         // Tried with real searches: at Photon's default scale of 0.4 "Wiener Straße" next door
         // comes before Wien. From 0.7 on, or with a zoom of 10 or less, a street nearby comes
         // after one in another country.
