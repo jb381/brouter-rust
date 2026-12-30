@@ -75,10 +75,18 @@ fn filter_web_profiles(list: Vec<ProfileSummary>) -> Vec<ProfileSummary> {
         .collect()
 }
 
-fn handle_draw_click(state: UiState, lon: f64, lat: f64, on_waypoint: impl FnOnce()) {
+/// True when the click added a stop.
+fn handle_draw_click(state: UiState, lon: f64, lat: f64, on_waypoint: impl FnOnce()) -> bool {
     match state.draw_mode.get_untracked() {
         DrawMode::Waypoint if state.area_just_finished.get_value() => {}
-        DrawMode::Waypoint => on_waypoint(),
+        DrawMode::Waypoint => {
+            on_waypoint();
+            state.clicked_plans.update_value(|plans| {
+                plans.insert(0, state.waypoints.get_untracked());
+                plans.truncate(2);
+            });
+            return true;
+        }
         DrawMode::NogoPolygon => {
             state.add_area_corner(lon, lat);
             if !state.drawing_area() {
@@ -86,6 +94,7 @@ fn handle_draw_click(state: UiState, lon: f64, lat: f64, on_waypoint: impl FnOnc
             }
         }
     }
+    false
 }
 
 /// Drawing may end with a double click. The second click must not add a stop.
@@ -511,7 +520,7 @@ pub fn App() -> impl IntoView {
                 handle_draw_click(state, lon, lat, || {
                     state.insert_via_point_smart(lon, lat);
                     look_up_stop(state, lon, lat);
-                });
+                })
             },
             move |from_id, to_id| {
                 if let Some((start, end)) = state.select_free_leg((from_id, to_id)) {
@@ -531,6 +540,7 @@ pub fn App() -> impl IntoView {
                     permalink_view.set(Some((zoom, lat, lon)));
                 }
             },
+            move |added| state.take_back_clicks(added),
             (lat, lon, zoom),
         );
         if let Some(link) = &fit_initial_link {

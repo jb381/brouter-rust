@@ -111,7 +111,8 @@ test.describe("49 · Keep a typed stop", () => {
     await search(end);
     await expect(result(page)).toBeVisible();
 
-    await clickMapFraction(page, 0.7, 0.5);
+    // A click on the map would only close the results.
+    await page.evaluate((link) => (location.hash = link), hash);
     await expect(rows(page)).toHaveCount(2);
     await expect(end).toHaveCount(0);
     await expect(add).toHaveValue("market");

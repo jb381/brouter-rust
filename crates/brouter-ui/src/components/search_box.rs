@@ -114,6 +114,10 @@ pub fn SearchBox(
         }
     };
 
+    // The map sends this when a click only closes what is open.
+    let closer = window_event_listener_untyped("mapcloses", move |_| open.set(false));
+    on_cleanup(move || closer.remove());
+
     let clear_search = move |_| {
         seq.update(|s| *s += 1);
         query.set(String::new());

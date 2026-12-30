@@ -33,6 +33,7 @@
     onRouteClick: null,
     onSavedLegClick: null,
     onViewChange: null,
+    onDoubleClick: null,
     onPoiAddVia: null,
     onPoiTogglePin: null,
   };
@@ -41,6 +42,10 @@
   const HIT_MOUSE = 12;
   const HIT_TOUCH = 22;
   let hitDistance = HIT_MOUSE;
+  // Something was open when the pointer went down, so the click only closes it.
+  let closing = false;
+  // Whether the last two clicks added a stop. A double click takes those back.
+  let clicksAdded = [false, false];
   let resizeObserver = null;
   let resizeRaf = null;
 
@@ -273,6 +278,20 @@
     hitDistance = ev.type === "contextmenu" ? -1 : ev.pointerType === "touch" ? HIT_TOUCH : HIT_MOUSE;
   }
 
+  function startClick() {
+    clicksAdded = [clicksAdded[1], false];
+    const open = document.querySelectorAll(".leaflet-control-layers-expanded, .search-dropdown");
+    closing = map._popup?.isOpen() || [...open].some((el) => el.getClientRects().length);
+  }
+
+  function clickAddsNothing(ev) {
+    const closes = closeStopPopup() || closing;
+    closing = false;
+    if (closes) window.dispatchEvent(new Event("mapcloses"));
+    // A third quick click comes from someone who is zooming in further.
+    return closes || ev.originalEvent.detail > 2;
+  }
+
   // An invisible wide line that only takes clicks. It costs no drawing time, and it stops
   // straight at both ends, so a click past the start or destination still adds a new stop.
   const HitLine = typeof L === "undefined" ? null : L.Polyline.extend({
@@ -300,8 +319,10 @@
     const hit = new HitLine(latlngs, { renderer: vectorRenderer }).addTo(layer);
     hit.bindTooltip(tooltip, tooltipOpts);
     hit.on("click", (ev) => {
+      // The layers menu closes itself when the map gets the click.
+      if (closing) return;
       L.DomEvent.stopPropagation(ev);
-      if (!closeStopPopup()) onClick(ev);
+      if (!clickAddsNothing(ev)) onClick(ev);
     });
     return hit;
   }
@@ -1103,6 +1124,7 @@
   }
 
   function teardownMap() {
+    window.removeEventListener("pointerdown", startClick, true);
     if (resizeRaf !== null) {
       cancelAnimationFrame(resizeRaf);
       resizeRaf = null;
@@ -1254,6 +1276,7 @@
       onRouteClick,
       onSavedLegClick,
       onViewChange,
+      onDoubleClick,
       initialLat,
       initialLon,
       initialZoom
@@ -1267,6 +1290,7 @@
         onRouteClick,
         onSavedLegClick,
         onViewChange,
+        onDoubleClick,
       });
 
       const container = document.getElementById(containerId);
@@ -1354,6 +1378,7 @@
       for (const type of ["pointerdown", "pointermove", "contextmenu"]) {
         container.addEventListener(type, trackPointer, true);
       }
+      window.addEventListener("pointerdown", startClick, true);
 
       // Segments overlay is optional via Layer Control so dashed boxes don't clutter the map
       squadratsLayer = createSquadratsLayer();
@@ -1407,8 +1432,12 @@
       L.control.scale({ imperial: false, position: "bottomleft" }).addTo(map);
 
       map.on("click", (e) => {
-        if (closeStopPopup()) return;
-        if (callbacks.onMapClick) callbacks.onMapClick(...lonLat(e.latlng));
+        if (clickAddsNothing(e)) return;
+        if (callbacks.onMapClick) clicksAdded[1] = callbacks.onMapClick(...lonLat(e.latlng));
+      });
+      map.on("dblclick", () => {
+        closeStopPopup();
+        callbacks.onDoubleClick?.(clicksAdded[0] + clicksAdded[1]);
       });
 
       map.on("moveend", () => {
@@ -1705,7 +1734,7 @@
         "Click route to insert a via-point",
         { sticky: true, opacity: 0.9 },
         (ev) => {
-          if (callbacks.onRouteClick) callbacks.onRouteClick(...lonLat(ev.latlng));
+          if (callbacks.onRouteClick) clicksAdded[1] = callbacks.onRouteClick(...lonLat(ev.latlng));
         }
       );
 
