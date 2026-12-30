@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::hash::BuildHasher;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use brouter_codec::{AccessType, TagValueValidator};
 use brouter_util::FastBuildHasher;
@@ -163,6 +163,44 @@ struct CachedEval {
 
 const UNSET_ENTRY: u32 = u32::MAX;
 const MAX_CACHE_ENTRIES: usize = 131_072;
+const MAX_SHARED_CACHE_ENTRIES: usize = 16_384;
+
+#[derive(Debug, Clone)]
+struct SharedWayEntry {
+    key: Arc<[u8]>,
+    fwd: WayBuiltins,
+    rev: WayBuiltins,
+    outputs: Option<Box<[f32]>>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct SharedWayCache {
+    entries: Vec<SharedWayEntry>,
+    bytes_cache: HashTable<u32>,
+}
+
+impl SharedWayCache {
+    fn find(&self, hash: u64, ab: &[u8]) -> Option<usize> {
+        self.bytes_cache
+            .find(hash, |&i| *self.entries[i as usize].key == *ab)
+            .map(|&i| i as usize)
+    }
+
+    fn insert(&mut self, entry: SharedWayEntry) {
+        if self.entries.len() >= MAX_SHARED_CACHE_ENTRIES {
+            return;
+        }
+        let hash = FastBuildHasher.hash_one(entry.key.as_ref());
+        if self.find(hash, &entry.key).is_some() {
+            return;
+        }
+        let index = self.entries.len() as u32;
+        self.bytes_cache.insert_unique(hash, index, |&i| {
+            FastBuildHasher.hash_one(self.entries[i as usize].key.as_ref())
+        });
+        self.entries.push(entry);
+    }
+}
 
 /// Per-query mutable scratch & cache for `---context:way`.
 ///
@@ -192,6 +230,7 @@ pub struct WayEvaluator {
     last_entry: Option<usize>,
     last_offset: usize,
     n_outputs: usize,
+    shared: Arc<Mutex<SharedWayCache>>,
 }
 
 impl WayEvaluator {
@@ -203,6 +242,7 @@ impl WayEvaluator {
         let n_outputs = profile.way.output_var_indices.len();
         let store_outputs = profile.node_uses_way_outputs;
         let vm_stack = vec![0.0f32; profile.way.program.max_stack];
+        let shared = Arc::clone(&profile.way_eval_cache);
         Self {
             profile,
             vars,
@@ -219,6 +259,7 @@ impl WayEvaluator {
             last_entry: None,
             last_offset: 0,
             n_outputs,
+            shared,
         }
     }
 
@@ -263,6 +304,9 @@ impl WayEvaluator {
             .find(hash, |&i| *self.entries[i as usize].key == *ab)
         {
             return i as usize;
+        }
+        if let Some(index) = self.import_shared(ab, hash) {
+            return index;
         }
         if self.entries.len() == MAX_CACHE_ENTRIES {
             self.entries.clear();
@@ -318,6 +362,81 @@ impl WayEvaluator {
         } else {
             entry.fwd
         })
+    }
+
+    fn import_shared(&mut self, ab: &[u8], hash: u64) -> Option<usize> {
+        let found = {
+            let shared = self.shared.lock().ok()?;
+            shared.find(hash, ab).map(|i| {
+                let e = &shared.entries[i];
+                (
+                    Arc::clone(&e.key),
+                    e.fwd,
+                    e.rev,
+                    e.outputs.as_deref().map(|o| o.to_vec()),
+                )
+            })
+        };
+        let (key, fwd, rev, outputs) = found?;
+        if self.entries.len() == MAX_CACHE_ENTRIES {
+            self.entries.clear();
+            self.outputs_slab.clear();
+            self.ptr_cache.clear();
+            self.bytes_cache.clear();
+            self.id_cache.clear();
+            self.last_entry = None;
+            self.last_offset = 0;
+        }
+        let index = self.entries.len();
+        if !key.is_empty() {
+            self.ptr_cache.insert(key.as_ptr() as usize, index);
+        }
+        self.entries.push(CachedEval {
+            key,
+            fwd,
+            rev,
+            evaluated: true,
+        });
+        if self.store_outputs {
+            let base = index * self.n_outputs * 2;
+            let len = self.n_outputs * 2;
+            if self.outputs_slab.len() < base + len {
+                self.outputs_slab.resize(base + len, 0.0);
+            }
+            if let Some(out) = outputs
+                && out.len() == len
+            {
+                self.outputs_slab[base..base + len].copy_from_slice(&out);
+            }
+        }
+        self.bytes_cache.insert_unique(hash, index as u32, |&i| {
+            FastBuildHasher.hash_one(self.entries[i as usize].key.as_ref())
+        });
+        Some(index)
+    }
+
+    fn publish_shared(&mut self, index: usize) {
+        let entry = &self.entries[index];
+        let outputs = if self.store_outputs {
+            let base = index * self.n_outputs * 2;
+            let len = self.n_outputs * 2;
+            if base + len <= self.outputs_slab.len() {
+                Some(self.outputs_slab[base..base + len].to_vec().into_boxed_slice())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let shared_entry = SharedWayEntry {
+            key: Arc::clone(&entry.key),
+            fwd: entry.fwd,
+            rev: entry.rev,
+            outputs,
+        };
+        if let Ok(mut shared) = self.shared.lock() {
+            shared.insert(shared_entry);
+        }
     }
 
     /// Evaluates the way expression using an O(1) direct array lookup keyed by `GraphArena`'s
@@ -455,6 +574,7 @@ impl WayEvaluator {
         entry.fwd = fwd;
         entry.rev = rev;
         entry.evaluated = true;
+        self.publish_shared(index);
     }
 
     /// Returns the active output slice (for `NodeEvaluator` foreign variable lookups `way:<var>`).
