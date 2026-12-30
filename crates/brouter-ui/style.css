@@ -1543,6 +1543,7 @@ button.tools-toggle[aria-expanded="true"] { color: white; background: var(--acce
   min-height: 36px;
 }
 .leg-wpt-row.locked { background: #f1f5f9; }
+.leg-wpt-row .wpt-text { margin-block: -3px; }
 .leg-anchor-pill {
   display: inline-flex;
   align-items: center;
