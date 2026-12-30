@@ -225,20 +225,6 @@ impl MatchedWaypoint {
             has_update: false,
         }
     }
-
-    /// Renames the waypoint and its candidates, which are named after it. The result equals
-    /// a fresh match of the same point under the new name.
-    pub fn rename(&mut self, name: String) {
-        if self.name == name {
-            return;
-        }
-        for candidate in &mut self.way_nearest {
-            if let Some(suffix) = candidate.name.strip_prefix(self.name.as_str()) {
-                candidate.name = format!("{name}{suffix}");
-            }
-        }
-        self.name = name;
-    }
 }
 
 /// Matches decoded routable way geometries against a list of waypoints.
@@ -280,24 +266,11 @@ impl<'a> WaypointMatcherImpl<'a> {
         max_distance: f64,
         island_pairs: &'a NodePairSet,
     ) -> Self {
-        Self::new_with_skip(waypoints, max_distance, island_pairs, &[])
-    }
-
-    /// Builds a matcher that leaves the waypoints flagged in `skip` untouched (their
-    /// matched state is restored from a cache) while matching all other waypoints.
-    pub fn new_with_skip(
-        waypoints: &'a mut [MatchedWaypoint],
-        max_distance: f64,
-        island_pairs: &'a NodePairSet,
-        skip: &[bool],
-    ) -> Self {
         let max_distance = max_distance.abs();
 
         let len = waypoints.len();
         for i in 0..len {
-            if !skip.get(i).copied().unwrap_or(false) {
-                waypoints[i].radius = max_distance;
-            }
+            waypoints[i].radius = max_distance;
             if i > 0 && waypoints[i - 1].direction_to_next == -1.0 {
                 let prev = waypoints[i - 1].waypoint;
                 let curr = waypoints[i].waypoint;
@@ -315,7 +288,7 @@ impl<'a> WaypointMatcherImpl<'a> {
         }
 
         let needs_snap: Vec<bool> = (0..len)
-            .map(|i| !skip.get(i).copied().unwrap_or(false) && waypoint_needs_snapping(waypoints, i))
+            .map(|i| waypoint_needs_snapping(waypoints, i))
             .collect();
         let boxes: Vec<WpBox> = waypoints
             .iter()
@@ -617,25 +590,6 @@ impl WaypointMatcher for WaypointMatcherImpl<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn rename_also_renames_candidates() {
-        let at = RawCoord::new(10, 20);
-        let mut mwp = MatchedWaypoint::new("to", at);
-        mwp.way_nearest.push(WaypointCandidate {
-            waypoint: at,
-            crosspoint: at,
-            node1: at,
-            node2: at,
-            name: "to_w2_30".into(),
-            radius: 1.0,
-            direction_diff: 0.0,
-            direction_to_next: 0.0,
-        });
-        mwp.rename("via3".into());
-        assert_eq!(mwp.name, "via3");
-        assert_eq!(mwp.way_nearest[0].name, "via3_w2_30");
-    }
 
     #[test]
     fn direction_to_next_preserves_existing_prev_direction() {

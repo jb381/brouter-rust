@@ -1311,36 +1311,11 @@ impl NodesCache {
         island_pairs: &NodePairSet,
         way_eval: &mut WayEvaluator,
     ) -> Result<bool> {
-        self.match_waypoints_to_nodes_with_skip(
-            waypoints,
-            max_distance,
-            island_pairs,
-            way_eval,
-            &[],
-        )
-    }
-
-    /// Like [`Self::match_waypoints_to_nodes`], but skips waypoints flagged in `skip`
-    /// (already matched from cache) and only preloads/replays tiles around the rest.
-    pub fn match_waypoints_to_nodes_with_skip(
-        &mut self,
-        waypoints: &mut [MatchedWaypoint],
-        max_distance: f64,
-        island_pairs: &NodePairSet,
-        way_eval: &mut WayEvaluator,
-        skip: &[bool],
-    ) -> Result<bool> {
         let len = waypoints.len();
-        let skip: Vec<bool> = (0..len)
-            .map(|i| skip.get(i).copied().unwrap_or(false))
-            .collect();
         let needs_snap: Vec<bool> = (0..len)
-            .map(|i| !skip[i] && waypoint_needs_snapping(waypoints, i))
+            .map(|i| waypoint_needs_snapping(waypoints, i))
             .collect();
         for i in 0..len {
-            if skip[i] {
-                continue;
-            }
             if !needs_snap[i] {
                 waypoints[i].crosspoint = Some(waypoints[i].waypoint);
                 if len > 1 && i == len - 1 && waypoints[i - 1].wpt_type == WaypointType::Direct {
@@ -1356,8 +1331,7 @@ impl NodesCache {
         let use_dynamic = max_distance < 0.0;
 
         {
-            let mut matcher =
-                WaypointMatcherImpl::new_with_skip(waypoints, max_distance, island_pairs, &skip);
+            let mut matcher = WaypointMatcherImpl::new(waypoints, max_distance, island_pairs);
             for (idx, &wp) in wp_coords.iter().enumerate() {
                 if !needs_snap[idx] {
                     continue;

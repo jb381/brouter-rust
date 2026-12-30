@@ -8,8 +8,7 @@ use std::sync::Arc;
 use brouter_mapaccess::{MatchedWaypoint, WaypointType};
 use brouter_util::RawCoord;
 
-use crate::config::{RoutingConfig, RoutingRequest};
-use brouter_util::direction;
+use crate::config::RoutingConfig;
 use crate::nogo::{NogoArea, NogoPolygon};
 use crate::track::OsmTrack;
 
@@ -20,11 +19,6 @@ use crate::track::OsmTrack;
 pub trait RoutingCache: Send + Sync {
     fn get_leg(&self, key: &LegCacheKey) -> Option<Arc<OsmTrack>>;
     fn insert_leg(&self, key: LegCacheKey, track: Arc<OsmTrack>);
-
-    fn get_matched_waypoint(&self, _key: &WaypointMatchKey) -> Option<Arc<MatchedWaypoint>> {
-        None
-    }
-    fn insert_matched_waypoint(&self, _key: WaypointMatchKey, _waypoint: Arc<MatchedWaypoint>) {}
 }
 
 #[inline]
@@ -223,79 +217,6 @@ impl LegWaypointKey {
             node2: opt_coord(*node2),
             wpt_type: *wpt_type as u8,
         }
-    }
-}
-
-/// Everything that determines the snap result of one waypoint independently of all other
-/// waypoints (neighbour coordinates enter only through `direction_to_next`). The name does not
-/// influence the match; the engine puts the current one on a cached result.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct WaypointMatchKey {
-    coord: (i32, i32),
-    wpt_type: u8,
-    needs_snap: bool,
-    is_first: bool,
-    is_last: bool,
-    prev_is_direct: bool,
-    next_is_direct: bool,
-    direction_to_next_bits: u64,
-    max_distance_bits: u64,
-    use_dynamic_distance: bool,
-}
-
-impl WaypointMatchKey {
-    pub fn from_request(
-        req: &RoutingRequest,
-        idx: usize,
-        max_distance: f64,
-        use_dynamic_distance: bool,
-    ) -> Self {
-        let waypoints = &req.waypoints;
-        let len = waypoints.len();
-        let type_of = |i: usize| {
-            if waypoints[i].is_direct {
-                WaypointType::Direct
-            } else if waypoints[i].is_meeting {
-                WaypointType::Meeting
-            } else {
-                WaypointType::Shaping
-            }
-        };
-        let own_type = type_of(idx);
-        let needs_snap = if len == 1 {
-            own_type != WaypointType::Direct
-        } else {
-            let has_in = idx > 0 && type_of(idx - 1) != WaypointType::Direct;
-            let has_out = idx + 1 < len && own_type != WaypointType::Direct;
-            has_in || has_out
-        };
-        let direction_to_next = if len < 2 {
-            -1.0
-        } else if idx == len - 1 {
-            let a = waypoints[len - 1].coord;
-            let b = waypoints[len - 2].coord;
-            direction(a.ilon, a.ilat, b.ilon, b.ilat)
-        } else {
-            let a = waypoints[idx].coord;
-            let b = waypoints[idx + 1].coord;
-            direction(a.ilon, a.ilat, b.ilon, b.ilat)
-        };
-        Self {
-            coord: coord(waypoints[idx].coord),
-            wpt_type: own_type as u8,
-            needs_snap,
-            is_first: idx == 0,
-            is_last: idx + 1 == len,
-            prev_is_direct: idx > 0 && type_of(idx - 1) == WaypointType::Direct,
-            next_is_direct: idx + 1 < len && type_of(idx + 1) == WaypointType::Direct,
-            direction_to_next_bits: direction_to_next.to_bits(),
-            max_distance_bits: max_distance.to_bits(),
-            use_dynamic_distance,
-        }
-    }
-
-    pub fn heap_bytes(&self) -> usize {
-        std::mem::size_of::<Self>() + 32
     }
 }
 

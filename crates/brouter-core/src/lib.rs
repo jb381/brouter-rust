@@ -17,7 +17,7 @@ pub use config::{
     EngineMode, OutputFormat, Poi, RoutingConfig, RoutingRequest, TurnInstructionMode,
     WaypointInput,
 };
-pub use cache::{LegCacheKey, RoutingCache, WaypointMatchKey};
+pub use cache::{LegCacheKey, RoutingCache};
 pub use engine::{AltRefCache, PointInfo, RouteOutput, RoutingEngine};
 pub use error::{Result, RoutingError};
 pub use format::{format_csv, format_geojson, format_gpx, format_kml, format_track};

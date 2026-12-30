@@ -175,6 +175,7 @@ impl RouteService {
             .base
             .filter(|base| profile_version.as_ref().is_some_and(|v| base.profile_version() == v));
         let mut engine = RoutingEngine::new(Arc::clone(&self.segments), Arc::clone(&compiled));
+        let mut leg_cache = None;
         if let Some(base) = &store_base {
             let namespace = LegCacheNamespace::new(
                 profile,
@@ -182,12 +183,10 @@ impl RouteService {
                 base.profile_version().clone(),
                 base.segment_revision(),
             );
-            let leg_cache: Arc<dyn brouter_core::RoutingCache> = Arc::new(
-                ServiceRoutingCache::new(Arc::clone(&self.cache), namespace),
-            );
-            engine = engine.with_route_cache(leg_cache);
+            let cache = Arc::new(ServiceRoutingCache::new(Arc::clone(&self.cache), namespace));
+            engine = engine.with_route_cache(Arc::clone(&cache) as Arc<dyn brouter_core::RoutingCache>);
+            leg_cache = Some(cache);
         }
-
 
         req.timeout_ms = Some(millis(job.remaining()).max(1));
         let started = Instant::now();
@@ -213,6 +212,11 @@ impl RouteService {
             && !job.remaining().is_zero()
         {
             self.store_result(profile, &output, computed_refs, base, req, &compiled);
+            if let Some(legs) = &leg_cache
+                && self.versions_match(profile, base)
+            {
+                legs.commit();
+            }
         }
 
         Ok(RoutedJob {
