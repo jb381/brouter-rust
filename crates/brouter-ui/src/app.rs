@@ -139,6 +139,18 @@ fn open_link(state: UiState, link: PermalinkState) {
     state.waypoints.set(link.waypoints);
 }
 
+/// The browser undoes typing. An empty field shows nothing to undo, so there and on
+/// controls without text the shortcut changes the route, as everywhere else on the page.
+fn has_own_undo(el: &web_sys::HtmlElement) -> bool {
+    match el.dyn_ref::<web_sys::HtmlInputElement>() {
+        Some(input) => {
+            matches!(input.type_().as_str(), "text" | "search" | "number")
+                && !input.value().is_empty()
+        }
+        None => el.tag_name() == "TEXTAREA" || el.is_content_editable(),
+    }
+}
+
 /// Text, links and images can be dragged too. Only files are ours to handle.
 fn dragged_files(ev: &web_sys::DragEvent) -> Option<web_sys::DataTransfer> {
     ev.data_transfer()
@@ -385,8 +397,7 @@ pub fn App() -> impl IntoView {
         }
         if let Some(target) = ev.target()
             && let Some(el) = target.dyn_ref::<web_sys::HtmlElement>()
-            && (matches!(el.tag_name().as_str(), "INPUT" | "TEXTAREA" | "SELECT")
-                || el.is_content_editable())
+            && has_own_undo(el)
         {
             return;
         }
