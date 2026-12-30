@@ -182,7 +182,8 @@ test.describe("10 · State consistency & recovery", () => {
 
     await page.unroute(ROUTE_CALL);
     await page.route(ROUTE_CALL, (route) => route.abort());
-    await reverse.click();
+    // Reversing again would show the route from before; ask for one that was never loaded.
+    await page.getByRole("button", { name: "Alt 1" }).click();
     await expect(toast).toContainText("Could not reach the server");
     // The toast is visible next to the planner, so the message is not repeated there.
     await expect(page.locator(".error-banner")).toBeHidden();
