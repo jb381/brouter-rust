@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [Unreleased]
+
+### Changed
+- **Longer offline routes**: Calculating a route in the browser may now take up to 60 seconds per search pass instead of 15, so long routes no longer fail on slow phones (`brouter-ui`).
+
 ## [1.1.0] - Faster routing, shared service layer, persistent profile storage, and Cloud Run sizing
 
 ### Added
