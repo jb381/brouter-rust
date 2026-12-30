@@ -80,13 +80,13 @@ test("corners of an avoid area can be placed on the route", async ({ page }) => 
   await expect(tip).toBeVisible();
 
   await page.getByRole("button", { name: "Tools", exact: true }).click();
-  await page.getByRole("button", { name: "Avoid a polygon" }).click();
+  await page.getByRole("button", { name: /^(Avoid a polygon|Draw area to avoid)$/ }).click();
   await page.mouse.move(x + 20, start[1] + 3);
   await page.mouse.move(x, start[1]);
   await expect(page.locator("#brouter-map canvas.leaflet-interactive")).toHaveCount(0);
   await expect(tip).toHaveCount(0);
   await page.mouse.click(x, start[1]);
-  await expect(page.locator(".nogo-floating-pill")).toContainText("1 pts");
+  await expect(page.locator(".nogo-floating-pill")).toContainText(/\b1 (pts|corner)\b/);
   expect(stops(page)).toHaveLength(2);
   tracker.assertNoErrors();
 });
