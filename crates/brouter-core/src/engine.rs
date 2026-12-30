@@ -460,6 +460,14 @@ pub struct RouteOutput {
     pub file_name: String,
 }
 
+/// Per-alternative reference node sets used for alternative-route penalization.
+///
+/// `alternatives[alt_idx][leg]` holds packed node IDs for that alternative and leg.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AltRefCache {
+    pub alternatives: Vec<Vec<Vec<u64>>>,
+}
+
 /// BRouter core routing engine.
 pub struct RoutingEngine {
     source: Arc<dyn SegmentSource>,
@@ -503,6 +511,32 @@ impl RoutingEngine {
     ) -> Result<RouteOutput> {
         self.cancel = cancel;
         self.route(req)
+    }
+
+    /// Executes a routing/roundtrip request while reusing and reporting per-alternative
+    /// reference node sets. Returns `None` refs if island recovery changed matching state
+    /// during the computation, so callers never persist state that depends on it.
+    pub fn route_with_alt_refs(
+        mut self,
+        req: &RoutingRequest,
+        cancel: Arc<AtomicBool>,
+        cached_refs: Option<&AltRefCache>,
+    ) -> Result<(RouteOutput, Option<AltRefCache>)> {
+        self.cancel = cancel;
+        match req.engine_mode {
+            EngineMode::Routing | EngineMode::Seed => {
+                let (track, timode, alt_target, refs) =
+                    self.do_routing_track_with_refs(req, cached_refs)?;
+                Ok((self.routed_output(track, timode, alt_target, req), refs))
+            }
+            EngineMode::Roundtrip => {
+                let rt_req = self.expand_roundtrip_request(req)?;
+                let (track, timode, alt_target, refs) =
+                    self.do_routing_track_with_refs(&rt_req, cached_refs)?;
+                Ok((self.routed_output(track, timode, alt_target, req), refs))
+            }
+            EngineMode::GetElev | EngineMode::GetInfo => Ok((self.do_get_info(req)?, None)),
+        }
     }
 
     /// Executes a `RoutingRequest` (`Routing`, `Seed`, `Roundtrip`, `GetElev`, or `GetInfo`).
@@ -825,8 +859,13 @@ impl RoutingEngine {
         Ok(())
     }
 
-    fn do_routing(&self, req: &RoutingRequest) -> Result<RouteOutput> {
-        let (track, turn_instruction_mode, alt_target) = self.do_routing_track(req)?;
+    fn routed_output(
+        &self,
+        track: OsmTrack,
+        turn_instruction_mode: crate::config::TurnInstructionMode,
+        alt_target: usize,
+        req: &RoutingRequest,
+    ) -> RouteOutput {
         let formatted = if req.skip_format {
             String::new()
         } else {
@@ -845,18 +884,32 @@ impl RoutingEngine {
                 turns.then_some("turns"),
             )
         };
-        Ok(RouteOutput {
+        RouteOutput {
             track: Some(track),
             formatted,
             mime_type: req.format.mime_type(false),
             file_name,
-        })
+        }
+    }
+
+    fn do_routing(&self, req: &RoutingRequest) -> Result<RouteOutput> {
+        let (track, turn_instruction_mode, alt_target) = self.do_routing_track(req)?;
+        Ok(self.routed_output(track, turn_instruction_mode, alt_target, req))
     }
 
     fn do_routing_track(
         &self,
         req: &RoutingRequest,
     ) -> Result<(OsmTrack, crate::config::TurnInstructionMode, usize)> {
+        self.do_routing_track_with_refs(req, None)
+            .map(|(track, timode, alt_target, _)| (track, timode, alt_target))
+    }
+
+    fn do_routing_track_with_refs(
+        &self,
+        req: &RoutingRequest,
+        cached_refs: Option<&AltRefCache>,
+    ) -> Result<(OsmTrack, crate::config::TurnInstructionMode, usize, Option<AltRefCache>)> {
         if req.waypoints.len() < 2 {
             return Err(RoutingError::InvalidRequest(
                 "at least 2 waypoints are required".into(),
@@ -881,11 +934,16 @@ impl RoutingEngine {
         );
 
         let alt_target = req.alternative_idx.min(3) as usize;
+        let cached_prefix = cached_refs
+            .map(|refs| refs.alternatives.len().min(alt_target))
+            .unwrap_or(0);
+        let mut island_frozen = false;
         let mut island_pairs = NodePairSet::new();
         let mut scratch = EngineScratch::new();
 
         // Outer island-recovery loop (up to 5 freeze cycles matching upstream RoutingEngine)
         let mut final_track: Option<OsmTrack> = None;
+        let mut result_refs: Option<AltRefCache> = None;
         'island_retry: for _retry in 0..6 {
             // Match waypoints (retrying with dynamic range if enabled)
             let mut matched =
@@ -934,14 +992,39 @@ impl RoutingEngine {
             }
             ctx.inverse_direction = false;
             if island_hit {
+                island_frozen = true;
                 continue 'island_retry;
             }
 
             let n_legs = matched.len() - 1;
+            // Waypoints inside a hard no-go area were dropped above, so count the actual legs.
+            let reuse_cached = !island_frozen
+                && cached_refs.is_some_and(|refs| {
+                    refs.alternatives
+                        .iter()
+                        .take(cached_prefix)
+                        .all(|alt| alt.len() == n_legs)
+                });
+            let start_alt = if reuse_cached { cached_prefix } else { 0 };
             let mut ref_tracks: Vec<Option<OsmTrack>> = vec![None; n_legs];
+            let mut alt_ref_results: Vec<Vec<Vec<u64>>> = Vec::with_capacity(alt_target + 1);
+            if reuse_cached {
+                for alt_idx in 0..start_alt {
+                    let legs = &cached_refs.unwrap().alternatives[alt_idx];
+                    for (leg, node_ids) in legs.iter().enumerate() {
+                        if !node_ids.is_empty() {
+                            ref_tracks[leg]
+                                .get_or_insert_with(|| OsmTrack::new("ref"))
+                                .node_set
+                                .extend(node_ids.iter().copied());
+                        }
+                    }
+                    alt_ref_results.push(legs.clone());
+                }
+            }
             let mut retry_for_island = false;
 
-            for alt_idx in 0..=alt_target {
+            for alt_idx in start_alt..=alt_target {
                 if self.cancel.load(AtomicOrdering::Relaxed) {
                     return Err(RoutingError::Cancelled);
                 }
@@ -954,19 +1037,28 @@ impl RoutingEngine {
                 } else {
                     None
                 };
+                let mut alt_leg_ids: Vec<Vec<u64>> = Vec::with_capacity(n_legs);
 
                 for leg in 0..n_legs {
                     let start_wp = &matched[leg];
                     let end_wp = &matched[leg + 1];
                     let heading_valid = leg == 0 && ctx.start_direction.is_some();
+                    let is_direct = start_wp.wpt_type == WaypointType::Direct;
 
-                    let leg_res = if start_wp.wpt_type == WaypointType::Direct {
+                    if is_direct {
+                        alt_leg_ids.push(Vec::new());
                         if is_final_alt {
-                            Ok(Some(build_beeline_segment(start_wp, end_wp, leg + 1)))
-                        } else {
-                            continue;
+                            let seg = build_beeline_segment(start_wp, end_wp, leg + 1);
+                            let tt = total_track.as_mut().unwrap();
+                            if leg > 0 {
+                                matched[leg].index_in_track = tt.nodes.len().saturating_sub(1);
+                            }
+                            tt.append_track(seg);
                         }
-                    } else if is_final_alt {
+                        continue;
+                    }
+
+                    let leg_res = if is_final_alt {
                         self.search_routed_leg(
                             start_wp,
                             end_wp,
@@ -1003,13 +1095,18 @@ impl RoutingEngine {
                         )
                         .map(|node_ids| {
                             let rt = ref_tracks[leg].get_or_insert_with(|| OsmTrack::new("ref"));
-                            rt.node_set.extend(node_ids);
+                            rt.node_set.extend(node_ids.iter().copied());
+                            alt_leg_ids.push(node_ids);
                             None
                         })
                     };
 
                     match leg_res {
                         Ok(Some(seg)) => {
+                            if is_final_alt {
+                                alt_leg_ids
+                                    .push(seg.nodes.iter().map(|n| n.coord.pack_id()).collect());
+                            }
                             let tt = total_track.as_mut().unwrap();
                             if leg > 0 {
                                 matched[leg].index_in_track = tt.nodes.len().saturating_sub(1);
@@ -1034,8 +1131,10 @@ impl RoutingEngine {
                 }
 
                 if retry_for_island {
+                    island_frozen = true;
                     continue 'island_retry;
                 }
+                alt_ref_results.push(alt_leg_ids);
 
                 if let Some(mut tt) = total_track {
                     // Interpolate missing bridge/tunnel/beeline elevations before recalc
@@ -1071,11 +1170,16 @@ impl RoutingEngine {
                     final_track = Some(tt);
                 }
             }
+            if !island_frozen && alt_ref_results.len() == alt_target + 1 {
+                result_refs = Some(AltRefCache {
+                    alternatives: alt_ref_results,
+                });
+            }
             break 'island_retry;
         }
 
         let track = final_track.ok_or_else(|| RoutingError::NoTrackFound("empty result".into()))?;
-        Ok((track, cfg.turn_instruction_mode, alt_target))
+        Ok((track, cfg.turn_instruction_mode, alt_target, result_refs))
     }
 
     fn match_all_waypoints(

@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- **Instant app shell and startup recovery (`brouter-ui`)**: The page now paints a plain loading shell from HTML before the WASM bundle arrives, retries interrupted bundle downloads with backoff and a Try again button, and requests `/api/profiles` and `/api/segments` with the page load so server cold starts overlap the download (retrying once through the normal client when that early request failed offline).
+- **Finished-route cache**: `/brouter` and MCP reuse the finished track for identical requests, so repeated downloads and GPX/KML/GeoJSON/CSV exports of the same route no longer recompute the search, and higher alternatives reuse earlier alternatives' reference node sets. Bounded by bytes (`--route-cache-mb`, default 64 MiB, `0` disables), LRU, keyed by the parsed request, profile source snapshot and segment revision, and invalidated when either changes (segment listings are cached for 30 s so new tiles appear within 30 s, and file stamps are checked at most once per second; listing refresh runs in the background) (`brouter-service`, `brouter-core`, `brouter-mapaccess`, `brouter-server`, `brouter-mcp`).
 
 ### Changed
 - **Faster `brouter check`**: The default `brouter check` now streams `.rd5` files in large chunks and verifies top-level/trailer metadata, sub-index CRCs and offset bounds, and every micro-tile CRC32 without decoding payloads, so checking the six Central Europe tiles takes under a second instead of ~29 s. It still accepts trailerless legacy containers and reports the same checksum/structure errors. `brouter check --deep` keeps the previous full decode for detecting micro-tiles whose CRC32 is valid but whose encoded contents are malformed (`brouter-mapaccess`, `brouter-server`).
@@ -16,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Cached server routes in the web UI (`brouter-ui`)**: Switching back to an earlier alternative, profile or undo/redo state now shows the already loaded route without another server request. The bounded in-memory cache keeps up to 32 routes or 100,000 route points for 10 minutes, excludes custom profiles, and is cleared by profile uploads; clicking the active alternative is now a no-op.
 - **gzip for MCP JSON answers**: `/mcp` now compresses JSON responses when the client accepts gzip, while SSE streams and plain-text access errors stay uncompressed (`brouter-server`).
 - **Production tile cache**: Cloud Run now runs with `--tile-cache-mb=512`, so more decoded map data stays in memory. Routes in an area an instance has already loaded take about 20% less time; the first route in an area is unchanged. The CLI default stays 128 MiB (`deploy.yml`).
+
+### Fixed
+- **More custom profiles**: The server now keeps up to 20,000 uploaded profiles instead of 1,024. After that, every new upload failed for everyone until old profiles expired. Uploads also no longer count all stored profiles each time (`brouter-service`).
 
 ## [1.1.0] - Faster routing, shared service layer, persistent profile storage, and Cloud Run sizing
 
