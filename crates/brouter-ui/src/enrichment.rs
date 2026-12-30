@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::api::{ComputedRoute, RoutePoint, haversine_m};
 
 mod places;
-pub use places::{PoiSearchScope, fetch_osm_pois};
+pub use places::{FoundPlaces, PoiSearch, PoiSearchScope, fetch_osm_pois};
 
 struct PoiCategoryMeta {
     id: &'static str,
@@ -87,6 +87,13 @@ impl MapBounds {
 
     pub fn area_deg_sq(&self) -> f64 {
         ((self.north - self.south).max(0.0)) * ((self.east - self.west).max(0.0))
+    }
+
+    fn touches(&self, other: &Self) -> bool {
+        self.south <= other.north
+            && other.south <= self.north
+            && self.west <= other.east
+            && other.west <= self.east
     }
 }
 
@@ -320,6 +327,19 @@ pub const fn wmo_weather_label(code: u16) -> &'static str {
         96 | 99 => "Hail storm",
         _ => "Mixed",
     }
+}
+
+/// The same line on the map, also if it was calculated twice.
+pub fn same_path(a: &ComputedRoute, b: &ComputedRoute) -> bool {
+    std::ptr::eq(a, b)
+        || (a.points.len() == b.points.len()
+            && a.points.iter().zip(&b.points).all(|(p, q)| p.lon == q.lon && p.lat == q.lat))
+}
+
+/// Whether the areas around two routes (5 km on each side) meet.
+pub fn route_areas_touch(a: &ComputedRoute, b: &ComputedRoute) -> bool {
+    let area = |route: &ComputedRoute| places::route_bounds_padded(&route.points, 5000);
+    area(a).zip(area(b)).is_some_and(|(a, b)| a.touches(&b))
 }
 
 /// Closest position on the course, including distances along and away from it.

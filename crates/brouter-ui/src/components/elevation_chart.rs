@@ -462,7 +462,7 @@ pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoVi
                             </span>
                         })
                     })}
-                    {move || state.weather_report.with(|rep_opt| rep_opt.as_ref().map(|rep| {
+                    {move || state.weather_report.with(|rep_opt| rep_opt.as_ref().filter(|_| state.weather_is_current()).map(|rep| {
                         let kind = rep.overall_wind_kind();
                         let style = format!("color:{}; border-color:{}33;", kind.color(), kind.color());
                         let text = format!(

@@ -12,7 +12,10 @@ use crate::api::{
     ComputedRoute, NogoCircle, NogoPolygon, ProfileSummary, SegmentInfo, WaypointPt,
     find_via_insert_index,
 };
-use crate::enrichment::{OsmPoi, PinnedPoi, PoiCategory, RouteWeatherReport};
+use crate::enrichment::{
+    FoundPlaces, OsmPoi, PinnedPoi, PoiCategory, PoiSearch, RouteWeatherReport, route_areas_touch,
+    same_path,
+};
 use crate::parcours::{
     FreeLegKey, ParcoursSegment, ParsedGpxTrack, SavedFreeLeg, parcours_color_for_index,
 };
@@ -147,12 +150,18 @@ pub struct UiState {
     pub poi_error: RwSignal<Option<String>>,
     pub poi_status: RwSignal<Option<String>>,
     pub poi_seq: RwSignal<u64>,
+    /// The last search started, repeated by "Try again".
+    pub poi_search: RwSignal<Option<PoiSearch>>,
+    /// Complete result behind `pois`, which only holds what fits the current route.
+    pub poi_found: RwSignal<Option<FoundPlaces>, LocalStorage>,
     pub departure_utc_secs: RwSignal<i64>,
     pub tz_offset_east_min: RwSignal<i32>,
     pub weather_report: RwSignal<Option<RouteWeatherReport>>,
     pub weather_loading: RwSignal<bool>,
     pub weather_error: RwSignal<Option<String>>,
     pub weather_seq: RwSignal<u64>,
+    /// The route `weather_report` was made for.
+    pub weather_route: RwSignal<Option<Arc<ComputedRoute>>>,
     // Squadrats tile-hunting overlay & live route impact
     pub squadrats_prefs: RwSignal<SquadratsPrefs>,
     pub squadrats_popover_open: RwSignal<bool>,
@@ -261,12 +270,15 @@ impl UiState {
             poi_error: RwSignal::new(None),
             poi_status: RwSignal::new(None),
             poi_seq: RwSignal::new(0),
+            poi_search: RwSignal::new(None),
+            poi_found: RwSignal::new_local(None),
             departure_utc_secs: RwSignal::new(default_dep),
             tz_offset_east_min: RwSignal::new(default_tz),
             weather_report: RwSignal::new(None),
             weather_loading: RwSignal::new(false),
             weather_error: RwSignal::new(None),
             weather_seq: RwSignal::new(0),
+            weather_route: RwSignal::new(None),
             squadrats_prefs: RwSignal::new(load_squadrats_prefs()),
             squadrats_popover_open: RwSignal::new(false),
             squadrats_dataset: RwSignal::new(None),
@@ -642,15 +654,96 @@ impl UiState {
     pub fn clear_pois(&self) {
         self.poi_seq.update(|seq| *seq += 1);
         self.poi_loading.set(false);
+        self.poi_search.set(None);
+        self.poi_found.set(None);
         self.pois.set(Rc::from([]));
         self.poi_status.set(None);
         self.poi_error.set(None);
+    }
+
+    /// Shows the found places with their distances for the current route.
+    pub fn show_found_places(&self) {
+        let shown = self.poi_found.with_untracked(|found| {
+            let found = found.as_ref()?;
+            let pois = self.route.with_untracked(|route| found.for_route(route.as_deref()));
+            Some((found.status(pois.len()), pois))
+        });
+        let (status, pois) = shown.map_or_else(|| (None, Rc::from([])), |(s, p)| (Some(s), p));
+        if !self.poi_loading.get_untracked() {
+            self.poi_status.set(status);
+        }
+        if !self.pois.with_untracked(|old| Rc::ptr_eq(old, &pois)) {
+            self.pois.set(pois);
+        }
+    }
+
+    /// The last search along a route that is not the current one any more.
+    pub fn outdated_poi_search(&self) -> Option<PoiSearch> {
+        let route = self.route.get()?;
+        [self.poi_search.get(), self.poi_found.get().map(|found| found.search)]
+            .into_iter()
+            .flatten()
+            .find(|search| search.scope.misses_parts_of(&route))
+    }
+
+    /// False while the forecast belongs to another path or to other arrival times.
+    pub fn weather_is_current(&self) -> bool {
+        self.route.with(|route| {
+            self.weather_route.with(|old| {
+                route.as_ref().zip(old.as_ref()).is_some_and(|(new, old)| {
+                    new.total_time_s == old.total_time_s && same_path(new, old)
+                })
+            })
+        })
+    }
+
+    /// Keeps places and forecast usable after the route changed. Never asks a public service.
+    pub fn fit_enrichment_to_route(&self) {
+        let route = self.route.get_untracked();
+        let route = route.as_deref();
+        // A failed calculation is not a removed route. Undo brings the last one back.
+        let failed = route.is_none() && self.error.with_untracked(Option::is_some);
+
+        self.weather_seq.update(|seq| *seq += 1);
+        self.weather_loading.set(false);
+        self.weather_error.set(None);
+        let keep_weather = failed
+            || self.weather_route.with_untracked(|old| {
+                old.as_deref().zip(route).is_some_and(|(old, new)| route_areas_touch(old, new))
+            });
+        if !keep_weather {
+            self.clear_weather();
+        }
+
+        self.poi_error.set(None);
+        let obsolete = |search: &PoiSearch| search.scope.is_obsolete_for(route);
+        let outdated = self.poi_search.with_untracked(|search| {
+            search.as_ref().is_some_and(|search| {
+                obsolete(search) || route.is_some_and(|route| search.scope.misses_parts_of(route))
+            })
+        });
+        if outdated && self.poi_loading.get_untracked() {
+            self.poi_seq.update(|seq| *seq += 1);
+            self.poi_loading.set(false);
+            self.poi_status.set(None);
+        }
+        if failed {
+            return;
+        }
+        if self.poi_search.with_untracked(|search| search.as_ref().is_some_and(obsolete)) {
+            self.poi_search.set(None);
+        }
+        if self.poi_found.with_untracked(|found| found.as_ref().is_some_and(|f| obsolete(&f.search))) {
+            self.poi_found.set(None);
+        }
+        self.show_found_places();
     }
 
     pub fn clear_weather(&self) {
         self.weather_seq.update(|seq| *seq += 1);
         self.weather_loading.set(false);
         self.weather_report.set(None);
+        self.weather_route.set(None);
         self.weather_error.set(None);
     }
 
@@ -1041,6 +1134,156 @@ mod tests {
             // Smart via insertion appends when no route exists yet
             state.insert_via_point_smart(8.68, 50.11);
             assert_eq!(state.waypoints.get_untracked().len(), 1);
+        });
+    }
+
+    #[test]
+    fn route_changes_keep_places_and_forecast_until_they_no_longer_apply() {
+        use crate::api::RoutePoint;
+        use crate::enrichment::{MapBounds, PoiSearchScope};
+
+        let owner = Owner::new();
+        owner.with(|| {
+            let state = UiState::new();
+            // Straight north for about 11 km.
+            let route = |lon: f64| {
+                let points = [0.0, 0.05, 0.1].map(|dlat| RoutePoint {
+                    lon,
+                    lat: 50.0 + dlat,
+                    ele: None,
+                    cum_dist_m: dlat * 111_320.0,
+                    grade_pct: 0.0,
+                });
+                Arc::new(ComputedRoute {
+                    distance_m: 11_132,
+                    filtered_ascend_m: 0,
+                    total_time_s: 3600,
+                    bounds: None,
+                    slope_lat_lon: Vec::new(),
+                    slope_run_colors: Vec::new(),
+                    slope_run_counts: Vec::new(),
+                    points: points.into(),
+                    climbs: Vec::new(),
+                    message_rows: Vec::new(),
+                    highway_breakdown: Vec::new(),
+                    surface_breakdown: Vec::new(),
+                })
+            };
+            let poi = |name: &str, lon: f64, lat: f64| OsmPoi {
+                id: name.into(),
+                category: PoiCategory::Water,
+                name: name.into(),
+                lat,
+                lon,
+                detail: None,
+                opening_hours: None,
+                website: None,
+                phone: None,
+                osm_url: String::new(),
+                route_dist_m: Some(1.0),
+                off_route_m: Some(1.0),
+            };
+            let search = |scope| PoiSearch { scope, categories: vec![PoiCategory::Water] };
+            let find = |scope: PoiSearchScope| {
+                state.poi_search.set(Some(search(scope.clone())));
+                state.poi_found.set(Some(FoundPlaces {
+                    search: search(scope),
+                    // 700 m west and 0 m from the second route.
+                    pois: Rc::from([poi("west", 8.69, 50.02), poi("east", 8.70, 50.08)]),
+                }));
+                state.show_found_places();
+            };
+            let change = |route: Option<Arc<ComputedRoute>>, error: Option<&str>| {
+                state.route.set(route);
+                state.error.set(error.map(str::to_owned));
+                state.fit_enrichment_to_route();
+            };
+            let shown = || {
+                state.pois.with_untracked(|pois| {
+                    pois.iter().map(|p| p.name.clone()).collect::<Vec<_>>()
+                })
+            };
+            let status = || state.poi_status.get_untracked().unwrap_or_default();
+            let outdated = || state.outdated_poi_search().is_some();
+            let (first, second, far) = (route(8.695), route(8.70), route(9.5));
+            let corridor = |route: &Arc<ComputedRoute>| PoiSearchScope::Corridor {
+                route: Arc::clone(route),
+                radius_m: 500,
+            };
+            let report = RouteWeatherReport {
+                checkpoints: Vec::new(),
+                min_temp_c: 1.0,
+                max_temp_c: 2.0,
+                max_precip_prob_pct: 0,
+                avg_tailwind_kmh: 9.0,
+                avg_wind_speed_kmh: 9.0,
+            };
+            let forecast = |route: &Arc<ComputedRoute>| {
+                state.weather_route.set(Some(Arc::clone(route)));
+                state.weather_report.set(Some(report.clone()));
+            };
+
+            change(Some(Arc::clone(&first)), None);
+            find(corridor(&first));
+            forecast(&first);
+            assert_eq!(status(), "Found 2 places within 500 m of the route.");
+            assert!(!outdated() && state.weather_is_current());
+
+            // Another way nearby: measured again, and nothing beyond 500 m stays in the list.
+            change(Some(Arc::clone(&second)), None);
+            assert_eq!(shown(), ["east"]);
+            assert_eq!(status(), "Still within 500 m of the route: 1 of 2.");
+            let km = state.pois.with_untracked(|pois| pois[0].route_dist_m.unwrap());
+            assert!((km - 0.08 * 111_320.0).abs() < 1.0);
+            assert!(outdated() && !state.weather_is_current());
+            assert!(state.weather_report.with_untracked(Option::is_some));
+
+            // A failed calculation removes nothing, and the same path again is no change.
+            change(None, Some("no track found"));
+            assert_eq!(shown(), ["east"]);
+            assert!(!outdated() && !state.weather_is_current());
+            change(Some(route(8.695)), None);
+            assert_eq!(shown(), ["west", "east"]);
+            assert!(!outdated() && state.weather_is_current());
+
+            // Same path, other riding speed: the places still fit, the forecast times do not.
+            let mut slower = (*first).clone();
+            slower.total_time_s = 7200;
+            change(Some(Arc::new(slower)), None);
+            assert!(!outdated() && !state.weather_is_current());
+
+            // A running search along the old route is dropped, but can be repeated.
+            let seq = state.poi_seq.get_untracked();
+            state.clear_pois();
+            state.poi_search.set(Some(search(corridor(&first))));
+            state.poi_loading.set(true);
+            change(Some(Arc::clone(&second)), None);
+            assert!(!state.poi_loading.get_untracked() && outdated());
+            assert!(state.poi_seq.get_untracked() > seq + 1);
+
+            for next in [None, Some(Arc::clone(&far))] {
+                state.route.set(Some(Arc::clone(&first)));
+                find(corridor(&first));
+                forecast(&first);
+                change(next, None);
+                assert!(shown().is_empty() && status().is_empty() && !outdated());
+                assert!(state.weather_report.with_untracked(Option::is_none));
+            }
+
+            // Places of a map area do not depend on the route, only their distances do.
+            let bounds = MapBounds { south: 50.0, west: 8.6, north: 50.1, east: 8.8 };
+            state.route.set(None);
+            find(PoiSearchScope::Viewport { bounds, route: None });
+            change(Some(Arc::clone(&second)), None);
+            assert_eq!(shown(), ["west", "east"]);
+            assert_eq!(status(), "Found 2 places in this map view.");
+            assert!(!outdated());
+            find(PoiSearchScope::Viewport { bounds, route: Some(Arc::clone(&second)) });
+            change(None, None);
+            assert_eq!(shown(), ["east", "west"]);
+            assert!(state.pois.with_untracked(|pois| pois.iter().all(|p| p.off_route_m.is_none())));
+            change(Some(far), None);
+            assert!(shown().is_empty());
         });
     }
 

@@ -4,14 +4,15 @@ use std::collections::{BTreeMap, BinaryHeap, HashSet, VecDeque, hash_map::Defaul
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use brouter_util::FastBuildHasher;
 use gloo_net::http::Request;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
 
-use super::{MapBounds, OsmPoi, PoiCategory, RouteProjectionIndex};
-use crate::api::{RoutePoint, encode_uri_component};
+use super::{MapBounds, OsmPoi, PoiCategory, RouteProjectionIndex, route_areas_touch, same_path};
+use crate::api::{ComputedRoute, RoutePoint, encode_uri_component};
 
 const POSTPASS_ENDPOINT: &str = "https://postpass.geofabrik.de/api/interpreter";
 const OVERPASS_DRESEL_EUROPE: &str = "https://ovp.dresel.systems/api/interpreter";
@@ -31,13 +32,111 @@ const POI_CACHE_TTL_MS: f64 = 5.0 * 60.0 * 1000.0;
 #[derive(Debug, Clone)]
 pub enum PoiSearchScope {
     Corridor {
-        route_points: Vec<RoutePoint>,
+        route: Arc<ComputedRoute>,
         radius_m: u32,
     },
     Viewport {
         bounds: MapBounds,
-        route_points: Option<Vec<RoutePoint>>,
+        route: Option<Arc<ComputedRoute>>,
     },
+}
+
+impl PoiSearchScope {
+    fn route(&self) -> Option<&ComputedRoute> {
+        match self {
+            Self::Corridor { route, .. } => Some(route),
+            Self::Viewport { route, .. } => route.as_deref(),
+        }
+    }
+
+    fn radius_m(&self) -> Option<u32> {
+        match self {
+            Self::Corridor { radius_m, .. } => Some((*radius_m).clamp(100, 5000)),
+            Self::Viewport { .. } => None,
+        }
+    }
+
+    pub fn area_label(&self) -> String {
+        match self {
+            Self::Corridor { radius_m, .. } => format!("within {radius_m} m of the route"),
+            Self::Viewport { .. } => "in this map view".to_owned(),
+        }
+    }
+
+    /// The search followed a route other than `route`, so new sections were never searched.
+    pub fn misses_parts_of(&self, route: &ComputedRoute) -> bool {
+        matches!(self, Self::Corridor { route: searched, .. } if !same_path(searched, route))
+    }
+
+    /// The results are of no use for `route`: it is gone or leads somewhere else.
+    pub fn is_obsolete_for(&self, route: Option<&ComputedRoute>) -> bool {
+        match (self, route) {
+            (Self::Corridor { .. }, None) => true,
+            (Self::Corridor { route: old, .. }, Some(new)) => !route_areas_touch(old, new),
+            (Self::Viewport { bounds, route: Some(old) }, Some(new)) => {
+                !route_areas_touch(old, new)
+                    && !route_bounds_padded(&new.points, 5000).is_some_and(|b| b.touches(bounds))
+            }
+            (Self::Viewport { .. }, _) => false,
+        }
+    }
+}
+
+/// One search as the user started it, so it can be repeated.
+#[derive(Debug, Clone)]
+pub struct PoiSearch {
+    pub scope: PoiSearchScope,
+    pub categories: Vec<PoiCategory>,
+}
+
+/// Everything a search returned. Kept whole, so undoing a route change restores the full list.
+#[derive(Debug, Clone)]
+pub struct FoundPlaces {
+    pub search: PoiSearch,
+    pub pois: Rc<[OsmPoi]>,
+}
+
+impl FoundPlaces {
+    /// Measures the places against `route`. After a search along the route, places that are now
+    /// farther away than the chosen distance are left out.
+    pub fn for_route(&self, route: Option<&ComputedRoute>) -> Rc<[OsmPoi]> {
+        let scope = &self.search.scope;
+        let unchanged = match (scope.route(), route) {
+            (None, None) => true,
+            (Some(old), Some(new)) => same_path(old, new),
+            _ => false,
+        };
+        if unchanged {
+            return Rc::clone(&self.pois);
+        }
+        let index = route.map(|route| RouteProjectionIndex::new(&route.points));
+        let mut pois: Vec<_> = self
+            .pois
+            .iter()
+            .filter_map(|poi| {
+                let hit = index.as_ref().and_then(|index| index.project(poi.lon, poi.lat));
+                let poi = OsmPoi {
+                    route_dist_m: hit.map(|hit| hit.cum_dist_m),
+                    off_route_m: hit.map(|hit| hit.off_route_m),
+                    ..poi.clone()
+                };
+                within_radius(&poi, scope.radius_m()).then_some(poi)
+            })
+            .collect();
+        sort_osm_pois(&mut pois);
+        pois.into()
+    }
+
+    /// `shown` places are left of the ones found.
+    pub fn status(&self, shown: usize) -> String {
+        let area = self.search.scope.area_label();
+        match self.pois.len() {
+            0 => format!("No matching places {area}."),
+            total if shown < total => format!("Still {area}: {shown} of {total}."),
+            1 => format!("Found 1 place {area}."),
+            total => format!("Found {total} places {area}."),
+        }
+    }
 }
 
 /// Approximate coverage. Empty regional responses are checked against the global mirror.
@@ -72,7 +171,7 @@ fn overpass_endpoints_for_bounds(bounds: MapBounds) -> Vec<&'static str> {
     out
 }
 
-fn route_bounds_padded(points: &[RoutePoint], radius_m: u32) -> Option<MapBounds> {
+pub(super) fn route_bounds_padded(points: &[RoutePoint], radius_m: u32) -> Option<MapBounds> {
     let first = points.first()?;
     let (mut south, mut north) = (first.lat, first.lat);
     let (mut west, mut east) = (first.lon, first.lon);
@@ -978,27 +1077,18 @@ fn route_fingerprint(points: &[RoutePoint]) -> u64 {
 }
 
 fn scope_cache_key(scope: &PoiSearchScope) -> (PoiGeoKey, Option<u32>) {
-    match scope {
-        PoiSearchScope::Corridor {
-            route_points,
-            radius_m,
-        } => (
-            PoiGeoKey::Corridor(route_fingerprint(route_points)),
-            Some((*radius_m).clamp(100, 5000)),
-        ),
-        PoiSearchScope::Viewport {
-            bounds,
-            route_points,
-        } => (
-            PoiGeoKey::Viewport {
-                // Quantize to 1e-5 deg (~1.1 m), matching Postpass/Overpass {:.5} formatting.
-                bounds: [bounds.south, bounds.west, bounds.north, bounds.east]
-                    .map(|d| (d * 1e5).round() as i32),
-                route: route_points.as_deref().map(route_fingerprint),
-            },
-            None,
-        ),
-    }
+    let geo = match scope {
+        PoiSearchScope::Corridor { route, .. } => {
+            PoiGeoKey::Corridor(route_fingerprint(&route.points))
+        }
+        PoiSearchScope::Viewport { bounds, route } => PoiGeoKey::Viewport {
+            // Quantize to 1e-5 deg (~1.1 m), matching Postpass/Overpass {:.5} formatting.
+            bounds: [bounds.south, bounds.west, bounds.north, bounds.east]
+                .map(|d| (d * 1e5).round() as i32),
+            route: route.as_ref().map(|route| route_fingerprint(&route.points)),
+        },
+    };
+    (geo, scope.radius_m())
 }
 
 /// Only user-initiated searches reach a provider. Try one at a time and
@@ -1021,27 +1111,22 @@ pub async fn fetch_osm_pois(
     }
 
     let (postpass_sql, overpass_ql, bounds, route_pts) = match scope {
-        PoiSearchScope::Corridor {
-            route_points,
-            radius_m,
-        } => {
+        PoiSearchScope::Corridor { route, radius_m } => {
+            let route_points = route.points.as_slice();
             let bounds = route_bounds_padded(route_points, *radius_m)
                 .ok_or_else(|| "Route is too short to search.".to_owned())?;
             (
                 build_postpass_corridor_query(requested_categories, route_points, *radius_m),
                 build_overpass_corridor_query(requested_categories, route_points, *radius_m),
                 bounds,
-                Some(route_points.as_slice()),
+                Some(route_points),
             )
         }
-        PoiSearchScope::Viewport {
-            bounds,
-            route_points,
-        } => (
+        PoiSearchScope::Viewport { bounds, route } => (
             build_postpass_bbox_query(requested_categories, *bounds),
             build_overpass_bbox_query(requested_categories, *bounds),
             *bounds,
-            route_points.as_deref(),
+            route.as_ref().map(|route| route.points.as_slice()),
         ),
     };
 
@@ -1139,20 +1224,20 @@ mod tests {
             north: 50.1,
             east: 8.8,
         };
-        let key = |route_points| {
+        let key = |route: Option<&ComputedRoute>| {
             scope_cache_key(&PoiSearchScope::Viewport {
                 bounds,
-                route_points,
+                route: route.cloned().map(Arc::new),
             })
         };
-        let mut points = sample_route().points;
-        let original = key(Some(points.clone()));
+        let mut route = sample_route();
+        let original = key(Some(&route));
         assert_ne!(original, key(None));
-        points[1].lon += 0.001;
-        let edited = key(Some(points.clone()));
+        route.points[1].lon += 0.001;
+        let edited = key(Some(&route));
         assert_ne!(original, edited);
-        points[1].cum_dist_m += 10.0;
-        assert_ne!(edited, key(Some(points)));
+        route.points[1].cum_dist_m += 10.0;
+        assert_ne!(edited, key(Some(&route)));
     }
 
     #[test]

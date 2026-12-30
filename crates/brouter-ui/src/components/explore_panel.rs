@@ -2,7 +2,7 @@
 //! - OpenStreetMap POIs via Geofabrik Postpass with Overpass fallback (corridor & viewport search, via-point insert, GPX pinning)
 //! - Route weather & headwind/tailwind forecast via Open-Meteo + offline solar daylight warnings
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -15,9 +15,9 @@ use crate::components::instructions::LoadMoreBar;
 use crate::components::sidebar::format_distance;
 use crate::components::squadrats_panel::SquadratsPanel;
 use crate::enrichment::{
-    PoiCategory, PoiSearchScope, build_weather_samples, count_pois_by_category, evaluate_daylight,
-    fetch_osm_pois, fetch_route_weather, format_datetime_local_input, format_hhmm_local,
-    parse_datetime_local_input, wmo_weather_label,
+    FoundPlaces, PoiCategory, PoiSearch, PoiSearchScope, WindKind, build_weather_samples,
+    count_pois_by_category, evaluate_daylight, fetch_osm_pois, fetch_route_weather,
+    format_datetime_local_input, format_hhmm_local, parse_datetime_local_input, wmo_weather_label,
 };
 use crate::map_bridge;
 use crate::state::{ExploreSection, UiState, tz_offset_east_min_at};
@@ -25,12 +25,9 @@ use crate::state::{ExploreSection, UiState, tz_offset_east_min_at};
 const MAX_VIEWPORT_BBOX_DEG_SQ: f64 = 0.85;
 const POI_PAGE_SIZE: usize = 50;
 
-fn run_poi_search(state: UiState, scope: PoiSearchScope) {
-    let cats = state.poi_categories.get_untracked();
-    let area = match &scope {
-        PoiSearchScope::Corridor { radius_m, .. } => format!("within {radius_m} m of the route"),
-        PoiSearchScope::Viewport { .. } => "in this map view".to_owned(),
-    };
+fn run_poi_search(state: UiState, search: PoiSearch) {
+    let area = search.scope.area_label();
+    state.poi_search.set(Some(search.clone()));
     let seq = state.poi_seq.get_untracked() + 1;
     state.poi_seq.set(seq);
     state.poi_loading.set(true);
@@ -38,7 +35,7 @@ fn run_poi_search(state: UiState, scope: PoiSearchScope) {
     state.poi_status.set(Some(format!("Searching for places {area}…")));
 
     spawn_local(async move {
-        let res = fetch_osm_pois(&scope, &cats, || {
+        let res = fetch_osm_pois(&search.scope, &search.categories, || {
             // A route edit or Clear can invalidate the search between providers.
             if state.poi_seq.get_untracked() != seq {
                 return false;
@@ -51,14 +48,9 @@ fn run_poi_search(state: UiState, scope: PoiSearchScope) {
         }
         state.poi_loading.set(false);
         match res {
-            Ok(found) => {
-                let count = found.len();
-                state.pois.set(found);
-                state.poi_status.set(Some(match count {
-                    0 => format!("No matching places {area}."),
-                    1 => format!("Found 1 place {area}."),
-                    _ => format!("Found {count} places {area}."),
-                }));
+            Ok(pois) => {
+                state.poi_found.set(Some(FoundPlaces { search, pois }));
+                state.show_found_places();
             }
             Err(e) => {
                 state.poi_status.set(None);
@@ -66,6 +58,19 @@ fn run_poi_search(state: UiState, scope: PoiSearchScope) {
             }
         }
     });
+}
+
+/// Runs the same search for the current route.
+fn repeat_poi_search(state: UiState, mut search: PoiSearch) {
+    let current = state.route.get_untracked();
+    match &mut search.scope {
+        PoiSearchScope::Corridor { route, .. } => {
+            let Some(current) = current else { return };
+            *route = current;
+        }
+        PoiSearchScope::Viewport { route, .. } => *route = current,
+    }
+    run_poi_search(state, search);
 }
 
 #[component]
@@ -88,7 +93,7 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
     let picker_button = NodeRef::<leptos::html::Button>::new();
     let visible_pois = RwSignal::new(POI_PAGE_SIZE);
     Effect::new(move |_| {
-        state.pois.track();
+        state.poi_found.track();
         visible_pois.set(POI_PAGE_SIZE);
     });
     let no_categories = move || state.poi_categories.read().is_empty();
@@ -100,23 +105,34 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
     });
     let poi_count = Memo::new(move |_| state.pois.read().len());
     let has_pois = Memo::new(move |_| poi_count.get() > 0);
+    // Rows stay mounted when the route changes, so the keyboard focus and scroll position survive.
+    let poi_distances = Memo::new(move |_| {
+        state.pois.with(|pois| {
+            pois.iter()
+                .map(|poi| (poi.id.clone(), (poi.route_dist_m, poi.off_route_m)))
+                .collect::<HashMap<_, _>>()
+        })
+    });
+    let poi_outdated = Memo::new(move |_| state.outdated_poi_search().is_some());
+    let weather_current = Memo::new(move |_| state.weather_is_current());
     let visible_poi_slice = Memo::new(move |_| {
         let limit = visible_pois.get();
         state
             .pois
             .with(|pois| pois.iter().take(limit).cloned().collect::<Vec<_>>())
     });
-    let route_points = move || state.route.with_untracked(|route| {
-        route.as_ref().map(|route| route.points.clone())
-    });
+    let start_search = move |scope| {
+        picker_open.set(false);
+        let categories = state.poi_categories.get_untracked();
+        run_poi_search(state, PoiSearch { scope, categories });
+    };
     let search_pois_along_route = move |_| {
-        let Some(points) = route_points().filter(|points| points.len() >= 2) else {
+        let Some(route) = state.route.get_untracked().filter(|route| route.points.len() >= 2) else {
             state.poi_error.set(Some("Plan a route first to search along it.".to_owned()));
             return;
         };
-        picker_open.set(false);
-        run_poi_search(state, PoiSearchScope::Corridor {
-            route_points: points,
+        start_search(PoiSearchScope::Corridor {
+            route,
             radius_m: state.poi_corridor_m.get_untracked(),
         });
     };
@@ -128,27 +144,25 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
         };
         if bounds.area_deg_sq() > MAX_VIEWPORT_BBOX_DEG_SQ {
             state.poi_status.set(None);
+            state.poi_search.set(None);
             state.poi_error.set(Some("Zoom in to search a smaller map area.".to_owned()));
             return;
         }
-        picker_open.set(false);
-        run_poi_search(state, PoiSearchScope::Viewport {
+        start_search(PoiSearchScope::Viewport {
             bounds,
-            route_points: route_points(),
+            route: state.route.get_untracked(),
         });
     };
 
     let load_weather = move |_| {
         let dep = state.departure_utc_secs.get_untracked();
-        let Some(samples) = state
-            .route
-            .with_untracked(|r| r.as_ref().map(|route| build_weather_samples(route, dep, 6)))
-        else {
+        let Some(route) = state.route.get_untracked() else {
             state
                 .weather_error
                 .set(Some("Plan a route first to check weather & wind.".to_owned()));
             return;
         };
+        let samples = build_weather_samples(&route, dep, 6);
         let seq = state.weather_seq.get_untracked() + 1;
         state.weather_seq.set(seq);
         state.weather_loading.set(true);
@@ -161,7 +175,10 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
             }
             state.weather_loading.set(false);
             match res {
-                Ok(report) => state.weather_report.set(Some(report)),
+                Ok(report) => {
+                    state.weather_route.set(Some(route));
+                    state.weather_report.set(Some(report));
+                }
                 Err(e) => state.weather_error.set(Some(e)),
             }
         });
@@ -199,7 +216,8 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
                     <span class="subcard-title">"Find a stop"</span>
                     {move || (!state.pois.read().is_empty()
                         || state.poi_error.read().is_some()
-                        || state.poi_status.read().is_some()).then(|| view! {
+                        || state.poi_status.read().is_some()
+                        || poi_outdated.get()).then(|| view! {
                         <button
                             class="btn-compact"
                             on:click=move |_| state.clear_pois()
@@ -294,7 +312,26 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
                 </div>
 
                 {move || state.poi_error.get().map(|err| view! {
-                    <div class="explore-notice explore-notice-err">{err}</div>
+                    <div class="explore-notice explore-notice-err">
+                        <span>{err}</span>
+                        {state.poi_search.get().map(|search| view! {
+                            <button class="btn-compact" disabled=move || state.loading.get()
+                                on:click=move |_| repeat_poi_search(state, search.clone())
+                            >"Try again"</button>
+                        })}
+                    </div>
+                })}
+                {move || (poi_outdated.get() && !state.poi_loading.get() && state.poi_error.read().is_none()).then(|| view! {
+                    <div class="explore-notice" role="status">
+                        <span>"Route changed. Search again to find places on new sections."</span>
+                        <button class="btn-compact" disabled=move || state.loading.get()
+                            on:click=move |_| {
+                                if let Some(search) = untrack(|| state.outdated_poi_search()) {
+                                    repeat_poi_search(state, search);
+                                }
+                            }
+                        >"Search again"</button>
+                    </div>
                 })}
                 {move || state.poi_status.get().map(|msg| view! {
                     <div class="explore-notice" role="status">{msg}</div>
@@ -359,8 +396,6 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
                                 poi.lat.to_bits(),
                                 poi.detail.clone(),
                                 poi.opening_hours.clone(),
-                                poi.route_dist_m.map(f64::to_bits),
-                                poi.off_route_m.map(f64::to_bits),
                             )
                             children=move |poi| {
                                 let poi_id_check = poi.id.clone();
@@ -371,8 +406,10 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
                                 });
                                 let lon = poi.lon;
                                 let lat = poi.lat;
-                                let km_tag = poi.route_dist_m.map(|d| format!("km {:.1}", d / 1000.0));
-                                let detour_tag = poi.off_route_m.map(|d| format!("±{}", format_distance(d.round() as i32)));
+                                let poi_id = poi.id.clone();
+                                let distances = Memo::new(move |_| {
+                                    poi_distances.with(|all| all.get(&poi_id).copied().unwrap_or_default())
+                                });
                                 let sub_line = [poi.detail.as_deref(), poi.opening_hours.as_deref()]
                                     .into_iter()
                                     .flatten()
@@ -391,15 +428,17 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
                                             <span class="poi-item-body">
                                                 <span class="poi-item-title-row">
                                                     <span class="poi-item-name">{poi_name}</span>
-                                                    {km_tag.map(|k| view! {
-                                                        <span class="poi-item-km">{k}</span>
+                                                    {move || distances.get().0.map(|d| view! {
+                                                        <span class="poi-item-km">{format!("km {:.1}", d / 1000.0)}</span>
                                                     })}
                                                 </span>
                                                 {(!sub_line.is_empty()).then(|| view! {
                                                     <span class="poi-item-sub">{sub_line}</span>
                                                 })}
-                                                {detour_tag.map(|dt| view! {
-                                                    <span class="poi-item-detour">{format!("Off route {dt}")}</span>
+                                                {move || distances.get().1.map(|d| view! {
+                                                    <span class="poi-item-detour">
+                                                        {format!("Off route ±{}", format_distance(d.round() as i32))}
+                                                    </span>
                                                 })}
                                             </span>
                                         </button>
@@ -548,8 +587,23 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
                     <div class="explore-notice explore-notice-err">{err}</div>
                 })}
 
+                {move || (state.weather_report.read().is_some() && !weather_current.get()).then(|| view! {
+                    <div class="explore-notice" role="status">
+                        <span>"Route changed. This forecast is for the previous route."</span>
+                        <button class="btn-compact"
+                            disabled=move || state.weather_loading.get() || state.loading.get() || state.route.read().is_none()
+                            on:click=load_weather
+                        >"Refresh"</button>
+                    </div>
+                })}
+
                 // Open-Meteo Forecast Summary & Checkpoints
                 {move || {
+                    // Green and red wind only while it is true for the route on the map.
+                    let current = weather_current.get();
+                    let wind_color = |kind: WindKind| {
+                        if current { format!("color:{};", kind.color()) } else { String::new() }
+                    };
                     let tz = state.tz_offset_east_min.get();
                     state.weather_report.with(|report_opt| {
                         let report = report_opt.as_ref()?;
@@ -563,13 +617,13 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
                         } else {
                             format!("Crosswind {:.0} km/h", report.avg_wind_speed_kmh)
                         };
-                        let wind_style = format!("color:{};", wind_kind.color());
+                        let wind_style = wind_color(wind_kind);
                         let temp_str = format!("{:.0}° – {:.0}°C", report.min_temp_c, report.max_temp_c);
                         let rain_str = format!("{}%", report.max_precip_prob_pct);
                         let checkpoints_view = report.checkpoints.iter().map(|cp| {
                             let eta = format_hhmm_local(cp.eta_utc_secs, tz);
                             let cond = wmo_weather_label(cp.weather_code);
-                            let wcol = format!("color:{};", cp.wind_effect.kind.color());
+                            let wcol = wind_color(cp.wind_effect.kind);
                             let lat = cp.lat;
                             let lon = cp.lon;
                             let km_str = format!("km {:.0}", cp.dist_m / 1000.0);
