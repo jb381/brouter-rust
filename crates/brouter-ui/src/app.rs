@@ -683,6 +683,19 @@ pub fn App() -> impl IntoView {
         let prefs = state.squadrats_prefs.get();
         save_squadrats_prefs(&prefs);
     });
+    // The address does not carry these, because they do not belong in a shared link.
+    crate::state::keep_for_reload(state.stop_names, "brouter_stop_names_v1");
+    crate::state::keep_for_reload(state.pinned_pois, "brouter_pinned_places_v1");
+
+    // Imported tracks are too large to keep, so the browser asks before they are lost. Without
+    // tracks there is no listener, because some browsers then skip the back/forward cache.
+    let has_tracks = Memo::new(move |_| !state.parcours_segments.read().is_empty());
+    Effect::new(move |_| {
+        if has_tracks.get() {
+            let handle = window_event_listener(ev::beforeunload, |ev| ev.prevent_default());
+            on_cleanup(move || handle.remove());
+        }
+    });
     // Sync Squadrats visited/yard/target tile sets to Leaflet canvas overlay before visibility/options
     Effect::new(move |_| {
         state.squadrats_dataset.with(|ds| {
