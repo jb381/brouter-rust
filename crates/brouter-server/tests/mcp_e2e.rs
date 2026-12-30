@@ -863,3 +863,182 @@ async fn mcp_streamable_http_stateless_mode_and_security() {
 
     server_handle.abort();
 }
+
+async fn post_mcp_with_headers(
+    client: &reqwest::Client,
+    url: &str,
+    host: &str,
+    token: Option<&str>,
+    accept_encoding: Option<&str>,
+    body: &serde_json::Value,
+) -> reqwest::Response {
+    let mut req = client
+        .post(url)
+        .header("Accept", "application/json, text/event-stream")
+        .header("Host", host);
+    if let Some(tok) = token {
+        req = req.header("Authorization", format!("Bearer {tok}"));
+    }
+    if let Some(ae) = accept_encoding {
+        req = req.header("Accept-Encoding", ae);
+    }
+    req.json(body).send().await.unwrap()
+}
+
+fn gunzip(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(raw), &mut out).unwrap();
+    out
+}
+
+#[tokio::test]
+async fn mcp_streamable_http_compresses_json_but_not_sse() {
+    use brouter_server::http::{AppState, McpHttpConfig, build_router};
+    use tokio::sync::Semaphore;
+
+    let tmp = common::temp_dir("brouter_mcp_gzip");
+    let seg_dir = tmp.path().join("segments");
+    fs::create_dir_all(&seg_dir).unwrap();
+    let profiles = common::new_profile_store(None);
+
+    let make_app = {
+        let seg_dir = seg_dir.clone();
+        let profiles = Arc::clone(&profiles);
+        move |stateless: bool| {
+            build_router(AppState {
+                segments: Arc::new(FileSegmentSource::new(&seg_dir)),
+                profiles: Arc::clone(&profiles),
+                concurrency: Arc::new(Semaphore::new(2)),
+                max_running_time: Duration::from_secs(30),
+                use_rfc_mime_type: false,
+                ui_dist_dir: None,
+                mcp: Some(McpHttpConfig {
+                    allowed_hosts: vec!["127.0.0.1".into(), "brouter.courses".into()],
+                    allowed_origins: vec!["https://brouter.courses".into()],
+                    bearer_token: Some("test-secret-token".into()),
+                    offline: true,
+                    stateless,
+                    ..McpHttpConfig::default()
+                }),
+            })
+        }
+    };
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let make_app1 = make_app.clone();
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, make_app1(true)).await;
+    });
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let mcp_url = format!("http://{addr}/mcp");
+    let token = Some("test-secret-token");
+    let host = "127.0.0.1";
+    let list_profiles = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "list_profiles", "arguments": {}}
+    });
+
+    // 1. No Accept-Encoding, identity and gzip;q=0 stay uncompressed and identical.
+    let plain = post_mcp_with_headers(&client, &mcp_url, host, token, None, &list_profiles).await;
+    assert_eq!(plain.status(), reqwest::StatusCode::OK);
+    assert!(plain.headers().get("content-encoding").is_none());
+    let plain_body = plain.bytes().await.unwrap();
+
+    for ae in ["identity", "gzip;q=0", "deflate, gzip;q=0"] {
+        let resp =
+            post_mcp_with_headers(&client, &mcp_url, host, token, Some(ae), &list_profiles).await;
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert!(
+            resp.headers().get("content-encoding").is_none(),
+            "Accept-Encoding: {ae} must not be compressed"
+        );
+        assert_eq!(resp.bytes().await.unwrap(), plain_body);
+    }
+
+    // 2. Accept-Encoding: gzip compresses JSON, decompressed body is byte-identical.
+    let gz =
+        post_mcp_with_headers(&client, &mcp_url, host, token, Some("gzip"), &list_profiles).await;
+    assert_eq!(gz.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        gz.headers()
+            .get("content-encoding")
+            .and_then(|v| v.to_str().ok()),
+        Some("gzip")
+    );
+    let vary = gz
+        .headers()
+        .get("vary")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        vary.to_ascii_lowercase().contains("accept-encoding"),
+        "compressed response must Vary: Accept-Encoding, got {vary:?}"
+    );
+    let gz_raw = gz.bytes().await.unwrap();
+    assert!(gz_raw.len() < plain_body.len());
+    assert_eq!(gunzip(&gz_raw), plain_body);
+
+    // 3. Error answers stay uncompressed and keep their status/headers.
+    let unauth =
+        post_mcp_with_headers(&client, &mcp_url, host, None, Some("gzip"), &list_profiles).await;
+    assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+    assert!(unauth.headers().get("content-encoding").is_none());
+    assert_eq!(unauth.headers().get("www-authenticate").unwrap(), "Bearer");
+    let forbidden = post_mcp_with_headers(
+        &client,
+        &mcp_url,
+        "evil.example.com",
+        token,
+        Some("gzip"),
+        &list_profiles,
+    )
+    .await;
+    assert_eq!(forbidden.status(), reqwest::StatusCode::FORBIDDEN);
+    assert!(forbidden.headers().get("content-encoding").is_none());
+
+    server_handle.abort();
+
+    // 4. Non-stateless SSE responses are sent identity-encoded even when gzip is accepted.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let make_app2 = make_app.clone();
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, make_app2(false)).await;
+    });
+    let mcp_url = format!("http://{addr}/mcp");
+    let init = json!({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": {"name": "gzip-test", "version": "0.1.0"}
+        }
+    });
+    let sse = post_mcp_with_headers(&client, &mcp_url, host, token, Some("gzip"), &init).await;
+    assert_eq!(sse.status(), reqwest::StatusCode::OK);
+    let ct = sse.headers().get("content-type").unwrap().to_str().unwrap();
+    assert!(
+        ct.starts_with("text/event-stream"),
+        "expected SSE content type, got {ct}"
+    );
+    assert!(
+        sse.headers().get("content-encoding").is_none(),
+        "SSE must never be compressed"
+    );
+    let body = sse.text().await.unwrap();
+    assert!(
+        body.contains("\"serverInfo\""),
+        "expected initialize event in SSE body: {body}"
+    );
+
+    server_handle.abort();
+}

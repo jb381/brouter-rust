@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { test, expect } from "@playwright/test";
@@ -158,5 +159,59 @@ test.describe("06 · Offline In-Browser WASM Routing Mode", () => {
     await waitForRouteSummary(page);
     expect(serverRouteCalls).toBe(0);
     tracker.assertNoErrors();
+  });
+
+  test("rejects damaged and truncated .rd5 tiles at upload and keeps the app usable", async ({
+    page,
+  }) => {
+    const tracker = await setupPage(page);
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "brouter-damaged-"));
+    try {
+      const damaged = path.join(tmpDir, "E5_N50.rd5");
+      const buf = fs.readFileSync(tileN50);
+      const fileIndex = [];
+      for (let i = 0; i < 25; i++) {
+        fileIndex.push(Number(buf.readBigUInt64BE(i * 8) & 0x0000_ffff_ffff_ffffn));
+      }
+      const tile = fileIndex.findIndex((end, i) => end > (i === 0 ? 200 : fileIndex[i - 1]));
+      const tileStart = tile === 0 ? 200 : fileIndex[tile - 1];
+      // Flip a byte in the first micro-tile payload (after the 4096-byte 32x32 sub-index).
+      buf[tileStart + 4096 + 4] ^= 0xff;
+      fs.writeFileSync(damaged, buf);
+      const truncated = path.join(tmpDir, "E5_N45.rd5");
+      fs.writeFileSync(truncated, fs.readFileSync(tileN45).subarray(0, 1000));
+
+      await openApp(page);
+      await openPlanner(page);
+      const nav = page.getByRole("navigation", { name: "Planner" });
+      await nav.getByRole("button", { name: "More" }).click();
+      await page.getByRole("button", { name: "Offline maps & data" }).click();
+      const rd5Input = page.locator('input[type="file"][accept=".rd5"]');
+
+      await rd5Input.setInputFiles([damaged]);
+      await expect(page.locator(".sidebar")).toContainText("Loaded 0; error:");
+      await expect(page.locator(".sidebar")).toContainText("corrupt .rd5 file");
+
+      await rd5Input.setInputFiles([truncated]);
+      await expect(page.locator(".sidebar")).toContainText("Loaded 0; error:");
+      await expect(page.locator(".sidebar")).toContainText("invalid .rd5 file");
+
+      // Valid tiles still load and route offline after the rejected uploads.
+      await page.route((url) => /^\/brouter(\/|$)/.test(url.pathname), (route) =>
+        route.abort("blockedbyclient")
+      );
+      await rd5Input.setInputFiles([tileN50, tileN45]);
+      await expect(page.locator(".sidebar")).toContainText("Loaded 2 .rd5 tile(s)");
+      await nav.getByRole("button", { name: "Plan", exact: true }).click();
+      await page.getByLabel("Routing Profile").selectOption("vibepacking");
+      await addWaypointByCoords(page, 50.002515, 8.720897, "A");
+      await addWaypointByCoords(page, 49.99751, 8.723658, "B");
+      const distM = parseDistanceMeters(await waitForRouteSummary(page));
+      expect(distM).toBeGreaterThan(500);
+      expect(distM).toBeLessThan(3000);
+      tracker.assertNoErrors();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });
