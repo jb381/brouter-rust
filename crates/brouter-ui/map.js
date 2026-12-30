@@ -38,6 +38,10 @@
   const BASE_LAYER_KEY = "brouter_base_layer";
 
   const LINE_CAPS = { lineJoin: "round", lineCap: "round", interactive: false };
+  // The SVG layer extends 10% past the window, which shows while the map is being moved.
+  const SELECTION_PADDING = 0.1;
+  const SELECTION_MARGIN = 24;
+  const SELECTION_TOL2 = 1;
   const SLOPE_PALETTE = [
     "#15803d",
     "#22c55e",
@@ -925,15 +929,155 @@
     );
   }
 
+  function selectionPointAt(points, index) {
+    const i = Math.floor(index), t = index - i;
+    if (i >= points.length - 1) return points[points.length - 1];
+    if (!t) return points[i];
+    const a = points[i], b = points[i + 1];
+    return L.latLng(a.lat + t * (b.lat - a.lat), a.lng + t * (b.lng - a.lng));
+  }
+
+  function selectionBounds(points, start, end) {
+    const a = selectionPointAt(points, start), b = selectionPointAt(points, end);
+    let minLat = Math.min(a.lat, b.lat), maxLat = Math.max(a.lat, b.lat);
+    let minLon = Math.min(a.lng, b.lng), maxLon = Math.max(a.lng, b.lng);
+    for (let i = Math.floor(start) + 1, last = Math.ceil(end); i < last; i++) {
+      const p = points[i];
+      minLat = Math.min(minLat, p.lat);
+      maxLat = Math.max(maxLat, p.lat);
+      minLon = Math.min(minLon, p.lng);
+      maxLon = Math.max(maxLon, p.lng);
+    }
+    return L.latLngBounds([minLat, minLon], [maxLat, maxLon]);
+  }
+
+  function selectionWorld(rc) {
+    if (!rc.selectionWorld) {
+      const points = rc.latlngs;
+      const wx = new Float64Array(points.length);
+      const wy = new Float64Array(points.length);
+      for (let i = 0; i < points.length; i++) {
+        const lat = Math.max(-85.0511287798, Math.min(85.0511287798, points[i].lat)) * (Math.PI / 180);
+        wx[i] = 256 * ((points[i].lng + 180) / 360);
+        wy[i] = 128 * (1 - Math.log(Math.tan(lat) + 1 / Math.cos(lat)) / Math.PI);
+      }
+      rc.selectionWorld = { wx, wy };
+    }
+    return rc.selectionWorld;
+  }
+
+  function selectionView(rc) {
+    const zoom = map.getZoom();
+    const origin = map.getPixelOrigin();
+    const size = map.getSize();
+    const tl = map.containerPointToLayerPoint([0, 0]);
+    const key = `${zoom}|${origin.x}|${origin.y}|${tl.x}|${tl.y}|${size.x}|${size.y}`;
+    if (rc.selectionView && rc.selectionView.key === key) return rc.selectionView.runs;
+    const { wx, wy } = selectionWorld(rc);
+    const count = rc.latlngs.length;
+    const scale = Math.pow(2, zoom);
+    const ox = origin.x, oy = origin.y;
+    const marginX = size.x * SELECTION_PADDING + SELECTION_MARGIN;
+    const marginY = size.y * SELECTION_PADDING + SELECTION_MARGIN;
+    const minX = tl.x - marginX, minY = tl.y - marginY;
+    const maxX = tl.x + size.x + marginX, maxY = tl.y + size.y + marginY;
+    const runs = [];
+    let run = null;
+    let keptX = 0, keptY = 0, lastI = 0, lastPushed = true;
+    const flush = () => {
+      if (!run) return;
+      if (!lastPushed) run.push(lastI);
+      if (run.length >= 2) runs.push(run);
+      run = null;
+    };
+    const push = (i, x, y) => {
+      if (!run) {
+        run = [i];
+        keptX = x;
+        keptY = y;
+        lastI = i;
+        lastPushed = true;
+        return;
+      }
+      lastI = i;
+      const dx = x - keptX, dy = y - keptY;
+      if (dx * dx + dy * dy > SELECTION_TOL2) {
+        run.push(i);
+        keptX = x;
+        keptY = y;
+        lastPushed = true;
+      } else {
+        lastPushed = false;
+      }
+    };
+    if (count >= 2) {
+      let prevX = Math.round(wx[0] * scale) - ox;
+      let prevY = Math.round(wy[0] * scale) - oy;
+      for (let i = 1; i < count; i++) {
+        const x = Math.round(wx[i] * scale) - ox;
+        const y = Math.round(wy[i] * scale) - oy;
+        if (
+          (prevX < minX && x < minX) || (prevX > maxX && x > maxX) ||
+          (prevY < minY && y < minY) || (prevY > maxY && y > maxY)
+        ) {
+          flush();
+        } else {
+          if (!run) push(i - 1, prevX, prevY);
+          push(i, x, y);
+        }
+        prevX = x;
+        prevY = y;
+      }
+      flush();
+    }
+    rc.selectionView = { key, runs };
+    return runs;
+  }
+
+  function selectionParts(rc, points, start, end, atStart, atEnd) {
+    const runs = selectionView(rc);
+    const parts = [];
+    for (let r = 0; r < runs.length; r++) {
+      const run = runs[r];
+      const first = run[0], last = run[run.length - 1];
+      if (last <= start || first >= end) continue;
+      const part = [];
+      if (start >= first && start <= last) part.push(atStart);
+      for (let k = 0; k < run.length; k++) {
+        const i = run[k];
+        if (i > start && i < end) part.push(points[i]);
+      }
+      if (end >= first && end <= last) part.push(atEnd);
+      if (part.length >= 2) parts.push(part);
+    }
+    return parts;
+  }
+
+  function scheduleSelectionApply(start, end, reveal) {
+    pendingSelection = { start, end, reveal };
+    if (selRaf !== null) return;
+    selRaf = requestAnimationFrame(() => {
+      selRaf = null;
+      const next = pendingSelection;
+      pendingSelection = null;
+      if (next) applyRouteSelection(next.start, next.end, next.reveal);
+    });
+  }
+
+  function refreshSelectionOnViewChange() {
+    if (!selection || pendingSelection || selection.cache !== routeCache) return;
+    scheduleSelectionApply(selection.start, selection.end, false);
+  }
+
   function applyRouteSelection(start, end, reveal) {
-    if (!routeHitLine || !(start < end)) {
+    if (!routeHitLine || !routeCache || !(start < end)) {
       selection?.group.remove();
       selection = null;
       return;
     }
 
     // The hit line has one vertex per route point even in slope mode.
-    const points = routeHitLine.getLatLngs();
+    const points = routeCache.latlngs;
     if (!points || points.length < 2) {
       selection?.group.remove();
       selection = null;
@@ -947,17 +1091,10 @@
       selection = null;
       return;
     }
-    const at = (index) => {
-      const i = Math.floor(index);
-      if (i >= maxIdx) return points[maxIdx];
-      const t = index - i;
-      if (!t || i + 1 >= points.length) return points[i];
-      const a = points[i], b = points[i + 1];
-      return L.latLng(a.lat + t * (b.lat - a.lat), a.lng + t * (b.lng - a.lng));
-    };
-    const segment = points.slice(Math.floor(clampedStart) + 1, Math.ceil(clampedEnd));
-    segment.unshift(at(clampedStart));
-    segment.push(at(clampedEnd));
+    const atStart = selectionPointAt(points, clampedStart);
+    const atEnd = selectionPointAt(points, clampedEnd);
+    const bounds = reveal ? selectionBounds(points, clampedStart, clampedEnd) : null;
+    const willFit = Boolean(bounds && !map.getBounds().contains(bounds));
     // Update the same SVG paths while dragging, including both endpoint dots.
     if (!selection) {
       const group = L.featureGroup().addTo(map);
@@ -971,17 +1108,19 @@
         radius: 6, color: "#1e293b", weight: 3, fillColor: "#fbbf24",
         fillOpacity: 1, interactive: false, renderer: svgRenderer,
       }).addTo(group);
-      selection = { group, casing, line, first: dot(segment[0]), last: dot(segment.at(-1)) };
+      selection = { group, casing, line, first: dot(atStart), last: dot(atEnd) };
     }
-    selection.casing.setLatLngs(segment);
-    selection.line.setLatLngs(segment);
-    selection.first.setLatLng(segment[0]);
-    selection.last.setLatLng(segment.at(-1));
-
-    const bounds = selection.line.getBounds();
-    if (reveal && !map.getBounds().contains(bounds)) {
-      map.fitBounds(bounds, { padding: [36, 36], maxZoom: map.getZoom() });
-    }
+    selection.first.setLatLng(atStart);
+    selection.last.setLatLng(atEnd);
+    selection.cache = routeCache;
+    selection.start = clampedStart;
+    selection.end = clampedEnd;
+    const parts = selectionParts(routeCache, points, clampedStart, clampedEnd, atStart, atEnd);
+    const latlngs = parts.length === 0 ? [] : parts.length === 1 ? parts[0] : parts;
+    selection.casing.setLatLngs(latlngs);
+    selection.line.setLatLngs(latlngs);
+    // The part that is already in view stays visible until the map has moved.
+    if (willFit) map.fitBounds(bounds, { padding: [36, 36], maxZoom: map.getZoom() });
   }
 
   function buildSlopeGroup(slopeFlat, slopeColors, slopeCounts) {
@@ -1301,6 +1440,7 @@
           callbacks.onViewChange(map.getZoom(), lat, lon, locationControl.privateView(c));
         }
       });
+      map.on("moveend zoomend resize", refreshSelectionOnViewChange);
 
       if (typeof ResizeObserver !== "undefined") {
         resizeObserver = new ResizeObserver(() => {
@@ -1616,14 +1756,7 @@
         applyRouteSelection(start, end, Boolean(reveal));
         return;
       }
-      pendingSelection = { start, end, reveal: false };
-      if (selRaf !== null) return;
-      selRaf = requestAnimationFrame(() => {
-        selRaf = null;
-        const next = pendingSelection;
-        pendingSelection = null;
-        if (next) applyRouteSelection(next.start, next.end, next.reveal);
-      });
+      scheduleSelectionApply(start, end, false);
     },
 
     setParcoursSegments(metaJson, coordsArrays) {
