@@ -937,7 +937,7 @@
             class: "poi-popup-btn poi-popup-btn-primary",
             onClick: (ev) => {
               ev.stopPropagation();
-              if (callbacks.onPoiAddVia) callbacks.onPoiAddVia(poi.lon, poi.lat);
+              if (callbacks.onPoiAddVia) callbacks.onPoiAddVia(poi.lon, poi.lat, poi.name);
               marker.closePopup();
             },
           },
@@ -1598,7 +1598,9 @@
         const baseCls = isStart ? "wpt-start" : isEnd ? "wpt-end" : "wpt-via";
         const cls = isLockedEnd ? `${baseCls} wpt-locked` : baseCls;
         const role = isStart ? "Start" : isEnd ? "Destination" : `Via ${idx}`;
-        const name = isLockedEnd ? (isStart ? "Leg Start" : "Leg End") : role;
+        const name = isLockedEnd
+          ? isStart ? "Leg Start" : "Leg End"
+          : pt.name ? `${role}: ${pt.name}` : role;
         const hint = !isLockedEnd
           ? "drag to move, right-click to remove"
           : isStart

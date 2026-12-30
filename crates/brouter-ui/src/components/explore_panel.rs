@@ -366,6 +366,7 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
                                 let poi_id_check = poi.id.clone();
                                 let poi_id_pin = poi.id.clone();
                                 let poi_name = poi.name.clone();
+                                let stop_name = poi.name.clone();
                                 let is_pinned = Memo::new(move |_| {
                                     pinned_ids.with(|set| set.contains(&poi_id_check))
                                 });
@@ -407,7 +408,10 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
                                             <button
                                                 class="btn-compact"
                                                 title="Insert this POI as a via-point along the route"
-                                                on:click=move |_| state.insert_via_point_smart(lon, lat)
+                                                on:click=move |_| {
+                                                    state.name_stop(lon, lat, stop_name.clone());
+                                                    state.insert_via_point_smart(lon, lat);
+                                                }
                                             >"+ Via"</button>
                                             <button
                                                 class="btn-compact"

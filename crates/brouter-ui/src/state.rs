@@ -20,6 +20,7 @@ use crate::route_cache::RouteCache;
 use crate::squadrats::{
     SquadratsDataset, SquadratsPrefs, SquadratsRouteImpact, load_prefs as load_squadrats_prefs,
 };
+use crate::stop_names::{StopLookups, StopNames};
 use crate::wasm_client::LocalExportHandle;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,6 +98,8 @@ pub struct UiState {
     pub param_overrides: RwSignal<HashMap<String, String>>,
     pub alternative_idx: RwSignal<u8>,
     pub waypoints: RwSignal<Vec<WaypointPt>>,
+    pub stop_names: RwSignal<StopNames>,
+    pub stop_lookups: StoredValue<StopLookups>,
     pub nogos: RwSignal<Vec<NogoCircle>>,
     pub nogo_polygons: RwSignal<Vec<NogoPolygon>>,
     pub draft_polygon: RwSignal<Vec<(f64, f64)>>,
@@ -208,6 +211,8 @@ impl UiState {
             param_overrides: RwSignal::new(HashMap::new()),
             alternative_idx: RwSignal::new(0),
             waypoints: RwSignal::new(Vec::new()),
+            stop_names: RwSignal::new(StopNames::default()),
+            stop_lookups: StoredValue::new(StopLookups::default()),
             nogos: RwSignal::new(Vec::new()),
             nogo_polygons: RwSignal::new(Vec::new()),
             draft_polygon: RwSignal::new(Vec::new()),
@@ -620,6 +625,11 @@ impl UiState {
                 point.direct = direct;
             }
         });
+    }
+
+    /// Remembers the place name of a stop. Reordering, undo and race legs find it by position.
+    pub fn name_stop(&self, lon: f64, lat: f64, name: String) {
+        self.stop_names.update(|names| names.insert(lon, lat, name));
     }
 
     /// Inserts a waypoint cleanly: appends in normal planner mode, or inserts as a via-point

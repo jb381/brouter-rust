@@ -451,6 +451,8 @@ pub fn parse_lat_lon_query(input: &str) -> Option<(f64, f64)> {
 pub struct SearchResult {
     pub title: String,
     pub subtitle: String,
+    /// What the stop list shows once this place is a stop. Typed coordinates have no name.
+    pub stop_name: Option<String>,
     pub lon: f64,
     pub lat: f64,
 }
@@ -523,6 +525,39 @@ pub(crate) async fn get_text_with_timeout(
         .map_err(|e| format!("read error: {e}"))
 }
 
+fn photon_text(feature: &serde_json::Value, key: &str) -> Option<String> {
+    let text = feature.get("properties")?.get(key)?.as_str()?.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+fn photon_street(feature: &serde_json::Value) -> Option<String> {
+    let street = photon_text(feature, "street")?;
+    Some(match photon_text(feature, "housenumber") {
+        Some(number) => format!("{street} {number}"),
+        None => street,
+    })
+}
+
+/// Place name or street address, plus the town.
+fn photon_stop_name(feature: &serde_json::Value) -> Option<String> {
+    let town = photon_text(feature, "city");
+    match (photon_text(feature, "name").or_else(|| photon_street(feature)), town) {
+        (Some(place), Some(town)) if !place.contains(&town) => Some(format!("{place}, {town}")),
+        (place, town) => place.or(town),
+    }
+}
+
+/// Names the place at a point, or nothing if there is none close by or Photon does not answer.
+pub async fn reverse_place(lon: f64, lat: f64) -> Option<String> {
+    // Five decimals are about a metre. The radius is in kilometres.
+    let url = format!(
+        "https://photon.komoot.io/reverse?lon={lon:.5}&lat={lat:.5}&limit=1&radius=0.25"
+    );
+    let text = get_text_with_timeout(&url, 3_000).await.ok()?;
+    let found: serde_json::Value = serde_json::from_str(&text).ok()?;
+    photon_stop_name(found.get("features")?.get(0)?)
+}
+
 /// Searches places via OSM Photon (with automatic Nominatim fallback) plus instant offline `lat, lon`.
 pub async fn search_places(query: &str) -> Result<Vec<SearchResult>, String> {
     let q = query.trim();
@@ -533,6 +568,7 @@ pub async fn search_places(query: &str) -> Result<Vec<SearchResult>, String> {
         return Ok(vec![SearchResult {
             title: format!("{lat:.5}, {lon:.5}"),
             subtitle: "Direct coordinates (lat, lon)".to_owned(),
+            stop_name: None,
             lon,
             lat,
         }]);
@@ -562,20 +598,8 @@ pub async fn search_places(query: &str) -> Result<Vec<SearchResult>, String> {
             if !is_valid_lon_lat(lon, lat) {
                 continue;
             }
-            let props = f.get("properties");
-            let get_s = |k: &str| {
-                props
-                    .and_then(|p| p.get(k))
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned)
-            };
-            let street_line = match (get_s("street"), get_s("housenumber")) {
-                (Some(st), Some(hn)) => Some(format!("{st} {hn}")),
-                (Some(st), None) => Some(st),
-                _ => None,
-            };
+            let get_s = |k: &str| photon_text(f, k);
+            let street_line = photon_street(f);
             let title = get_s("name")
                 .or_else(|| street_line.clone())
                 .or_else(|| get_s("city"))
@@ -597,6 +621,7 @@ pub async fn search_places(query: &str) -> Result<Vec<SearchResult>, String> {
             out.push(SearchResult {
                 title,
                 subtitle: sub_parts.join(", "),
+                stop_name: photon_stop_name(f),
                 lon,
                 lat,
             });
@@ -635,6 +660,8 @@ pub async fn search_places(query: &str) -> Result<Vec<SearchResult>, String> {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .trim();
+        // A house comes as "5, Hauptstraße, ...", so one part alone can be just a number.
+        let stop_name = display.split(',').take(2).collect::<Vec<_>>().join(",");
         let mut split = display.splitn(2, ',');
         let title = split.next().unwrap_or("").trim().to_owned();
         let subtitle = split.next().unwrap_or("").trim().to_owned();
@@ -645,6 +672,7 @@ pub async fn search_places(query: &str) -> Result<Vec<SearchResult>, String> {
                 title
             },
             subtitle,
+            stop_name: (!stop_name.is_empty()).then_some(stop_name),
             lon,
             lat,
         });
@@ -3139,5 +3167,21 @@ mod tests {
                 .unwrap_err()
                 .starts_with("JSON decode error:")
         );
+    }
+
+    #[test]
+    fn stop_names_are_a_place_or_address_with_its_town() {
+        let name = |props: serde_json::Value| {
+            photon_stop_name(&serde_json::json!({ "properties": props }))
+        };
+        let town = "Bad Vilbel";
+        let address = serde_json::json!({ "street": "Niddaplatz", "housenumber": "2", "city": town });
+        assert_eq!(name(address).as_deref(), Some("Niddaplatz 2, Bad Vilbel"));
+        let cafe = serde_json::json!({ "name": "Café", "street": "Niddaplatz", "city": town });
+        assert_eq!(name(cafe).as_deref(), Some("Café, Bad Vilbel"));
+        let station = serde_json::json!({ "name": "Bahnhof Bad Vilbel", "city": town });
+        assert_eq!(name(station).as_deref(), Some("Bahnhof Bad Vilbel"));
+        assert_eq!(name(serde_json::json!({ "city": town })).as_deref(), Some(town));
+        assert_eq!(name(serde_json::json!({ "name": " ", "country": "DE" })), None);
     }
 }
