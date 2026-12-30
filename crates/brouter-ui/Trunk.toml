@@ -14,24 +14,48 @@ const retryBtn = document.getElementById("boot-retry");
 const MAX_ATTEMPTS = 4;
 const RETRY_DELAYS = [500, 1500, 3000];
 let attempt = 0;
+let requests = 0;
+let mod = null;
 let busy = false;
 let ready = false;
 let retryTimer = null;
 let onlinePending = false;
 
-const stylesReady = (function () {
-  const links = Array.from(document.querySelectorAll("link[data-boot-css]"));
-  return Promise.all(links.map(function (link) {
-    if (link.dataset.bootCss === "loaded" || link.dataset.bootCss === "error" || link.sheet) {
-      return Promise.resolve();
+// The browser does not repeat a failed stylesheet or script, so replace its element.
+function reloadElement(old, attr, n) {
+  return new Promise(function (resolve, reject) {
+    const el = document.createElement(old.tagName);
+    for (const a of old.attributes) {
+      if (a.name !== "onload" && a.name !== "onerror" && a.name !== "defer") el.setAttribute(a.name, a.value);
     }
-    return new Promise(function (resolve) {
-      const done = function () { resolve(); };
-      link.addEventListener("load", done, { once: true });
-      link.addEventListener("error", done, { once: true });
-    });
-  }));
-})();
+    const url = old.dataset.bootUrl || old.getAttribute(attr);
+    el.dataset.bootUrl = url;
+    el.dataset.bootCss = "loading";
+    el.addEventListener("load", function () { el.dataset.bootCss = "loaded"; resolve(); }, { once: true });
+    el.addEventListener("error", function () { el.dataset.bootCss = "error"; reject(new Error("failed: " + url)); }, { once: true });
+    el.setAttribute(attr, retryUrl(url, n));
+    old.replaceWith(el);
+  });
+}
+
+function styleReady(link, n) {
+  if (link.dataset.bootCss === "loaded" || link.sheet) return Promise.resolve();
+  if (link.dataset.bootCss === "error") return reloadElement(link, "href", n);
+  return new Promise(function (resolve, reject) {
+    link.addEventListener("load", resolve, { once: true });
+    link.addEventListener("error", reject, { once: true });
+  });
+}
+
+// Deferred scripts have run or failed before this module starts. map.js needs Leaflet.
+async function pageAssetsReady(n) {
+  const styles = Array.from(document.querySelectorAll("link[data-boot-css]"));
+  const scripts = async function () {
+    if (!window.L) await reloadElement(document.querySelector('script[src*="leaflet.js"]'), "src", n);
+    if (!window.__brouterMap) await reloadElement(document.querySelector('script[src*="/map"]'), "src", n);
+  };
+  await Promise.all(styles.map(function (link) { return styleReady(link, n); }).concat(scripts()));
+}
 
 function setStatus(text) {
   if (statusText) statusText.textContent = text;
@@ -40,11 +64,9 @@ function setStatus(text) {
 function showLoading(text) {
   if (shell) {
     shell.classList.remove("boot-error");
-    shell.setAttribute("aria-busy", "true");
   }
   if (statusBox) {
     statusBox.classList.remove("boot-error");
-    statusBox.setAttribute("aria-busy", "true");
   }
   if (retryBtn) retryBtn.hidden = true;
   setStatus(text || "Loading the route planner…");
@@ -53,11 +75,9 @@ function showLoading(text) {
 function showError() {
   if (shell) {
     shell.classList.add("boot-error");
-    shell.setAttribute("aria-busy", "false");
   }
   if (statusBox) {
     statusBox.classList.add("boot-error");
-    statusBox.setAttribute("aria-busy", "false");
   }
   setStatus("Couldn't load the route planner. Check your connection and try again.");
   if (retryBtn) {
@@ -83,18 +103,28 @@ async function startAttempt() {
   if (ready || busy) return;
   busy = true;
   const n = attempt++;
+  // Never repeats, so a retry cannot get a failed response from the module map or a cache.
+  const request = requests++;
   try {
-    const mod = await import(retryUrl(cfg.js, n));
-    await stylesReady;
-    const wasm = await mod.default({ module_or_path: retryUrl(cfg.wasm, n) });
+    const assets = pageAssetsReady(request);
+    assets.catch(function () {});
+    if (!mod) mod = await import(retryUrl(cfg.js, request));
+    await assets;
+    const wasm = await mod.default({ module_or_path: retryUrl(cfg.wasm, request) });
     busy = false;
     ready = true;
     onlinePending = false;
+    window.removeEventListener("online", onOnline);
     window.wasmBindings = mod;
     dispatchEvent(new CustomEvent("TrunkApplicationStarted", { detail: { wasm } }));
   } catch (err) {
     busy = false;
-    if (ready) return;
+    // The app itself failed to start. Downloading it again cannot help.
+    if (window.__brouterMounting) {
+      console.error(err);
+      showError();
+      return;
+    }
     if (onlinePending) {
       onlinePending = false;
       if (attempt >= MAX_ATTEMPTS) attempt = 0;
@@ -112,8 +142,8 @@ async function startAttempt() {
   }
 }
 
-window.addEventListener("online", function () {
-  if (ready) return;
+function onOnline() {
+  if (ready || window.__brouterMounting) return;
   if (retryTimer) {
     clearTimeout(retryTimer);
     retryTimer = null;
@@ -127,11 +157,16 @@ window.addEventListener("online", function () {
     showLoading();
   }
   startAttempt();
-});
+}
+window.addEventListener("online", onOnline);
 
 if (retryBtn) {
   retryBtn.addEventListener("click", function () {
     if (busy || ready) return;
+    if (window.__brouterMounting) {
+      location.reload();
+      return;
+    }
     attempt = 0;
     showLoading();
     startAttempt();

@@ -6,7 +6,7 @@ const JS_RE = /\/brouter-ui-[^/]+\.js(\?|$)/;
 
 async function waitForShell(page) {
   await expect(page.locator("#boot-shell")).toBeVisible({ timeout: 10_000 });
-  await expect(page.locator("#boot-status")).toHaveAttribute("role", "status");
+  await expect(page.locator("#boot-status-text")).toHaveAttribute("role", "status");
   await expect(page.locator("#boot-status-text")).toContainText("Loading the route planner…");
 }
 
@@ -160,6 +160,28 @@ test.describe("11 · Boot shell, early API and WASM recovery", () => {
     await expect(page.locator("#boot-shell")).toHaveCount(0);
     await expect(page.locator(".app-shell")).toHaveCount(1);
     expect(jsFailures).toBe(1);
+  });
+
+  test("loads failed stylesheets and map scripts again before it mounts", async ({ page }) => {
+    await setupPage(page);
+    const failedOnce = new Set();
+    await page.route(/(\.css|\/leaflet\.js|\/map-[^/]+\.js)(\?|$)/, async (route) => {
+      const path = new URL(route.request().url()).pathname;
+      if (failedOnce.has(path)) return route.continue();
+      failedOnce.add(path);
+      return route.abort("connectionreset");
+    });
+    await openApp(page);
+    await expect(page.locator("#boot-shell")).toHaveCount(0);
+    expect(failedOnce.size).toBe(4);
+    // Both stylesheets apply: the map fills the window and Leaflet positions its panes.
+    const layout = await page.evaluate(() => ({
+      map: document.querySelector(".leaflet-container").getBoundingClientRect().height,
+      pane: getComputedStyle(document.querySelector(".leaflet-pane")).position,
+      window: innerHeight,
+    }));
+    expect(layout.map).toBeGreaterThan(layout.window / 2);
+    expect(layout.pane).toBe("absolute");
   });
 
   test("shows an error with only Try again after repeated failures, then recovers", async ({
