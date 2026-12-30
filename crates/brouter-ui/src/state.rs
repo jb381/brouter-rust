@@ -677,13 +677,15 @@ impl UiState {
         }
     }
 
-    /// The last search along a route that is not the current one any more.
+    /// The search behind the shown places, or the last one if it found nothing, when it followed
+    /// a route that is not the current one any more.
     pub fn outdated_poi_search(&self) -> Option<PoiSearch> {
         let route = self.route.get()?;
-        [self.poi_search.get(), self.poi_found.get().map(|found| found.search)]
-            .into_iter()
-            .flatten()
-            .find(|search| search.scope.misses_parts_of(&route))
+        self.poi_found
+            .get()
+            .map(|found| found.search)
+            .or_else(|| self.poi_search.get())
+            .filter(|search| search.scope.misses_parts_of(&route))
     }
 
     /// False while the forecast belongs to another path or to other arrival times.
@@ -1252,6 +1254,13 @@ mod tests {
             change(Some(Arc::new(slower)), None);
             assert!(!outdated() && !state.weather_is_current());
 
+            // A search on another route that found nothing new does not mark these places as old.
+            change(Some(Arc::clone(&second)), None);
+            state.poi_search.set(Some(search(corridor(&second))));
+            assert!(outdated());
+            change(Some(Arc::clone(&first)), None);
+            assert!(!outdated());
+
             // A running search along the old route is dropped, but can be repeated.
             let seq = state.poi_seq.get_untracked();
             state.clear_pois();
@@ -1282,8 +1291,12 @@ mod tests {
             change(None, None);
             assert_eq!(shown(), ["east", "west"]);
             assert!(state.pois.with_untracked(|pois| pois.iter().all(|p| p.off_route_m.is_none())));
-            change(Some(far), None);
-            assert!(shown().is_empty());
+            for old in [Some(second), None] {
+                state.route.set(old.clone());
+                find(PoiSearchScope::Viewport { bounds, route: old });
+                change(Some(Arc::clone(&far)), None);
+                assert!(shown().is_empty());
+            }
         });
     }
 

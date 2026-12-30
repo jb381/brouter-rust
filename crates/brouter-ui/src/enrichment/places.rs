@@ -73,11 +73,11 @@ impl PoiSearchScope {
         match (self, route) {
             (Self::Corridor { .. }, None) => true,
             (Self::Corridor { route: old, .. }, Some(new)) => !route_areas_touch(old, new),
-            (Self::Viewport { bounds, route: Some(old) }, Some(new)) => {
-                !route_areas_touch(old, new)
+            (Self::Viewport { bounds, route: old }, Some(new)) => {
+                !old.as_deref().is_some_and(|old| route_areas_touch(old, new))
                     && !route_bounds_padded(&new.points, 5000).is_some_and(|b| b.touches(bounds))
             }
-            (Self::Viewport { .. }, _) => false,
+            (Self::Viewport { .. }, None) => false,
         }
     }
 }
