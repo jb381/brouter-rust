@@ -176,12 +176,12 @@ impl LegNogoKey {
 }
 
 /// Matched endpoint state read by the leg search: the snapped coordinate, matched edge
-/// nodes, waypoint type and waypoint/name (used in search error messages). Selection-only
-/// fields (`radius`, candidate list, direction metrics, `corrected_point`, `has_update`) and
+/// nodes and waypoint type. The name only appears in the errors of failed searches, which are
+/// never cached, and hosts number via points, so it would turn an inserted point into a miss
+/// for every later leg. Selection-only fields (`radius`, candidate list, direction metrics, `corrected_point`, `has_update`) and
 /// the output position `index_in_track` are not read when searching a leg.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LegWaypointKey {
-    name: String,
     waypoint: (i32, i32),
     crosspoint: Option<(i32, i32)>,
     node1: Option<(i32, i32)>,
@@ -207,6 +207,7 @@ impl LegWaypointKey {
             has_update,
         } = mwp;
         let _not_read_by_leg_search = (
+            name,
             corrected_point,
             radius,
             index_in_track,
@@ -216,7 +217,6 @@ impl LegWaypointKey {
             has_update,
         );
         Self {
-            name: name.clone(),
             waypoint: coord(*waypoint),
             crosspoint: opt_coord(*crosspoint),
             node1: opt_coord(*node1),
@@ -227,10 +227,10 @@ impl LegWaypointKey {
 }
 
 /// Everything that determines the snap result of one waypoint independently of all other
-/// waypoints (neighbour coordinates enter only through `direction_to_next`).
+/// waypoints (neighbour coordinates enter only through `direction_to_next`). The name does not
+/// influence the match; the engine puts the current one on a cached result.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct WaypointMatchKey {
-    name: String,
     coord: (i32, i32),
     wpt_type: u8,
     needs_snap: bool,
@@ -281,7 +281,6 @@ impl WaypointMatchKey {
             direction(a.ilon, a.ilat, b.ilon, b.ilat)
         };
         Self {
-            name: waypoints[idx].name.clone(),
             coord: coord(waypoints[idx].coord),
             wpt_type: own_type as u8,
             needs_snap,
@@ -296,7 +295,7 @@ impl WaypointMatchKey {
     }
 
     pub fn heap_bytes(&self) -> usize {
-        std::mem::size_of::<Self>() + self.name.capacity() + 32
+        std::mem::size_of::<Self>() + 32
     }
 }
 
@@ -351,15 +350,9 @@ impl LegCacheKey {
                         })
                 })
                 .sum::<usize>()
-            + waypoint_key_heap_bytes(&self.start)
-            + waypoint_key_heap_bytes(&self.end)
             + self.ref_nodes.capacity() * std::mem::size_of::<u64>()
             + 64
     }
-}
-
-fn waypoint_key_heap_bytes(wp: &LegWaypointKey) -> usize {
-    wp.name.capacity()
 }
 
 #[cfg(test)]
@@ -537,6 +530,9 @@ mod tests {
         assert_eq!(base_m, mk(&m, &end, false, None, None));
         let mut m = start.clone();
         m.way_nearest[0].radius = 9.0;
+        assert_eq!(base_m, mk(&m, &end, false, None, None));
+        let mut m = start.clone();
+        m.name = "via1".into();
         assert_eq!(base_m, mk(&m, &end, false, None, None));
         let mut m = start.clone();
         m.index_in_track = 99;

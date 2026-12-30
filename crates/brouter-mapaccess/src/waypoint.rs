@@ -225,6 +225,20 @@ impl MatchedWaypoint {
             has_update: false,
         }
     }
+
+    /// Renames the waypoint and its candidates, which are named after it. The result equals
+    /// a fresh match of the same point under the new name.
+    pub fn rename(&mut self, name: String) {
+        if self.name == name {
+            return;
+        }
+        for candidate in &mut self.way_nearest {
+            if let Some(suffix) = candidate.name.strip_prefix(self.name.as_str()) {
+                candidate.name = format!("{name}{suffix}");
+            }
+        }
+        self.name = name;
+    }
 }
 
 /// Matches decoded routable way geometries against a list of waypoints.
@@ -603,6 +617,25 @@ impl WaypointMatcher for WaypointMatcherImpl<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rename_also_renames_candidates() {
+        let at = RawCoord::new(10, 20);
+        let mut mwp = MatchedWaypoint::new("to", at);
+        mwp.way_nearest.push(WaypointCandidate {
+            waypoint: at,
+            crosspoint: at,
+            node1: at,
+            node2: at,
+            name: "to_w2_30".into(),
+            radius: 1.0,
+            direction_diff: 0.0,
+            direction_to_next: 0.0,
+        });
+        mwp.rename("via3".into());
+        assert_eq!(mwp.name, "via3");
+        assert_eq!(mwp.way_nearest[0].name, "via3_w2_30");
+    }
 
     #[test]
     fn direction_to_next_preserves_existing_prev_direction() {

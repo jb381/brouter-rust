@@ -1376,8 +1376,10 @@ impl RoutingEngine {
         if lookup_cache {
             for (i, key) in keys.iter().enumerate() {
                 if let Some(cached) = self.route_cache.as_ref().and_then(|c| c.get_matched_waypoint(key)) {
-                    matched[i] = (*cached).clone();
-                    matched[i].index_in_track = 0;
+                    let mut waypoint = (*cached).clone();
+                    waypoint.rename(std::mem::take(&mut matched[i].name));
+                    waypoint.index_in_track = 0;
+                    matched[i] = waypoint;
                     cached_flags[i] = true;
                     used_cached_match = true;
                 }
