@@ -7,7 +7,7 @@ use std::sync::Arc;
 use leptos::ev;
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
-use wasm_bindgen_futures::{JsFuture, spawn_local};
+use wasm_bindgen_futures::spawn_local;
 
 use crate::api::{
     ComputedRoute, NogoPolygon, PermalinkState, ProfileSummary, WaypointPt,
@@ -17,8 +17,8 @@ use crate::api::{
 };
 use crate::components::elevation_chart::ElevationChart;
 use crate::components::icons::{
-    IconCheck, IconFit, IconGrid, IconLayers, IconLoop, IconMapPin, IconPolygon,
-    IconRedo, IconSettings, IconShare, IconTrash, IconUndo, IconUpload,
+    IconFit, IconGrid, IconLayers, IconLoop, IconMapPin, IconPolygon, IconRedo,
+    IconSettings, IconTrash, IconUndo, IconUpload,
 };
 use crate::components::parcours_panel::{ParcoursUndo, import_gpx_files};
 use crate::components::profile_editor::ProfileEditorModal;
@@ -1177,7 +1177,6 @@ pub fn App() -> impl IntoView {
                             }
                         }
                     ><IconUpload /><span>"Import"</span></button>
-                    <ShareButton state=state />
                 </Sidebar>
                 <main class="main-pane" inert=move || state.ride_tab.get().is_some()>
                     <div class="map-wrap">
@@ -1540,7 +1539,7 @@ pub fn App() -> impl IntoView {
                         })}
                     </div>
 
-                    <ElevationChart state=state tools_open=tools_open />
+                    <ElevationChart state=state wasm_client=wasm_client tools_open=tools_open />
                 </main>
 
                 {move || state.sidebar_open.get().then(|| view! {
@@ -1556,54 +1555,6 @@ pub fn App() -> impl IntoView {
 
             <ProfileEditorModal state=state wasm_client=wasm_client />
         </div>
-    }
-}
-
-#[component]
-fn ShareButton(state: UiState) -> impl IntoView {
-    let copy_seq = RwSignal::new(0u64);
-    let copy_share_link = move |_| {
-        if let Some(win) = web_sys::window()
-            && let Ok(href) = win.location().href()
-        {
-            let clipboard = win.navigator().clipboard();
-            if clipboard.is_undefined() || clipboard.is_null() {
-                state.error.set(Some("Copy the link from your browser’s address bar.".into()));
-                return;
-            }
-            spawn_local(async move {
-                if JsFuture::from(clipboard.write_text(&href)).await.is_err() {
-                    state.error.set(Some("Copy the link from your browser’s address bar.".into()));
-                    return;
-                }
-                let seq = copy_seq.try_get_untracked().unwrap_or(0) + 1;
-                let _ = copy_seq.try_set(seq);
-                state.link_copied.set(true);
-                set_timeout(
-                    move || {
-                        if copy_seq.try_get_untracked() == Some(seq) {
-                            state.link_copied.set(false);
-                        }
-                    },
-                    std::time::Duration::from_millis(1800),
-                );
-            });
-        }
-    };
-
-    view! {
-        <button
-            class="nav-share-btn" aria-label="Copy route link"
-            class:copied=move || state.link_copied.get()
-            title="Copy shareable route link"
-            on:click=copy_share_link
-        >
-            {move || if state.link_copied.get() {
-                view! { <IconCheck /> <span>"Copied"</span> }.into_any()
-            } else {
-                view! { <IconShare /> <span>"Share"</span> }.into_any()
-            }}
-        </button>
     }
 }
 

@@ -50,6 +50,7 @@ pub enum SidebarTab {
     Profile,
     Waypoints,
     Explore,
+    Export,
     Parcours,
     More,
     About,
@@ -141,7 +142,7 @@ pub struct UiState {
     pub batch_status: RwSignal<Option<String>>,
     pub batch_abort: StoredValue<Option<web_sys::AbortController>, LocalStorage>,
     pub normal_snapshot: StoredValue<Option<NormalPlannerSnapshot>, LocalStorage>,
-    pub link_copied: RwSignal<bool>,
+    pub include_gpx_turns: RwSignal<bool>,
     pub gpx_dragging: RwSignal<bool>,
     // Enrichment: OSM POIs, Open-Meteo weather & daylight
     pub poi_categories: RwSignal<Vec<PoiCategory>>,
@@ -258,7 +259,7 @@ impl UiState {
             batch_status: RwSignal::new(None),
             batch_abort: StoredValue::new_local(None),
             normal_snapshot: StoredValue::new_local(None),
-            link_copied: RwSignal::new(false),
+            include_gpx_turns: RwSignal::new(false),
             gpx_dragging: RwSignal::new(false),
             poi_categories: RwSignal::new(vec![
                 PoiCategory::Bike,

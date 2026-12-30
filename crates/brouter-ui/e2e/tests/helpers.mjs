@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect } from "@playwright/test";
@@ -139,6 +140,16 @@ export async function openApp(page, hash = "") {
 export async function openPlanner(page) {
   await page.getByRole("button", { name: "Open planner", exact: true }).click();
   await expect(page.locator("aside.sidebar")).toBeVisible();
+}
+
+/** Clicks a download in the Export panel. Returns the saved file and the server response. */
+export async function downloadFrom(page, name) {
+  const [file, resp] = await Promise.all([
+    page.waitForEvent("download"),
+    page.waitForResponse((r) => r.url().includes("/brouter?")),
+    page.locator(".export-tab").getByRole("button", { name, exact: true }).click(),
+  ]);
+  return { filename: file.suggestedFilename(), body: await readFile(await file.path(), "utf8"), resp };
 }
 
 export function navTab(page, name) {

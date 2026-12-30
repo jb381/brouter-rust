@@ -354,7 +354,6 @@ pub fn Sidebar(
 ) -> impl IntoView {
     let panel = NodeRef::<leptos::html::Aside>::new();
     let width = RwSignal::new(None::<i32>);
-    let include_gpx_turns = RwSignal::new(false);
     let edit_button = NodeRef::<leptos::html::Button>::new();
     // The panel is inert while the editor is open, which drops focus. Return it on close.
     Effect::watch(
@@ -425,7 +424,10 @@ pub fn Sidebar(
             if state.sidebar_open.get_untracked()
                 && !matches!(
                     tab,
-                    SidebarTab::Waypoints | SidebarTab::Explore | SidebarTab::More
+                    SidebarTab::Waypoints
+                        | SidebarTab::Explore
+                        | SidebarTab::Export
+                        | SidebarTab::More
                 )
                 && let Some(title) = heading.get_untracked()
             {
@@ -472,10 +474,11 @@ pub fn Sidebar(
                 {[
                     (SidebarTab::Waypoints, "Plan"),
                     (SidebarTab::Explore, "Explore"),
+                    (SidebarTab::Export, "Export"),
                     (SidebarTab::More, "More"),
                 ].into_iter().map(|(tab, name)| {
                     let current = move || match state.sidebar_tab.get() {
-                        SidebarTab::Waypoints | SidebarTab::Explore => state.sidebar_tab.get() == tab,
+                        open @ (SidebarTab::Waypoints | SidebarTab::Explore | SidebarTab::Export) => open == tab,
                         _ => tab == SidebarTab::More,
                     };
                     view! {
@@ -492,6 +495,7 @@ pub fn Sidebar(
                     SidebarTab::Waypoints => "Route planner",
                     SidebarTab::Explore if state.ride_tab.get().is_some() => "Along the route",
                     SidebarTab::Explore => "Explore",
+                    SidebarTab::Export => "Export",
                     SidebarTab::Parcours => "Parcours & race",
                     SidebarTab::Profile => "Advanced profile",
                     SidebarTab::Data => "Routing data",
@@ -707,19 +711,16 @@ pub fn Sidebar(
                     }.into_any(),
 
                     SidebarTab::More => view! {
-                        <div class="tab-section more-tab">
-                            {move || state.route.read().as_ref().filter(|_| !state.loading.get()).map(|r| view! {
-                                <ExportPanel state=state wasm_client=wasm_client distance_m=r.distance_m include_gpx_turns=include_gpx_turns />
-                            })}
+                        <div class="tab-section">
                             <div class="more-links">
-                                <button on:click=move |_| state.sidebar_tab.set(SidebarTab::Parcours)>
-                                    <IconFlag />"Parcours & race"<IconArrow />
+                                <button on:click=move |_| state.sidebar_tab.set(SidebarTab::Profile)>
+                                    <IconSettings />"Advanced profile"<IconArrow />
                                 </button>
                                 <button on:click=move |_| state.sidebar_tab.set(SidebarTab::Data)>
                                     <IconDatabase />"Offline maps & data"<IconArrow />
                                 </button>
-                                <button on:click=move |_| state.sidebar_tab.set(SidebarTab::Profile)>
-                                    <IconSettings />"Advanced profile"<IconArrow />
+                                <button on:click=move |_| state.sidebar_tab.set(SidebarTab::Parcours)>
+                                    <IconFlag />"Parcours & race"<IconArrow />
                                 </button>
                                 <button on:click=move |_| state.sidebar_tab.set(SidebarTab::About)>
                                     <IconCompass />"About"<IconArrow />
@@ -735,6 +736,7 @@ pub fn Sidebar(
                         </div>
                     }.into_any(),
                     SidebarTab::Explore => view! { <ExplorePanel state=state /> }.into_any(),
+                    SidebarTab::Export => view! { <ExportPanel state=state wasm_client=wasm_client /> }.into_any(),
                     SidebarTab::Parcours => view! { <ParcoursPanel state=state wasm_client=wasm_client /> }.into_any(),
                     SidebarTab::Data => view! { <DataTab state=state wasm_client=wasm_client /> }.into_any(),
                 }}
