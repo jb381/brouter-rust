@@ -83,13 +83,13 @@ test.describe("06 · Offline In-Browser WASM Routing Mode", () => {
     expect(distM).toBeLessThan(3000);
     expect(serverRouteCalls).toBe(0);
 
-    // Verify offline Blob download buttons exist instead of server anchor links
-    await nav.getByRole("button", { name: "More" }).click();
-    await expect(page.locator(".download-grid button.btn-link")).toHaveCount(4);
+    // Downloads work without the server
+    await nav.getByRole("button", { name: "Export" }).click();
+    await expect(page.locator(".download-grid button")).toHaveCount(3);
 
     const [download] = await Promise.all([
       page.waitForEvent("download"),
-      page.getByRole("button", { name: "GPX", exact: true }).click(),
+      page.locator(".export-tab").getByRole("button", { name: "Download GPX" }).click(),
     ]);
     expect(download.suggestedFilename()).toMatch(/^brouter-vibepacking-(?:\d+m|\d+\.\dkm)\.gpx$/);
     const stem = download.suggestedFilename().slice(0, -4);
@@ -101,7 +101,7 @@ test.describe("06 · Offline In-Browser WASM Routing Mode", () => {
     await page.getByRole("checkbox", { name: /Include turn instructions/ }).check();
     const [withTurns] = await Promise.all([
       page.waitForEvent("download"),
-      page.getByRole("button", { name: "GPX", exact: true }).click(),
+      page.locator(".export-tab").getByRole("button", { name: "Download GPX" }).click(),
     ]);
     expect(withTurns.suggestedFilename()).toBe(`${stem}-turns.gpx`);
     const withCues = fs.readFileSync(await withTurns.path(), "utf8");
@@ -122,6 +122,7 @@ test.describe("06 · Offline In-Browser WASM Routing Mode", () => {
     expect(serverRouteCalls).toBe(0);
 
     // Verify offline custom .brf validation in Profile editor
+    await nav.getByRole("button", { name: "More" }).click();
     await page.getByRole("button", { name: "Advanced profile" }).click();
     const intensity = page.locator(".param-item", { hasText: "gravel_intensity" }).locator("select");
     await expect(intensity).toHaveValue("1");
@@ -138,6 +139,10 @@ test.describe("06 · Offline In-Browser WASM Routing Mode", () => {
     await dialog.getByRole("button", { name: "Compile and apply" }).click();
     await expect(dialog).toHaveCount(0);
     await expect(page.locator(".custom-badge-row")).toContainText("custom_local_");
+    await nav.getByRole("button", { name: "Export" }).click();
+    await expect(page.getByRole("region", { name: "Share route" })).toContainText(
+      "The link does not include your edited profile."
+    );
     expect(serverRouteCalls).toBe(0);
 
     // A worker loss must invalidate pending replies, tiles and export handles.

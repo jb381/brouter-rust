@@ -27,6 +27,7 @@
 }
 * { box-sizing: border-box; margin: 0; padding: 0; }
 [hidden] { display: none !important; }
+.visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 body {
   font: 14px/1.45 var(--font);
   color: var(--text);
@@ -99,7 +100,6 @@ select { cursor: pointer; }
 .planner-header { padding: 10px 12px 4px 8px; gap: 4px; }
 .brand-logo { width: 140px; min-width: 0; height: auto; margin-right: auto; }
 .planner-header button { padding: 8px; border: 0; background: transparent; }
-.planner-header .nav-share-btn span { display: none; }
 .tabs { padding: 0 6px; border-bottom: 1px solid var(--border); }
 .tabs button {
   flex: 1;
@@ -113,7 +113,7 @@ select { cursor: pointer; }
 }
 .tabs button.current { color: var(--accent); box-shadow: inset 0 -2px; }
 .route-actions, .nav-stats { gap: 18px; }
-.nav-share-btn.copied { color: var(--start); }
+.bar-gpx { font-size: 12px; }
 .nav-stats > span { display: flex; flex-direction: column; }
 .nav-stats small { color: var(--muted); font: 550 11px/1.45 var(--font); }
 .nav-stats { color: var(--text); font: 650 16px/1.35 var(--font); font-variant-numeric: tabular-nums; white-space: nowrap; }
@@ -1034,17 +1034,19 @@ h1 { font: 650 20px/1.3 var(--font); letter-spacing: -.035em; }
   cursor: pointer;
 }
 
-.download-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 7px; }
-.download-grid .btn-link { font-size: 12px; }
+.export-tab button { min-height: 44px; }
+.copy-link.copied { color: var(--start); }
+.download-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 7px; }
+.download-grid button { padding-inline: 4px; font-size: 12px; }
 .gpx-turns {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   gap: 9px;
-  padding-block: 4px;
+  min-height: 44px;
   font-size: 13px;
   cursor: pointer;
 }
-.gpx-turns input { margin-top: 2px; width: 16px; height: 16px; accent-color: var(--accent); }
+.gpx-turns input { width: 16px; height: 16px; accent-color: var(--accent); }
 .gpx-turns:has(input:disabled) { color: var(--muted); cursor: default; }
 .gpx-turns small, .app-export small {
   display: block;
@@ -1053,7 +1055,6 @@ h1 { font: 650 20px/1.3 var(--font); letter-spacing: -.035em; }
   color: var(--muted);
 }
 .on-route-gpx {
-  min-height: 44px;
   justify-content: flex-start;
   gap: 9px;
 }
@@ -1086,6 +1087,8 @@ h1 { font: 650 20px/1.3 var(--font); letter-spacing: -.035em; }
 .app-export:is(:hover, :focus-visible) { background: var(--surface-subtle); }
 .app-export:active { background: var(--accent-soft); }
 .app-export:is(:hover, :focus-visible) svg { color: var(--accent); }
+.app-export[aria-disabled="true"] { color: #929cb0; background: none; cursor: default; }
+.app-export[aria-disabled="true"] img { filter: grayscale(1); opacity: .5; }
 .stats-grid, .parcours-actions-grid, .weather-summary-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1303,7 +1306,6 @@ button.tools-toggle[aria-expanded="true"] { color: white; background: var(--acce
 }
 @media (max-width: 368px) {
   .planner-heading h1 { font-size: 18px; }
-  .nav-import span { display: none; }
   .nav-alt-btn { font-size: 11px; }
   .wpt-row { gap: 0; }
   .wpt-jump { gap: 6px; }
@@ -1789,7 +1791,7 @@ button.tools-toggle[aria-expanded="true"] { color: white; background: var(--acce
   .elevation-header-left button { display: flex; flex-direction: column; gap: 4px; padding: 6px 0; border: none; min-height: 55px; font: 650 clamp(11px, 3vw, 13px)/1.35 var(--font); color: var(--text); }
   .elevation-header-left svg { width: 21px; height: 21px; }
   .ele-collapse-btn[aria-expanded="true"] { background: var(--accent-soft); color: var(--accent-hover); }
-  .ele-collapse-btn::after, .ele-weather-badge, .ele-range-badge, .slope-legend { display: none; }
+  .ele-collapse-btn::after, .ele-weather-badge, .ele-range-badge, .slope-legend, .bar-gpx { display: none; }
   .elevation-header-right { justify-content: center; }
   .seg-toggle button { min-width: 64px; min-height: 44px; font-size: 13px; }
   .elevation-chart-wrap { flex: none; height: clamp(88px, 16dvh, 156px); }
@@ -1862,7 +1864,6 @@ button.tools-toggle[aria-expanded="true"] { color: white; background: var(--acce
 .ride-panel .back-to-map { margin-bottom: max(10px, env(safe-area-inset-bottom)); }
 .workspace:has(.ride-panel) .mobile-backdrop { display: block; position: absolute; inset: 0; background: #101b3847; z-index: 1020; }
 
-.more-tab .download-grid .btn-link { min-height: 44px; }
 .about-tab .sidebar-footer { padding-inline: 0; flex-wrap: wrap; }
 
 /* The cards and profile spans follow the route from left to right. */

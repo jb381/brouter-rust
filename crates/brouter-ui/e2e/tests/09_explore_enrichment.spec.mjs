@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { test, expect } from "@playwright/test";
 import {
   TEST_ROUTE,
+  downloadFrom,
   navTab,
   openApp,
   openPlanner,
@@ -161,13 +162,13 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather & Overlays)", () => {
     await expect(page.locator(".pinned-pois-box")).toContainText("Pinned for GPX (1)");
     await expect(page.locator(".pinned-pois-box")).toContainText("Radhaus Mitte");
 
-    await nav.getByRole("button", { name: "More" }).click();
-    const gpxLink = page.getByRole("link", { name: "GPX", exact: true });
-    const stem = (await gpxLink.getAttribute("download")).slice(0, -4);
-    const gpxHref = await gpxLink.getAttribute("href");
+    await nav.getByRole("button", { name: "Export" }).click();
+    const plain = await downloadFrom(page, "Download GPX");
+    const stem = plain.filename.slice(0, -4);
+    const gpxHref = plain.resp.url();
     expect(gpxHref).toContain("&pois=");
     expect(gpxHref).toContain("Radhaus%20Mitte");
-    const gpx = await (await page.request.get(gpxHref)).text();
+    const gpx = plain.body;
     expect(gpx).toContain("<name>Radhaus Mitte</name>");
     expect(gpx.match(/<wpt /g)).toHaveLength(1);
 
@@ -177,12 +178,10 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather & Overlays)", () => {
     await expect(direct).toHaveAccessibleDescription(/1 pin on the track/);
     const turns = page.getByRole("checkbox", { name: /Include turn instructions/ });
     await turns.check();
-    const withTurnsHref = await gpxLink.getAttribute("href");
-    expect(withTurnsHref).toContain("timode=3");
-    await expect(gpxLink).toHaveAttribute("download", `${stem}-turns.gpx`);
-    const [turnFile] = await Promise.all([page.waitForEvent("download"), gpxLink.click()]);
-    expect(turnFile.suggestedFilename()).toBe(`${stem}-turns.gpx`);
-    const withTurns = await readFile(await turnFile.path(), "utf8");
+    const turnFile = await downloadFrom(page, "Download GPX");
+    expect(turnFile.resp.url()).toContain("timode=3");
+    expect(turnFile.filename).toBe(`${stem}-turns.gpx`);
+    const withTurns = turnFile.body;
     expect(withTurns).toContain("<name>Radhaus Mitte</name>");
     expect(withTurns.match(/<wpt /g).length).toBeGreaterThan(1);
     expect(withTurns.split("<trk>")[1]).toEqual(gpx.split("<trk>")[1]);
@@ -228,7 +227,7 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather & Overlays)", () => {
     }
     await page.unroute("**/brouter?**", blockRouter);
     await turns.uncheck();
-    await expect(gpxLink).toHaveAttribute("href", gpxHref);
+    expect((await downloadFrom(page, "Download GPX")).resp.url()).toBe(gpxHref);
 
     await nav.getByRole("button", { name: "Explore" }).click();
     // Insert Rewe City as a via-point -> route waypoint count rises from 2 to 3

@@ -4,6 +4,7 @@
 use std::fmt::Write as _;
 use std::ops::Index;
 
+use brouter_core::OutputFormat;
 use brouter_core::climbs::{Category, Climb};
 use leptos::ev;
 use leptos::prelude::*;
@@ -11,6 +12,7 @@ use wasm_bindgen::JsCast;
 use web_sys::{Element, PointerEvent};
 
 use crate::api::{RoutePoint, slope_color};
+use crate::components::export_panel::DownloadButton;
 use crate::components::icons::{
     IconChevronDown, IconChevronUp, IconElevation, IconGrid, IconMapPin, IconSun,
 };
@@ -18,6 +20,7 @@ use crate::components::sidebar::{format_distance, format_duration, format_thousa
 use crate::components::squadrats_panel::upgrades;
 use crate::map_bridge;
 use crate::state::{ExploreSection, RouteColorMode, SidebarTab, UiState};
+use crate::wasm_client::WasmRouterClient;
 
 fn elevation_bounds(points: &[RoutePoint]) -> Option<(f64, f64)> {
     elevation_bounds_iter(points.iter())
@@ -306,7 +309,11 @@ fn climb_picker<F: Fn() + Copy + 'static>(
 }
 
 #[component]
-pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoView {
+pub fn ElevationChart(
+    state: UiState,
+    wasm_client: StoredValue<WasmRouterClient, LocalStorage>,
+    tools_open: RwSignal<bool>,
+) -> impl IntoView {
     const W: f64 = 1000.0;
     const H: f64 = 120.0;
     const PAD_T: f64 = 8.0;
@@ -517,6 +524,8 @@ pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoVi
                             </span>
                         </div>
                     })}
+                    <DownloadButton state=state wasm_client=wasm_client format=OutputFormat::Gpx
+                        label="GPX" name="Download GPX" class="bar-gpx" />
                 </div>
             </div>
 

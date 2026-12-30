@@ -797,7 +797,7 @@ pub async fn fetch_version() -> Result<ServerVersionInfo, String> {
     fetch_json("/api/version").await
 }
 
-async fn fetch_route_text(
+pub async fn fetch_route_text(
     url: &str,
     abort_signal: Option<&web_sys::AbortSignal>,
 ) -> Result<String, String> {

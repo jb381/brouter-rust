@@ -21,7 +21,7 @@ test.describe("01 · Bootstrap, Assets & Responsive Layout", () => {
 
     await openPlanner(page);
     const nav = page.getByRole("navigation", { name: "Planner" });
-    await expect(nav.getByRole("button")).toHaveText(["Plan", "Explore", "More"]);
+    await expect(nav.getByRole("button")).toHaveText(["Plan", "Explore", "Export", "More"]);
 
     // Leaflet map initialized and sized
     const mapBox = await page.locator("#brouter-map").boundingBox();
