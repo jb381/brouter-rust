@@ -10,7 +10,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 
 use crate::api::{
-    ComputedRoute, NogoPolygon, PermalinkState, ProfileSummary, WaypointPt,
+    ComputedRoute, PermalinkState, ProfileSummary, WaypointPt,
     build_roundtrip_url, build_route_url, extract_missing_segment, fetch_profiles, fetch_roundtrip,
     fetch_route, fetch_segments, find_via_insert_index, format_permalink_hash, is_retryable_error,
     parse_permalink_hash, preview_overrides,
@@ -33,7 +33,9 @@ use crate::squadrats::{
     analyze_route_impact, import_squadrats_file, is_squadrats_filename, save_prefs as save_squadrats_prefs,
     sync_squadrats_uid,
 };
-use crate::state::{DrawMode, EngineBackend, RouteColorMode, SidebarTab, UiState};
+use crate::state::{
+    DrawMode, EngineBackend, MIN_AREA_CORNERS, RouteColorMode, SidebarTab, UiState,
+};
 use crate::wasm_client::{
     LocalExportHandle, LocalRouteArgs, RouteCallOutcome, WasmRouterClient, file_list_to_vec,
     load_rd5_files_into_wasm, sleep_ms,
@@ -76,7 +78,7 @@ fn filter_web_profiles(list: Vec<ProfileSummary>) -> Vec<ProfileSummary> {
 fn handle_draw_click(state: UiState, lon: f64, lat: f64, on_waypoint: impl FnOnce()) {
     match state.draw_mode.get_untracked() {
         DrawMode::Waypoint => on_waypoint(),
-        DrawMode::NogoPolygon => state.draft_polygon.update(|v| v.push((lon, lat))),
+        DrawMode::NogoPolygon => state.add_area_corner(lon, lat),
     }
 }
 
@@ -350,7 +352,7 @@ pub fn App() -> impl IntoView {
                 state.roundtrip_open.set(false);
             } else if state.squadrats_popover_open.get_untracked() {
                 state.squadrats_popover_open.set(false);
-            } else if state.draw_mode.get_untracked() == DrawMode::NogoPolygon
+            } else if state.drawing_area()
                 && state.ride_tab.get_untracked().is_none()
             {
                 state.draw_mode.set(DrawMode::Waypoint);
@@ -371,6 +373,14 @@ pub fn App() -> impl IntoView {
             return;
         }
         let z = key.eq_ignore_ascii_case("z");
+        // While an area is drawn, undo belongs to its corners and the route stays as it is.
+        if state.drawing_area() && (z || key.eq_ignore_ascii_case("y")) {
+            ev.prevent_default();
+            if z && !ev.shift_key() {
+                state.undo_area_corner();
+            }
+            return;
+        }
         if ((z && ev.shift_key()) || (key.eq_ignore_ascii_case("y") && !ev.shift_key()))
             && !state.redo_stack.read_untracked().is_empty()
         {
@@ -1260,7 +1270,8 @@ pub fn App() -> impl IntoView {
                         </div>
 
                         <div class="map-history" role="group" aria-label="History"
-                            hidden=move || state.undo_stack.read().is_empty() && state.redo_stack.read().is_empty()
+                            hidden=move || state.draw_mode.get() == DrawMode::NogoPolygon
+                                || state.undo_stack.read().is_empty() && state.redo_stack.read().is_empty()
                         >
                             <button
                                 class="tool-btn"
@@ -1302,12 +1313,8 @@ pub fn App() -> impl IntoView {
                             <button
                                 class="tool-btn"
                                 class:tool-active=move || state.draw_mode.get() == DrawMode::NogoPolygon && !state.squadrats_popover_open.get()
-                                aria-label="Avoid a polygon"
-                                on:click=move |_| {
-                                    state.draft_polygon.set(Vec::new());
-                                    state.roundtrip_open.set(false);
-                                    state.draw_mode.set(DrawMode::NogoPolygon);
-                                }
+                                aria-label="Draw area to avoid"
+                                on:click=move |_| state.start_area()
                             ><IconPolygon /></button>
                             <button
                                 class="tool-btn"
@@ -1366,27 +1373,27 @@ pub fn App() -> impl IntoView {
                             ><IconTrash /></button>
                         </div>
 
-                        // Floating polygon drawing pill when NogoPolygon tool is active
+                        // Guidance and buttons while an area is drawn
                         {move || (state.draw_mode.get() == DrawMode::NogoPolygon && !state.squadrats_popover_open.get()).then(|| {
+                            let corners = move || state.draft_polygon.read().len();
                             view! {
-                                <div class="nogo-floating-pill">
-                                    <span class="nogo-pill-icon"><IconPolygon /></span>
-                                    <span>{move || format!("Click vertices ({} pts)", state.draft_polygon.read().len())}</span>
-                                    <button
-                                        disabled=move || state.draft_polygon.read().len() < 3
-                                        on:click=move |_| {
-                                            let pts = state.draft_polygon.get_untracked();
-                                            if pts.len() >= 3 {
-                                                state.push_history();
-                                                state.nogo_polygons.update(|list| list.push(NogoPolygon { points: pts }));
-                                                state.draft_polygon.set(Vec::new());
-                                                state.draw_mode.set(DrawMode::Waypoint);
-                                            }
-                                        }
-                                    >"Finish"</button>
-                                    <button title="Cancel polygon (Esc)" aria-keyshortcuts="Escape"
+                                <div class="nogo-floating-pill" role="group" aria-label="Draw area to avoid">
+                                    <span class="nogo-pill-text" role="status">{move || match corners() {
+                                        0 => "Tap at least 3 corners on the map.".to_owned(),
+                                        1 => "1 corner. Tap 2 more.".to_owned(),
+                                        2 => "2 corners. Tap 1 more.".to_owned(),
+                                        n => format!("{n} corners. Tap more or finish."),
+                                    }}</span>
+                                    <button title="Cancel (Esc)" aria-keyshortcuts="Escape"
                                         on:click=move |_| state.draw_mode.set(DrawMode::Waypoint)
                                     >"Cancel"</button>
+                                    <button title="Undo corner (Ctrl+Z)" aria-keyshortcuts="Control+Z Meta+Z"
+                                        hidden=move || corners() == 0
+                                        on:click=move |_| state.undo_area_corner()
+                                    >"Undo corner"</button>
+                                    <button class="primary" hidden=move || { corners() < MIN_AREA_CORNERS }
+                                        on:click=move |_| state.finish_area()
+                                    >"Finish"</button>
                                 </div>
                             }
                         })}

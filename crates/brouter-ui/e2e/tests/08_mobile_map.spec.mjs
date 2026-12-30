@@ -85,14 +85,14 @@ test("tap the map, undo and reopen tools without dropping extra pins", async ({ 
   await openApp(page);
 
   const tools = page.getByRole("button", { name: "Tools", exact: true });
-  const polygon = page.getByRole("button", { name: "Avoid a polygon" });
+  const area = page.getByRole("button", { name: "Draw area to avoid" });
   const pins = page.locator(".brouter-wpt-icon");
   await expect(tools).toBeVisible();
   await expect(page.locator(".map-toolbar")).toBeHidden();
   await tools.tap();
-  await expect(polygon).toBeVisible();
+  await expect(area).toBeVisible();
   await page.touchscreen.tap(275, 240);
-  await expect(polygon).toBeHidden();
+  await expect(area).toBeHidden();
   await expect(pins).toHaveCount(0);
 
   await page.touchscreen.tap(160, 240);
@@ -102,7 +102,7 @@ test("tap the map, undo and reopen tools without dropping extra pins", async ({ 
   await page.getByTitle("Redo (Ctrl+Shift+Z)").tap();
   await expect(pins).toHaveCount(1);
   await tools.tap();
-  await polygon.tap();
+  await area.tap();
   await expect(tools).toHaveAttribute("aria-expanded", "false");
   await page.locator(".nogo-floating-pill").getByRole("button", { name: "Cancel" }).tap();
   await tools.tap();
