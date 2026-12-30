@@ -15,7 +15,7 @@ use brouter_core::{
 use brouter_mapaccess::SegmentSource;
 use brouter_service::{
     CommitGate, JobClass, JobContext, JobError, JobLimits, ProfileRepository, ProfileStoreError,
-    RouteError, RouteService, TempFileGuard, WorkerPool, classify_point_query,
+    RouteCacheLookup, RouteError, RouteService, TempFileGuard, WorkerPool, classify_point_query,
     classify_route_request,
 };
 use brouter_util::RawCoord;
@@ -196,7 +196,8 @@ impl BrouterMcpServer {
         T: Send + 'static,
         F: FnOnce(&JobContext) -> Result<T, String> + Send + 'static,
     {
-        self.run_on(&self.metadata_workers, ctx, JobClass::Normal, work)
+        let limits = JobLimits::new(self.routes.timeout());
+        self.run_on(&self.metadata_workers, ctx, JobClass::Normal, limits, work)
             .await
     }
 
@@ -211,7 +212,39 @@ impl BrouterMcpServer {
         T: Send + 'static,
         F: FnOnce(&JobContext) -> Result<T, String> + Send + 'static,
     {
-        self.run_on(self.routes.workers(), ctx, class, work).await
+        let limits = JobLimits::new(self.routes.timeout());
+        self.run_on(self.routes.workers(), ctx, class, limits, work)
+            .await
+    }
+
+    /// Looks for a finished route within the request's time budget. Also returns what is left
+    /// of that budget.
+    async fn lookup_route(
+        &self,
+        ctx: &RequestContext<RoleServer>,
+        profile: &str,
+        overrides: &HashMap<String, String>,
+        req: &RoutingRequest,
+    ) -> Result<(RouteCacheLookup, JobLimits), String> {
+        let timeout = self.routes.timeout();
+        let started = Instant::now();
+        let lookup = tokio::select! {
+            lookup = self.routes.lookup_route_cache(profile, overrides, req) => lookup,
+            () = ctx.ct.cancelled() => return Err(JobError::Cancelled.to_string()),
+            () = tokio::time::sleep(timeout) => {
+                return Err(JobError::DeadlineExceeded(timeout).to_string());
+            }
+        };
+        let limits = JobLimits::new(timeout.saturating_sub(started.elapsed()));
+        Ok((lookup, limits))
+    }
+
+    /// A finished route only needs formatting, so it does not wait for a routing worker.
+    fn workers_for(&self, lookup: &RouteCacheLookup) -> &WorkerPool {
+        match lookup {
+            RouteCacheLookup::Hit(_) => &self.metadata_workers,
+            RouteCacheLookup::Miss(_) => self.routes.workers(),
+        }
     }
 
     async fn run_on<T, F>(
@@ -219,6 +252,7 @@ impl BrouterMcpServer {
         workers: &WorkerPool,
         ctx: &RequestContext<RoleServer>,
         class: JobClass,
+        limits: JobLimits,
         work: F,
     ) -> Result<T, String>
     where
@@ -226,12 +260,7 @@ impl BrouterMcpServer {
         F: FnOnce(&JobContext) -> Result<T, String> + Send + 'static,
     {
         workers
-            .run(
-                class,
-                JobLimits::new(self.routes.timeout()),
-                ctx.ct.cancelled(),
-                work,
-            )
+            .run(class, limits, ctx.ct.cancelled(), work)
             .await
             .map_err(|e| e.to_string())?
     }
@@ -358,48 +387,19 @@ impl BrouterMcpServer {
         let alt = req.alternative_idx;
         let has_heading = req.heading.is_some();
 
-        let lookup = tokio::select! {
-            lookup = self.routes.lookup_route_cache(&profile_name, &overrides, &req) => lookup,
-            () = ctx.ct.cancelled() => return Err("request cancelled".to_owned()),
-        };
-        let prepared = match lookup {
-            brouter_service::RouteCacheLookup::Hit(routed) => {
-                let metadata_workers = self.metadata_workers.clone();
-                let config_url = config.ui_base_url.clone();
-                return metadata_workers
-                    .run(
-                        JobClass::Normal,
-                        JobLimits::new(self.routes.timeout()),
-                        ctx.ct.cancelled(),
-                        move |_job| {
-                            summarize_route(
-                                routed.output,
-                                &profile_name,
-                                alt,
-                                &permalink_waypoints,
-                                &nogos_input,
-                                &nogo_polygons_input,
-                                &overrides,
-                                has_heading,
-                                has_polylines,
-                                max_turns,
-                                include_gpx,
-                                include_geojson,
-                                config_url.as_deref(),
-                            )
-                        },
-                    )
-                    .await
-                    .map_err(|e| e.to_string())?;
-            }
-            brouter_service::RouteCacheLookup::Miss(prepared) => prepared,
-        };
-
-        self.run_routing(ctx, class, move |job| {
-            let output = routes
-                .route_with_lookup(job, &profile_name, &overrides, &mut req, prepared)
-                .map_err(route_error_message)?
-                .output;
+        let (lookup, limits) = self
+            .lookup_route(ctx, &profile_name, &overrides, &req)
+            .await?;
+        self.run_on(self.workers_for(&lookup), ctx, class, limits, move |job| {
+            let output = match lookup {
+                RouteCacheLookup::Hit(routed) => routed.output,
+                RouteCacheLookup::Miss(prepared) => {
+                    routes
+                        .route_with_lookup(job, &profile_name, &overrides, &mut req, prepared)
+                        .map_err(route_error_message)?
+                        .output
+                }
+            };
             summarize_route(
                 output,
                 &profile_name,
@@ -1035,8 +1035,12 @@ impl BrouterMcpServer {
         let filename = req.filename;
         let overwrite = req.overwrite;
 
+        let (lookup, limits) = self
+            .lookup_route(&ctx, &route.profile, &route.profile_overrides, &routing_req)
+            .await?;
+
         let resp = self
-            .run_routing(&ctx, class, move |job| {
+            .run_on(self.workers_for(&lookup), &ctx, class, limits, move |job| {
                 // Pin export_dir and pre-check destination once before running expensive routing.
                 let export_dir = config.export_dir.as_deref().ok_or_else(|| {
                     "GPX file export is disabled; start the server with --export-dir <DIR>"
@@ -1044,15 +1048,21 @@ impl BrouterMcpServer {
                 })?;
                 let pinned = Self::pin_and_precheck_export_dir(export_dir, &filename, overwrite)?;
 
-                let output = routes
-                    .route(
-                        job,
-                        &route.profile,
-                        &route.profile_overrides,
-                        &mut routing_req,
-                    )
-                    .map_err(route_error_message)?
-                    .output;
+                let output = match lookup {
+                    RouteCacheLookup::Hit(routed) => routed.output,
+                    RouteCacheLookup::Miss(prepared) => {
+                        routes
+                            .route_with_lookup(
+                                job,
+                                &route.profile,
+                                &route.profile_overrides,
+                                &mut routing_req,
+                                prepared,
+                            )
+                            .map_err(route_error_message)?
+                            .output
+                    }
+                };
                 let track = output
                     .track
                     .as_ref()

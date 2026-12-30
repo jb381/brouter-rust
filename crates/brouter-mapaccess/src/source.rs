@@ -828,6 +828,8 @@ mod native {
                     if let Ok(mut guard) = self.segments_list_cache.write()
                         && guard.as_ref().is_some_and(|entry| entry.revision <= seen_revision)
                     {
+                        // A scan that is still running may have seen the old files.
+                        self.segments_list_epoch.fetch_add(1, Ordering::AcqRel);
                         *guard = None;
                     }
                     None
@@ -851,7 +853,13 @@ mod native {
                 .name("segment-list-refresh".into())
                 .spawn(move || {
                     let _reset = reset;
-                    let _ = source.scan_and_install_segments_list(epoch);
+                    let _scan = source
+                        .segments_list_scan
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if source.segments_list_epoch.load(Ordering::Acquire) == epoch {
+                        let _ = source.scan_and_install_segments_list(epoch);
+                    }
                 });
         }
 
@@ -1102,6 +1110,7 @@ mod native {
                 && let Some(cached) = guard.osm.get(&key)
                 && cached.stamp == stamp
             {
+                self.check_listing_covers(&base, &stamp);
                 return cached.open(expected_lookup_version).map(Some);
             }
             let mut guard = self
@@ -1114,6 +1123,7 @@ mod native {
             if let Some(cached) = guard.osm.get(&key)
                 && cached.stamp == stamp
             {
+                self.check_listing_covers(&base, &stamp);
                 return cached.open(expected_lookup_version).map(Some);
             }
             let (actual_stamp, pf) =
