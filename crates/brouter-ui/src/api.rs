@@ -2264,11 +2264,16 @@ impl PermalinkState {
 
     /// Bounding box `(west, south, east, north)` around the linked stops.
     pub fn waypoint_bounds(&self) -> Option<(f64, f64, f64, f64)> {
-        self.waypoints.iter().fold(None, |acc, p| {
-            let (w, s, e, n) = acc.unwrap_or((p.lon, p.lat, p.lon, p.lat));
-            Some((w.min(p.lon), s.min(p.lat), e.max(p.lon), n.max(p.lat)))
-        })
+        stop_bounds(&self.waypoints)
     }
+}
+
+/// Bounding box `(west, south, east, north)` around stops.
+pub fn stop_bounds(stops: &[WaypointPt]) -> Option<(f64, f64, f64, f64)> {
+    stops.iter().fold(None, |acc, p| {
+        let (w, s, e, n) = acc.unwrap_or((p.lon, p.lat, p.lon, p.lat));
+        Some((w.min(p.lon), s.min(p.lat), e.max(p.lon), n.max(p.lat)))
+    })
 }
 
 /// Parses a `location.hash` string (with or without leading `#`) into `PermalinkState`.
