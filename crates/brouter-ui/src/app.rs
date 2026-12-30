@@ -86,7 +86,7 @@ fn handle_draw_click(state: UiState, lon: f64, lat: f64, on_waypoint: impl FnOnc
     }
 }
 
-/// An area may be finished with a double click. The second click must not add a stop.
+/// Drawing may end with a double click. The second click must not add a stop.
 fn ignore_second_click(state: UiState) {
     state.area_just_finished.set_value(true);
     set_timeout(
@@ -1400,7 +1400,10 @@ pub fn App() -> impl IntoView {
                                         n => format!("{n} corners. Tap more or finish."),
                                     }}</span>
                                     <button title="Cancel (Esc)" aria-keyshortcuts="Escape"
-                                        on:click=move |_| state.draw_mode.set(DrawMode::Waypoint)
+                                        on:click=move |_| {
+                                            state.draw_mode.set(DrawMode::Waypoint);
+                                            ignore_second_click(state);
+                                        }
                                     >"Cancel"</button>
                                     <button title="Undo corner (Ctrl+Z)" aria-keyshortcuts="Control+Z Meta+Z"
                                         hidden=move || corners() == 0

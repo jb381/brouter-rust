@@ -115,7 +115,7 @@ test.describe("26 · on a small phone", () => {
   });
 });
 
-for (const way of ["the first corner", "Finish"]) {
+for (const way of ["the first corner", "Finish", "Cancel"]) {
   test(`26 · a double click on ${way} adds no stop`, async ({ page }) => {
     await setupPage(page);
     await openApp(page);
@@ -125,10 +125,11 @@ for (const way of ["the first corner", "Finish"]) {
     for (const [x, y] of [[0.6, 0.4], [0.7, 0.4], [0.7, 0.5]]) await clickMapFraction(page, x, y);
     const map = await page.locator("#brouter-map").boundingBox();
     const [x, y] = [map.x + map.width * 0.6, map.y + map.height * 0.4];
-    if (way === "Finish") await button(page, way).dblclick();
-    else await page.mouse.dblclick(x, y);
+    if (way === "the first corner") await page.mouse.dblclick(x, y);
+    else await button(page, way).dblclick();
     await expect(drawing(page)).toHaveCount(0);
-    await expect(avoid(page)).toContainText("Area 1 (3 corners)");
+    if (way === "Cancel") await expect(avoid(page).getByText(/Areas \(/)).toBeHidden();
+    else await expect(avoid(page)).toContainText("Area 1 (3 corners)");
     await expect(stops(page)).toHaveCount(0);
     await page.waitForTimeout(500);
     await clickMapFraction(page, 0.5, 0.3);

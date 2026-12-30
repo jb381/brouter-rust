@@ -392,6 +392,8 @@ impl UiState {
 
     pub fn start_area(&self) {
         self.roundtrip_open.set(false);
+        // On a phone it would cover the guidance.
+        self.roundtrip_note.set(None);
         self.draw_mode.set(DrawMode::NogoPolygon);
     }
 
