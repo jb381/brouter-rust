@@ -9,6 +9,7 @@
   let draftPolygonLayer = null;
   let routeLayer = null;
   let previewLayer = null;
+  let previewShown = false;
   let routeHitLine = null;
   let routeCache = null;
   let selection = null;
@@ -667,7 +668,8 @@
     segment.push(at(clampedEnd));
     // Update the same SVG paths while dragging, including both endpoint dots.
     if (!selection) {
-      const group = L.featureGroup().addTo(map);
+      const group = L.featureGroup();
+      if (!previewShown) group.addTo(map);
       const casing = L.polyline([], {
         ...LINE_CAPS, weight: 11, color: "#1e293b", renderer: svgRenderer,
       }).addTo(group);
@@ -968,6 +970,7 @@
       draftPolygonLayer = L.layerGroup().addTo(map);
       routeLayer = L.layerGroup().addTo(map);
       previewLayer = L.layerGroup().addTo(map);
+      previewShown = false;
       selection = null;
       poiLayer = L.layerGroup().addTo(map);
       weatherLayer = L.layerGroup().addTo(map);
@@ -1281,14 +1284,21 @@
       if (!map || !routeLayer || !previewLayer) return;
       previewLayer.clearLayers();
       if (!coordsFlat || coordsFlat.length < 4) {
+        previewShown = false;
         if (!map.hasLayer(routeLayer)) {
           routeLayer.addTo(map);
+          routeHitLine?.bringToFront();
+          selection?.group.addTo(map);
           selection?.group.bringToFront();
-          hoverMarker?.bringToFront();
         }
         return;
       }
+      // The elevation chart still belongs to the previous route, so its marks go as well.
+      previewShown = true;
       routeLayer.remove();
+      selection?.group.remove();
+      hoverMarker?.remove();
+      hoverMarker = null;
       const latlngs = flatToLatLngs(coordsFlat, 0, coordsFlat.length >> 1);
       const line = { interactive: false, renderer: vectorRenderer, ...LINE_CAPS };
       L.polyline(latlngs, { ...line, color: "#ffffff", weight: 7, opacity: 0.85 }).addTo(previewLayer);
@@ -1491,7 +1501,7 @@
 
     setHoverMarker(lon, lat, visible) {
       if (!map) return;
-      if (!visible) {
+      if (!visible || previewShown) {
         if (hoverMarker) {
           map.removeLayer(hoverMarker);
           hoverMarker = null;

@@ -41,8 +41,9 @@ use crate::wasm_engine::{EMBEDDED_PROFILES, offline_fallback_profiles};
 
 // The initial map and a round trip without a start point share the same center.
 const DEFAULT_VIEW: (u8, f64, f64) = (13, 50.109, 8.682);
-// How long the server may take before a long route also gets a preview.
-const PREVIEW_DELAY_MS: i32 = 400;
+// How long the server may take before a long route also gets a preview. Long enough that
+// quick routes and a server that is just starting do not get a second request.
+const PREVIEW_DELAY_MS: i32 = 1_000;
 
 fn sample_gpx_waypoints(coords: &[(f64, f64)], max_pts: usize) -> Vec<WaypointPt> {
     if coords.is_empty() {
@@ -786,9 +787,10 @@ pub fn App() -> impl IntoView {
                 state.loading.set(true);
 
                 if let Some(preview_ov) = preview_overrides(&wpts, &ov, alt) {
+                    // `preview=1`: the server answers only if it has a free worker right now.
                     let preview_url = build_route_url(
                         &wpts, &nogos, &polys, &prof, &preview_ov, alt, "geojson", 0,
-                    );
+                    ) + "&preview=1";
                     let signal = signal.clone();
                     let still_waiting = move || {
                         state.route_request_seq.get_untracked() == seq
@@ -851,13 +853,26 @@ pub fn App() -> impl IntoView {
                                         overrides: preview_ov,
                                         alternative_idx: alt,
                                         roundtrip: None,
+                                        preview: true,
                                     })
                                     .await;
                                 if state.route_request_seq.get_untracked() != seq {
                                     return;
                                 }
-                                if let RouteCallOutcome::Completed(Ok(b)) = preview {
-                                    state.route_preview.set(Some(Arc::new(b.route)));
+                                match preview {
+                                    RouteCallOutcome::Completed(Ok(b)) => {
+                                        state.route_preview.set(Some(Arc::new(b.route)));
+                                    }
+                                    // Profiles without a first pass cannot have a preview.
+                                    RouteCallOutcome::Completed(Err(e))
+                                        if e.contains("no guide track") => {}
+                                    // The full search starts with the same pass and would fail
+                                    // the same way, after the same wait.
+                                    RouteCallOutcome::Completed(Err(e)) => {
+                                        commit_route_result(state, active_leg_key, Err(e));
+                                        return;
+                                    }
+                                    RouteCallOutcome::Cancelled => return,
                                 }
                             }
                             let outcome = client
@@ -869,6 +884,7 @@ pub fn App() -> impl IntoView {
                                     overrides: ov,
                                     alternative_idx: alt,
                                     roundtrip: None,
+                                    preview: false,
                                 })
                                 .await;
                             if state.route_request_seq.get_untracked() != seq {
@@ -1031,6 +1047,7 @@ pub fn App() -> impl IntoView {
                                     overrides: ov,
                                     alternative_idx: alt,
                                     roundtrip: Some((radius_km, dir_deg, loop_pts)),
+                                    preview: false,
                                 })
                                 .await;
                             if state.route_request_seq.get_untracked() != seq {

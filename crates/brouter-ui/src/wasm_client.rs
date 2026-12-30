@@ -62,6 +62,8 @@ pub struct LocalRouteArgs {
     pub overrides: HashMap<String, String>,
     pub alternative_idx: u8,
     pub roundtrip: Option<(f64, f64, usize)>,
+    /// First-pass route that is only drawn, never exported.
+    pub preview: bool,
 }
 
 /// Minimal zero-dependency single-threaded oneshot channel for bridging Worker callbacks to `async`.
@@ -698,6 +700,7 @@ fn build_route_request(id: u64, args: LocalRouteArgs) -> WorkerRequest {
         overrides: args.overrides,
         alternative_idx: args.alternative_idx,
         roundtrip: args.roundtrip,
+        preview: args.preview,
     }
 }
 

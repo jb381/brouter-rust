@@ -11,7 +11,11 @@ async function fakeLongRoutes(page, { fullDelay, fullStatus = 200 }) {
   await page.route(/\/brouter\?/, async (route) => {
     const url = new URL(route.request().url());
     const preview = isPreview(url.href);
-    if (preview) seen.preview += 1;
+    if (preview) {
+      seen.preview += 1;
+      // The server may refuse a preview when it is busy.
+      expect(url.searchParams.get("preview")).toBe("1");
+    }
     try {
       if (!preview) await new Promise((r) => setTimeout(r, fullDelay));
       if (!preview && fullStatus !== 200) {
@@ -54,7 +58,7 @@ test.describe("12 · Preview for long routes", () => {
     const seen = await fakeLongRoutes(page, { fullDelay: 0 });
     await openApp(page, LONG_HASH);
     await expect(summary(page)).toContainText("112", { timeout: 15_000 });
-    await page.waitForTimeout(700);
+    await page.waitForTimeout(1300);
     expect(seen.preview).toBe(0);
   });
 
@@ -65,5 +69,30 @@ test.describe("12 · Preview for long routes", () => {
     await expect(pill(page)).toContainText("Preview");
     await expect(page.locator(".map-error-toast")).toBeVisible({ timeout: 15_000 });
     await expect(pill(page)).toHaveCount(0);
+  });
+
+  test("hides the marks of the previous route while a preview is shown", async ({ page }) => {
+    await setupPage(page);
+    await fakeLongRoutes(page, { fullDelay: 0 });
+    await openApp(page, LONG_HASH);
+    await expect(summary(page)).toContainText("112", { timeout: 15_000 });
+    const selected = page.locator(".route-selection");
+    await page.evaluate(() => window.__brouterMap.setRouteSelection(1, 5, false));
+    await expect(selected).toHaveCount(1);
+
+    await page.evaluate(() =>
+      window.__brouterMap.setRoutePreview(new Float64Array([50.11, 8.68, 49.9, 9.3, 49.79, 9.93]))
+    );
+    await expect(selected).toHaveCount(0);
+    // Dragging on the elevation chart, which still shows the previous route, draws nothing.
+    await page.evaluate(() => {
+      window.__brouterMap.setRouteSelection(2, 6, false);
+      window.__brouterMap.setHoverMarker(9.3, 49.9, true);
+    });
+    await expect(selected).toHaveCount(0);
+    await expect(page.locator('path[fill="#f59e0b"]')).toHaveCount(0);
+
+    await page.evaluate(() => window.__brouterMap.setRoutePreview(new Float64Array()));
+    await expect(selected).toHaveCount(1);
   });
 });
