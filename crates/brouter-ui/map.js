@@ -1637,6 +1637,12 @@
             marker.setTooltipContent(tip);
             Object.assign(rec, { tip, name, title });
             marker.getElement()?.setAttribute("aria-label", name);
+            // The place name can arrive while the popup is open.
+            if (stopPopup?.index === idx) {
+              const box = stopPopup.getElement();
+              box.setAttribute("aria-label", name);
+              box.querySelector(".poi-popup-title").textContent = title;
+            }
           }
           if (rec.locked !== isLockedEnd) {
             changed = true;

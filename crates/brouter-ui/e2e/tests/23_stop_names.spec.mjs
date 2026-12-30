@@ -193,12 +193,19 @@ test.describe("23 · Stop names", () => {
     await expect(names(page)).toHaveCount(0);
     const before = { routes: calls.routes, hash: await page.evaluate(() => location.hash) };
 
+    const popup = page.getByRole("dialog", { name: /^Destination/ });
+    await page.locator(".brouter-wpt-icon.wpt-end").click();
+    await expect(popup).toHaveAccessibleName("Destination");
+
     // The answer must not take the focus away from the row it renames.
     const up = page.locator(".stops .wpt-row").nth(1).getByTitle("Move waypoint up");
     await up.focus();
     await held[0].fulfill(answer(place(b, { name: "<b>Café</b>" })));
     await expect(names(page)).toHaveText(["<b>Café</b>, Musterstadt"]);
     await expect(up).toBeFocused();
+    await expect(popup).toHaveAccessibleName("Destination: <b>Café</b>, Musterstadt");
+    await expect(popup.locator(".poi-popup-title")).toHaveText("Destination: <b>Café</b>, Musterstadt");
+    await popup.getByRole("button", { name: "Close popup" }).click();
     await page.locator(".brouter-wpt-icon.wpt-end").hover();
     await expect(page.locator(".leaflet-tooltip")).toHaveText(
       "Destination: <b>Café</b>, Musterstadt (drag to move, right-click to remove)"

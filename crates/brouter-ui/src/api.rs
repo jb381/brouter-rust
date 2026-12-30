@@ -538,19 +538,34 @@ fn photon_street(feature: &serde_json::Value) -> Option<String> {
     })
 }
 
-/// Place name or street address, plus the town unless the place already says it:
-/// "Frankfurt Hauptbahnhof" needs no "Frankfurt am Main". Short words like "Bad" prove nothing.
+/// Whether the words of `place` include the town. "Frankfurt" stands for "Frankfurt am Main",
+/// but "Sankt" not for "Sankt Augustin", and "Berliner Straße" is not Berlin.
+fn names_town(place: &str, town: &str) -> bool {
+    let words = |text: &str| -> Vec<String> {
+        text.split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .map(str::to_lowercase)
+            .collect()
+    };
+    let main_part: Vec<_> = town
+        .split_whitespace()
+        .take_while(|word| word.starts_with(char::is_uppercase))
+        .collect();
+    let mut town_words = words(&main_part.join(" "));
+    if town_words.is_empty() {
+        town_words = words(town);
+    }
+    !town_words.is_empty() && words(place).windows(town_words.len()).any(|part| part == town_words)
+}
+
+/// Place name or street address, plus the town unless the place already says it.
 fn photon_stop_name(feature: &serde_json::Value) -> Option<String> {
     let town = photon_text(feature, "city");
     let place = photon_text(feature, "name").or_else(|| photon_street(feature));
     let (Some(place), Some(town)) = (&place, &town) else {
         return place.or(town);
     };
-    let known = place.contains(town.as_str())
-        || town.split_whitespace().next().is_some_and(|word| {
-            word.chars().count() > 3 && place.split_whitespace().any(|part| part == word)
-        });
-    Some(if known { place.clone() } else { format!("{place}, {town}") })
+    Some(if names_town(place, town) { place.clone() } else { format!("{place}, {town}") })
 }
 
 /// Names the place at a point, or nothing if there is none close by or Photon does not answer.
@@ -3193,6 +3208,15 @@ mod tests {
         let street = serde_json::json!({ "street": "Bad Nauheimer Weg", "city": town });
         assert_eq!(name(street).as_deref(), Some("Bad Nauheimer Weg, Bad Vilbel"));
         assert_eq!(name(serde_json::json!({ "city": town })).as_deref(), Some(town));
+        for (place, town, known) in [
+            ("Berliner Straße 5", "Berlin", false),
+            ("Autohaus Meier", "Au", false),
+            ("Sankt Martin", "Sankt Augustin", false),
+            ("Bahnhof München-Pasing", "München", true),
+            ("Rathaus Frankfurt (Oder)", "Frankfurt (Oder)", true),
+        ] {
+            assert_eq!(names_town(place, town), known, "{place}, {town}");
+        }
         assert_eq!(name(serde_json::json!({ "name": " ", "country": "DE" })), None);
     }
 }
