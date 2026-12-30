@@ -214,8 +214,11 @@ test.describe("05 · Profile Editor, Parameter Overrides, Exports & GPX Import",
     await waitForRouteSummary(page);
     expect(await page.locator(".wpt-row").count()).toBeGreaterThanOrEqual(2);
 
-    // Dismiss reference overlay
-    await refPill.locator(".gpx-ref-close").click();
+    // Dismiss reference overlay. An undo takes its place until that is dismissed too.
+    await refPill.getByRole("button", { name: "Remove imported GPX parcours" }).click();
+    await expect(refPill).toHaveText(/^Removed E2E Test Track/);
+    await expect(page.locator(".parcours-pin")).toHaveCount(0);
+    await refPill.getByRole("button", { name: "Dismiss" }).click();
     await expect(refPill).toHaveCount(0);
 
     tracker.assertNoErrors();
@@ -242,7 +245,7 @@ test.describe("05 · Profile Editor, Parameter Overrides, Exports & GPX Import",
     await expect(anchors).toHaveText(["P2 End", "P3 Start"]);
     const editor = await page.locator(".active-leg-editor").elementHandle();
     await page.locator(".parcours-card").first()
-      .getByRole("button", { name: "Remove parcours segment" }).click();
+      .getByRole("button", { name: "Remove P1 Stage 1" }).click();
 
     await expect(page.locator(".parcours-card")).toHaveCount(2);
     await expect(anchors).toHaveText(["P1 End", "P2 Start"]);

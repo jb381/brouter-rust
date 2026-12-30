@@ -14,7 +14,8 @@ use crate::api::{
 };
 use crate::enrichment::{OsmPoi, PinnedPoi, PoiCategory, RouteWeatherReport};
 use crate::parcours::{
-    FreeLegKey, ParcoursSegment, ParsedGpxTrack, SavedFreeLeg, parcours_color_for_index,
+    FreeLegKey, ParcoursSegment, ParsedGpxTrack, RemovedParcours, SavedFreeLeg,
+    parcours_color_for_index,
 };
 use crate::route_cache::RouteCache;
 use crate::squadrats::{
@@ -130,6 +131,7 @@ pub struct UiState {
     pub parcours_segments: RwSignal<Vec<ParcoursSegment>>,
     pub next_parcours_id: RwSignal<u64>,
     pub free_legs: RwSignal<HashMap<FreeLegKey, SavedFreeLeg>>,
+    pub removed_parcours: RwSignal<Vec<RemovedParcours>>,
     pub active_leg: RwSignal<Option<FreeLegKey>>,
     pub batch_routing_legs: RwSignal<bool>,
     pub batch_route_gen: RwSignal<u64>,
@@ -240,6 +242,7 @@ impl UiState {
             parcours_segments: RwSignal::new(Vec::new()),
             next_parcours_id: RwSignal::new(1),
             free_legs: RwSignal::new(HashMap::new()),
+            removed_parcours: RwSignal::new(Vec::new()),
             active_leg: RwSignal::new(None),
             batch_routing_legs: RwSignal::new(false),
             batch_route_gen: RwSignal::new(0),
@@ -587,12 +590,62 @@ impl UiState {
 
     /// Resets a free leg's saved route and via-points back to unplanned state.
     pub fn reset_free_leg(&self, key: FreeLegKey) {
+        // A running batch job would otherwise write the old via-points back.
+        self.cancel_batch_routing();
+        self.snapshot_active_leg();
         if self.active_leg.get_untracked() == Some(key) {
             self.exit_free_leg(false);
         }
-        self.free_legs.update(|legs| {
-            legs.remove(&key);
+        let number = self.parcours_segments.with_untracked(|segs| {
+            segs.windows(2).position(|w| (w[0].id, w[1].id) == key)
         });
+        self.keep_for_undo(
+            format!("Cleared free leg {}", number.map_or(1, |idx| idx + 1)),
+            Vec::new(),
+            |leg_key| leg_key == key,
+        );
+    }
+
+    /// Moves the matching legs out of the plan and remembers them together with `segments`.
+    fn keep_for_undo(
+        &self,
+        what: String,
+        segments: Vec<(usize, ParcoursSegment)>,
+        is_removed: impl Fn(FreeLegKey) -> bool,
+    ) {
+        let mut removed = HashMap::new();
+        self.free_legs.update(|legs| {
+            let (gone, kept) = std::mem::take(legs)
+                .into_iter()
+                .partition(|&(key, _)| is_removed(key));
+            removed = gone;
+            *legs = kept;
+        });
+        self.removed_parcours.update(|stack| {
+            stack.push(RemovedParcours { what, segments, legs: removed });
+        });
+    }
+
+    /// Puts back what the last removal took away. Segments and legs added since then stay,
+    /// but a leg that was planned again is replaced by the removed one.
+    pub fn undo_parcours_removal(&self) {
+        let Some(last) = self.removed_parcours.try_update(Vec::pop).flatten() else {
+            return;
+        };
+        self.cancel_batch_routing();
+        self.snapshot_active_leg();
+        self.parcours_segments.update(|list| {
+            for (idx, seg) in last.segments {
+                list.insert(idx.min(list.len()), seg);
+            }
+        });
+        // The open leg is replaced by the restored one, or a restored segment now splits it.
+        if let Some(active) = self.active_leg.get_untracked()
+            && (last.legs.contains_key(&active) || self.leg_anchor_coords(active).is_none())
+        {
+            self.exit_free_leg(false);
+        }
+        self.free_legs.update(|legs| legs.extend(last.legs));
     }
 
     pub fn movable_waypoints(&self) -> std::ops::Range<usize> {
@@ -757,14 +810,17 @@ impl UiState {
         };
 
         // Invalidate cached routes for legs adjacent to the reversed segment
-        self.free_legs.update(|legs| {
+        let invalidate = |legs: &mut HashMap<FreeLegKey, SavedFreeLeg>| {
             for (&(from_id, to_id), leg) in legs.iter_mut() {
                 if from_id == id || to_id == id {
                     leg.clear_route();
                     leg.error = None;
                 }
             }
-        });
+        };
+        self.free_legs.update(invalidate);
+        self.removed_parcours
+            .update(|stack| stack.iter_mut().for_each(|removed| invalidate(&mut removed.legs)));
 
         // If the currently active leg touches this segment, update its anchor coordinates immediately
         if let Some(active @ (from_id, to_id)) = self.active_leg.get_untracked()
@@ -786,16 +842,18 @@ impl UiState {
     /// Removes the parcours segment at `idx` and cleans up legs referencing it.
     pub fn remove_parcours_segment(&self, idx: usize) {
         self.cancel_batch_routing();
+        self.snapshot_active_leg();
 
-        let mut removed_id = None;
+        let mut removed = None;
         self.parcours_segments.update(|list| {
             if idx < list.len() {
-                removed_id = Some(list.remove(idx).id);
+                removed = Some(list.remove(idx));
             }
         });
-        let Some(id) = removed_id else {
+        let Some(seg) = removed else {
             return;
         };
+        let id = seg.id;
 
         if let Some((from_id, to_id)) = self.active_leg.get_untracked()
             && (from_id == id || to_id == id)
@@ -803,19 +861,27 @@ impl UiState {
             self.exit_free_leg(false);
         }
 
-        self.free_legs.update(|legs| {
-            legs.retain(|&(from_id, to_id), _| from_id != id && to_id != id);
-        });
+        self.keep_for_undo(
+            format!("Removed {}", seg.name),
+            vec![(idx, seg)],
+            |(from_id, to_id)| from_id == id || to_id == id,
+        );
     }
 
     /// Clears all imported parcours segments and planned free legs.
     pub fn clear_parcours(&self) {
         self.cancel_batch_routing();
+        self.snapshot_active_leg();
         if self.active_leg.get_untracked().is_some() {
             self.exit_free_leg(false);
         }
-        self.parcours_segments.set(Vec::new());
-        self.free_legs.update(|legs| legs.clear());
+        let mut segments = Vec::new();
+        self.parcours_segments.update(|list| segments = std::mem::take(list));
+        let what = match segments.as_slice() {
+            [seg] => format!("Removed {}", seg.name),
+            _ => "Cleared race plan".to_owned(),
+        };
+        self.keep_for_undo(what, segments.into_iter().enumerate().collect(), |_| true);
     }
 }
 
@@ -1266,6 +1332,107 @@ mod tests {
             state.exit_free_leg(true);
             assert_eq!(state.route.get_untracked(), None);
             assert!(!state.skip_next_route_calc.get_untracked());
+        });
+    }
+
+    #[test]
+    fn removing_from_the_race_plan_can_be_undone_with_legs_and_routes() {
+        let mk_route = |distance_m| {
+            Arc::new(ComputedRoute {
+                distance_m,
+                filtered_ascend_m: 0,
+                total_time_s: 60,
+                bounds: None,
+                slope_lat_lon: Vec::new(),
+                slope_run_colors: Vec::new(),
+                slope_run_counts: Vec::new(),
+                points: Vec::new(),
+                message_rows: Vec::new(),
+                highway_breakdown: Vec::new(),
+                surface_breakdown: Vec::new(),
+                climbs: Vec::new(),
+            })
+        };
+        Owner::new().with(|| {
+            let state = UiState::new();
+            let ids: Vec<u64> = ["One", "Two", "Three"]
+                .iter()
+                .zip([8.0, 8.2, 8.4])
+                .map(|(name, lon)| {
+                    state.add_parcours_segment(mk_parsed(name, &[(lon, 50.0), (lon + 0.1, 50.0)]))
+                })
+                .collect();
+            let (first, second) = ((ids[0], ids[1]), (ids[1], ids[2]));
+            let order = || {
+                state
+                    .parcours_segments
+                    .with_untracked(|segs| segs.iter().map(|s| s.id).collect::<Vec<_>>())
+            };
+            let saved = |key| {
+                state.free_legs.with_untracked(|legs| {
+                    legs.get(&key).and_then(|l| l.route.as_ref().map(|r| r.distance_m))
+                })
+            };
+            let what = || state.removed_parcours.with_untracked(|s| s.last().map(|r| r.what.clone()));
+
+            for (key, distance_m) in [(first, 111), (second, 222)] {
+                assert!(state.select_free_leg(key).is_some());
+                state.route.set(Some(mk_route(distance_m)));
+            }
+
+            // Clearing while a leg is open keeps that leg's newest route and via-points.
+            state.add_waypoint_point(8.35, 50.1);
+            state.route.set(Some(mk_route(223)));
+            let batch = state.batch_route_gen.get_untracked();
+            let request = state.route_request_seq.get_untracked();
+            state.clear_parcours();
+            assert!(order().is_empty() && state.free_legs.read_untracked().is_empty());
+            assert_eq!(what().as_deref(), Some("Cleared race plan"));
+            // Answers to earlier requests no longer count.
+            assert_ne!(state.batch_route_gen.get_untracked(), batch);
+            assert_ne!(state.route_request_seq.get_untracked(), request);
+
+            // Work done in between survives the undo.
+            let added = state.add_parcours_segment(mk_parsed("Four", &[(8.6, 50.0), (8.7, 50.0)]));
+            state.undo_parcours_removal();
+            assert_eq!(order(), [ids[0], ids[1], ids[2], added]);
+            assert_eq!((saved(first), saved(second)), (Some(111), Some(223)));
+            assert_eq!(state.free_legs.with_untracked(|l| l[&second].via_waypoints.len()), 1);
+            assert_eq!(what(), None);
+
+            // Two removals are undone one after the other, the newest first.
+            state.remove_parcours_segment(1);
+            state.remove_parcours_segment(0);
+            assert_eq!(order(), [ids[2], added]);
+            assert_eq!(what().as_deref(), Some("Removed One"));
+            state.undo_parcours_removal();
+            assert_eq!(what().as_deref(), Some("Removed Two"));
+            // The leg planned across the gap is closed and saved when the segment returns.
+            assert!(state.select_free_leg((ids[0], ids[2])).is_some());
+            state.route.set(Some(mk_route(333)));
+            state.undo_parcours_removal();
+            assert_eq!(state.active_leg.get_untracked(), None);
+            assert_eq!(order(), [ids[0], ids[1], ids[2], added]);
+            assert_eq!((saved(first), saved(second)), (Some(111), Some(223)));
+            assert_eq!(saved((ids[0], ids[2])), Some(333));
+
+            // A reset leg comes back too, and stops a batch that would overwrite it.
+            let batch = state.batch_route_gen.get_untracked();
+            state.reset_free_leg(second);
+            assert_ne!(state.batch_route_gen.get_untracked(), batch);
+            assert_eq!(what().as_deref(), Some("Cleared free leg 2"));
+            assert_eq!(saved(second), None);
+            assert!(state.select_free_leg(second).is_some());
+            state.undo_parcours_removal();
+            assert_eq!(state.active_leg.get_untracked(), None);
+            assert_eq!(saved(second), Some(223));
+
+            // Reversing a neighbor makes the removed leg's route wrong, but keeps its via-points.
+            state.remove_parcours_segment(1);
+            state.reverse_parcours_segment(1);
+            state.undo_parcours_removal();
+            assert_eq!((saved(first), saved(second)), (Some(111), None));
+            assert_eq!(state.free_legs.with_untracked(|l| l[&second].via_waypoints.len()), 1);
         });
     }
 }

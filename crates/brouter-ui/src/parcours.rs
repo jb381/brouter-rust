@@ -14,14 +14,15 @@ use crate::enrichment::{PinnedPoi, RouteProjectionIndex};
 
 /// High-contrast jewel/magenta/teal palette for mandatory parcours overlays,
 /// deliberately distinct from BRouter's green-blue-yellow-orange-red slope ramp.
+/// White labels sit on these colors, so each needs a contrast of at least 4.5:1.
 pub const PARCOURS_PALETTE: &[&str] = &[
     "#9333ea", // Purple
-    "#0891b2", // Cyan
+    "#0a7f9c", // Cyan
     "#db2777", // Pink / Rose
-    "#0d9488", // Teal
+    "#0f766e", // Teal
     "#7c3aed", // Violet
     "#c026d3", // Fuchsia
-    "#0284c7", // Sky
+    "#0369a1", // Sky
     "#be185d", // Crimson Rose
 ];
 
@@ -178,6 +179,15 @@ impl SavedFreeLeg {
         self.route = None;
         self.route_outdated = false;
     }
+}
+
+/// What one "remove" or "clear" in the race planner took away, kept so it can be undone.
+#[derive(Debug, Clone)]
+pub struct RemovedParcours {
+    pub what: String,
+    /// Removed segments with the position they had.
+    pub segments: Vec<(usize, ParcoursSegment)>,
+    pub legs: HashMap<FreeLegKey, SavedFreeLeg>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
