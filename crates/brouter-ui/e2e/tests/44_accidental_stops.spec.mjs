@@ -131,6 +131,25 @@ for (const touch of [false, true]) {
       tracker.assertNoErrors();
     });
 
+    test("a click beside a running search stops it, and Enter searches again", async ({ page }) => {
+      const tracker = await openRoute(page);
+      const asked = [];
+      // The first answer never comes.
+      await page.route("https://photon.komoot.io/api/*", (route) => {
+        if (asked.push(route) > 1) return route.fulfill({ json: { type: "FeatureCollection", features: [] } });
+      });
+      const input = page.getByLabel("Search places or coordinates");
+      await input.fill("place");
+      await input.press("Enter");
+      await expect(page.locator(".search-dropdown")).toBeVisible();
+      await click(page, await freeSpot(page));
+      await expect(page.locator(".search-dropdown")).toHaveCount(0);
+      await input.press("Enter");
+      await expect.poll(() => asked.length).toBe(2);
+      await expect(pins(page)).toHaveCount(2);
+      tracker.assertNoErrors();
+    });
+
     test("a double click only zooms", async ({ page }) => {
       const tracker = await openRoute(page);
       const before = stops(page);
