@@ -1943,3 +1943,92 @@ fn leg_cache_hits_after_an_added_point_renumbers_the_others() {
     );
     check(&[coords[0], coords[1], coords[5], coords[6]], 0, "deleted point");
 }
+
+/// Searching legs at the same time must not change the route, the reported error, or what the leg
+/// cache stores, and a cached leg between two searched ones must stay in place.
+#[test]
+fn parallel_legs_give_the_same_route_as_one_after_the_other() {
+    let lookups = Arc::new(
+        LookupMetadata::from_file("../../fixtures/profiles2/lookups.dat").expect("lookups"),
+    );
+    let profile = Arc::new(
+        CompiledProfile::from_file(
+            "../../fixtures/profiles2/trekking.brf",
+            Arc::clone(&lookups),
+            &HashMap::new(),
+        )
+        .expect("trekking"),
+    );
+    let (mem, coords) = build_three_corridor_rd5(&lookups);
+    let source: Arc<dyn SegmentSource> = Arc::new(mem);
+    // Legs the helper thread may take: none, one, or as many as it wants.
+    let engine = |helper_legs: usize| {
+        let asked = AtomicUsize::new(0);
+        RoutingEngine::new(Arc::clone(&source), Arc::clone(&profile)).with_leg_helper(Arc::new(
+            move || {
+                let allowed = asked.fetch_add(1, Ordering::Relaxed) < helper_legs;
+                allowed.then(|| Box::new(()) as _)
+            },
+        ))
+    };
+    let request = |stops: &[usize]| {
+        RoutingRequest::new(
+            stops
+                .iter()
+                .map(|&i| WaypointInput::from_coord(format!("p{i}"), coords[i]))
+                .collect(),
+        )
+    };
+
+    let mut requests = Vec::new();
+    for stops in [&[0, 6][..], &[0, 3, 6], &[0, 1, 5, 6, 2, 0]] {
+        let plain = request(stops);
+        let mut alternative = plain.clone();
+        alternative.alternative_idx = 1;
+        let mut heading = plain.clone();
+        heading.heading = Some(90);
+        let mut direct = plain.clone();
+        direct.waypoints[0].is_direct = true;
+        let mut nogo = plain.clone();
+        nogo.nogos
+            .push(NogoArea::circle("mid", coords[3], 120.0, None));
+        requests.extend([plain, alternative, heading, direct, nogo]);
+    }
+    for (i, req) in requests.iter().enumerate() {
+        let result = |helper_legs| {
+            engine(helper_legs)
+                .route(req)
+                .map(|r| r.formatted)
+                .map_err(|e| e.to_string())
+        };
+        let expected = result(0);
+        for helper_legs in [1, usize::MAX] {
+            assert_eq!(
+                result(helper_legs),
+                expected,
+                "request {i}, {helper_legs} helper legs"
+            );
+        }
+    }
+
+    let cache = Arc::new(TestLegCache::default());
+    let cached = engine(usize::MAX)
+        .with_route_cache(Arc::clone(&cache) as Arc<dyn brouter_core::RoutingCache>);
+    let entries = || cache.inner.lock().unwrap().entries.len();
+    let first = request(&[0, 1, 5, 6, 2]);
+    assert_eq!(
+        cached.route(&first).expect("parallel").formatted,
+        engine(0).route(&first).expect("sequential").formatted
+    );
+    assert_eq!(entries(), 3, "every leg but the first is stored");
+    // Moving the last point keeps the legs in the middle.
+    let edited = request(&[0, 1, 5, 6, 4]);
+    assert_eq!(
+        cached.route(&edited).expect("parallel").formatted,
+        engine(0).route(&edited).expect("sequential").formatted
+    );
+    assert!(
+        cache.inner.lock().unwrap().hits > 0,
+        "unchanged legs are reused"
+    );
+}

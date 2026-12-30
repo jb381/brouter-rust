@@ -20,6 +20,15 @@ pub trait BlockingWaitYielder: Send {
     fn reacquire(&mut self, cancel: &AtomicBool, deadline: Option<Instant>) -> bool;
 }
 
+/// A permit for hosts that do not limit concurrency.
+impl BlockingWaitYielder for () {
+    fn release(&mut self) {}
+
+    fn reacquire(&mut self, _cancel: &AtomicBool, _deadline: Option<Instant>) -> bool {
+        true
+    }
+}
+
 struct RequestIoContext {
     cancel: Arc<AtomicBool>,
     deadline: Option<Instant>,
@@ -66,6 +75,36 @@ pub fn enter_request_io_context(
     };
     let prev = REQUEST_IO_CTX.with(|cell| cell.borrow_mut().replace(next));
     RequestIoGuard { prev }
+}
+
+/// The cancellation flag and deadline of a request, for passing on to a helper thread.
+///
+/// The helper needs a concurrency permit of its own.
+#[derive(Debug, Clone)]
+pub struct RequestIoHandle {
+    cancel: Arc<AtomicBool>,
+    deadline: Option<Instant>,
+}
+
+impl RequestIoHandle {
+    /// Captures the current thread's request context, if it has one.
+    pub fn current() -> Option<Self> {
+        REQUEST_IO_CTX.with(|cell| {
+            cell.borrow().as_ref().map(|ctx| Self {
+                cancel: Arc::clone(&ctx.cancel),
+                deadline: ctx.deadline,
+            })
+        })
+    }
+
+    /// Installs `permit` and the captured context, if any, on the current thread until the guard
+    /// is dropped, which also gives the permit back.
+    pub fn enter(this: Option<&Self>, permit: Box<dyn BlockingWaitYielder>) -> RequestIoGuard {
+        let (cancel, deadline) = this.map_or_else(Default::default, |handle| {
+            (Arc::clone(&handle.cancel), handle.deadline)
+        });
+        enter_request_io_context(cancel, deadline, Some(permit))
+    }
 }
 
 /// Returns `true` if the current thread has an active request context whose cancellation
@@ -186,4 +225,29 @@ pub fn with_yielded_permit<R>(f: impl FnOnce() -> R) -> (R, bool) {
 
     drop(restore);
     (out, active)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn helper_threads_share_cancellation_and_deadline() {
+        assert!(RequestIoHandle::current().is_none());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let deadline = Instant::now() + std::time::Duration::from_secs(60);
+        let _guard = enter_request_io_context(Arc::clone(&cancel), Some(deadline), None);
+        let handle = RequestIoHandle::current().unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                {
+                    let _guard = RequestIoHandle::enter(Some(&handle), Box::new(()));
+                    assert_eq!(current_request_deadline(), Some(deadline));
+                    signal_request_cancelled();
+                }
+                assert!(!current_request_cancelled());
+            });
+        });
+        assert!(current_request_cancelled());
+    }
 }

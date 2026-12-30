@@ -1445,6 +1445,14 @@ impl NodesCache {
             .get(&key)
             .map_or(3, |entry| entry.file.elevation_type)
     }
+
+    /// The elevation type of every 1°×1° tile this cache has opened and found a file for.
+    pub fn elevation_types(&self) -> impl Iterator<Item = ((i32, i32), u8)> + '_ {
+        self.osm_files
+            .iter()
+            .filter(|(_, entry)| entry.file.filename.is_some())
+            .map(|(&key, entry)| (key, entry.file.elevation_type))
+    }
 }
 
 #[cfg(test)]

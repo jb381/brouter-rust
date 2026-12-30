@@ -18,6 +18,8 @@ pub use config::{
     WaypointInput,
 };
 pub use cache::{LegCacheKey, RoutingCache};
+#[cfg(not(target_arch = "wasm32"))]
+pub use engine::LegHelper;
 pub use engine::{AltRefCache, PointInfo, RouteOutput, RoutingEngine};
 pub use error::{Result, RoutingError};
 pub use format::{format_csv, format_geojson, format_gpx, format_kml, format_track};

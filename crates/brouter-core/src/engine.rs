@@ -3,11 +3,17 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{Mutex, PoisonError};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
 use brouter_expressions::{CompiledProfile, NodeEvaluator, WayEvaluator};
+#[cfg(not(target_arch = "wasm32"))]
+use brouter_mapaccess::io_context::{BlockingWaitYielder, RequestIoHandle};
 use brouter_mapaccess::{
     GraphArena, LinkId, MatchedWaypoint, NodeId, NodePairSet, NodesCache, SegmentSource,
     TransferNode, WaypointType,
@@ -269,6 +275,22 @@ impl<S: SearchModelState> SearchScratch<S> {
     }
 }
 
+/// Asks the host for a second thread for the next leg. The returned permit is held while that leg
+/// is searched; `None` means there is no spare capacity right now.
+#[cfg(not(target_arch = "wasm32"))]
+pub type LegHelper = Arc<dyn Fn() -> Option<Box<dyn BlockingWaitYielder>> + Send + Sync>;
+
+/// One leg's search result plus the island pairs that search collected.
+type LegOutcome = (Result<OsmTrack>, NodePairSet);
+
+/// Outcomes of legs searched at the same time, indexed by leg, and the elevation type of every
+/// degree tile the helper thread opened.
+#[derive(Default)]
+struct ParallelLegs {
+    outcomes: Vec<Option<LegOutcome>>,
+    elevation_types: HashMap<(i32, i32), u8>,
+}
+
 /// Per-request scratch split by monomorphized `PathState` lane.
 #[derive(Debug)]
 struct EngineScratch {
@@ -475,6 +497,8 @@ pub struct RoutingEngine {
     profile: Arc<CompiledProfile>,
     cancel: Arc<AtomicBool>,
     now_ms: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    leg_helper: Option<LegHelper>,
     route_cache: Option<Arc<dyn RoutingCache>>,
 }
 
@@ -496,6 +520,8 @@ impl RoutingEngine {
             profile,
             cancel: Arc::new(AtomicBool::new(false)),
             now_ms: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            leg_helper: None,
             route_cache: None,
         }
     }
@@ -504,6 +530,15 @@ impl RoutingEngine {
     #[must_use]
     pub fn with_route_cache(mut self, cache: Arc<dyn RoutingCache>) -> Self {
         self.route_cache = Some(cache);
+        self
+    }
+
+    /// Lets the final route search two legs at the same time while `helper` grants it. Without
+    /// one, legs are searched one after the other; the route is the same either way.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn with_leg_helper(mut self, helper: LegHelper) -> Self {
+        self.leg_helper = Some(helper);
         self
     }
 
@@ -848,11 +883,12 @@ impl RoutingEngine {
 
     fn check_cancel_and_timeout(
         &self,
+        ctx: &SearchContext,
         timeout_ms: Option<u64>,
         #[cfg(not(target_arch = "wasm32"))] pass_start: Instant,
         clock_start_ms: Option<u64>,
     ) -> Result<()> {
-        if self.cancel.load(AtomicOrdering::Relaxed) {
+        if self.cancel.load(AtomicOrdering::Relaxed) || ctx.earlier_leg_failed() {
             return Err(RoutingError::Cancelled);
         }
         if let Some(limit_ms) = timeout_ms {
@@ -906,6 +942,119 @@ impl RoutingEngine {
     fn do_routing(&self, req: &RoutingRequest) -> Result<RouteOutput> {
         let (track, turn_instruction_mode, alt_target) = self.do_routing_track(req)?;
         Ok(self.routed_output(track, turn_instruction_mode, alt_target, req))
+    }
+
+    /// Searches `legs` on the caller's thread and, while [`LegHelper`] grants it, on a second one.
+    ///
+    /// The first leg runs on the caller's state because it continues from the graph that waypoint
+    /// matching wove. Every later leg starts from an empty graph, so the helper thread with its
+    /// own graph finds the same route. If a leg fails, legs after it may have no usable outcome.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
+    fn search_legs_parallel(
+        &self,
+        legs: &[usize],
+        matched: &[MatchedWaypoint],
+        cfg: &RoutingConfig,
+        ref_tracks: &[Option<OsmTrack>],
+        model: &PathModel,
+        ctx: &mut SearchContext,
+        cache: &mut NodesCache,
+        way_eval: &mut WayEvaluator,
+        node_eval: &mut NodeEvaluator,
+        island_pairs: &NodePairSet,
+        scratch: &mut EngineScratch,
+    ) -> ParallelLegs {
+        let Some((leg_helper, first_permit)) = self
+            .leg_helper
+            .as_ref()
+            .and_then(|helper| Some((helper, helper()?)))
+        else {
+            return ParallelLegs::default();
+        };
+        let heading = ctx.start_direction;
+        let nogos = ctx.all_nogos().to_vec();
+        let io_context = RequestIoHandle::current();
+        let next = AtomicUsize::new(1);
+        let claim = || {
+            legs.get(next.fetch_add(1, AtomicOrdering::Relaxed))
+                .copied()
+        };
+        let first_failed = Arc::new(AtomicUsize::new(usize::MAX));
+        let found = Mutex::new(ParallelLegs {
+            outcomes: (1..matched.len()).map(|_| None).collect(),
+            elevation_types: HashMap::new(),
+        });
+        let lock = || found.lock().unwrap_or_else(PoisonError::into_inner);
+
+        let search = |leg: usize,
+                      model: &PathModel,
+                      ctx: &mut SearchContext,
+                      cache: &mut NodesCache,
+                      way_eval: &mut WayEvaluator,
+                      node_eval: &mut NodeEvaluator,
+                      scratch: &mut EngineScratch| {
+            let mut pairs = island_pairs.clone();
+            ctx.earlier_failure = Some((Arc::clone(&first_failed), leg));
+            let res = self.search_routed_leg(
+                &matched[leg],
+                &matched[leg + 1],
+                cfg.inverse_routing,
+                leg == 0 && heading.is_some(),
+                ref_tracks[leg].as_ref(),
+                model,
+                ctx,
+                cache,
+                way_eval,
+                node_eval,
+                &mut pairs,
+                scratch,
+            );
+            ctx.earlier_failure = None;
+            if res.is_err() {
+                first_failed.fetch_min(leg, AtomicOrdering::Relaxed);
+            }
+            lock().outcomes[leg] = Some((res, pairs));
+        };
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut ctx =
+                    SearchContext::new(Arc::clone(&self.profile), cfg.clone(), nogos, heading);
+                let mut cache = NodesCache::new(
+                    Arc::clone(&self.source),
+                    self.profile.lookups.lookup_version,
+                    false,
+                );
+                let model = PathModel::from_profile(&self.profile);
+                let mut way_eval = WayEvaluator::new(Arc::clone(&self.profile));
+                let mut node_eval = NodeEvaluator::new(Arc::clone(&self.profile));
+                let mut scratch = EngineScratch::new();
+                // Asking again before every leg hands the core to a waiting request.
+                let mut permit = Some(first_permit);
+                while let Some(permit) = permit.take().or_else(|| leg_helper())
+                    && let Some(leg) = claim()
+                {
+                    let _held = RequestIoHandle::enter(io_context.as_ref(), permit);
+                    search(
+                        leg,
+                        &model,
+                        &mut ctx,
+                        &mut cache,
+                        &mut way_eval,
+                        &mut node_eval,
+                        &mut scratch,
+                    );
+                }
+                lock().elevation_types.extend(cache.elevation_types());
+            });
+            let mut leg = legs.first().copied();
+            while let Some(current) = leg {
+                search(current, model, ctx, cache, way_eval, node_eval, scratch);
+                leg = claim();
+            }
+        });
+        found.into_inner().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn do_routing_track(
@@ -1053,6 +1202,66 @@ impl RoutingEngine {
                 };
                 let mut alt_leg_ids: Vec<Vec<u64>> = Vec::with_capacity(n_legs);
 
+                // The first leg starts from the graph that matching wove for all points, so
+                // its choice between equally good paths can depend on the other points.
+                // Later legs start from an empty graph and depend only on their key.
+                let use_leg_cache = is_final_alt
+                    && alt_idx == 0
+                    && !island_frozen
+                    && !request_has_direct
+                    && self.route_cache.is_some();
+                let mut leg_keys: Vec<Option<LegCacheKey>> = (0..n_legs)
+                    .map(|leg| {
+                        (use_leg_cache && leg > 0).then(|| {
+                            let ref_nodes = ref_tracks[leg].as_ref().map(|track| {
+                                let mut ids: Vec<u64> = track.node_set.iter().copied().collect();
+                                ids.sort_unstable();
+                                ids
+                            });
+                            LegCacheKey::from_request(
+                                &cfg,
+                                &req.nogos,
+                                &matched[leg],
+                                &matched[leg + 1],
+                                false,
+                                ctx.start_direction,
+                                ref_nodes.as_deref(),
+                            )
+                        })
+                    })
+                    .collect();
+                let mut cached_legs: Vec<Option<Arc<OsmTrack>>> = leg_keys
+                    .iter()
+                    .map(|key| self.route_cache.as_ref()?.get_leg(key.as_ref()?))
+                    .collect();
+
+                #[allow(unused_mut, reason = "never filled on targets without threads")]
+                let mut parallel = ParallelLegs::default();
+                #[cfg(not(target_arch = "wasm32"))]
+                if is_final_alt && self.leg_helper.is_some() && !self.profile.depends_on_order() {
+                    let legs: Vec<usize> = (0..n_legs)
+                        .filter(|&leg| {
+                            matched[leg].wpt_type != WaypointType::Direct
+                                && cached_legs[leg].is_none()
+                        })
+                        .collect();
+                    if legs.len() > 1 {
+                        parallel = self.search_legs_parallel(
+                            &legs,
+                            &matched,
+                            &cfg,
+                            &ref_tracks,
+                            &model,
+                            &mut ctx,
+                            &mut cache,
+                            &mut way_eval,
+                            &mut node_eval,
+                            &island_pairs,
+                            &mut scratch,
+                        );
+                    }
+                }
+
                 for leg in 0..n_legs {
                     let start_wp = &matched[leg];
                     let end_wp = &matched[leg + 1];
@@ -1072,36 +1281,7 @@ impl RoutingEngine {
                         continue;
                     }
 
-                    // The first leg starts from the graph that matching wove for all points, so
-                    // its choice between equally good paths can depend on the other points.
-                    // Later legs start from an empty graph and depend only on their key.
-                    let use_leg_cache = is_final_alt
-                        && alt_idx == 0
-                        && leg > 0
-                        && !island_frozen
-                        && !request_has_direct
-                        && self.route_cache.is_some();
-                    let leg_key = use_leg_cache.then(|| {
-                        let ref_nodes = ref_tracks[leg].as_ref().map(|track| {
-                            let mut ids: Vec<u64> =
-                                track.node_set.iter().copied().collect();
-                            ids.sort_unstable();
-                            ids
-                        });
-                        LegCacheKey::from_request(
-                            &cfg,
-                            &req.nogos,
-                            start_wp,
-                            end_wp,
-                            heading_valid,
-                            ctx.start_direction,
-                            ref_nodes.as_deref(),
-                        )
-                    });
-                    let cached_leg = leg_key
-                        .as_ref()
-                        .and_then(|key| self.route_cache.as_ref()?.get_leg(key));
-                    let leg_res = if let Some(cached) = cached_leg {
+                    let leg_res = if let Some(cached) = cached_legs[leg].take() {
                         if self.cancel.load(AtomicOrdering::Relaxed) {
                             return Err(RoutingError::Cancelled);
                         }
@@ -1119,22 +1299,29 @@ impl RoutingEngine {
                         )?;
                         Ok(Some(seg))
                     } else if is_final_alt {
-                        match self.search_routed_leg(
-                            start_wp,
-                            end_wp,
-                            cfg.inverse_routing,
-                            heading_valid,
-                            ref_tracks[leg].as_ref(),
-                            &model,
-                            &mut ctx,
-                            &mut cache,
-                            &mut way_eval,
-                            &mut node_eval,
-                            &mut island_pairs,
-                            &mut scratch,
-                        ) {
+                        let outcome = parallel.outcomes.get_mut(leg).and_then(Option::take);
+                        let res = if let Some((res, pairs)) = outcome {
+                            island_pairs = pairs;
+                            res
+                        } else {
+                            self.search_routed_leg(
+                                start_wp,
+                                end_wp,
+                                cfg.inverse_routing,
+                                heading_valid,
+                                ref_tracks[leg].as_ref(),
+                                &model,
+                                &mut ctx,
+                                &mut cache,
+                                &mut way_eval,
+                                &mut node_eval,
+                                &mut island_pairs,
+                                &mut scratch,
+                            )
+                        };
+                        match res {
                             Ok(seg) => {
-                                if let Some(key) = leg_key {
+                                if let Some(key) = leg_keys[leg].take() {
                                     pending_legs.push((key, Arc::new(seg.clone())));
                                 }
                                 Ok(Some(seg))
@@ -1209,11 +1396,13 @@ impl RoutingEngine {
 
                     // Per-point elevation filter (1-sec LiDAR => 5m, 3-sec SRTM => 10m)
                     tt.recalc_stats_with_filter(|c| {
-                        if cache.elevation_type(c.ilon, c.ilat) == 1 {
-                            5.0
-                        } else {
-                            10.0
-                        }
+                        let tile = (c.ilon / 1_000_000, c.ilat / 1_000_000);
+                        let elevation_type = parallel
+                            .elevation_types
+                            .get(&tile)
+                            .copied()
+                            .unwrap_or_else(|| cache.elevation_type(c.ilon, c.ilat));
+                        if elevation_type == 1 { 5.0 } else { 10.0 }
                     });
                     if let Some(last_wp) = matched.last_mut() {
                         last_wp.index_in_track = tt.nodes.len().saturating_sub(1);
@@ -1524,7 +1713,7 @@ impl RoutingEngine {
                     )? {
                         return collect_guide_ref_nodes(
                             self,
-                            ctx.config.timeout_ms,
+                            ctx,
                             start_wp,
                             end_wp,
                             &guide.steps,
@@ -1551,14 +1740,7 @@ impl RoutingEngine {
             island_pairs,
             scratch,
         )?;
-        collect_guide_ref_nodes(
-            self,
-            ctx.config.timeout_ms,
-            start_wp,
-            end_wp,
-            &guide.steps,
-            &cache.arena,
-        )
+        collect_guide_ref_nodes(self, ctx, start_wp, end_wp, &guide.steps, &cache.arena)
     }
 
     /// Validates a reversed inverse `SearchGuide` in forward direction on the existing
@@ -1670,6 +1852,7 @@ impl RoutingEngine {
         for (step_idx, step) in steps.iter().enumerate() {
             if (step_idx & 255) == 0 {
                 self.check_cancel_and_timeout(
+                    ctx,
                     timeout_ms,
                     #[cfg(not(target_arch = "wasm32"))]
                     pass_start,
@@ -1980,6 +2163,7 @@ impl RoutingEngine {
         for (step_idx, edge) in guide_edges.iter().enumerate() {
             if (step_idx & 255) == 0 {
                 self.check_cancel_and_timeout(
+                    ctx,
                     timeout_ms,
                     #[cfg(not(target_arch = "wasm32"))]
                     pass_start,
@@ -2324,6 +2508,7 @@ impl RoutingEngine {
         while let Some(path_idx) = open_set.pop() {
             if (nodes_visited & 1023) == 0 {
                 self.check_cancel_and_timeout(
+                    ctx,
                     timeout_ms,
                     #[cfg(not(target_arch = "wasm32"))]
                     pass_start,
@@ -2879,7 +3064,7 @@ fn build_start_path<M: SearchModel>(
 
 fn collect_guide_ref_nodes(
     engine: &RoutingEngine,
-    timeout_ms: Option<u64>,
+    ctx: &SearchContext,
     start_wp: &MatchedWaypoint,
     end_wp: &MatchedWaypoint,
     steps: &[SearchStep],
@@ -2901,7 +3086,8 @@ fn collect_guide_ref_nodes(
     for (step_idx, step) in steps.iter().enumerate() {
         if (step_idx & 255) == 0 {
             engine.check_cancel_and_timeout(
-                timeout_ms,
+                ctx,
+                ctx.config.timeout_ms,
                 #[cfg(not(target_arch = "wasm32"))]
                 pass_start,
                 clock_start_ms,
