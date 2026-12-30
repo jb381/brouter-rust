@@ -145,7 +145,8 @@ fn has_own_undo(el: &web_sys::HtmlElement) -> bool {
     match el.dyn_ref::<web_sys::HtmlInputElement>() {
         Some(input) => {
             matches!(input.type_().as_str(), "text" | "search" | "number")
-                && !input.value().is_empty()
+                // A number field reports unfinished text such as "-" as empty.
+                && (!input.value().is_empty() || input.validity().bad_input())
         }
         None => el.tag_name() == "TEXTAREA" || el.is_content_editable(),
     }

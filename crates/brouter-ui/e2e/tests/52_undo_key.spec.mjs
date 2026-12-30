@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { TEST_ROUTE, openApp, openPlanner, setupPage, waitForRouteSummary } from "./helpers.mjs";
+import { TEST_ROUTE, navTab, openApp, openPlanner, setupPage, waitForRouteSummary } from "./helpers.mjs";
 
 const { mid, hash } = TEST_ROUTE;
 const stops = (page) => page.locator(".stops .wpt-row");
@@ -73,6 +73,23 @@ test.describe("52 · Undo key", () => {
     await expect(stops(page)).toHaveCount(3);
     await page.keyboard.press("Control+z");
     await expect(stops(page)).toHaveCount(2);
+    tracker.assertNoErrors();
+  });
+
+  test("unfinished text in a number field is undone before the route", async ({ page }) => {
+    const tracker = await setup(page);
+    await addWrongPlace(page);
+    await navTab(page, "More").click();
+    await page.getByRole("button", { name: "Advanced profile" }).click();
+    const field = page.locator('.profile-tab input[type="number"]').first();
+    const pins = page.locator(".brouter-wpt-icon");
+    await field.press("Control+a");
+    await field.press("Delete");
+    await field.press("-");
+    expect(await field.evaluate((el) => [el.value, el.validity.badInput])).toEqual(["", true]);
+    await page.keyboard.press("Control+z");
+    expect(await field.evaluate((el) => el.validity.badInput)).toBe(false);
+    await expect(pins).toHaveCount(3);
     tracker.assertNoErrors();
   });
 
