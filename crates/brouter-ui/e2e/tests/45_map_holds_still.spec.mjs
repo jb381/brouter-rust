@@ -63,6 +63,8 @@ test.describe("phone", () => {
     await expect(pins(page)).toHaveCount(1);
     const before = await spot(pins(page).first());
     const height = await mapHeight(page);
+    // Leaflet zooms in when two taps are at most 200 ms apart, even on different places.
+    await page.waitForTimeout(300);
     await page.touchscreen.tap(250, 380);
     await waitForRouteSummary(page);
     await settle(page);
