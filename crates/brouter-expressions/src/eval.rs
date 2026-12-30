@@ -163,7 +163,8 @@ struct CachedEval {
 
 const UNSET_ENTRY: u32 = u32::MAX;
 const MAX_CACHE_ENTRIES: usize = 131_072;
-const MAX_SHARED_CACHE_ENTRIES: usize = 16_384;
+/// About 1 MiB per profile. Further ways are still cached for the length of one request.
+const MAX_SHARED_CACHE_ENTRIES: usize = 4_096;
 
 #[derive(Debug, Clone)]
 struct SharedWayEntry {
@@ -187,9 +188,6 @@ impl SharedWayCache {
     }
 
     fn insert(&mut self, entry: SharedWayEntry) {
-        if self.entries.len() >= MAX_SHARED_CACHE_ENTRIES {
-            return;
-        }
         let hash = FastBuildHasher.hash_one(entry.key.as_ref());
         if self.find(hash, &entry.key).is_some() {
             return;
@@ -230,7 +228,9 @@ pub struct WayEvaluator {
     last_entry: Option<usize>,
     last_offset: usize,
     n_outputs: usize,
-    shared: Arc<Mutex<SharedWayCache>>,
+    /// Results shared with other requests for the same compiled profile. `None` if a result can
+    /// depend on the ways evaluated before it.
+    shared: Option<Arc<Mutex<SharedWayCache>>>,
 }
 
 impl WayEvaluator {
@@ -242,7 +242,8 @@ impl WayEvaluator {
         let n_outputs = profile.way.output_var_indices.len();
         let store_outputs = profile.node_uses_way_outputs;
         let vm_stack = vec![0.0f32; profile.way.program.max_stack];
-        let shared = Arc::clone(&profile.way_eval_cache);
+        let shared = (!profile.way.reads_previous_vars)
+            .then(|| Arc::clone(&profile.way_eval_cache));
         Self {
             profile,
             vars,
@@ -366,7 +367,7 @@ impl WayEvaluator {
 
     fn import_shared(&mut self, ab: &[u8], hash: u64) -> Option<usize> {
         let found = {
-            let shared = self.shared.lock().ok()?;
+            let shared = self.shared.as_ref()?.lock().ok()?;
             shared.find(hash, ab).map(|i| {
                 let e = &shared.entries[i];
                 (
@@ -415,28 +416,25 @@ impl WayEvaluator {
         Some(index)
     }
 
-    fn publish_shared(&mut self, index: usize) {
-        let entry = &self.entries[index];
-        let outputs = if self.store_outputs {
-            let base = index * self.n_outputs * 2;
-            let len = self.n_outputs * 2;
-            if base + len <= self.outputs_slab.len() {
-                Some(self.outputs_slab[base..base + len].to_vec().into_boxed_slice())
-            } else {
-                None
-            }
-        } else {
-            None
+    fn publish_shared(&self, index: usize) {
+        let Some(mut shared) = self.shared.as_ref().and_then(|shared| shared.lock().ok()) else {
+            return;
         };
-        let shared_entry = SharedWayEntry {
+        if shared.entries.len() >= MAX_SHARED_CACHE_ENTRIES {
+            return;
+        }
+        let entry = &self.entries[index];
+        let len = self.n_outputs * 2;
+        shared.insert(SharedWayEntry {
             key: Arc::clone(&entry.key),
             fwd: entry.fwd,
             rev: entry.rev,
-            outputs,
-        };
-        if let Ok(mut shared) = self.shared.lock() {
-            shared.insert(shared_entry);
-        }
+            outputs: self
+                .store_outputs
+                .then(|| self.outputs_slab.get(index * len..(index + 1) * len))
+                .flatten()
+                .map(Box::from),
+        });
     }
 
     /// Evaluates the way expression using an O(1) direct array lookup keyed by `GraphArena`'s
@@ -1043,6 +1041,80 @@ mod tests {
             }
         }
         assert!(count >= 15, "expected >=15 profiles, got {count}");
+    }
+
+    fn encoded_ways(lookups: &LookupMetadata) -> Vec<Vec<u8>> {
+        ["cycleway", "residential", "primary", "track"]
+            .iter()
+            .map(|highway| {
+                let mut ld = lookups.way.new_lookup_data();
+                lookups.way.add_tag_to_data("highway", highway, &mut ld);
+                lookups.way.encode(&ld).unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn requests_share_way_results_without_changing_them() {
+        let lookups =
+            Arc::new(LookupMetadata::from_file("../../fixtures/profiles2/lookups.dat").unwrap());
+        let compile = |overrides: &HashMap<String, String>| {
+            CompiledProfile::from_file(
+                "../../fixtures/profiles2/trekking.brf",
+                Arc::clone(&lookups),
+                overrides,
+            )
+            .unwrap()
+        };
+        let ways = encoded_ways(&lookups);
+        let evaluate_all = |profile: &Arc<CompiledProfile>| {
+            let mut eval = WayEvaluator::new(Arc::clone(profile));
+            ways.iter()
+                .map(|ab| format!("{:?}", (eval.evaluate(false, ab), eval.evaluate(true, ab))))
+                .collect::<Vec<_>>()
+        };
+        let shared_len = |p: &CompiledProfile| p.way_eval_cache.lock().unwrap().entries.len();
+
+        let profile = Arc::new(compile(&HashMap::new()));
+        let first = evaluate_all(&profile);
+        assert_eq!(shared_len(&profile), ways.len());
+        assert_eq!(evaluate_all(&profile), first);
+        assert_eq!(shared_len(&profile), ways.len());
+        // A changed or cloned profile starts with its own empty cache.
+        let overrides = HashMap::from([("avoid_unsafe".to_owned(), "1".to_owned())]);
+        assert_eq!(shared_len(&compile(&overrides)), 0);
+        assert_eq!(shared_len(&(*profile).clone()), 0);
+    }
+
+    #[test]
+    fn way_results_that_depend_on_earlier_ways_are_not_shared() {
+        let lookups =
+            Arc::new(LookupMetadata::from_file("../../fixtures/profiles2/lookups.dat").unwrap());
+        let profile = Arc::new(
+            CompiledProfile::compile(
+                "counter",
+                "---context:global\nassign validForBikes = 1\n\
+                 ---context:way\nassign seen = add seen 1\nassign costfactor = add 1 seen\n\
+                 assign turncost = 0\n\
+                 ---context:node\nassign initialcost = 0\n",
+                Arc::clone(&lookups),
+                &HashMap::new(),
+                false,
+            )
+            .unwrap(),
+        );
+        assert!(profile.way.reads_previous_vars);
+        let ways = encoded_ways(&lookups);
+        let last_way_after = |earlier: &[Vec<u8>]| {
+            let mut eval = WayEvaluator::new(Arc::clone(&profile));
+            for ab in earlier {
+                eval.evaluate(false, ab);
+            }
+            eval.evaluate(false, &ways[3]).cost_factor
+        };
+        let alone = last_way_after(&[]);
+        assert_ne!(last_way_after(&ways[..3]), alone);
+        assert_eq!(last_way_after(&[]), alone);
     }
 
     #[test]
