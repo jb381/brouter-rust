@@ -7,6 +7,7 @@ mod components;
 mod enrichment;
 mod map_bridge;
 mod parcours;
+mod route_cache;
 mod squadrats;
 mod state;
 mod wasm_client;

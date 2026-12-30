@@ -34,6 +34,7 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tower_http::CompressionLevel;
 use tower_http::compression::CompressionLayer;
+use tower_http::compression::predicate::{DefaultPredicate, Predicate};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::services::ServeDir;
 use tower_http::trace::TraceLayer;
@@ -184,6 +185,19 @@ async fn static_cache_control_middleware(req: Request, next: Next) -> Response {
         }
     }
     resp
+}
+
+/// Only compress JSON responses on `/mcp`; plain-text errors and SSE streams stay untouched.
+fn is_json_response(
+    _status: StatusCode,
+    _version: axum::http::Version,
+    headers: &HeaderMap,
+    _extensions: &axum::http::Extensions,
+) -> bool {
+    headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.starts_with("application/json"))
 }
 
 /// Checks whether the client's `Accept-Encoding` header permits `gzip` (respecting `q=0`).
@@ -540,6 +554,12 @@ pub fn build_router_with_options(state: AppState, options: RouterOptions) -> Rou
         };
         let mcp_router = Router::new()
             .nest_service("/mcp", mcp_service)
+            // Compress single-shot JSON answers; the default predicate skips SSE and tiny bodies.
+            .layer(
+                CompressionLayer::new()
+                    .quality(CompressionLevel::Fastest)
+                    .compress_when(DefaultPredicate::new().and(is_json_response)),
+            )
             .layer(middleware::from_fn_with_state(
                 guard_state,
                 mcp_guard_middleware,
