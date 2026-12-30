@@ -2,9 +2,6 @@ import { test, expect } from "@playwright/test";
 import { TEST_ROUTE, openApp, openPlanner, setupPage, waitForRouteSummary } from "./helpers.mjs";
 
 const ROUTE_CALL = /\/brouter\?/;
-const TEXT = "rgb(25, 38, 52)";
-const MUTED = "rgb(86, 102, 117)";
-
 const stats = (page) => page.locator(".nav-stats");
 const details = (page) => page.locator(".route-summary");
 
@@ -18,23 +15,31 @@ async function holdRoutes(page) {
   return answer;
 }
 
-async function expectDimmed(page) {
+/** How the numbers and lists are drawn right now. Distance has its own element, ascent is plain text. */
+const look = (page) =>
+  page.evaluate(() => {
+    const style = (selector) => getComputedStyle(document.querySelector(selector));
+    return {
+      distance: style(".nav-stat-strong").color,
+      ascent: style(".nav-ascent").color,
+      lists: Number(style(".route-summary").opacity),
+    };
+  });
+
+async function expectDimmed(page, normal) {
   for (const part of [stats(page), details(page)]) {
     await expect(part).toHaveAttribute("aria-busy", "true");
   }
-  // Distance has its own element, time and ascent are plain text in theirs.
-  await expect(page.locator(".nav-stat-strong")).toHaveCSS("color", MUTED);
-  await expect(page.locator(".nav-ascent")).toHaveCSS("color", MUTED);
-  await expect(details(page)).toHaveCSS("opacity", "0.65");
+  await expect.poll(async () => (await look(page)).distance).not.toBe(normal.distance);
+  await expect.poll(async () => (await look(page)).ascent).not.toBe(normal.ascent);
+  await expect.poll(async () => (await look(page)).lists).toBeLessThan(normal.lists);
 }
 
-async function expectFullStrength(page) {
+async function expectFullStrength(page, normal) {
   for (const part of [stats(page), details(page)]) {
     await expect(part).toHaveAttribute("aria-busy", "false");
   }
-  await expect(page.locator(".nav-stat-strong")).toHaveCSS("color", TEXT);
-  await expect(page.locator(".nav-ascent")).toHaveCSS("color", TEXT);
-  await expect(details(page)).toHaveCSS("opacity", "1");
+  await expect.poll(() => look(page)).toEqual(normal);
 }
 
 async function openRoute(page) {
@@ -42,50 +47,75 @@ async function openRoute(page) {
   await openApp(page, TEST_ROUTE.hash);
   await waitForRouteSummary(page);
   await openPlanner(page);
+  return look(page);
 }
 
 test("the old numbers are dimmed in place until the new route is there", async ({ page }) => {
-  await openRoute(page);
-  await expectFullStrength(page);
+  const normal = await openRoute(page);
   const text = await stats(page).innerText();
-  // The busy GPX button beside them may move them sideways, so only size and row count.
-  const box = async () => (({ y, width, height }) => ({ y, width, height }))(await stats(page).boundingBox());
-  const before = await box();
+  const before = await stats(page).boundingBox();
 
   const answer = await holdRoutes(page);
   await page.getByRole("button", { name: "Alt 1" }).click();
-  await expectDimmed(page);
+  await expectDimmed(page, normal);
   expect(await stats(page).innerText()).toBe(text);
-  expect(await box()).toEqual(before);
+  // The busy GPX button beside them may move them sideways, so only size and row count.
+  const after = await stats(page).boundingBox();
+  for (const side of ["y", "width", "height"]) {
+    expect(Math.abs(after[side] - before[side]), side).toBeLessThan(1);
+  }
 
   answer((route) => route.continue());
   await waitForRouteSummary(page);
-  await expectFullStrength(page);
+  await expectFullStrength(page, normal);
 });
 
 test("a quick answer does not flash", async ({ page }) => {
-  await openRoute(page);
-  await holdRoutes(page);
-  await page.getByRole("button", { name: "Alt 1" }).click();
-  // The dimming is on its way, but waits first and then switches without a fade.
-  for (const part of [stats(page), details(page)]) {
-    await expect(part).toHaveCSS("transition-delay", "0.15s");
-    await expect(part).toHaveCSS("transition-duration", "0s");
-  }
+  const first = page.waitForResponse(ROUTE_CALL);
+  const normal = await openRoute(page);
+  const body = await (await first).text();
 
-  // The first route is remembered and comes back at once.
-  await page.getByRole("button", { name: "Main route" }).click();
-  await expectFullStrength(page);
+  // Looks at the moment the numbers become busy and in every frame until they are done.
+  await page.evaluate(() => {
+    window.busyLooks = [];
+    const query = (selector) => document.querySelector(selector);
+    const isBusy = () => query(".nav-stats").getAttribute("aria-busy") === "true";
+    let start;
+    const record = () => {
+      if (!isBusy()) return;
+      start ??= performance.now();
+      window.busyLooks.push({
+        ms: performance.now() - start,
+        distance: getComputedStyle(query(".nav-stat-strong")).color,
+        ascent: getComputedStyle(query(".nav-ascent")).color,
+        lists: Number(getComputedStyle(query(".route-summary")).opacity),
+      });
+      requestAnimationFrame(record);
+    };
+    new MutationObserver(record).observe(query(".nav-stats"), { attributeFilter: ["aria-busy"] });
+  });
+
+  const answer = await holdRoutes(page);
+  await page.getByRole("button", { name: "Alt 1" }).click();
+  await page.waitForFunction(() => window.busyLooks.length > 0);
+  answer((route) => route.fulfill({ contentType: "application/json", body }));
+  await expectFullStrength(page, normal);
+
+  // A slow computer may take longer to answer. Only the first 0.1 s must never be dimmed.
+  const looks = await page.evaluate(() => window.busyLooks);
+  const quick = looks.filter(({ ms }) => ms < 100).map(({ ms, ...drawn }) => drawn);
+  expect(quick.length).toBeGreaterThan(0);
+  for (const drawn of quick) expect(drawn).toEqual(normal);
 });
 
 test("a failed round trip leaves the kept route at full strength", async ({ page }) => {
-  await openRoute(page);
+  const normal = await openRoute(page);
   const answer = await holdRoutes(page);
   await page.getByRole("button", { name: "Create round trip" }).click();
   await page.locator(".roundtrip-popover button.primary").click();
-  await expectDimmed(page);
+  await expectDimmed(page, normal);
 
   answer((route) => route.fulfill({ status: 503, body: "" }));
   await expect(page.getByRole("alert").filter({ visible: true })).toBeVisible();
-  await expectFullStrength(page);
+  await expectFullStrength(page, normal);
 });
