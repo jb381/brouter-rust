@@ -50,6 +50,8 @@
     }
     #boot-shell #boot-retry:hover { background: #f4f6f7; }
     #boot-shell #boot-retry:focus-visible { outline: 3px solid #6b90ff; outline-offset: 2px; }
+    /* Leaflet measures the map when it starts, and Safari may still be loading style.css then. */
+    #brouter-map { position: absolute; inset: 0; }
   </style>
   <link rel="icon" type="image/png" sizes="32x32" href="assets/favicon-32.png" />
   <link rel="icon" type="image/svg+xml" href="assets/favicon.svg" />
