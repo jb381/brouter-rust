@@ -1423,6 +1423,22 @@ impl NodesCache {
         Ok(())
     }
 
+    /// Opens the per-degree tile metadata for `coords` so post-processing sees the same
+    /// `elevation_type` values that the original searches would have opened for those nodes.
+    pub fn ensure_tile_metadata_for_coords(
+        &mut self,
+        coords: impl Iterator<Item = RawCoord>,
+    ) -> Result<()> {
+        let mut seen: HashSet<(i32, i32), FastBuildHasher> = HashSet::default();
+        for c in coords {
+            let key = (c.ilon / 1_000_000, c.ilat / 1_000_000);
+            if seen.insert(key) {
+                self.ensure_osm_file(key.0, key.1)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn elevation_type(&self, ilon: i32, ilat: i32) -> u8 {
         let key = (ilon / 1_000_000, ilat / 1_000_000);
         self.osm_files

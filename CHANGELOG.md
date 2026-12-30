@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Finished-route cache**: `/brouter` and MCP reuse the finished track for identical requests, so repeated downloads and GPX/KML/GeoJSON/CSV exports of the same route no longer recompute the search, and higher alternatives reuse earlier alternatives' reference node sets. Bounded by bytes (`--route-cache-mb`, default 64 MiB, `0` disables), LRU, keyed by the parsed request, profile source snapshot and segment revision, and invalidated when either changes (segment listings are cached for 30 s so new tiles appear within 30 s, and file stamps are checked at most once per second; listing refresh runs in the background) (`brouter-service`, `brouter-core`, `brouter-mapaccess`, `brouter-server`, `brouter-mcp`).
+- **Faster edits of routes with several points**: After an edit, the server reuses the finished sections between unchanged points and calculates only the first section and the changed ones. Shares the memory limit of the finished-route cache (`--route-cache-mb`). Routes with straight-line sections and alternatives are always calculated in full (`brouter-service`, `brouter-core`, `brouter-mapaccess`).
+
 ### Changed
 - **Short routes bypass long-route queues (`brouter-service`, `brouter-server`, `brouter-mcp`)**: Requests classified cheap from their parameters (under 5 km beeline, at most 8 waypoints, small point queries or roundtrips) may use one spare express permit while all normal workers are busy, so a 2 km route no longer waits behind two 20 s routes and fails with 503. Long routes keep all normal workers, `--express-permits` defaults to 1 (0 disables), and profile uploads run on their own serialized permit so a slow profile bucket cannot occupy routing or express permits.
 

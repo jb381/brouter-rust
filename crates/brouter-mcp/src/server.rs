@@ -63,6 +63,8 @@ pub struct McpConfig {
     pub express_permits: usize,
     /// Per-call deadline covering both queue admission and worker execution.
     pub timeout: Duration,
+    /// Finished-route cache budget in bytes (`0` disables caching).
+    pub route_cache_bytes: usize,
     /// Optional base URL of the running `brouter-ui` web app (e.g. `http://127.0.0.1:17777`)
     /// used to attach clickable map permalinks to route responses.
     pub ui_base_url: Option<String>,
@@ -84,6 +86,7 @@ impl Default for McpConfig {
             max_concurrency: 4,
             express_permits: 1,
             timeout: Duration::from_secs(60),
+            route_cache_bytes: brouter_service::DEFAULT_ROUTE_CACHE_BYTES,
             ui_base_url: None,
             openapi_yaml: None,
             export_dir: None,
@@ -143,8 +146,10 @@ impl BrouterMcpServer {
         let workers =
             WorkerPool::with_express_permits(config.max_concurrency, config.express_permits);
         let timeout = config.timeout.max(Duration::from_secs(1));
+        let route_cache_bytes = config.route_cache_bytes;
         Self::with_routes(
-            RouteService::new(segments, profiles, workers, timeout),
+            RouteService::new(segments, profiles, workers, timeout)
+                .with_route_cache_bytes(route_cache_bytes),
             config,
         )
     }
@@ -353,9 +358,46 @@ impl BrouterMcpServer {
         let alt = req.alternative_idx;
         let has_heading = req.heading.is_some();
 
+        let lookup = tokio::select! {
+            lookup = self.routes.lookup_route_cache(&profile_name, &overrides, &req) => lookup,
+            () = ctx.ct.cancelled() => return Err("request cancelled".to_owned()),
+        };
+        let prepared = match lookup {
+            brouter_service::RouteCacheLookup::Hit(routed) => {
+                let metadata_workers = self.metadata_workers.clone();
+                let config_url = config.ui_base_url.clone();
+                return metadata_workers
+                    .run(
+                        JobClass::Normal,
+                        JobLimits::new(self.routes.timeout()),
+                        ctx.ct.cancelled(),
+                        move |_job| {
+                            summarize_route(
+                                routed.output,
+                                &profile_name,
+                                alt,
+                                &permalink_waypoints,
+                                &nogos_input,
+                                &nogo_polygons_input,
+                                &overrides,
+                                has_heading,
+                                has_polylines,
+                                max_turns,
+                                include_gpx,
+                                include_geojson,
+                                config_url.as_deref(),
+                            )
+                        },
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            brouter_service::RouteCacheLookup::Miss(prepared) => prepared,
+        };
+
         self.run_routing(ctx, class, move |job| {
             let output = routes
-                .route(job, &profile_name, &overrides, &mut req)
+                .route_with_lookup(job, &profile_name, &overrides, &mut req, prepared)
                 .map_err(route_error_message)?
                 .output;
             summarize_route(

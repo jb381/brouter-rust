@@ -32,7 +32,7 @@ BRouter Rust exposes an [`rmcp 3.12`](https://github.com/modelcontextprotocol/ru
 
 ## Transport 1: Streamable HTTP (`/mcp` on `brouter serve`)
 
-`brouter serve` mounts `/mcp` automatically (pass `--no-mcp` to disable it), sharing the same decoded micro-tile cache (`--tile-cache-mb`, default `128` MiB; `0` disables), `ProfileStore`, and worker concurrency semaphore as `/brouter`:
+`brouter serve` mounts `/mcp` automatically (pass `--no-mcp` to disable it), sharing the same decoded micro-tile cache (`--tile-cache-mb`, default `128` MiB; `0` disables), finished-route cache (`--route-cache-mb` / `BROUTER_ROUTE_CACHE_MB`, default `64` MiB; `0` disables; segment listings are cached for 30 s and stamps checked at most once per second, so new tiles appear within 30 s and replaced files invalidate within 1 s), `ProfileStore`, and worker concurrency semaphore as `/brouter`:
 
 ```bash
 mkdir -p ./segments ./custom-profiles ./exports

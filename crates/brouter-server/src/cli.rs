@@ -75,6 +75,12 @@ pub struct CommonRuntimeArgs {
     /// Cross-request cache budget for decoded 1/32° map tiles in MiB (0 disables)
     #[arg(long, default_value_t = 128)]
     pub tile_cache_mb: usize,
+    /// Cross-request cache budget for finished routes and alternative references in MiB
+    /// (0 disables; also reads BROUTER_ROUTE_CACHE_MB when omitted; segment listings are
+    /// cached for 30 s and stamps checked at most once per second, so new tiles appear
+    /// within 30 s and replaced files invalidate within 1 s)
+    #[arg(long)]
+    pub route_cache_mb: Option<usize>,
     /// Optional directory where MCP `export_route_gpx` is allowed to write `.gpx` files
     #[arg(long)]
     pub export_dir: Option<PathBuf>,
@@ -256,6 +262,18 @@ struct RuntimeResources {
     segments: Arc<dyn SegmentSource>,
 }
 
+fn route_cache_bytes(runtime: &CommonRuntimeArgs) -> usize {
+    let mb = runtime
+        .route_cache_mb
+        .or_else(|| {
+            std::env::var("BROUTER_ROUTE_CACHE_MB")
+                .ok()
+                .and_then(|raw| raw.trim().parse::<usize>().ok())
+        })
+        .unwrap_or(64);
+    mb.saturating_mul(1024 * 1024)
+}
+
 fn init_runtime(
     runtime: &CommonRuntimeArgs,
 ) -> Result<RuntimeResources, Box<dyn std::error::Error>> {
@@ -306,6 +324,7 @@ pub async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 profiles: store,
                 segments: seg_source,
             } = init_runtime(&runtime)?;
+            let route_cache_bytes = route_cache_bytes(&runtime);
 
             let mcp_ct = CancellationToken::new();
             let mcp = if no_mcp {
@@ -393,6 +412,7 @@ pub async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 profiles: store,
                 concurrency: Arc::new(Semaphore::new(runtime.threads.max(1))),
                 max_running_time: Duration::from_secs(runtime.timeout_secs.max(1)),
+                route_cache_bytes,
                 use_rfc_mime_type: rfc_mime_type,
                 ui_dist_dir: ui_dir,
                 mcp,
@@ -638,6 +658,7 @@ pub async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 profiles: store,
                 segments: seg_source,
             } = init_runtime(&runtime)?;
+            let mcp_route_cache_bytes = route_cache_bytes(&runtime);
             let server = BrouterMcpServer::new(
                 seg_source,
                 store as Arc<dyn ProfileRepository>,
@@ -645,6 +666,7 @@ pub async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     max_concurrency: runtime.threads.max(1),
                     express_permits: runtime.express_permits,
                     timeout: Duration::from_secs(runtime.timeout_secs.max(1)),
+                    route_cache_bytes: mcp_route_cache_bytes,
                     ui_base_url: runtime.ui_url,
                     openapi_yaml: Some(OPENAPI_YAML.to_owned()),
                     export_dir: runtime.export_dir,
