@@ -2059,18 +2059,19 @@ button.tools-toggle[aria-expanded="true"] { color: white; background: var(--acce
 .sq-layers label { min-height: 36px; }
 .sq-layers:not(.sq-pills) label + label { border-top: 1px solid var(--border); }
 .sq-layers .sq-switch { margin-left: auto; order: 1; }
-.sq-layers:not(.sq-pills) label::before {
+.sq-layers label::before {
   content: "";
+  flex: none;
   width: 14px;
   height: 14px;
   box-sizing: border-box;
   border-radius: 3px;
 }
 .sq-grid::before { border: 1px solid #778598; background: linear-gradient(#778598,#778598) center/100% 1px no-repeat, linear-gradient(#778598,#778598) center/1px 100% no-repeat; }
-.sq-yard::before { background: #eccfee; border: 2px solid #673993; }
-.sq-uber::before { border: 2px solid #2659e0; border-top-color: #f3bb29; border-left-color: #f3bb29; box-shadow: inset 0 0 0 1px #ae7f0766; }
-.sq-targets::before { border: 2px dashed #bb6505; }
-.sq-route::before { background: #abefdb; border: 2px solid var(--start); }
+.sq-yard::before { background: #ff9954; }
+.sq-uber::before { background: #ffc998; border: 2px solid #8a5a00; }
+.sq-targets::before { border: 2px dashed #663399; }
+.sq-route::before { background: #7deea9; }
 
 .sq-impact { padding: 12px 14px; border-radius: 10px; background: #e8faf3; color: #056649; }
 .sq-impact h3 { font-size: 13px; font-weight: 650; margin-bottom: 5px; }
@@ -2128,13 +2129,16 @@ button.tools-toggle[aria-expanded="true"] { color: white; background: var(--acce
   position: relative;
   flex: auto;
   justify-content: center;
-  padding: 4px 6px;
+  gap: 4px;
+  padding: 4px 5px;
   min-height: 30px;
   border: 1px solid var(--border);
   border-radius: 16px;
   font-size: 11.5px;
   color: var(--muted);
 }
+.sq-pills label::before { width: 11px; height: 11px; border-radius: 2px; }
+.sq-pills .sq-targets::before { border-width: 1px; }
 .sq-pills input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; }
 .sq-pills input:focus-visible { outline: none; }
 .sq-pills label:has(:checked) { color: var(--accent-hover); border-color: #b7d0fb; background: var(--accent-soft); }
