@@ -101,6 +101,20 @@ test.describe("53 · A reload keeps the plan", () => {
     await expect(pins(page)).toHaveText(["Radhaus"]);
     expect(warnings).toEqual([]);
 
+    // The link in another tab carries neither, while this one still has both.
+    const other = await context.newPage();
+    const otherTracker = await setupPage(other);
+    await openApp(other, new URL(page.url()).hash);
+    await openPlanner(other);
+    await waitForRouteSummary(other);
+    await expect(other.locator(".stops .wpt-row")).toHaveCount(2);
+    await expect(names(other)).toHaveCount(0);
+    await navTab(other, "Explore").click();
+    await expect(other.getByRole("button", { name: "Along route" })).toBeEnabled();
+    await expect(pins(other)).toHaveCount(0);
+    await expect(pins(page)).toHaveText(["Radhaus"]);
+    otherTracker.assertNoErrors();
+
     // A place taken off the list stays off.
     await page.getByTitle("Remove pinned POI").click();
     await page.reload();
@@ -108,15 +122,6 @@ test.describe("53 · A reload keeps the plan", () => {
     await navTab(page, "Explore").click();
     await expect(page.getByRole("button", { name: "Along route" })).toBeEnabled();
     await expect(pins(page)).toHaveCount(0);
-
-    // The link in another tab carries neither.
-    const other = await context.newPage();
-    await setupPage(other);
-    await openApp(other, new URL(page.url()).hash);
-    await openPlanner(other);
-    await waitForRouteSummary(other);
-    await expect(other.locator(".stops .wpt-row")).toHaveCount(2);
-    await expect(names(other)).toHaveCount(0);
     tracker.assertNoErrors();
   });
 
@@ -181,7 +186,7 @@ test.describe("53 · A reload keeps the plan", () => {
     });
   }
 
-  test("unreadable saved names are ignored and replaced", async ({ page }) => {
+  test("unreadable saved names and pins are ignored and replaced", async ({ page }) => {
     const { tracker } = await setup(page);
     await page.addInitScript(() => {
       if (sessionStorage.length) return;
@@ -193,6 +198,8 @@ test.describe("53 · A reload keeps the plan", () => {
     await page.reload();
     await openPlanner(page);
     await expect(names(page)).toHaveText(NAMES);
+    await navTab(page, "Explore").click();
+    await expect(pins(page)).toHaveText(["Radhaus"]);
     tracker.assertNoErrors();
   });
 
@@ -243,6 +250,7 @@ test.describe("53 · A reload keeps the plan", () => {
     await navTab(page, "Export").click();
     await downloadFrom(page, "Download GPX");
     const apps = page.locator(".app-export");
+    await expect(apps).toHaveCount(3);
     for (let i = 0; i < (await apps.count()); i++) {
       const [tab] = await Promise.all([
         page.waitForEvent("popup"),

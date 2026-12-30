@@ -687,8 +687,9 @@ pub fn App() -> impl IntoView {
     crate::state::keep_for_reload(state.stop_names, "brouter_stop_names_v1");
     crate::state::keep_for_reload(state.pinned_pois, "brouter_pinned_places_v1");
 
-    // Imported tracks are too large to keep, so the browser asks before they are lost. Without
-    // tracks there is no listener, because some browsers then skip the back/forward cache.
+    // Imported tracks are too large to keep, so the browser asks before they are lost, if the
+    // page was used since it opened. Without tracks there is no listener, because some browsers
+    // then skip the back/forward cache.
     let has_tracks = Memo::new(move |_| !state.parcours_segments.read().is_empty());
     Effect::new(move |_| {
         if has_tracks.get() {
