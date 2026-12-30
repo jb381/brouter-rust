@@ -112,6 +112,7 @@ async fn mcp_protocol_tools_and_resources_end_to_end() {
         McpConfig {
             max_concurrency: 2,
             timeout: Duration::from_secs(30),
+            route_cache_bytes: 64 * 1024 * 1024,
             ui_base_url: Some("http://127.0.0.1:17777".to_owned()),
             openapi_yaml: Some(OPENAPI_YAML.to_owned()),
             export_dir: Some(export_dir.clone()),
@@ -675,6 +676,7 @@ async fn mcp_streamable_http_stateless_mode_and_security() {
         profiles,
         concurrency: Arc::new(Semaphore::new(2)),
         max_running_time: Duration::from_secs(30),
+        route_cache_bytes: 64 * 1024 * 1024,
         use_rfc_mime_type: false,
         ui_dist_dir: None,
         mcp: Some(McpHttpConfig {
@@ -908,6 +910,7 @@ async fn mcp_streamable_http_compresses_json_but_not_sse() {
                 profiles: Arc::clone(&profiles),
                 concurrency: Arc::new(Semaphore::new(2)),
                 max_running_time: Duration::from_secs(30),
+                route_cache_bytes: 64 * 1024 * 1024,
                 use_rfc_mime_type: false,
                 ui_dist_dir: None,
                 mcp: Some(McpHttpConfig {

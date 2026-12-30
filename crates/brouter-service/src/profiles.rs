@@ -9,7 +9,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::fs::TempFileGuard;
-use crate::repository::ProfileRepository;
+use crate::repository::{ProfileRepository, ProfileSourceVersion};
 
 pub const CUSTOM_PREFIX: &str = "custom_";
 pub const SHARED_PREFIX: &str = "shared_";
@@ -29,7 +29,10 @@ const MAX_PROFILE_BYTES: usize = 512 * 1024;
 const MAX_BASE_CACHE_ENTRIES: usize = 256;
 const MAX_OVERRIDE_CACHE_ENTRIES: usize = 128;
 const MAX_MEMORY_CUSTOM_PROFILES: usize = 256;
-const MAX_DISK_CUSTOM_PROFILES: usize = 1024;
+const MAX_DISK_CUSTOM_PROFILES: usize = 20_000;
+/// How long a profile count stays valid. Other instances can add files to a shared directory,
+/// so the limit is approximate.
+const DISK_PROFILE_COUNT_TTL: Duration = Duration::from_secs(600);
 
 /// Built-in engine/parser global variables that routing or compilation may read even if a
 /// `.brf` file does not explicitly assign them in `---context:global`.
@@ -178,6 +181,22 @@ enum SourceVersion {
     Memory(u64),
 }
 
+impl From<SourceVersion> for ProfileSourceVersion {
+    fn from(version: SourceVersion) -> Self {
+        match version {
+            SourceVersion::Disk(stamp) => Self::Disk {
+                len: stamp.len,
+                modified: stamp.modified,
+                #[cfg(unix)]
+                dev: stamp.dev,
+                #[cfg(unix)]
+                ino: stamp.ino,
+            },
+            SourceVersion::Memory(gen_id) => Self::Memory(gen_id),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct CacheEntry {
     version: SourceVersion,
@@ -204,6 +223,19 @@ impl BaseCacheEntry {
     }
 }
 
+fn count_profile_files(dir: &Path) -> std::io::Result<usize> {
+    let mut count = 0;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type().is_ok_and(|ft| ft.is_file())
+            && entry.path().extension().and_then(|e| e.to_str()) == Some("brf")
+        {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
 fn collect_known_override_keys(profile: &CompiledProfile) -> HashSet<String> {
     let mut keys = HashSet::with_capacity(
         profile.way.var_names.len()
@@ -228,7 +260,7 @@ fn collect_known_override_keys(profile: &CompiledProfile) -> HashSet<String> {
 
 #[derive(Debug, Clone)]
 enum FlightOutcome {
-    Ok(Arc<CompiledProfile>),
+    Ok(Arc<CompiledProfile>, SourceVersion),
     Failed,
 }
 
@@ -262,6 +294,11 @@ impl CompileFlight {
 }
 
 type FlightKey = (CacheKey, SourceVersion);
+type BaseCompiled = (
+    Arc<CompiledProfile>,
+    Arc<HashSet<String>>,
+    SourceVersion,
+);
 
 struct FlightGuard<'a> {
     in_flight: &'a Mutex<HashMap<FlightKey, Arc<CompileFlight>>>,
@@ -433,7 +470,9 @@ pub struct ProfileStore {
     list_cache: RwLock<Option<CachedProfileList>>,
     list_epoch: AtomicU64,
     access_tick: AtomicU64,
-    disk_upload_lock: Mutex<()>,
+    /// Serializes uploads and remembers how many profiles the directory holds, because walking
+    /// a mounted bucket for every upload is slow.
+    disk_upload_lock: Mutex<Option<(Instant, usize)>>,
     max_disk_custom_profiles: usize,
     upload_seq: AtomicU64,
 }
@@ -461,7 +500,7 @@ impl ProfileStore {
             list_cache: RwLock::new(None),
             list_epoch: AtomicU64::new(0),
             access_tick: AtomicU64::new(1),
-            disk_upload_lock: Mutex::new(()),
+            disk_upload_lock: Mutex::new(None),
             max_disk_custom_profiles: MAX_DISK_CUSTOM_PROFILES,
             upload_seq: AtomicU64::new(1),
         })
@@ -715,9 +754,9 @@ impl ProfileStore {
         key: CacheKey,
         version: SourceVersion,
         compile_fn: F,
-    ) -> Result<Arc<CompiledProfile>, ProfileStoreError>
+    ) -> Result<(Arc<CompiledProfile>, SourceVersion), ProfileStoreError>
     where
-        F: FnOnce() -> Result<Arc<CompiledProfile>, ProfileStoreError>,
+        F: FnOnce() -> Result<(Arc<CompiledProfile>, SourceVersion), ProfileStoreError>,
     {
         let flight_key = (key, version);
         let (flight, is_leader) = {
@@ -735,8 +774,8 @@ impl ProfileStore {
         };
 
         if !is_leader {
-            if let FlightOutcome::Ok(profile) = flight.wait() {
-                return Ok(profile);
+            if let FlightOutcome::Ok(profile, version) = flight.wait() {
+                return Ok((profile, version));
             }
             // Leader errored or panicked; execute once directly to surface exact typed error.
             return compile_fn();
@@ -749,9 +788,9 @@ impl ProfileStore {
             finished: false,
         };
         match compile_fn() {
-            Ok(profile) => {
-                guard.finish(FlightOutcome::Ok(Arc::clone(&profile)));
-                Ok(profile)
+            Ok((profile, version)) => {
+                guard.finish(FlightOutcome::Ok(Arc::clone(&profile), version.clone()));
+                Ok((profile, version))
             }
             Err(e) => {
                 guard.finish(FlightOutcome::Failed);
@@ -765,7 +804,7 @@ impl ProfileStore {
         clean: &str,
         disk_path: Option<&Path>,
         current_ver: &SourceVersion,
-    ) -> Result<(Arc<CompiledProfile>, Arc<HashSet<String>>), ProfileStoreError> {
+    ) -> Result<BaseCompiled, ProfileStoreError> {
         if let Ok(guard) = self.base_cache.read()
             && let Some(entry) = guard.get(clean)
             && &entry.version == current_ver
@@ -775,6 +814,7 @@ impl ProfileStore {
             return Ok((
                 Arc::clone(&entry.profile),
                 Arc::clone(&entry.known_override_keys),
+                entry.version.clone(),
             ));
         }
 
@@ -782,43 +822,46 @@ impl ProfileStore {
             name: clean.to_owned(),
             overrides: Vec::new(),
         };
-        let compiled = self.singleflight_compile(base_key, current_ver.clone(), || {
-            // Re-check cache in case another thread finished just before we entered singleflight
-            if let Ok(guard) = self.base_cache.read()
-                && let Some(entry) = guard.get(clean)
-                && &entry.version == current_ver
-            {
-                return Ok(Arc::clone(&entry.profile));
-            }
-            let (src, version) = self.read_source_for_info(clean, disk_path, current_ver)?;
-            let empty = HashMap::new();
-            let compiled = Arc::new(CompiledProfile::compile(
-                clean,
-                &src,
-                Arc::clone(&self.lookups),
-                &empty,
-                false,
-            )?);
-            if let Ok(Some(latest_ver)) = self.current_source_version(clean)
-                && latest_ver == version
-            {
-                self.insert_base_entry(clean, version, Arc::clone(&compiled));
-            }
-            Ok(compiled)
-        })?;
+        let (compiled, version) =
+            self.singleflight_compile(base_key, current_ver.clone(), || {
+                // Re-check cache in case another thread finished just before we entered singleflight
+                if let Ok(guard) = self.base_cache.read()
+                    && let Some(entry) = guard.get(clean)
+                    && &entry.version == current_ver
+                {
+                    return Ok((Arc::clone(&entry.profile), entry.version.clone()));
+                }
+                let (src, version) = self.read_source_for_info(clean, disk_path, current_ver)?;
+                let empty = HashMap::new();
+                let compiled = Arc::new(CompiledProfile::compile(
+                    clean,
+                    &src,
+                    Arc::clone(&self.lookups),
+                    &empty,
+                    false,
+                )?);
+                if let Ok(Some(latest_ver)) = self.current_source_version(clean)
+                    && latest_ver == version
+                {
+                    self.insert_base_entry(clean, version.clone(), Arc::clone(&compiled));
+                }
+                Ok((compiled, version))
+            })?;
 
         if let Ok(guard) = self.base_cache.read()
             && let Some(entry) = guard.get(clean)
             && Arc::ptr_eq(&entry.profile, &compiled)
+            && entry.version == version
         {
             return Ok((
                 Arc::clone(&entry.profile),
                 Arc::clone(&entry.known_override_keys),
+                entry.version.clone(),
             ));
         }
 
         let known = Arc::new(collect_known_override_keys(&compiled));
-        Ok((compiled, known))
+        Ok((compiled, known, version))
     }
 
     fn get_or_compile_override(
@@ -827,12 +870,12 @@ impl ProfileStore {
         disk_path: Option<&Path>,
         current_ver: &SourceVersion,
         key: CacheKey,
-    ) -> Result<Arc<CompiledProfile>, ProfileStoreError> {
+    ) -> Result<(Arc<CompiledProfile>, SourceVersion), ProfileStoreError> {
         if let Ok(mut guard) = self.override_cache.lock()
             && let Some(entry) = guard.get_lru(&key)
             && &entry.version == current_ver
         {
-            return Ok(Arc::clone(&entry.profile));
+            return Ok((Arc::clone(&entry.profile), entry.version.clone()));
         }
 
         self.singleflight_compile(key.clone(), current_ver.clone(), || {
@@ -840,7 +883,7 @@ impl ProfileStore {
                 && let Some(entry) = guard.get_lru(&key)
                 && &entry.version == current_ver
             {
-                return Ok(Arc::clone(&entry.profile));
+                return Ok((Arc::clone(&entry.profile), entry.version.clone()));
             }
             let (src, version) = self.read_source_for_info(clean, disk_path, current_ver)?;
             let filtered_map: HashMap<String, String> = key.overrides.iter().cloned().collect();
@@ -860,12 +903,12 @@ impl ProfileStore {
                 guard.insert(
                     key.clone(),
                     CacheEntry {
-                        version,
+                        version: version.clone(),
                         profile: Arc::clone(&compiled),
                     },
                 );
             }
-            Ok(compiled)
+            Ok((compiled, version))
         })
     }
 
@@ -875,6 +918,16 @@ impl ProfileStore {
         name: &str,
         overrides: &HashMap<String, String>,
     ) -> Result<Arc<CompiledProfile>, ProfileStoreError> {
+        self.get_compiled_with_version(name, overrides)
+            .map(|(profile, _)| profile)
+    }
+
+    /// Loads or retrieves a cached [`CompiledProfile`] and the exact source snapshot it came from.
+    fn get_compiled_with_version(
+        &self,
+        name: &str,
+        overrides: &HashMap<String, String>,
+    ) -> Result<(Arc<CompiledProfile>, SourceVersion), ProfileStoreError> {
         let clean = Self::validate_id(name)?;
         let Some((disk_path, current_ver)) = self.current_source_info(clean)? else {
             return Err(ProfileStoreError::NotFound(clean.to_owned()));
@@ -883,12 +936,12 @@ impl ProfileStore {
         if overrides.is_empty() {
             return self
                 .get_or_compile_base(clean, disk_path.as_deref(), &current_ver)
-                .map(|(profile, _)| profile);
+                .map(|(profile, _, version)| (profile, version));
         }
 
         // Always resolve/cache the base profile first (shared RwLock read on hit, singleflight on miss).
         match self.get_or_compile_base(clean, disk_path.as_deref(), &current_ver) {
-            Ok((base_profile, known_keys)) => {
+            Ok((base_profile, known_keys, base_version)) => {
                 Self::validate_override_values(clean, overrides)?;
                 // Filter out unknown `profile:*` keys using cached base profile metadata so
                 // arbitrary query params cannot thrash the override LRU or trigger compiles.
@@ -898,7 +951,7 @@ impl ProfileStore {
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect();
                 if filtered_sorted.is_empty() {
-                    return Ok(base_profile);
+                    return Ok((base_profile, base_version));
                 }
                 filtered_sorted.sort();
                 let key = CacheKey {
@@ -921,7 +974,7 @@ impl ProfileStore {
                     overrides: sorted_all,
                 };
                 match self.get_or_compile_override(clean, disk_path.as_deref(), &current_ver, key) {
-                    Ok(profile) => Ok(profile),
+                    Ok(out) => Ok(out),
                     Err(e) => Err(match e {
                         ProfileStoreError::Compile(_) => e,
                         _ => base_err,
@@ -990,7 +1043,7 @@ impl ProfileStore {
 
         let raw_id = full_id.strip_prefix(CUSTOM_PREFIX).unwrap_or(&full_id);
         if let Some(dir) = &self.custom_dir {
-            let _disk_guard = self
+            let mut disk_count = self
                 .disk_upload_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1006,17 +1059,15 @@ impl ProfileStore {
                 Err(e) => return Err(e.into()),
             };
             if !is_existing {
-                let mut count = 0usize;
-                for entry in fs::read_dir(dir)? {
-                    let entry = entry?;
-                    let is_regular = entry.file_type().is_ok_and(|ft| ft.is_file());
-                    let path = entry.path();
-                    if is_regular && path.extension().and_then(|e| e.to_str()) == Some("brf") {
-                        count += 1;
-                        if count >= self.max_disk_custom_profiles {
-                            return Err(ProfileStoreError::LimitReached);
-                        }
-                    }
+                let known = disk_count
+                    .filter(|(at, _)| at.elapsed() < DISK_PROFILE_COUNT_TTL)
+                    .filter(|&(_, count)| count < self.max_disk_custom_profiles);
+                // Recount before refusing: expired profiles may have been deleted meanwhile.
+                if known.is_none() {
+                    *disk_count = Some((Instant::now(), count_profile_files(dir)?));
+                }
+                if disk_count.is_some_and(|(_, count)| count >= self.max_disk_custom_profiles) {
+                    return Err(ProfileStoreError::LimitReached);
                 }
             }
             // Exclusive sibling temporary file + atomic rename across processes
@@ -1040,6 +1091,9 @@ impl ProfileStore {
             before_commit()?;
             fs::rename(&tmp_path, &final_path)?;
             guard.disarm();
+            if !is_existing && let Some((_, count)) = disk_count.as_mut() {
+                *count += 1;
+            }
 
             // Update caches while still holding `disk_upload_lock` so concurrent overwrites
             // to the same custom ID always commit disk and cache in identical order.
@@ -1220,6 +1274,25 @@ impl ProfileRepository for ProfileStore {
         overrides: &HashMap<String, String>,
     ) -> Result<Arc<CompiledProfile>, ProfileStoreError> {
         ProfileStore::get_compiled(self, name, overrides)
+    }
+
+    fn source_version(
+        &self,
+        name: &str,
+    ) -> Result<Option<ProfileSourceVersion>, ProfileStoreError> {
+        let clean = ProfileStore::validate_id(name)?;
+        Ok(self
+            .current_source_version(clean)?
+            .map(ProfileSourceVersion::from))
+    }
+
+    fn get_compiled_with_version(
+        &self,
+        name: &str,
+        overrides: &HashMap<String, String>,
+    ) -> Result<(Arc<CompiledProfile>, Option<ProfileSourceVersion>), ProfileStoreError> {
+        ProfileStore::get_compiled_with_version(self, name, overrides)
+            .map(|(profile, version)| (profile, Some(ProfileSourceVersion::from(version))))
     }
 
     fn validate_source(&self, source: &str) -> Result<ProfileSummary, ProfileStoreError> {
@@ -1409,6 +1482,12 @@ mod tests {
             .upload_custom(Some("custom_three"), MINIMAL_BRF)
             .expect_err("cap should reject new profile");
         assert!(matches!(err, ProfileStoreError::LimitReached));
+
+        // A deleted profile makes room again, even though the count is remembered.
+        fs::remove_file(custom_dir.join("two.brf")).unwrap();
+        store
+            .upload_custom(Some("custom_three"), MINIMAL_BRF)
+            .unwrap();
 
         let _ = fs::remove_dir_all(&custom_dir);
     }
