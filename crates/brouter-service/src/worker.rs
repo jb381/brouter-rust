@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use brouter_core::LegHelper;
 use brouter_mapaccess::io_context::{BlockingWaitYielder, enter_request_io_context};
 use thiserror::Error;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -200,6 +201,21 @@ impl WorkerPool {
             express_semaphore: Arc::new(Semaphore::new(express_permits)),
             upload_semaphore: Arc::new(Semaphore::new(uploads)),
         }
+    }
+
+    /// Lets a running route use a second worker for one leg at a time, while no other request
+    /// needs it. Must be called from inside [`Self::run`].
+    pub(crate) fn leg_helper(&self) -> Option<LegHelper> {
+        let runtime = tokio::runtime::Handle::try_current().ok()?;
+        let semaphore = Arc::clone(&self.semaphore);
+        Some(Arc::new(move || {
+            let permit = Arc::clone(&semaphore).try_acquire_owned().ok()?;
+            Some(Box::new(SemaphorePermitYielder::new(
+                Arc::clone(&semaphore),
+                permit,
+                runtime.clone(),
+            )))
+        }))
     }
 
     fn try_acquire_lane(&self, class: JobClass) -> Option<(Arc<Semaphore>, OwnedSemaphorePermit)> {
@@ -468,6 +484,27 @@ mod tests {
         });
         running.await.unwrap();
         release
+    }
+
+    #[tokio::test]
+    async fn a_leg_helper_uses_a_free_worker_and_gives_it_back() {
+        let pool = WorkerPool::with_express_permits(2, 0);
+        let helper = pool.leg_helper().unwrap();
+        let _route = pool.try_acquire_lane(JobClass::Normal).unwrap();
+        let permit = helper().expect("one worker is free");
+        assert!(pool.try_acquire_lane(JobClass::Normal).is_none());
+        assert!(helper().is_none(), "never more searches than workers");
+
+        // A request that waits gets the worker as soon as the current leg is done.
+        let waiting = tokio::spawn({
+            let pool = pool.clone();
+            async move { pool.acquire_lane(JobClass::Normal).await.unwrap() }
+        });
+        tokio::task::yield_now().await;
+        drop(permit);
+        assert!(helper().is_none(), "the waiting request goes first");
+        drop(waiting.await.unwrap());
+        assert!(helper().is_some());
     }
 
     #[tokio::test]

@@ -2,6 +2,7 @@
 
 use std::ops::ControlFlow;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use brouter_expressions::CompiledProfile;
 use brouter_mapaccess::{MatchedWaypoint, WaypointType};
@@ -1095,9 +1096,18 @@ pub struct SearchContext {
     pub is_endpoint: bool,
     pub start_matched: bool,
     pub start_match_radius: f64,
+    /// The first failed leg so far and this search's own leg, while legs run in parallel.
+    pub(crate) earlier_failure: Option<(Arc<AtomicUsize>, usize)>,
 }
 
 impl SearchContext {
+    /// Whether an earlier leg failed, which makes this search's result useless.
+    pub(crate) fn earlier_leg_failed(&self) -> bool {
+        self.earlier_failure
+            .as_ref()
+            .is_some_and(|(failed, leg)| failed.load(Ordering::Relaxed) < *leg)
+    }
+
     pub fn new(
         profile: Arc<CompiledProfile>,
         config: RoutingConfig,
@@ -1118,6 +1128,7 @@ impl SearchContext {
             is_endpoint: false,
             start_matched: false,
             start_match_radius: f64::INFINITY,
+            earlier_failure: None,
         }
     }
 

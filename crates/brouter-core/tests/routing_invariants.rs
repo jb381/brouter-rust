@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use brouter_codec::MicroCacheBuilder;
 use brouter_core::{
     AltRefCache, MessageData, NogoArea, OsmTrack, OutputFormat, PathElement, RoutingConfig,
-    RoutingEngine, RoutingRequest, TurnInstructionMode, WaypointInput,
+    RoutingEngine, RoutingError, RoutingRequest, TurnInstructionMode, WaypointInput,
 };
 use brouter_expressions::{CompiledProfile, LookupMetadata};
 use brouter_mapaccess::{
@@ -1942,4 +1942,201 @@ fn leg_cache_hits_after_an_added_point_renumbers_the_others() {
         "inserted point",
     );
     check(&[coords[0], coords[1], coords[5], coords[6]], 0, "deleted point");
+}
+
+/// Searching legs at the same time must not change the route, the reported error, or what the leg
+/// cache stores, and a cached leg between two searched ones must stay in place.
+#[test]
+fn parallel_legs_give_the_same_route_as_one_after_the_other() {
+    let lookups = Arc::new(
+        LookupMetadata::from_file("../../fixtures/profiles2/lookups.dat").expect("lookups"),
+    );
+    let profile = Arc::new(
+        CompiledProfile::from_file(
+            "../../fixtures/profiles2/trekking.brf",
+            Arc::clone(&lookups),
+            &HashMap::new(),
+        )
+        .expect("trekking"),
+    );
+    let (mem, coords) = build_three_corridor_rd5(&lookups);
+    let source: Arc<dyn SegmentSource> = Arc::new(mem);
+    // Legs the helper thread may take: none, one, or as many as it wants.
+    let engine = |helper_legs: usize| {
+        let asked = AtomicUsize::new(0);
+        RoutingEngine::new(Arc::clone(&source), Arc::clone(&profile)).with_leg_helper(Arc::new(
+            move || {
+                let allowed = asked.fetch_add(1, Ordering::Relaxed) < helper_legs;
+                allowed.then(|| Box::new(()) as _)
+            },
+        ))
+    };
+    let request = |stops: &[usize]| {
+        RoutingRequest::new(
+            stops
+                .iter()
+                .map(|&i| WaypointInput::from_coord(format!("p{i}"), coords[i]))
+                .collect(),
+        )
+    };
+
+    let mut requests = Vec::new();
+    for stops in [&[0, 6][..], &[0, 3, 6], &[0, 1, 5, 6, 2, 0]] {
+        let plain = request(stops);
+        let mut alternative = plain.clone();
+        alternative.alternative_idx = 1;
+        let mut heading = plain.clone();
+        heading.heading = Some(90);
+        let mut direct = plain.clone();
+        direct.waypoints[0].is_direct = true;
+        let mut nogo = plain.clone();
+        nogo.nogos
+            .push(NogoArea::circle("mid", coords[3], 120.0, None));
+        requests.extend([plain, alternative, heading, direct, nogo]);
+    }
+    for (i, req) in requests.iter().enumerate() {
+        let result = |helper_legs| {
+            engine(helper_legs)
+                .route(req)
+                .map(|r| r.formatted)
+                .map_err(|e| e.to_string())
+        };
+        let expected = result(0);
+        for helper_legs in [1, usize::MAX] {
+            assert_eq!(
+                result(helper_legs),
+                expected,
+                "request {i}, {helper_legs} helper legs"
+            );
+        }
+    }
+
+    let cache = Arc::new(TestLegCache::default());
+    let cached = engine(usize::MAX)
+        .with_route_cache(Arc::clone(&cache) as Arc<dyn brouter_core::RoutingCache>);
+    let entries = || cache.inner.lock().unwrap().entries.len();
+    let first = request(&[0, 1, 5, 6, 2]);
+    assert_eq!(
+        cached.route(&first).expect("parallel").formatted,
+        engine(0).route(&first).expect("sequential").formatted
+    );
+    assert_eq!(entries(), 3, "every leg but the first is stored");
+    // Moving the last point keeps the legs in the middle.
+    let edited = request(&[0, 1, 5, 6, 4]);
+    assert_eq!(
+        cached.route(&edited).expect("parallel").formatted,
+        engine(0).route(&edited).expect("sequential").formatted
+    );
+    assert!(
+        cache.inner.lock().unwrap().hits > 0,
+        "unchanged legs are reused"
+    );
+}
+
+/// Map tiles that the helper thread can only open once the request's own permit is free.
+#[derive(Debug)]
+struct NeedsFreePermit {
+    inner: MemorySegmentSource,
+    request_thread: std::thread::ThreadId,
+    permit_free: Arc<AtomicBool>,
+    helper_arrived: AtomicBool,
+    helper_starved: AtomicBool,
+}
+
+/// Waits for `flag`, but not forever, so that a broken engine fails the test instead of hanging.
+fn wait_for(flag: &AtomicBool) -> bool {
+    let give_up = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !flag.load(Ordering::Relaxed) {
+        if std::time::Instant::now() > give_up {
+            return false;
+        }
+        std::thread::yield_now();
+    }
+    true
+}
+
+impl SegmentSource for NeedsFreePermit {
+    fn list_segments(&self) -> Vec<SegmentBounds> {
+        self.inner.list_segments()
+    }
+
+    fn open_segment(&self, name: &str) -> MapResult<Option<Arc<dyn SegmentReader>>> {
+        if std::thread::current().id() != self.request_thread {
+            self.helper_arrived.store(true, Ordering::Relaxed);
+            if !wait_for(&self.permit_free) {
+                self.helper_starved.store(true, Ordering::Relaxed);
+            }
+        }
+        self.inner.open_segment(name)
+    }
+}
+
+#[test]
+fn waiting_for_the_helper_leg_frees_the_requests_own_permit() {
+    struct Permit(Arc<AtomicBool>, bool);
+    impl brouter_mapaccess::io_context::BlockingWaitYielder for Permit {
+        fn release(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+        fn reacquire(&mut self, _: &AtomicBool, _: Option<std::time::Instant>) -> bool {
+            self.0.store(false, Ordering::Relaxed);
+            self.1
+        }
+    }
+
+    let lookups = Arc::new(
+        LookupMetadata::from_file("../../fixtures/profiles2/lookups.dat").expect("lookups"),
+    );
+    let profile = Arc::new(
+        CompiledProfile::from_file(
+            "../../fixtures/profiles2/trekking.brf",
+            Arc::clone(&lookups),
+            &HashMap::new(),
+        )
+        .expect("trekking"),
+    );
+    let (inner, coords) = build_three_corridor_rd5(&lookups);
+    for permit_comes_back in [true, false] {
+        let permit_free = Arc::new(AtomicBool::new(false));
+        let source = Arc::new(NeedsFreePermit {
+            inner: inner.clone(),
+            request_thread: std::thread::current().id(),
+            permit_free: Arc::clone(&permit_free),
+            helper_arrived: AtomicBool::new(false),
+            helper_starved: AtomicBool::new(false),
+        });
+        // The engine reads the clock at the start of every leg. Once it has asked for a helper, the
+        // request waits there, so that it cannot finish all legs before the helper has one.
+        let asked = Arc::new(AtomicBool::new(false));
+        let clock = {
+            let (source, asked) = (Arc::clone(&source), Arc::clone(&asked));
+            move || {
+                if asked.load(Ordering::Relaxed)
+                    && std::thread::current().id() == source.request_thread
+                {
+                    assert!(wait_for(&source.helper_arrived));
+                }
+                0
+            }
+        };
+        let _request = brouter_mapaccess::io_context::enter_request_io_context(
+            Arc::new(AtomicBool::new(false)),
+            None,
+            Some(Box::new(Permit(Arc::clone(&permit_free), permit_comes_back))),
+        );
+        let stops = [0, 3, 6].map(|i: usize| WaypointInput::from_coord(format!("p{i}"), coords[i]));
+        let result = RoutingEngine::new(Arc::clone(&source) as Arc<dyn SegmentSource>, Arc::clone(&profile))
+            .with_now_ms(Arc::new(clock))
+            .with_leg_helper(Arc::new(move || {
+                asked.store(true, Ordering::Relaxed);
+                Some(Box::new(()))
+            }))
+            .route(&RoutingRequest::new(stops.to_vec()));
+        assert!(!source.helper_starved.load(Ordering::Relaxed));
+        assert!(!permit_free.load(Ordering::Relaxed), "the request asked for its permit back");
+        match result {
+            Ok(_) => assert!(permit_comes_back),
+            Err(err) => assert!(!permit_comes_back && matches!(err, RoutingError::Cancelled)),
+        }
+    }
 }

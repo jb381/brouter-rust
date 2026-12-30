@@ -184,6 +184,9 @@ impl RouteService {
             .base
             .filter(|base| profile_version.as_ref().is_some_and(|v| base.profile_version() == v));
         let mut engine = RoutingEngine::new(Arc::clone(&self.segments), Arc::clone(&compiled));
+        if let Some(helper) = self.workers.leg_helper() {
+            engine = engine.with_leg_helper(helper);
+        }
         let mut leg_cache = None;
         if let Some(base) = &store_base {
             let namespace = LegCacheNamespace::new(

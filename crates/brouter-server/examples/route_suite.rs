@@ -1089,7 +1089,8 @@ fn execute_case(
                 .with_tile_cache_bytes(env.fresh_cache_bytes),
         ),
     };
-    let engine = RoutingEngine::new(source, compiled);
+    let engine =
+        RoutingEngine::new(source, compiled).with_leg_helper(Arc::new(|| Some(Box::new(()))));
 
     enum StageOutcome {
         Ready {

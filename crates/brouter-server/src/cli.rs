@@ -480,7 +480,8 @@ pub async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 &overrides,
             )?);
             let source = Arc::new(FileSegmentSource::new(&segments));
-            let engine = RoutingEngine::new(source, compiled);
+            let engine = RoutingEngine::new(source, compiled)
+                .with_leg_helper(Arc::new(|| Some(Box::new(()))));
 
             let waypoints = parse_lonlats(&lonlats)?;
             let mut req = RoutingRequest::new(waypoints);
