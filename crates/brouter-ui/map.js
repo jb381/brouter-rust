@@ -330,6 +330,152 @@
   let sqFrame = null;
   let redrawHistory = false;
 
+  // Chromium rasterizes a path with thousands of disjoint rects
+  // superlinearly. Tiny cells are averaged into pixel coverage; larger cells
+  // are merged into horizontal runs or drawn in bounded rect batches.
+  const RECT_BATCH = 256;
+  let sqRaster = null;
+
+  function getSquadratsRaster(ctx) {
+    const width = ctx.canvas.width, height = ctx.canvas.height;
+    if (!sqRaster || sqRaster.width !== width || sqRaster.height !== height) {
+      const pixels = width * height;
+      sqRaster = {
+        width, height, pixelScale: width / 256,
+        image: new ImageData(width, height),
+        coverage: new Float32Array(pixels),
+        touched: new Uint32Array(pixels),
+        touchedCount: 0,
+        minX: width, maxX: -1, minY: height, maxY: -1,
+        lastMinX: width, lastMaxX: -1, lastMinY: height, lastMaxY: -1,
+        active: false,
+      };
+    }
+    sqRaster.touchedCount = 0;
+    sqRaster.minX = width;
+    sqRaster.maxX = -1;
+    sqRaster.minY = height;
+    sqRaster.maxY = -1;
+    return sqRaster;
+  }
+
+  function addRasterRect(raster, x, y, w, h) {
+    const s = raster.pixelScale;
+    const x0 = x * s, y0 = y * s, x1 = (x + w) * s, y1 = (y + h) * s;
+    const ix0 = Math.max(0, Math.floor(x0));
+    const ix1 = Math.min(raster.width, Math.ceil(x1));
+    const iy0 = Math.max(0, Math.floor(y0));
+    const iy1 = Math.min(raster.height, Math.ceil(y1));
+    if (ix1 <= ix0 || iy1 <= iy0) return;
+    if (ix0 < raster.minX) raster.minX = ix0;
+    if (ix1 - 1 > raster.maxX) raster.maxX = ix1 - 1;
+    if (iy0 < raster.minY) raster.minY = iy0;
+    if (iy1 - 1 > raster.maxY) raster.maxY = iy1 - 1;
+    const coverage = raster.coverage, touched = raster.touched;
+    let touchedCount = raster.touchedCount;
+    for (let py = iy0; py < iy1; py++) {
+      const oy = Math.min(y1, py + 1) - Math.max(y0, py);
+      if (oy <= 0) continue;
+      const row = py * raster.width;
+      for (let px = ix0; px < ix1; px++) {
+        const ox = Math.min(x1, px + 1) - Math.max(x0, px);
+        if (ox <= 0) continue;
+        const index = row + px;
+        if (coverage[index] === 0) touched[touchedCount++] = index;
+        coverage[index] += ox * oy;
+      }
+    }
+    raster.touchedCount = touchedCount;
+  }
+
+  function compositeRaster(raster, red, green, blue, alpha) {
+    const data = raster.image.data;
+    if (!raster.active) {
+      if (raster.lastMaxX >= raster.lastMinX) {
+        const stride = raster.width * 4;
+        if (raster.lastMinX === 0 && raster.lastMaxX === raster.width - 1) {
+          data.fill(0, raster.lastMinY * stride, (raster.lastMaxY + 1) * stride);
+        } else {
+          const start = raster.lastMinX * 4, end = (raster.lastMaxX + 1) * 4;
+          for (let y = raster.lastMinY; y <= raster.lastMaxY; y++) {
+            data.fill(0, y * stride + start, y * stride + end);
+          }
+        }
+      }
+      raster.active = true;
+    }
+    const touched = raster.touched, coverage = raster.coverage;
+    const count = raster.touchedCount;
+    const layerAlpha = Math.min(1, alpha);
+    for (let i = 0; i < count; i++) {
+      const index = touched[i];
+      const a = Math.min(1, coverage[index]) * layerAlpha;
+      coverage[index] = 0;
+      if (a <= 0) continue;
+      const di = index * 4;
+      const da = data[di + 3] / 255;
+      const outA = a + da * (1 - a);
+      if (outA <= 0) continue;
+      const keep = (1 - a) * da;
+      data[di] = Math.round((red * a + data[di] * keep) / outA);
+      data[di + 1] = Math.round((green * a + data[di + 1] * keep) / outA);
+      data[di + 2] = Math.round((blue * a + data[di + 2] * keep) / outA);
+      data[di + 3] = Math.round(outA * 255);
+    }
+    raster.touchedCount = 0;
+  }
+
+  function flushRaster(ctx) {
+    const raster = sqRaster;
+    if (!raster || !raster.active) return;
+    const x = raster.minX, y = raster.minY;
+    const w = raster.maxX - x + 1, h = raster.maxY - y + 1;
+    if (w > 0 && h > 0) {
+      ctx.putImageData(raster.image, 0, 0, x, y, w, h);
+      raster.lastMinX = x;
+      raster.lastMaxX = raster.maxX;
+      raster.lastMinY = y;
+      raster.lastMaxY = raster.maxY;
+    }
+    raster.active = false;
+  }
+
+  function drawRectPath(ctx, rects, style, stroke, lineWidth) {
+    if (!rects.length) return;
+    if (stroke) {
+      ctx.strokeStyle = style;
+      ctx.lineWidth = lineWidth;
+    } else {
+      ctx.fillStyle = style;
+    }
+    ctx.beginPath();
+    for (let i = 0; i < rects.length; i += 4) {
+      ctx.rect(rects[i], rects[i + 1], rects[i + 2], rects[i + 3]);
+    }
+    if (stroke) ctx.stroke();
+    else ctx.fill();
+  }
+
+  function drawRectBatches(ctx, rects, style, stroke, lineWidth) {
+    if (!rects.length) return;
+    const step = RECT_BATCH * 4;
+    if (stroke) {
+      ctx.strokeStyle = style;
+      ctx.lineWidth = lineWidth;
+    } else {
+      ctx.fillStyle = style;
+    }
+    for (let start = 0; start < rects.length; start += step) {
+      const end = Math.min(rects.length, start + step);
+      ctx.beginPath();
+      for (let i = start; i < end; i += 4) {
+        ctx.rect(rects[i], rects[i + 1], rects[i + 2], rects[i + 3]);
+      }
+      if (stroke) ctx.stroke();
+      else ctx.fill();
+    }
+  }
+
   function paintGrid(ctx, coords, data, zoom, routeOnly) {
     const size = 256 * 2 ** (coords.z - zoom);
     const count = Math.max(1, 256 / size);
@@ -340,29 +486,88 @@
     const { visited, yard, targets, route, uber } = data;
     const { opacity, show_grid, show_yard, show_targets, show_route_new, show_uber } = sqOptions;
     const maxTile = 2 ** zoom;
+    const pixelScale = ctx.canvas.width / 256;
+    const smallData = (routeOnly ? route?.keys.size : visited.keys.size) <= 4096;
+    const pixelMode = !smallData && size <= 4 && size * pixelScale <= 4;
+    const baseX = x0 * size - left, baseY = y0 * size - top;
     if (routeOnly) {
       if (!show_route_new || !route?.keys.size) return;
-      const routePts = [];
+      if (pixelMode) {
+        let raster = null;
+        const strokeRects = size >= 4 ? [] : null;
+        forEachCell(route, x0, y0, count, (x, y) => {
+          if (!raster) raster = getSquadratsRaster(ctx);
+          const px = x * size - left, py = y * size - top;
+          addRasterRect(raster, px, py, size, size);
+          if (strokeRects) strokeRects.push(px + 1, py + 1, size - 2, size - 2);
+        });
+        if (!raster || raster.touchedCount === 0) return;
+        paintedRoutes.add(ctx.canvas);
+        compositeRaster(raster, 5, 194, 131, Math.min(.85, opacity * 1.4));
+        flushRaster(ctx);
+        if (strokeRects) drawRectBatches(ctx, strokeRects, "#00855e", true, 2);
+        return;
+      }
+      let grid = null, rows = null, sparse = null;
       forEachCell(route, x0, y0, count, (x, y) => {
-        routePts.push(x * size - left, y * size - top);
-      });
-      if (routePts.length === 0) return;
-      paintedRoutes.add(ctx.canvas);
-      ctx.fillStyle = `rgba(5, 194, 131, ${Math.min(.85, opacity * 1.4)})`;
-      ctx.beginPath();
-      for (let i = 0; i < routePts.length; i += 2) {
-        ctx.rect(routePts[i], routePts[i + 1], size, size);
-      }
-      ctx.fill();
-      if (size >= 4) {
-        ctx.strokeStyle = "#00855e";
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        for (let i = 0; i < routePts.length; i += 2) {
-          ctx.rect(routePts[i] + 1, routePts[i + 1] + 1, size - 2, size - 2);
+        if (grid) {
+          const row = y - y0;
+          grid[row * count + x - x0] = 1;
+          rows[row] = 1;
+        } else {
+          if (!sparse) sparse = [];
+          sparse.push(x, y);
+          if (sparse.length > 256 * 2) {
+            grid = new Uint8Array(count * count);
+            rows = new Uint8Array(count);
+            for (let i = 0; i < sparse.length; i += 2) {
+              const row = sparse[i + 1] - y0;
+              grid[row * count + sparse[i] - x0] = 1;
+              rows[row] = 1;
+            }
+            sparse = null;
+          }
         }
-        ctx.stroke();
+      });
+      if (!grid && !sparse) return;
+      if (!grid) {
+        const fillRects = [], strokeRects = size >= 4 ? [] : null;
+        for (let i = 0; i < sparse.length; i += 2) {
+          const px = sparse[i] * size - left, py = sparse[i + 1] * size - top;
+          fillRects.push(px, py, size, size);
+          if (strokeRects) strokeRects.push(px + 1, py + 1, size - 2, size - 2);
+        }
+        paintedRoutes.add(ctx.canvas);
+        drawRectPath(ctx, fillRects, `rgba(5, 194, 131, ${Math.min(.85, opacity * 1.4)})`, false);
+        if (strokeRects) drawRectPath(ctx, strokeRects, "#00855e", true, 2);
+        return;
       }
+      const routeRuns = [];
+      const strokeRects = size >= 4 ? [] : null;
+      for (let row = 0; row < count; row++) {
+        if (!rows[row]) continue;
+        const offset = row * count, py = baseY + row * size;
+        let col = 0;
+        while (col < count) {
+          if (!grid[offset + col]) {
+            col++;
+            continue;
+          }
+          let end = col + 1;
+          while (end < count && grid[offset + end]) end++;
+          routeRuns.push(baseX + col * size, py, (end - col) * size, size);
+          if (strokeRects) {
+            for (let k = col; k < end; k++) {
+              strokeRects.push(baseX + k * size + 1, py + 1, size - 2, size - 2);
+            }
+          }
+          col = end;
+        }
+      }
+      if (!routeRuns.length) return;
+      paintedRoutes.add(ctx.canvas);
+      drawRectBatches(ctx, routeRuns, `rgba(5, 194, 131, ${Math.min(.85, opacity * 1.4)})`, false);
+      if (strokeRects) drawRectBatches(ctx, strokeRects, "#00855e", true, 2);
       return;
     }
     ctx.save();
@@ -379,91 +584,162 @@
       ctx.fill();
     }
 
-    // Batch visited cell fills, borders, and Yard perimeter edges into one path per color.
-    const coralPts = [];
-    const yardCells = [];
-    forEachCell(visited, x0, y0, count, (x, y, key) => {
-      const px = x * size - left, py = y * size - top;
-      if (show_yard && yard.has(key)) {
-        yardCells.push(px, py, x, y, key);
-      } else {
-        coralPts.push(px, py);
+    if (pixelMode) {
+      let raster = null;
+      forEachCell(visited, x0, y0, count, (x, y, key) => {
+        if (show_yard && yard.has(key)) return;
+        if (!raster) raster = getSquadratsRaster(ctx);
+        addRasterRect(raster, x * size - left, y * size - top, size, size);
+      });
+      if (raster?.touchedCount) compositeRaster(raster, 239, 89, 107, opacity);
+      if (show_yard) {
+        forEachCell(visited, x0, y0, count, (x, y, key) => {
+          if (!yard.has(key)) return;
+          if (!raster) raster = getSquadratsRaster(ctx);
+          addRasterRect(raster, x * size - left, y * size - top, size, size);
+        });
+        if (raster?.touchedCount) compositeRaster(raster, 156, 74, 166, opacity * 1.12);
+        // Keep edges inside their cell so clipping at Leaflet tile seams
+        // never cuts the perimeter in half, even above the native zoom.
+        const w = Math.min(2, size / 3);
+        forEachCell(visited, x0, y0, count, (x, y, key) => {
+          if (!yard.has(key)) return;
+          if (!raster) raster = getSquadratsRaster(ctx);
+          const px = x * size - left, py = y * size - top;
+          const westX = (x + maxTile - 1) % maxTile;
+          const eastX = (x + 1) % maxTile;
+          const north = !y || !yard.has(key - 1);
+          const south = y === maxTile - 1 || !yard.has(key + 1);
+          const west = !yard.has(tileKey(westX, y));
+          const east = !yard.has(tileKey(eastX, y));
+          if (north) addRasterRect(raster, px, py, size, w);
+          if (south) addRasterRect(raster, px, py + size - w, size, w);
+          const vy = py + (north ? w : 0);
+          const vh = size - (north ? w : 0) - (south ? w : 0);
+          if (west) addRasterRect(raster, px, vy, w, vh);
+          if (east) addRasterRect(raster, px + size - w, vy, w, vh);
+        });
+        if (raster?.touchedCount) compositeRaster(raster, 103, 57, 147, 1);
       }
-    });
-
-    if (coralPts.length > 0) {
-      ctx.fillStyle = `rgba(239, 89, 107, ${opacity})`;
-      ctx.beginPath();
-      for (let i = 0; i < coralPts.length; i += 2) {
-        ctx.rect(coralPts[i], coralPts[i + 1], size, size);
+      flushRaster(ctx);
+    } else {
+      let grid = null, rows = null, sparse = null;
+      forEachCell(visited, x0, y0, count, (x, y, key) => {
+        const value = show_yard && yard.has(key) ? 2 : 1;
+        if (grid) {
+          const row = y - y0;
+          grid[row * count + x - x0] = value;
+          rows[row] = 1;
+        } else {
+          if (!sparse) sparse = [];
+          sparse.push(x, y, key, value);
+          if (sparse.length > 256 * 4) {
+            grid = new Uint8Array(count * count);
+            rows = new Uint8Array(count);
+            for (let i = 0; i < sparse.length; i += 4) {
+              const row = sparse[i + 1] - y0;
+              grid[row * count + sparse[i] - x0] = sparse[i + 3];
+              rows[row] = 1;
+            }
+            sparse = null;
+          }
+        }
+      });
+      if (!grid && sparse?.length) {
+        const coralRects = [], yardRects = [], borderRects = [], perimeterRects = [];
+        const w = Math.min(2, size / 3);
+        for (let i = 0; i < sparse.length; i += 4) {
+          const x = sparse[i], y = sparse[i + 1], key = sparse[i + 2], value = sparse[i + 3];
+          const px = x * size - left, py = y * size - top;
+          if (value === 1) coralRects.push(px, py, size, size);
+          else yardRects.push(px, py, size, size);
+          if (size >= 6) borderRects.push(px + .5, py + .5, size - 1, size - 1);
+          if (value === 2) {
+            const westX = (x + maxTile - 1) % maxTile;
+            const eastX = (x + 1) % maxTile;
+            if (!yard.has(tileKey(westX, y))) perimeterRects.push(px, py, w, size);
+            if (!yard.has(tileKey(eastX, y))) perimeterRects.push(px + size - w, py, w, size);
+            if (!y || !yard.has(key - 1)) perimeterRects.push(px, py, size, w);
+            if (y === maxTile - 1 || !yard.has(key + 1)) perimeterRects.push(px, py + size - w, size, w);
+          }
+        }
+        drawRectPath(ctx, coralRects, `rgba(239, 89, 107, ${opacity})`, false);
+        drawRectPath(ctx, yardRects, `rgba(156, 74, 166, ${opacity * 1.12})`, false);
+        if (borderRects.length) drawRectPath(ctx, borderRects, "rgba(169, 45, 80, 0.26)", true, 1);
+        drawRectPath(ctx, perimeterRects, "#673993", false);
+      } else if (grid) {
+        const coralRects = [], yardRects = [], borderRects = [];
+        const perimeterBatches = [];
+        let perimeterBatch = [], perimeterBatchRects = 0;
+        const w = Math.min(2, size / 3);
+        for (let row = 0; row < count; row++) {
+          if (!rows[row]) continue;
+          const offset = row * count, py = baseY + row * size;
+          let col = 0;
+          while (col < count) {
+            const value = grid[offset + col];
+            if (!value) {
+              col++;
+              continue;
+            }
+            let end = col + 1;
+            while (end < count && grid[offset + end] === value) end++;
+            const px = baseX + col * size;
+            if (value === 1) coralRects.push(px, py, (end - col) * size, size);
+            else yardRects.push(px, py, (end - col) * size, size);
+            if (size >= 6) {
+              for (let k = col; k < end; k++) {
+                borderRects.push(baseX + k * size + .5, py + .5, size - 1, size - 1);
+              }
+            }
+            if (value === 2) {
+              for (let k = col; k < end; k++) {
+                if (perimeterBatchRects >= RECT_BATCH - 4) {
+                  perimeterBatches.push(perimeterBatch);
+                  perimeterBatch = [];
+                  perimeterBatchRects = 0;
+                }
+                const x = x0 + k, y = y0 + row;
+                const key = tileKey(x, y);
+                const cellX = baseX + k * size;
+                const westX = (x + maxTile - 1) % maxTile;
+                const eastX = (x + 1) % maxTile;
+                const north = !y || !yard.has(key - 1);
+                const south = y === maxTile - 1 || !yard.has(key + 1);
+                const west = !yard.has(tileKey(westX, y));
+                const east = !yard.has(tileKey(eastX, y));
+                if (north) { perimeterBatch.push(cellX, py, size, w); perimeterBatchRects++; }
+                if (south) { perimeterBatch.push(cellX, py + size - w, size, w); perimeterBatchRects++; }
+                const vy = py + (north ? w : 0);
+                const vh = size - (north ? w : 0) - (south ? w : 0);
+                if (west) { perimeterBatch.push(cellX, vy, w, vh); perimeterBatchRects++; }
+                if (east) { perimeterBatch.push(cellX + size - w, vy, w, vh); perimeterBatchRects++; }
+              }
+            }
+            col = end;
+          }
+        }
+        drawRectBatches(ctx, coralRects, `rgba(239, 89, 107, ${opacity})`, false);
+        drawRectBatches(ctx, yardRects, `rgba(156, 74, 166, ${opacity * 1.12})`, false);
+        if (borderRects.length) drawRectBatches(ctx, borderRects, "rgba(169, 45, 80, 0.26)", true, 1);
+        if (perimeterBatch.length) perimeterBatches.push(perimeterBatch);
+        for (const batch of perimeterBatches) drawRectBatches(ctx, batch, "#673993", false);
       }
-      ctx.fill();
-    }
-    if (yardCells.length > 0) {
-      ctx.fillStyle = `rgba(156, 74, 166, ${opacity * 1.12})`;
-      ctx.beginPath();
-      for (let i = 0; i < yardCells.length; i += 5) {
-        ctx.rect(yardCells[i], yardCells[i + 1], size, size);
-      }
-      ctx.fill();
-    }
-    if (size >= 6 && (coralPts.length > 0 || yardCells.length > 0)) {
-      ctx.strokeStyle = "rgba(169, 45, 80, 0.26)";
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      for (let i = 0; i < coralPts.length; i += 2) {
-        ctx.rect(coralPts[i] + .5, coralPts[i + 1] + .5, size - 1, size - 1);
-      }
-      for (let i = 0; i < yardCells.length; i += 5) {
-        ctx.rect(yardCells[i] + .5, yardCells[i + 1] + .5, size - 1, size - 1);
-      }
-      ctx.stroke();
-    }
-    if (yardCells.length > 0) {
-      // Keep edges inside their cell so clipping at Leaflet tile seams
-      // never cuts the perimeter in half, even above the native zoom.
-      const w = Math.min(2, size / 3);
-      ctx.fillStyle = "#673993";
-      ctx.beginPath();
-      for (let i = 0; i < yardCells.length; i += 5) {
-        const px = yardCells[i];
-        const py = yardCells[i + 1];
-        const x = yardCells[i + 2];
-        const y = yardCells[i + 3];
-        const key = yardCells[i + 4];
-        const westX = (x + maxTile - 1) % maxTile;
-        const eastX = (x + 1) % maxTile;
-        if (!yard.has(tileKey(westX, y))) ctx.rect(px, py, w, size);
-        if (!yard.has(tileKey(eastX, y))) ctx.rect(px + size - w, py, w, size);
-        if (!y || !yard.has(key - 1)) ctx.rect(px, py, size, w);
-        if (y === maxTile - 1 || !yard.has(key + 1)) ctx.rect(px, py + size - w, size, w);
-      }
-      ctx.fill();
     }
 
     if (show_targets && size >= 8) {
-      const targetPts = [];
+      const frames = [], arms = [];
+      const arm = Math.min(9, size / 3);
       forEachCell(targets, x0, y0, count, (x, y) => {
-        targetPts.push(x * size - left + 1, y * size - top + 1);
+        const px = x * size - left + 1, py = y * size - top + 1;
+        frames.push(px, py, size - 2, size - 2);
+        arms.push(px, py, arm, 3, px, py, 3, arm);
       });
-      if (targetPts.length > 0) {
-        ctx.strokeStyle = ctx.fillStyle = "#bb6505";
+      if (frames.length) {
         ctx.setLineDash([4, 3]);
-        ctx.lineWidth = 1.5;
-        ctx.beginPath();
-        for (let i = 0; i < targetPts.length; i += 2) {
-          ctx.rect(targetPts[i], targetPts[i + 1], size - 2, size - 2);
-        }
-        ctx.stroke();
+        drawRectBatches(ctx, frames, "#bb6505", true, 1.5);
         ctx.setLineDash([]);
-        const arm = Math.min(9, size / 3);
-        ctx.beginPath();
-        for (let i = 0; i < targetPts.length; i += 2) {
-          const px = targetPts[i], py = targetPts[i + 1];
-          ctx.rect(px, py, arm, 3);
-          ctx.rect(px, py, 3, arm);
-        }
-        ctx.fill();
+        drawRectBatches(ctx, arms, "#bb6505", false);
       }
     }
     if (show_uber && uber && uber.size > 0) {
@@ -741,6 +1017,7 @@
     waypointMarkers = [];
     vectorRenderer = null;
     svgRenderer = null;
+    sqRaster = null;
     if (map) {
       map.remove();
       map = null;

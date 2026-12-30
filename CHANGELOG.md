@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Squadrats overlay freeze when zooming out**: Dense visited grids no longer build one huge canvas path per tile; tiny cells are averaged into pixel coverage and larger cells are merged into runs or bounded rect batches, keeping zooming and panning responsive with hundreds of thousands of tiles (`brouter-ui`).
+
 ## [1.1.0] - Faster routing, shared service layer, persistent profile storage, and Cloud Run sizing
 
 ### Added
