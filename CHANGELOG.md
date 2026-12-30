@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Cached server routes in the web UI (`brouter-ui`)**: Switching back to an earlier alternative, profile or undo/redo state now shows the already loaded route without another server request. The bounded in-memory cache keeps up to 32 routes or 100,000 route points for 10 minutes, excludes custom profiles, and is cleared by profile uploads; clicking the active alternative is now a no-op.
+
 ## [1.1.0] - Faster routing, shared service layer, persistent profile storage, and Cloud Run sizing
 
 ### Added

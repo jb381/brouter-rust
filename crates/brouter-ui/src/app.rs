@@ -27,6 +27,7 @@ use crate::components::sidebar::{Sidebar, format_distance};
 use crate::components::squadrats_panel::SquadratsPopover;
 use crate::map_bridge;
 use crate::parcours::{FreeLegKey, RaceTotals, SavedFreeLeg, compute_race_totals};
+use crate::route_cache::{is_cacheable_profile, now_ms as route_cache_now_ms};
 use crate::squadrats::{
     analyze_route_impact, import_squadrats_file, is_squadrats_filename, save_prefs as save_squadrats_prefs,
     sync_squadrats_uid,
@@ -157,15 +158,14 @@ enum ParcoursPillState {
     Multi(RaceTotals),
 }
 
-fn commit_route_result(
+fn commit_route_arc_result(
     state: UiState,
     active_leg_key: Option<FreeLegKey>,
-    res: Result<(ComputedRoute, Option<LocalExportHandle>), String>,
+    res: Result<(Arc<ComputedRoute>, Option<LocalExportHandle>), String>,
 ) {
     state.loading.set(false);
     match res {
         Ok((route, exports)) => {
-            let route = Arc::new(route);
             state.error.set(None);
             state.local_exports.set(exports);
             if let Some(key) = active_leg_key {
@@ -193,6 +193,18 @@ fn commit_route_result(
             state.error.set(Some(err));
         }
     }
+}
+
+fn commit_route_result(
+    state: UiState,
+    active_leg_key: Option<FreeLegKey>,
+    res: Result<(ComputedRoute, Option<LocalExportHandle>), String>,
+) {
+    commit_route_arc_result(
+        state,
+        active_leg_key,
+        res.map(|(route, exports)| (Arc::new(route), exports)),
+    );
 }
 
 struct RoundtripResult {
@@ -753,18 +765,32 @@ pub fn App() -> impl IntoView {
                 wasm_client.with_value(|c| c.cancel_queued_route());
                 state.local_exports.set(None);
                 let url = build_route_url(&wpts, &nogos, &polys, &prof, &ov, alt, "geojson", 0);
+                let cacheable = is_cacheable_profile(&prof);
+                if cacheable
+                    && let Some(route) = state.cached_route(&url, route_cache_now_ms())
+                {
+                    commit_route_arc_result(state, active_leg_key, Ok((route, None)));
+                    return;
+                }
                 let controller = web_sys::AbortController::new().ok();
                 let signal = controller.as_ref().map(|c| c.signal());
                 let _ = state.route_abort.try_set_value(controller);
                 state.loading.set(true);
 
                 spawn_local(async move {
-                    let res = fetch_route(&url, signal.as_ref()).await.map(|r| (r, None));
+                    let res = fetch_route(&url, signal.as_ref())
+                        .await
+                        .map(|r| (Arc::new(r), None));
                     if state.route_request_seq.get_untracked() != seq {
                         return;
                     }
                     let _ = state.route_abort.try_set_value(None);
-                    commit_route_result(state, active_leg_key, res);
+                    if cacheable
+                        && let Ok((route, _)) = &res
+                    {
+                        state.cache_route(url, Arc::clone(route), route_cache_now_ms());
+                    }
+                    commit_route_arc_result(state, active_leg_key, res);
                 });
             }
             EngineBackend::LocalWasm => {
