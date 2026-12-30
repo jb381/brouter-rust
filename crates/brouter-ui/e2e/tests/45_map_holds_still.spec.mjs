@@ -11,12 +11,15 @@ const locate = (page) => page.getByRole("button", { name: "Show my location" });
 const status = (page) => page.locator(".locate-status");
 const linkView = (page) => page.evaluate(() => location.hash.match(/map=([^&]+)/)[1].split("/").map(Number));
 
-// The center of the visible map, read from the bounds that places and weather use.
-const center = (page) => page.evaluate(() => {
+// The visible map as places and weather see it: its center, and its size in pixels.
+const shown = (page, z = 0) => page.evaluate((z) => {
   const { north, south, east, west } = JSON.parse(window.__brouterMap.getBounds());
-  const y = (lat) => Math.asinh(Math.tan((lat * Math.PI) / 180));
-  return [(Math.atan(Math.sinh((y(north) + y(south)) / 2)) * 180) / Math.PI, (east + west) / 2];
-});
+  const crs = L.CRS.EPSG3857;
+  const [nw, se] = [[north, west], [south, east]].map((at) => crs.latLngToPoint(L.latLng(at), z));
+  const { lat, lng } = crs.pointToLatLng(nw.add(se).divideBy(2), z);
+  return { center: [lat, lng], width: se.x - nw.x, height: se.y - nw.y };
+}, z);
+const center = async (page) => (await shown(page)).center;
 
 async function spot(pin) {
   const box = await pin.boundingBox();
@@ -51,13 +54,9 @@ async function resize(page, act) {
   await expect(async () => {
     const [z] = await linkView(page);
     const { width, height } = await mapSize(page);
-    const shown = await page.evaluate((world) => {
-      const { north, south, east, west } = JSON.parse(window.__brouterMap.getBounds());
-      const y = (lat) => Math.asinh(Math.tan((lat * Math.PI) / 180)) / (2 * Math.PI);
-      return { width: ((east - west) / 360) * world, height: (y(north) - y(south)) * world };
-    }, 256 * 2 ** z);
-    expect(Math.abs(shown.width - width)).toBeLessThan(2);
-    expect(Math.abs(shown.height - height)).toBeLessThan(2);
+    const map = await shown(page, z);
+    expect(Math.abs(map.width - width)).toBeLessThan(2);
+    expect(Math.abs(map.height - height)).toBeLessThan(2);
   }).toPass({ timeout: 5000 });
 }
 
@@ -187,7 +186,6 @@ test("a late location does not take the map away while a stop is dragged", async
   await openApp(page, EMPTY);
   await page.mouse.click(600, 400);
   await expect(pins(page)).toHaveCount(1);
-  await page.waitForTimeout(300); // not a double click
   await locate(page).click();
   const view = await center(page);
   await page.mouse.move(600, 400);
@@ -230,5 +228,41 @@ test("a view around the own location stays out of the link after the dot is gone
   await page.mouse.up();
   await page.clock.runFor(1000);
   await expect.poll(async () => (await linkView(page))[1]).toBeCloseTo(HOME.latitude, 1);
+  tracker.assertNoErrors();
+});
+
+test("a resize while the map is dragged onto the own location stays out of the link", async ({ page }) => {
+  const tracker = await setupPage(page);
+  await mockLocation(page);
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await openApp(page, EMPTY);
+  await locate(page).click();
+  await answer(page);
+  // The location zooms in to 15. From there one drag away, and one back.
+  const drag = async (from, to) => {
+    await page.mouse.move(from, 300);
+    await page.mouse.down();
+    await page.mouse.move(to, 300, { steps: 5 });
+    await page.waitForTimeout(150); // no inertia
+  };
+  for (let z = 14; z >= 11; z--) {
+    await page.getByRole("button", { name: "Zoom out" }).click();
+    await expect.poll(async () => Math.round((await shown(page, z)).width)).toBe(1280);
+    await page.waitForTimeout(300); // the end of the zoom animation
+  }
+  await drag(700, 300);
+  await page.mouse.up();
+  await expectLinkShowsMap(page);
+  const shared = await linkView(page);
+  await drag(300, 700);
+  const before = await center(page);
+  expect(before[1]).toBeCloseTo(HOME.longitude, 2);
+  await page.setViewportSize({ width: 1280, height: 500 });
+  // The center moves by 150 px, more than 7 km.
+  await expect.poll(async () => (await center(page))[0] - before[0]).toBeGreaterThan(0.05);
+  expect(await linkView(page)).toEqual(shared);
+  await page.mouse.up();
+  await page.waitForTimeout(300);
+  expect(await linkView(page)).toEqual(shared);
   tracker.assertNoErrors();
 });

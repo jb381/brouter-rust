@@ -43,7 +43,7 @@
   let hitDistance = HIT_MOUSE;
   let resizeObserver = null;
   let resizeRaf = null;
-  let resizing = false;
+  let resizingPrivate = false;
   // A view set by the app, like that of a link, keeps its center when the route bar opens.
   // From the next input on, nothing on the map moves.
   let keepCenter = true;
@@ -149,7 +149,6 @@
     let marker, expiry, messageTimeout, button, status;
     let generation = 0;
     let follow = false;
-    let isPrivate = false;
 
     const keepView = () => { follow = false; };
     map.on("movestart click", keepView);
@@ -217,9 +216,9 @@
       destroy,
       keepView,
       privateView(center) {
-        if (resizing && isPrivate) privateCenters.push(center);
-        isPrivate = privateCenters.some((c) => center.distanceTo(c) < 1000);
-        return isPrivate;
+        const near = privateCenters.some((c) => center.distanceTo(c) < 1000);
+        if (!near && resizingPrivate) privateCenters.push(center);
+        return near || resizingPrivate;
       },
     };
   }
@@ -227,9 +226,10 @@
   // A new width keeps the center. When only the height changes, nothing on the map moves.
   function fitContainer() {
     if (!map) return;
-    resizing = true;
+    // Asked now, not taken from the last report: the map may be in the middle of a drag.
+    resizingPrivate = Boolean(locationControl?.privateView(map.getCenter()));
     map.invalidateSize({ pan: keepCenter || map.getContainer().clientWidth !== map.getSize().x });
-    resizing = false;
+    resizingPrivate = false;
   }
 
   // XSS-safe DOM builder: strings always become Text nodes; never uses innerHTML.
