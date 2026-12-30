@@ -75,6 +75,25 @@ fn filter_web_profiles(list: Vec<ProfileSummary>) -> Vec<ProfileSummary> {
         .collect()
 }
 
+/// The destination comes first, because a narrow tab shows only about 20 characters.
+fn page_title(
+    stops: &[WaypointPt],
+    names: &crate::stop_names::StopNames,
+    distance_m: i32,
+) -> String {
+    let name = |stop: Option<&WaypointPt>| stop.and_then(|stop| names.get(stop.lon, stop.lat));
+    let length = if distance_m < 1000 {
+        format_distance(distance_m)
+    } else {
+        format!("{:.0} km", f64::from(distance_m) / 1000.0)
+    };
+    // A round trip ends where it starts, so its length says more than the place.
+    match name(stops.last()).filter(|end| name(stops.first()) != Some(end)) {
+        Some(end) => format!("{end}, {length} · BRouter.courses"),
+        None => format!("{length} · BRouter.courses"),
+    }
+}
+
 fn handle_draw_click(state: UiState, lon: f64, lat: f64, on_waypoint: impl FnOnce()) {
     match state.draw_mode.get_untracked() {
         DrawMode::Waypoint if state.area_just_finished.get_value() => {}
@@ -729,6 +748,24 @@ pub fn App() -> impl IntoView {
         {
             let target = if hash.is_empty() { "#" } else { &hash };
             let _ = history.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(target));
+        }
+    });
+
+    // Name the tab, bookmark and history entry after the route. The last title stays until a new
+    // route has arrived or there is none.
+    Effect::new(move |_| {
+        let names = state.stop_names.read();
+        let route = state.route.read();
+        let title = state.waypoints.with_untracked(|stops| match route.as_ref() {
+            _ if state.loading.get_untracked() => None,
+            Some(route) => Some(page_title(stops, &names, route.distance_m)),
+            None if stops.len() < 2 || state.error.read_untracked().is_some() => {
+                Some("BRouter.courses · Route planner".to_owned())
+            }
+            None => None,
+        });
+        if let Some(title) = title && title != document().title() {
+            document().set_title(&title);
         }
     });
 
@@ -1655,5 +1692,22 @@ mod tests {
             .map(|p| p.name)
             .collect();
         assert_eq!(filtered, vec!["tretvieh", "fastbike", "gravel", "vibepacking"]);
+    }
+
+    #[test]
+    fn the_title_starts_with_the_destination() {
+        let mut names = crate::stop_names::StopNames::default();
+        names.insert(8.68, 50.11, "Frankfurt am Main".into());
+        names.insert(8.67, 50.58, "Marktplatz 5, Gießen".into());
+        let [start, end, unnamed] =
+            [(8.68, 50.11), (8.67, 50.58), (8.7, 50.3)].map(|(lon, lat)| WaypointPt::new(lon, lat));
+        let title = |stops: &[&WaypointPt], distance_m| {
+            let stops: Vec<_> = stops.iter().map(|&stop| stop.clone()).collect();
+            page_title(&stops, &names, distance_m)
+        };
+        assert_eq!(title(&[&start, &end], 63_240), "Marktplatz 5, Gießen, 63 km · BRouter.courses");
+        assert_eq!(title(&[&unnamed, &start], 850), "Frankfurt am Main, 850 m · BRouter.courses");
+        assert_eq!(title(&[&start, &unnamed], 1_600), "2 km · BRouter.courses");
+        assert_eq!(title(&[&start, &end, &start], 126_400), "126 km · BRouter.courses");
     }
 }
