@@ -282,7 +282,7 @@ pub fn WaypointList(
                 {move || rows(false)}
                 {move || (!locked && empty.get()).then(|| view! { <SearchBox state=state stop="A" /> })}
                 <SearchBox state=state stop=next />
-                {move || rows(true)}
+                {locked.then_some(move || rows(true))}
             </div>
         }
     }

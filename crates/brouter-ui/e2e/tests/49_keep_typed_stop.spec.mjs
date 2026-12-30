@@ -63,6 +63,12 @@ test.describe("49 · Keep a typed stop", () => {
     await expect(add).toHaveValue("market");
     await expect(result(page)).toBeVisible();
 
+    // Also with the keyboard already on a result.
+    await result(page).focus();
+    await page.keyboard.press("Control+z");
+    await expect.poll(() => page.url()).toBe(url);
+    await expect(result(page)).toBeFocused();
+
     // A link pasted into the address bar changes the stops while the field has the focus.
     await add.focus();
     await page.evaluate((link) => (location.hash = link), hash.replace("&profile", `;${b.lon},${a.lat}&profile`));
