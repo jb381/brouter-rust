@@ -918,7 +918,7 @@ fn FreeLegCard(state: UiState, key: FreeLegKey) -> impl IntoView {
             }}
 
             // The open leg's error is already shown as the current error.
-            {move || summary.with(|s| s.error.clone()).filter(|err| state.error.read().as_ref() != Some(err)).map(|err| view! {
+            {move || summary.with(|s| s.error.clone()).filter(|err| !is_active.get() || state.error.read().as_ref() != Some(err)).map(|err| view! {
                 <div class="leg-error-msg">{err}</div>
             })}
 
