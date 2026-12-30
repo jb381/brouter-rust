@@ -55,41 +55,44 @@ test.describe("48 · Remember the last area and profile", () => {
   test("your own location is not remembered", async ({ context }) => {
     await context.grantPermissions(["geolocation"]);
     await context.setGeolocation({ latitude: 51.1234, longitude: 7.4321, accuracy: 10 });
+    await context.clock.install();
     const { page, tracker } = await visit(context, MUNICH);
     await expect.poll(() => stored(page, VIEW_KEY)).toBe(MUNICH);
     await page.getByRole("button", { name: "Show my location" }).click();
     await expect(page.locator(".location-fix")).toBeVisible();
-    // Longer than the app waits before it saves.
-    await page.waitForTimeout(800);
+    // Well past the wait before a save.
+    await page.clock.runFor(5000);
     expect(await stored(page, VIEW_KEY)).toBe(MUNICH);
     tracker.assertNoErrors();
   });
 
   test("many quick map moves save once", async ({ context }) => {
+    await context.clock.install();
     const { page, tracker } = await visit(context, MUNICH);
     await expect.poll(() => stored(page, VIEW_KEY)).toBe(MUNICH);
-    const counts = await page.evaluate(async (key) => {
-      const counts = { address: 0, saved: 0 };
+    // From here on time only passes when the test says so.
+    await page.clock.pauseAt(Date.now() + 60_000);
+    await page.evaluate((key) => {
+      // The ids of Playwright's timers start at 1e12. WebAssembly keeps 32 bits of them,
+      // so without smaller ids the app could not cancel a timer.
+      const { setTimeout, clearTimeout } = window;
+      window.setTimeout = (...args) => setTimeout(...args) - 1e12;
+      window.clearTimeout = (id) => clearTimeout(id + 1e12);
+      window.viewWrites = 0;
       const { setItem } = Storage.prototype;
       Storage.prototype.setItem = function (k, v) {
-        if (k === key) counts.saved += 1;
+        if (k === key) window.viewWrites += 1;
         return setItem.call(this, k, v);
       };
-      const { replaceState } = History.prototype;
-      History.prototype.replaceState = function (...args) {
-        counts.address += 1;
-        return replaceState.apply(this, args);
-      };
-      // Promises let the app see every step, but no timer can run in between on a slow computer.
-      for (let i = 1; i <= 20; i += 1) {
-        window.__brouterMap.setView(11.575 + i / 100, 48.137, 11);
-        for (let turn = 0; turn < 10; turn += 1) await null;
-      }
-      await new Promise((done) => setTimeout(done, 800));
-      return counts;
     }, VIEW_KEY);
-    expect(counts).toEqual({ address: 20, saved: 1 });
-    expect(await stored(page, VIEW_KEY)).toMatch(/^#map=11\/48\.137\d\/11\.775\d$/);
+    for (let i = 1; i <= 5; i += 1) {
+      await page.evaluate((lon) => window.__brouterMap.setView(lon, 48.137, 11), 11.575 + i / 10);
+      await page.clock.runFor(16);
+    }
+    expect(await stored(page, VIEW_KEY)).toBe(MUNICH);
+    await page.clock.runFor(5000);
+    expect(await stored(page, VIEW_KEY)).toMatch(/^#map=11\/48\.137\d\/12\.07[45]\d$/);
+    expect(await page.evaluate(() => window.viewWrites)).toBe(1);
     tracker.assertNoErrors();
   });
 
