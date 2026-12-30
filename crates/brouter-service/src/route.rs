@@ -15,8 +15,8 @@ use thiserror::Error;
 use crate::profiles::ProfileStoreError;
 use crate::repository::ProfileRepository;
 use crate::route_cache::{
-    CachedRoute, DEFAULT_ROUTE_CACHE_BYTES, RouteBaseKey, RouteCache, build_route_base_key,
-    request_uses_route_cache,
+    CachedRoute, DEFAULT_ROUTE_CACHE_BYTES, LegCacheNamespace, RouteBaseKey, RouteCache,
+    ServiceRoutingCache, build_route_base_key, request_uses_route_cache,
 };
 use crate::worker::{JobContext, WorkerPool};
 
@@ -179,12 +179,23 @@ impl RouteService {
             return Err(RoutingError::Cancelled.into());
         }
         let profile_time = started.elapsed();
-        let engine = RoutingEngine::new(Arc::clone(&self.segments), Arc::clone(&compiled));
-
         // Reuse the precomputed key when the compiled snapshot is the one it describes.
         let store_base = lookup
             .base
             .filter(|base| profile_version.as_ref().is_some_and(|v| base.profile_version() == v));
+        let mut engine = RoutingEngine::new(Arc::clone(&self.segments), Arc::clone(&compiled));
+        let mut leg_cache = None;
+        if let Some(base) = &store_base {
+            let namespace = LegCacheNamespace::new(
+                profile,
+                overrides,
+                base.profile_version().clone(),
+                base.segment_revision(),
+            );
+            let cache = Arc::new(ServiceRoutingCache::new(Arc::clone(&self.cache), namespace));
+            engine = engine.with_route_cache(Arc::clone(&cache) as Arc<dyn brouter_core::RoutingCache>);
+            leg_cache = Some(cache);
+        }
 
         req.timeout_ms = Some(millis(job.remaining()).max(1));
         let started = Instant::now();
@@ -210,6 +221,11 @@ impl RouteService {
             && !job.remaining().is_zero()
         {
             self.store_result(profile, &output, computed_refs, base, req, &compiled);
+            if let Some(legs) = &leg_cache
+                && self.versions_match(profile, base)
+            {
+                legs.commit();
+            }
         }
 
         Ok(RoutedJob {
@@ -425,7 +441,7 @@ mod tests {
 
     use crate::profiles::{ProfileStore, ProfileStoreError, ProfileSummary};
     use crate::repository::{ProfileRepository, ProfileSourceVersion};
-    use crate::worker::{JobLimits, WorkerPool};
+    use crate::worker::{JobClass, JobLimits, WorkerPool};
 
     #[derive(Debug)]
     struct RevisionedSource {
@@ -512,6 +528,7 @@ mod tests {
             let routes = service.clone();
             workers
                 .run(
+                    JobClass::Normal,
                     JobLimits::new(Duration::from_secs(10)),
                     std::future::pending(),
                     move |job| {
@@ -663,6 +680,7 @@ mod tests {
         tokio::runtime::Runtime::new()
             .unwrap()
             .block_on(workers.run(
+                JobClass::Normal,
                 JobLimits::new(Duration::from_secs(10)),
                 std::future::pending(),
                 move |job| {
@@ -819,6 +837,7 @@ mod tests {
                 let routes = service.clone();
                 workers
                     .run(
+                        JobClass::Normal,
                         JobLimits::new(Duration::from_secs(10)),
                         std::future::pending(),
                         move |job| {

@@ -5,6 +5,7 @@
 //! the [`RouteService`] that ties both to `brouter-core`. Adapters translate their wire
 //! format into calls on this crate and never depend on each other.
 
+pub mod classify;
 pub mod fs;
 pub mod profiles;
 pub mod repository;
@@ -12,9 +13,12 @@ pub mod route;
 mod route_cache;
 pub mod worker;
 
+pub use classify::{classify_point_query, classify_route_request};
 pub use fs::TempFileGuard;
 pub use profiles::{ProfileStore, ProfileStoreError, ProfileSummary};
 pub use repository::{ProfileRepository, ProfileSourceVersion};
-pub use route_cache::DEFAULT_ROUTE_CACHE_BYTES;
 pub use route::{RouteCacheLookup, RouteError, RouteLookup, RouteService, RoutedJob};
-pub use worker::{CommitGate, JobContext, JobError, JobLimits, SemaphorePermitYielder, WorkerPool};
+pub use route_cache::DEFAULT_ROUTE_CACHE_BYTES;
+pub use worker::{
+    CommitGate, JobClass, JobContext, JobError, JobLimits, SemaphorePermitYielder, WorkerPool,
+};

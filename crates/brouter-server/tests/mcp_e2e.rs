@@ -111,6 +111,7 @@ async fn mcp_protocol_tools_and_resources_end_to_end() {
         profiles,
         McpConfig {
             max_concurrency: 2,
+            express_permits: 1,
             timeout: Duration::from_secs(30),
             route_cache_bytes: 64 * 1024 * 1024,
             ui_base_url: Some("http://127.0.0.1:17777".to_owned()),

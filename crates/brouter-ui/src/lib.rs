@@ -14,10 +14,44 @@ mod wasm_client;
 mod wasm_engine;
 mod worker_protocol;
 
+/// Tells the startup script that a failure from here on is not a failed download.
+#[cfg(target_arch = "wasm32")]
+fn set_mounting(mounting: bool) {
+    let _ = js_sys::Reflect::set(
+        &js_sys::global(),
+        &wasm_bindgen::JsValue::from_str("__brouterMounting"),
+        &wasm_bindgen::JsValue::from_bool(mounting),
+    );
+}
+
 /// Entrypoint for the main Leptos CSR Web UI (`brouter-ui`).
 pub fn run_app() {
     console_error_panic_hook::set_once();
+    // The static HTML shell paints while the WASM bundle downloads. Apply the loaded
+    // stylesheets and remove it in the same task as mounting so there is no flash or
+    // input interception; keeping them media="print" avoids fetching the web font early.
+    // The shell goes last: if mounting panics, it still shows the error.
+    #[cfg(target_arch = "wasm32")]
+    if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+        for id in ["boot-css-leaflet", "boot-css-app"] {
+            if let Some(link) = doc.get_element_by_id(id) {
+                let _ = link.set_attribute("media", "all");
+            }
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    set_mounting(true);
     leptos::mount::mount_to_body(app::App);
+    #[cfg(target_arch = "wasm32")]
+    {
+        set_mounting(false);
+        if let Some(shell) = web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.get_element_by_id("boot-shell"))
+        {
+            shell.remove();
+        }
+    }
 }
 
 /// Entrypoint for the dedicated Web Worker (`brouter-worker`).

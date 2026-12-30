@@ -3,3 +3,178 @@ target = "index.html"
 dist = "dist"
 public_url = "/"
 no_sri = true
+pattern_script = '''
+<script>window.__BR_BOOT={js:"{base}{js}",wasm:"{base}{wasm}"};</script>
+<script type="module">
+const cfg = window.__BR_BOOT;
+const shell = document.getElementById("boot-shell");
+const statusBox = document.getElementById("boot-status");
+const statusText = document.getElementById("boot-status-text");
+const retryBtn = document.getElementById("boot-retry");
+const MAX_ATTEMPTS = 4;
+const RETRY_DELAYS = [500, 1500, 3000];
+let attempt = 0;
+let requests = 0;
+let mod = null;
+let busy = false;
+let ready = false;
+let retryTimer = null;
+let onlinePending = false;
+
+// The browser does not repeat a failed stylesheet or script, so replace its element.
+function reloadElement(old, attr, n) {
+  return new Promise(function (resolve, reject) {
+    const el = document.createElement(old.tagName);
+    for (const a of old.attributes) {
+      if (a.name !== "onload" && a.name !== "onerror" && a.name !== "defer") el.setAttribute(a.name, a.value);
+    }
+    const url = old.dataset.bootUrl || old.getAttribute(attr);
+    el.dataset.bootUrl = url;
+    el.dataset.bootCss = "loading";
+    el.addEventListener("load", function () { el.dataset.bootCss = "loaded"; resolve(); }, { once: true });
+    el.addEventListener("error", function () { el.dataset.bootCss = "error"; reject(new Error("failed: " + url)); }, { once: true });
+    // The plain URL has already failed once, so even the first repeat needs a new one.
+    el.setAttribute(attr, retryUrl(url, n + 1));
+    old.replaceWith(el);
+  });
+}
+
+function styleReady(link, n) {
+  // `link.sheet` is no proof: a failed stylesheet can have an empty one.
+  if (link.dataset.bootCss === "loaded") return Promise.resolve();
+  if (link.dataset.bootCss === "error") return reloadElement(link, "href", n);
+  return new Promise(function (resolve, reject) {
+    link.addEventListener("load", resolve, { once: true });
+    link.addEventListener("error", reject, { once: true });
+  });
+}
+
+// Deferred scripts have run or failed before this module starts. map.js needs Leaflet.
+async function pageAssetsReady(n) {
+  const styles = Array.from(document.querySelectorAll("link[data-boot-css]"));
+  const scripts = async function () {
+    if (!window.L) await reloadElement(document.querySelector('script[src*="leaflet.js"]'), "src", n);
+    if (!window.__brouterMap) await reloadElement(document.querySelector('script[src*="/map"]'), "src", n);
+  };
+  await Promise.all(styles.map(function (link) { return styleReady(link, n); }).concat(scripts()));
+}
+
+function setStatus(text) {
+  if (statusText) statusText.textContent = text;
+}
+
+function showLoading(text) {
+  if (shell) {
+    shell.classList.remove("boot-error");
+  }
+  if (statusBox) {
+    statusBox.classList.remove("boot-error");
+  }
+  if (retryBtn) retryBtn.hidden = true;
+  setStatus(text || "Loading the route planner…");
+}
+
+function showError() {
+  if (shell) {
+    shell.classList.add("boot-error");
+  }
+  if (statusBox) {
+    statusBox.classList.add("boot-error");
+  }
+  setStatus("Couldn't load the route planner. Check your connection and try again.");
+  if (retryBtn) {
+    retryBtn.hidden = false;
+    retryBtn.focus();
+  }
+}
+
+function retryUrl(url, n) {
+  if (n === 0) return url;
+  return url + (url.indexOf("?") >= 0 ? "&" : "?") + "retry=" + n;
+}
+
+function schedule(delay) {
+  if (retryTimer) clearTimeout(retryTimer);
+  retryTimer = setTimeout(function () {
+    retryTimer = null;
+    startAttempt();
+  }, delay);
+}
+
+async function startAttempt() {
+  if (ready || busy) return;
+  busy = true;
+  const n = attempt++;
+  // Never repeats, so a retry cannot get a failed response from the module map or a cache.
+  const request = requests++;
+  try {
+    const assets = pageAssetsReady(request);
+    assets.catch(function () {});
+    if (!mod) mod = await import(retryUrl(cfg.js, request));
+    await assets;
+    const wasm = await mod.default({ module_or_path: retryUrl(cfg.wasm, request) });
+    busy = false;
+    ready = true;
+    onlinePending = false;
+    window.removeEventListener("online", onOnline);
+    window.wasmBindings = mod;
+    dispatchEvent(new CustomEvent("TrunkApplicationStarted", { detail: { wasm } }));
+  } catch (err) {
+    busy = false;
+    // The app itself failed to start. Downloading it again cannot help.
+    if (window.__brouterMounting) {
+      console.error(err);
+      showError();
+      return;
+    }
+    if (onlinePending) {
+      onlinePending = false;
+      if (attempt >= MAX_ATTEMPTS) attempt = 0;
+      setStatus("Loading the route planner… Retrying…");
+      schedule(0);
+      return;
+    }
+    if (attempt >= MAX_ATTEMPTS) {
+      showError();
+      return;
+    }
+    setStatus("Loading the route planner… Retrying (" + attempt + "/" + (MAX_ATTEMPTS - 1) + ")…");
+    const delayIndex = Math.min(n, RETRY_DELAYS.length - 1);
+    schedule(RETRY_DELAYS[delayIndex]);
+  }
+}
+
+function onOnline() {
+  if (ready || window.__brouterMounting) return;
+  if (retryTimer) {
+    clearTimeout(retryTimer);
+    retryTimer = null;
+  }
+  if (busy) {
+    onlinePending = true;
+    return;
+  }
+  if (attempt >= MAX_ATTEMPTS) {
+    attempt = 0;
+    showLoading();
+  }
+  startAttempt();
+}
+window.addEventListener("online", onOnline);
+
+if (retryBtn) {
+  retryBtn.addEventListener("click", function () {
+    if (busy || ready) return;
+    if (window.__brouterMounting) {
+      location.reload();
+      return;
+    }
+    attempt = 0;
+    showLoading();
+    startAttempt();
+  });
+}
+
+startAttempt();
+</script>
+'''
