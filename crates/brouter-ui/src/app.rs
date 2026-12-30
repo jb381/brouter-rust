@@ -1064,11 +1064,11 @@ pub fn App() -> impl IntoView {
             // A loop that is still being searched must not close the form.
             if state.roundtrip_pending() {
                 let seq = state.cancel_active_route();
+                wasm_client.with_value(|c| c.cancel_queued_route());
                 state.roundtrip_request.update_value(|request| request.0 = seq);
                 state.loading.set(false);
             }
-            let (min, max) = round_trip::LENGTH_KM;
-            state.error.set(Some(format!("The length can be {min} to {max} km.")));
+            state.error.set(Some(round_trip::length_error()));
             let _ = input.focus();
             input.select();
             return;
@@ -1258,11 +1258,14 @@ pub fn App() -> impl IntoView {
         },
         false,
     );
-    // The round trip form takes the focus with it when it closes.
+    // The round trip form takes the focus and its own message with it when it closes.
     Effect::watch(
         move || state.roundtrip_open.get(),
         move |open, prev, _| {
             if !*open && prev == Some(&true) {
+                if state.error.get_untracked() == Some(round_trip::length_error()) {
+                    state.error.set(None);
+                }
                 request_animation_frame(move || {
                     if document().active_element().is_some_and(|el| el.tag_name() != "BODY") {
                         return;

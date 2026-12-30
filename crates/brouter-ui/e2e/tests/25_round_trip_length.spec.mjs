@@ -143,18 +143,27 @@ test.describe("25 · Round trip by length", () => {
 
   test("Escape closes the form and gives the focus back", async ({ page }) => {
     await setupPage(page);
+    await fakeLoops(page, []);
     await openForm(page);
     await expect(lengthField(page)).toBeFocused();
+    await page.keyboard.type("999");
+    await page.keyboard.press("Enter");
+    const error = page.locator(".map-error-toast");
+    await expect(error).toContainText("The length can be 2 to 300 km.");
     await page.keyboard.press("Escape");
     await expect(popover(page)).toBeHidden();
+    await expect(error).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Create round trip" })).toBeFocused();
 
     // That button is not there on another tab.
     await page.getByRole("navigation", { name: "Planner" }).getByRole("button", { name: /Explore/ }).click();
     await openFromTools(page);
     await expect(lengthField(page)).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(error).toContainText("no track found");
     await page.keyboard.press("Escape");
     await expect(page.getByRole("button", { name: "Tools", exact: true })).toBeFocused();
+    await expect(error).toContainText("no track found");
   });
 
   test("a second run corrects the length and makes one undo step", async ({ page }) => {

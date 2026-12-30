@@ -28,6 +28,10 @@ pub fn parse_km(typed: &str) -> Option<f64> {
     (LENGTH_KM.0..=LENGTH_KM.1).contains(&km).then_some(km)
 }
 
+pub fn length_error() -> String {
+    format!("The length can be {} to {} km.", LENGTH_KM.0, LENGTH_KM.1)
+}
+
 pub fn first_radius_km(wanted_km: f64, points: usize) -> f64 {
     let n = points as f64;
     let straight_per_radius = 2.0 * n * (PI / n).sin();
