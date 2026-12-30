@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [Unreleased]
+
+### Fixed
+- **More custom profiles**: The server now keeps up to 20,000 uploaded profiles instead of 1,024. After that, every new upload failed for everyone until old profiles expired. Uploads also no longer count all stored profiles each time (`brouter-service`).
+
 ## [1.1.0] - Faster routing, shared service layer, persistent profile storage, and Cloud Run sizing
 
 ### Added
