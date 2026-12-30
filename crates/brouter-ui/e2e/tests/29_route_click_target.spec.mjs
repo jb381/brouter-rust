@@ -6,7 +6,7 @@ const A = [8.66, 50.11];
 const B = [8.69, 50.11];
 const HASH = `#map=14/50.1100/8.6750&lonlats=${A};${B}&profile=trekking`;
 
-async function openStraightRoute(page) {
+async function openStraightRoute(page, hash = HASH) {
   await page.route(/\/brouter\?/, (route) => {
     const stops = new URL(route.request().url()).searchParams.get("lonlats").split("|");
     const coordinates = stops.map((s) => [...s.split(",").slice(0, 2).map(Number), 100]);
@@ -21,7 +21,7 @@ async function openStraightRoute(page) {
       },
     });
   });
-  await openApp(page, HASH);
+  await openApp(page, hash);
   await waitForRouteSummary(page);
   const measure = () => page.locator(".brouter-wpt-icon").evaluateAll((pins) =>
     pins.map((pin) => pin.getBoundingClientRect()).map((r) => [r.x + r.width / 2, r.y + r.height / 2])
@@ -68,6 +68,18 @@ test("a click just beside the route adds a stop in between, further away a new d
   // Straight past either end is not on the route.
   await expectAppended(page, () => page.mouse.click(end[0] + 20, end[1]));
   await expectAppended(page, () => page.mouse.click(start[0] - 20, start[1]));
+  tracker.assertNoErrors();
+});
+
+test("a right-click beside the route removes the avoid area below it", async ({ page }) => {
+  const tracker = await setupPage(page);
+  const middle = [(A[0] + B[0]) / 2, A[1], 300];
+  const { start, end } = await openStraightRoute(page, `${HASH}&nogos=${middle}`);
+  await expect(page).toHaveURL(/nogos=/);
+  // Close enough that a left click would add a stop to the route.
+  await page.mouse.click((start[0] + end[0]) / 2 + 20, start[1] + 6, { button: "right" });
+  await expect(page).not.toHaveURL(/nogos=/);
+  expect(stops(page)).toHaveLength(2);
   tracker.assertNoErrors();
 });
 
