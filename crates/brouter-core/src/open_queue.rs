@@ -251,6 +251,7 @@ impl OpenQueue {
                 self.tail[bucket] = eidx;
                 self.set_bit(bucket);
             } else {
+                debug_assert!(self.entries[tail as usize].seq < seq, "seq must increase");
                 self.entries[tail as usize].next = eidx;
                 self.tail[bucket] = eidx;
             }
@@ -322,8 +323,10 @@ mod tests {
             (i32::MAX, 9),
         ];
         let mut queue = OpenQueue::default();
-        for (i, &(f_cost, seq)) in cases.iter().enumerate().rev() {
-            queue.push(f_cost, seq, i as u64);
+        let mut push_order: Vec<usize> = (0..cases.len()).collect();
+        push_order.sort_by_key(|&i| (Reverse(cases[i].0), cases[i].1));
+        for i in push_order {
+            queue.push(cases[i].0, cases[i].1, i as u64);
         }
         for i in 0..cases.len() as u64 {
             assert_eq!(queue.pop(), Some(i));
