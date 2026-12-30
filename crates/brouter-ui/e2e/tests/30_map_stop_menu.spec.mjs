@@ -51,6 +51,8 @@ test("Enter opens the stop, Escape closes it, and focus stays with the stops", a
 test("Escape closes the tools before the stop, and a double click removes one stop", async ({ page }) => {
   const tracker = await openRoute(page);
   await pins(page).nth(1).click();
+  // Screen readers click too and announce what gets the focus.
+  await expect(popup(page)).toBeFocused();
   await page.getByRole("button", { name: "Tools", exact: true }).click();
   await page.evaluate(() => document.activeElement.blur());
   await expect(page.locator("#map-tools")).toBeVisible();
@@ -101,7 +103,7 @@ test("the ends of a race leg show their name but cannot be removed", async ({ pa
     window.__brouterMap.setWaypoints(JSON.stringify([from, to]), true);
   }, [a, b]);
   await pins(page).first().click();
-  await expect(popup(page)).toContainText("Leg Start");
+  await expect(popup(page)).toContainText("Leg Start (anchored to parcours end)");
   await expect(remove(page)).toHaveCount(0);
   tracker.assertNoErrors();
 });

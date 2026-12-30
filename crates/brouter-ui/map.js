@@ -960,22 +960,12 @@
     );
   }
 
-  // Tooltips take HTML, so the same text is read as HTML here.
-  function stopText(rec) {
-    const text = el("div");
-    text.innerHTML = rec.tip;
-    return text.textContent;
-  }
-
-  // What the stop is, without the hint how to use it.
-  const stopName = (rec) => stopText(rec).replace(/ \((?:drag|anchored)[^)]*\)$/, "");
-
   function openStopPopup(rec, byKeyboard) {
     const index = waypointMarkers.indexOf(rec);
     const content = el(
       "div",
       { class: "poi-popup" },
-      el("div", { class: "poi-popup-title" }, rec.locked ? stopText(rec) : stopName(rec)),
+      el("div", { class: "poi-popup-title" }, rec.title),
       !rec.locked && el(
         "div",
         { class: "poi-popup-actions" },
@@ -1000,20 +990,25 @@
     popup.index = index;
     popup.on("remove", () => {
       stopPopup = null;
-      if (!byKeyboard || !popup.getElement().contains(document.activeElement)) return;
-      // Back to the stop, or to the one that took its place.
-      const next = waypointMarkers[Math.min(index, waypointMarkers.length - 1)];
-      (next?.marker.getElement() ?? map.getContainer()).focus({ preventScroll: true });
+      if (!popup.getElement().contains(document.activeElement)) return;
+      // Back to the stop, or to the one that took its place. A focused stop shows its
+      // tooltip, which would only be in the way after a click or tap.
+      const next = byKeyboard && waypointMarkers[Math.min(index, waypointMarkers.length - 1)];
+      (next ? next.marker.getElement() : map.getContainer()).focus({ preventScroll: true });
     });
     popup.setLatLng(rec.marker.getLatLng()).setContent(content).openOn(map);
     stopPopup = popup;
     const box = popup.getElement();
     box.setAttribute("role", "dialog");
-    box.setAttribute("aria-label", stopName(rec));
+    box.setAttribute("aria-label", rec.name);
     if (byKeyboard) {
       // Holding Enter must not press the button as well.
       box.addEventListener("keydown", (ev) => ev.repeat && ev.key !== "Tab" && ev.preventDefault());
       box.querySelector("button, .leaflet-popup-close-button").focus({ preventScroll: true });
+    } else {
+      // Screen readers click as well. They announce the dialog when it gets the focus.
+      box.tabIndex = -1;
+      box.focus({ preventScroll: true });
     }
   }
 
@@ -1602,15 +1597,16 @@
         const label = isStart ? "A" : isEnd ? "B" : String(idx);
         const baseCls = isStart ? "wpt-start" : isEnd ? "wpt-end" : "wpt-via";
         const cls = isLockedEnd ? `${baseCls} wpt-locked` : baseCls;
-        const tip = isLockedEnd
-          ? isStart
-            ? "Leg Start (anchored to parcours end)"
-            : "Leg End (anchored to next parcours start)"
+        const role = isStart ? "Start" : isEnd ? "Destination" : `Via ${idx}`;
+        const name = isLockedEnd ? (isStart ? "Leg Start" : "Leg End") : role;
+        const hint = !isLockedEnd
+          ? "drag to move, right-click to remove"
           : isStart
-          ? "Start (drag to move, right-click to remove)"
-          : isEnd
-          ? "Destination (drag to move, right-click to remove)"
-          : `Via ${idx} (drag to move, right-click to remove)`;
+          ? "anchored to parcours end"
+          : "anchored to next parcours start";
+        const tip = `${escapeHtml(name)} (${hint})`;
+        // The mouse hint does not belong into the popup, the reason for a fixed end does.
+        const title = isLockedEnd ? `${name} (${hint})` : name;
 
         if (idx < waypointMarkers.length) {
           const rec = waypointMarkers[idx];
@@ -1637,8 +1633,8 @@
           }
           if (rec.tip !== tip) {
             marker.setTooltipContent(tip);
-            rec.tip = tip;
-            marker.getElement()?.setAttribute("aria-label", stopName(rec));
+            Object.assign(rec, { tip, name, title });
+            marker.getElement()?.setAttribute("aria-label", name);
           }
           if (rec.locked !== isLockedEnd) {
             changed = true;
@@ -1687,10 +1683,12 @@
             cls,
             label,
             tip,
+            name,
+            title,
             locked: isLockedEnd,
           };
           waypointMarkers.push(rec);
-          marker.getElement()?.setAttribute("aria-label", stopName(rec));
+          marker.getElement()?.setAttribute("aria-label", name);
           marker.getElement()?.setAttribute("aria-haspopup", "dialog");
         }
       }

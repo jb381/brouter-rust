@@ -1743,6 +1743,7 @@ button.tools-toggle[aria-expanded="true"] { color: white; background: var(--acce
 .poi-popup { gap: 5px; font-family: var(--font); }
 .poi-popup-cat { font-size: 10px; font-weight: 700; color: #ffffff; padding: 1px 7px; border-radius: 999px; }
 .poi-popup-km { font-size: 11px; font-weight: 700; color: #2563eb; }
+.leaflet-popup:focus { outline: none; }
 .poi-popup-title { font-size: 13px; font-weight: 700; color: #0f172a; }
 .poi-popup-meta { font-size: 11.5px; color: #475569; line-height: 1.35; }
 .poi-popup-links { display: flex; gap: 10px; font-size: 11.5px; }
