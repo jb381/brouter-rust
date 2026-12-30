@@ -47,15 +47,20 @@ async function expectStopsInView(page, count) {
   for (let i = 0; i < count; i++) await expect(markers(page).nth(i)).toBeInViewport({ ratio: 1 });
 }
 
-/** Counts every movement of the map from now on. */
-async function watchMap(page) {
-  await page.evaluate(() => {
-    window.mapMoves = 0;
-    new MutationObserver(() => window.mapMoves++).observe(document.querySelector(".leaflet-map-pane"), {
-      attributeFilter: ["style", "class"],
-    });
+/** Watches where the first stop is on the screen. Returns all places it was seen at. */
+async function watchFirstStop(page) {
+  await page.evaluate(async () => {
+    // A new route opens the summary. The map follows its lower container a frame or two later.
+    for (let i = 0; i < 5; i++) await new Promise(requestAnimationFrame);
+    window.stopSeenAt = new Set();
+    const look = () => {
+      const { x, y } = document.querySelector(".brouter-wpt-icon").getBoundingClientRect();
+      window.stopSeenAt.add(`${x},${y}`);
+      requestAnimationFrame(look);
+    };
+    look();
   });
-  return () => page.evaluate(() => window.mapMoves);
+  return () => page.evaluate(() => [...window.stopSeenAt]);
 }
 
 test.describe("42 · Search shows the whole plan", () => {
@@ -117,14 +122,14 @@ test.describe("42 · Search shows the whole plan", () => {
     await openPlanner(page);
     await waitForRouteSummary(page);
     await expectStopsInView(page, 2);
-    const moves = await watchMap(page);
+    const seenAt = await watchFirstStop(page);
     const routed = page.waitForResponse((r) => r.url().includes("/brouter?"));
     // In view, but not in the middle of the map.
     await pick(page, "Add a stop", "start");
     await routed;
     await expect(markers(page)).toHaveCount(3);
     await waitForRouteSummary(page);
-    expect(await moves()).toBe(0);
+    expect(await seenAt()).toHaveLength(1);
     tracker.assertNoErrors();
   });
 
@@ -162,7 +167,7 @@ test.describe("42 · Search shows the whole plan", () => {
     const tracker = await setup(page);
     await openApp(page, hash);
     await waitForRouteSummary(page);
-    const moves = await watchMap(page);
+    const seenAt = await watchFirstStop(page);
     for (const [i, y] of [200, 650].entries()) {
       await page.locator("#brouter-map").click({ position: { x: 1000, y } });
       await expect(markers(page)).toHaveCount(3 + i);
@@ -170,7 +175,7 @@ test.describe("42 · Search shows the whole plan", () => {
       await page.waitForTimeout(400);
     }
     await waitForRouteSummary(page);
-    expect(await moves()).toBe(0);
+    expect(await seenAt()).toHaveLength(1);
     tracker.assertNoErrors();
   });
 });
