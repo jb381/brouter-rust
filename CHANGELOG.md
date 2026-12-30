@@ -7,9 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0] - No repeated route calculations, route preview, and faster start
+
+### How much faster
+
+Measured against 1.1.0 with 2 CPU cores, as in production. All compared routes were identical.
+
+| Situation | 1.1.0 | 1.2.0 |
+|---|---:|---:|
+| Planning session: open a route, try 3 alternatives, edit, export (median of 42 sessions) | 1x | 2.1x faster |
+| Same route again, or export as GPX | 0.2–12.9 s | 1–2 ms |
+| Add a point | 0.30–0.45 s | 0.11–0.21 s |
+| Short route while two long ones run | up to 15 s, then an error | about 0.1 s |
+| Something to look at for a 200 km route | 6–7 s | 2 s (preview) |
+| First screen on slow 3G | 22 s | 0.5 s |
+| Back to an earlier route of over 200 km | 4.1 s | 0.04 s |
+| Load a 183 MB map file for offline use | 10.4 s | 0.9 s |
+| Draw 50,000 Squadrats tiles | 0.66 s | 0.04 s |
+
+Calculating a new route for the first time takes about as long as before.
+
 ### Added
 - **Finished-route cache**: `/brouter` and MCP reuse the finished track for identical requests, so repeated downloads and GPX/KML/GeoJSON/CSV exports of the same route no longer recompute the search, and higher alternatives reuse earlier alternatives' reference node sets. Bounded by bytes (`--route-cache-mb`, default 64 MiB, `0` disables), LRU, keyed by the parsed request, profile source snapshot and segment revision, and invalidated when either changes (segment listings are cached for 30 s so new tiles appear within 30 s, and file stamps are checked at most once per second; listing refresh runs in the background) (`brouter-service`, `brouter-core`, `brouter-mapaccess`, `brouter-server`, `brouter-mcp`).
 - **Faster edits of routes with several points**: After an edit, the server reuses the finished sections between unchanged points and calculates only the first section and the changed ones. Shares the memory limit of the finished-route cache (`--route-cache-mb`). Routes with straight-line sections and alternatives are always calculated in full (`brouter-service`, `brouter-core`, `brouter-mapaccess`).
+- **Instant app shell and startup recovery (`brouter-ui`)**: The page now paints a plain loading shell from HTML before the WASM bundle arrives, retries interrupted bundle downloads with backoff and a Try again button, and requests `/api/profiles` and `/api/segments` with the page load so server cold starts overlap the download (retrying once through the normal client when that early request failed offline).
+- **Preview for long routes**: While a route with a section over 50 km is calculated, the map shows a dashed preview after about 2 seconds and the status says "Preview". It comes from the engine's quick first pass, so it can differ a little from the final route, which replaces it. Previews never wait for a free worker (`preview=1`), so they do not hold up other requests. Works with the server and offline (`brouter-ui`).
 
 ### Changed
 - **Faster `brouter check`**: The default `brouter check` now streams `.rd5` files in large chunks and verifies top-level/trailer metadata, sub-index CRCs and offset bounds, and every micro-tile CRC32 without decoding payloads, so checking the six Central Europe tiles takes under a second instead of ~29 s. It still accepts trailerless legacy containers and reports the same checksum/structure errors. `brouter check --deep` keeps the previous full decode for detecting micro-tiles whose CRC32 is valid but whose encoded contents are malformed (`brouter-mapaccess`, `brouter-server`).
@@ -18,9 +40,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **gzip for MCP JSON answers**: `/mcp` now compresses JSON responses when the client accepts gzip, while SSE streams and plain-text access errors stay uncompressed (`brouter-server`).
 - **Production tile cache**: Cloud Run now runs with `--tile-cache-mb=512`, so more decoded map data stays in memory. Routes in an area an instance has already loaded take about 20% less time; the first route in an area is unchanged. The CLI default stays 128 MiB (`deploy.yml`).
 - **Short routes bypass long-route queues (`brouter-service`, `brouter-server`, `brouter-mcp`)**: Requests classified cheap from their parameters (under 5 km beeline, at most 8 waypoints, small point queries or roundtrips) may use one spare express permit while all normal workers are busy, so a 2 km route no longer waits behind two 20 s routes and fails with 503. Long routes keep all normal workers, `--express-permits` defaults to 1 (0 disables), and profile uploads run on their own serialized permit so a slow profile bucket cannot occupy routing or express permits.
+- **Faster elevation selection on the map**: Dragging a range on the elevation chart now passes Leaflet only the visible selection vertices, pre-projected once per route and thinned to current-zoom pixels, updating at most once per animation frame and recomputing on zoom or view changes (`brouter-ui`).
+- **Longer offline routes**: Calculating a route in the browser may now take up to 60 seconds per search pass instead of 15, so long routes no longer fail on slow phones (`brouter-ui`).
 
 ### Fixed
 - **More custom profiles**: The server now keeps up to 20,000 uploaded profiles instead of 1,024. After that, every new upload failed for everyone until old profiles expired. Uploads also no longer count all stored profiles each time (`brouter-service`).
+- **Squadrats overlay freeze when zooming out**: Dense visited grids no longer build one huge canvas path per tile; tiny cells are averaged into pixel coverage and larger cells are merged into runs or bounded rect batches, keeping zooming and panning responsive with hundreds of thousands of tiles (`brouter-ui`).
 
 ## [1.1.0] - Faster routing, shared service layer, persistent profile storage, and Cloud Run sizing
 
