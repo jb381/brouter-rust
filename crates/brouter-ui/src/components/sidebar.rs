@@ -69,6 +69,14 @@ fn tag_name(value: &str) -> String {
     }
 }
 
+fn short_distance(meters: i32) -> String {
+    if meters >= 1000 {
+        format!("{:.1} km", f64::from(meters) / 1000.0)
+    } else {
+        format!("{meters} m")
+    }
+}
+
 #[component]
 fn BreakdownBar(title: &'static str, items: Vec<TagShare>) -> impl IntoView {
     if items.is_empty() {
@@ -81,18 +89,15 @@ fn BreakdownBar(title: &'static str, items: Vec<TagShare>) -> impl IntoView {
                 {items.iter().map(|it| {
                     let w = format!("{:.2}%", it.percent.max(0.5));
                     let style = format!("width:{w}; background:{};", it.color);
-                    let tip = format!("{}: {:.1}% ({})", tag_name(&it.label), it.percent, format_distance(it.distance_m));
+                    let tip = format!("{}: {:.1}% ({})", tag_name(&it.label), it.percent, short_distance(it.distance_m));
                     view! { <div class="breakdown-seg" style=style title=tip></div> }
                 }).collect_view()}
             </div>
-            <ul class="breakdown-legend">
+            // Safari hides a list without bullets from VoiceOver unless the role says so.
+            <ul class="breakdown-legend" role="list">
                 {items.into_iter().map(|it| {
                     let dot_style = format!("background:{};", it.color);
-                    let distance = if it.distance_m >= 1000 {
-                        format!("{:.1} km", f64::from(it.distance_m) / 1000.0)
-                    } else {
-                        format!("{} m", it.distance_m)
-                    };
+                    let distance = short_distance(it.distance_m);
                     let share = if it.percent < 1.0 {
                         "<1%".to_owned()
                     } else {

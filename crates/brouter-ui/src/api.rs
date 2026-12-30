@@ -2055,23 +2055,26 @@ const TAG_PALETTE: [&str; 9] = [
     "#831843",
 ];
 
-/// The usual color of a tag value, or a free one if `used` in the same bar already.
-fn tag_palette_color(key: &str, value: &str, used: &[TagShare]) -> &'static str {
+const TAG_UNSPECIFIED_COLOR: &str = "#94a3b8";
+
+/// The color a tag value has in every bar, unless a longer entry of the bar has it already.
+fn usual_tag_color(key: &str, value: &str) -> Option<&'static str> {
     let [blue, cyan, violet, green, red, orange, brown, lime, _] = TAG_PALETTE;
-    let usual = if key == "surface" {
+    if value == "unspecified" {
+        return Some(TAG_UNSPECIFIED_COLOR);
+    }
+    Some(if key == "surface" {
         match value {
-            "unspecified" => return "#94a3b8",
             "asphalt" | "paved" => blue,
             "concrete" | "concrete:plates" | "paving_stones" => cyan,
             "compacted" | "fine_gravel" => orange,
             "gravel" | "pebblestone" => brown,
             "unpaved" | "dirt" | "earth" | "ground" | "grass" | "mud" | "sand" => green,
             "cobblestone" | "sett" => violet,
-            _ => "",
+            _ => return None,
         }
     } else {
         match value {
-            "unspecified" => return "#94a3b8",
             "cycleway" => green,
             "path" | "footway" | "bridleway" => lime,
             "track" => brown,
@@ -2079,14 +2082,25 @@ fn tag_palette_color(key: &str, value: &str, used: &[TagShare]) -> &'static str 
             "unclassified" | "tertiary" | "tertiary_link" => violet,
             "secondary" | "secondary_link" => orange,
             "primary" | "primary_link" | "trunk" | "motorway" => red,
-            _ => "",
+            _ => return None,
         }
-    };
-    let free = |color: &&str| used.iter().all(|share| share.color != *color);
-    Some(usual)
-        .filter(|color| !color.is_empty() && free(color))
-        .or_else(|| TAG_PALETTE.into_iter().rev().find(free))
-        .unwrap_or("#94a3b8")
+    })
+}
+
+/// One color per entry, none twice. Usual colors come first, so that a stand-in never takes the
+/// usual color of an entry further down.
+fn tag_colors<'a>(key: &str, values: impl Iterator<Item = &'a str>) -> Vec<&'static str> {
+    let mut colors = Vec::new();
+    for value in values {
+        let usual = usual_tag_color(key, value).filter(|color| !colors.contains(&Some(*color)));
+        colors.push(usual);
+    }
+    for i in 0..colors.len() {
+        if colors[i].is_none() {
+            colors[i] = TAG_PALETTE.into_iter().rev().find(|color| !colors.contains(&Some(*color)));
+        }
+    }
+    colors.into_iter().map(|color| color.unwrap_or(TAG_UNSPECIFIED_COLOR)).collect()
 }
 
 /// Aggregates distance shares by `key=value` from GeoJSON `messages` rows (col 3 = Distance, col 9 = WayTags).
@@ -2133,17 +2147,17 @@ pub fn aggregate_message_tag_breakdown(
     let mut items: Vec<(String, i32)> = totals.into_iter().collect();
     items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
+    let colors = tag_colors(key, items.iter().take(limit).map(|(label, _)| label.as_str()));
     let mut out = Vec::new();
     let mut other_dist = 0i32;
     for (idx, (label, dist)) in items.into_iter().enumerate() {
         if idx < limit {
             let pct = ((f64::from(dist) / f64::from(denom)) * 1000.0).round() / 10.0;
-            let color = tag_palette_color(key, &label, &out);
             out.push(TagShare {
                 label,
                 distance_m: dist,
                 percent: pct,
-                color: Cow::Borrowed(color),
+                color: Cow::Borrowed(colors[idx]),
             });
         } else {
             other_dist = other_dist.saturating_add(dist);
@@ -2934,6 +2948,12 @@ mod tests {
             assert_eq!(shares.len(), 7);
             let colors: std::collections::HashSet<_> = shares.iter().map(|s| &s.color).collect();
             assert_eq!(colors.len(), shares.len());
+        }
+        // Path and track keep their usual colors although others need a stand-in before them.
+        let values = ["tertiary", "unclassified", "path", "footway", "track"];
+        let colors = tag_colors("highway", values.into_iter());
+        for i in [0, 2, 4] {
+            assert_eq!(Some(colors[i]), usual_tag_color("highway", values[i]));
         }
     }
 
