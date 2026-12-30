@@ -945,16 +945,9 @@ impl RoutingEngine {
         );
 
         let alt_target = req.alternative_idx.min(3) as usize;
-        let expected_legs = req.waypoints.len() - 1;
         let cached_prefix = cached_refs
             .map(|refs| refs.alternatives.len().min(alt_target))
             .unwrap_or(0);
-        let cached_valid = cached_refs.is_none_or(|refs| {
-            refs.alternatives
-                .iter()
-                .take(cached_prefix)
-                .all(|alt| alt.len() == expected_legs)
-        });
         let request_has_direct = req.waypoints.iter().any(|w| w.is_direct);
         let mut island_frozen = false;
         let mut island_pairs = NodePairSet::new();
@@ -1017,7 +1010,14 @@ impl RoutingEngine {
             }
 
             let n_legs = matched.len() - 1;
-            let reuse_cached = cached_valid && cached_refs.is_some() && !island_frozen;
+            // Waypoints inside a hard no-go area were dropped above, so count the actual legs.
+            let reuse_cached = !island_frozen
+                && cached_refs.is_some_and(|refs| {
+                    refs.alternatives
+                        .iter()
+                        .take(cached_prefix)
+                        .all(|alt| alt.len() == n_legs)
+                });
             let start_alt = if reuse_cached { cached_prefix } else { 0 };
             let mut ref_tracks: Vec<Option<OsmTrack>> = vec![None; n_legs];
             let mut alt_ref_results: Vec<Vec<Vec<u64>>> = Vec::with_capacity(alt_target + 1);
