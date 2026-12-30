@@ -59,6 +59,8 @@ pub fn ProfileEditorModal(
         spawn_local(async move {
             match upload_custom_profile(&src).await {
                 Ok(id) => {
+                    // A re-uploaded profile can change the route behind an existing URL.
+                    state.clear_route_cache();
                     if state.editor_seq.get_untracked() == seq && state.editor_open.get_untracked() {
                         wasm_client
                             .with_value(|c| c.cache_profile_source(id.clone(), src.clone()));

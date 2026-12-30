@@ -24,8 +24,8 @@ pub struct OsmFile {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) tile_cache_owner: AtomicU64,
     reader: Option<Arc<dyn SegmentReader>>,
-    file_offset: u64,
-    pos_idx: Vec<u32>,
+    pub(crate) file_offset: u64,
+    pub(crate) pos_idx: Vec<u32>,
     pub lon_degree: i32,
     pub lat_degree: i32,
     pub filename: Option<String>,
