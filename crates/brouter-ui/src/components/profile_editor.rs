@@ -24,6 +24,8 @@ pub fn ProfileEditorModal(
     let source_input = NodeRef::<leptos::html::Textarea>::new();
     Effect::new(move |_| {
         if let Some(input) = source_input.get() {
+            // Esc and Back also close the editor from outside, even during an upload.
+            uploading.set(false);
             let _ = input.focus();
         }
     });
