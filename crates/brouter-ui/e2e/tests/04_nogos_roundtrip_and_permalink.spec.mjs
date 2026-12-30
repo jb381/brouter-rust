@@ -65,10 +65,8 @@ test.describe("04 · No-Go Zones, Roundtrip Generator & Permalink Persistence", 
     const popover = page.locator(".roundtrip-popover");
     await expect(popover).toBeVisible();
 
-    // Use a radius fitting the active tile dataset (5 km on full tiles, 0.25 km on Dreieich fixture)
-    const radiusInput = popover.locator('input[type="number"]').first();
-    await radiusInput.fill(String(TEST_ROUTE.roundtripRadiusKm));
-    await radiusInput.dispatchEvent("change");
+    // Use a length fitting the active tile dataset (40 km on full tiles, 2 km on Dreieich fixture)
+    await popover.getByLabel("Length (km)").fill(String(TEST_ROUTE.roundtripLengthKm));
 
     const rtResp = page.waitForResponse(
       (r) => r.url().includes("/brouter?") && r.url().includes("engineMode=4")

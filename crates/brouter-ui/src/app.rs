@@ -27,6 +27,7 @@ use crate::components::sidebar::{Sidebar, format_distance};
 use crate::components::squadrats_panel::SquadratsPopover;
 use crate::map_bridge;
 use crate::parcours::{FreeLegKey, RaceTotals, SavedFreeLeg, compute_race_totals};
+use crate::round_trip;
 use crate::route_cache::{is_cacheable_profile, now_ms as route_cache_now_ms};
 use crate::squadrats::{
     analyze_route_impact, import_squadrats_file, is_squadrats_filename, save_prefs as save_squadrats_prefs,
@@ -218,10 +219,20 @@ struct RoundtripResult {
     loop_waypoints: Option<Vec<WaypointPt>>,
 }
 
-fn commit_roundtrip_result(state: UiState, res: Result<RoundtripResult, String>) {
+impl RoundtripResult {
+    fn length_km(&self) -> f64 {
+        f64::from(self.route.distance_m) / 1000.0
+    }
+}
+
+fn commit_roundtrip_result(state: UiState, wanted_km: f64, res: Result<RoundtripResult, String>) {
     state.loading.set(false);
     match res {
         Ok(rt) => {
+            state.roundtrip_request.set_value((u64::MAX, false));
+            state
+                .roundtrip_note
+                .set(round_trip::length_note(wanted_km, rt.length_km()));
             let route = Arc::new(rt.route);
             let bounds = route.geo_bounds();
             state.error.set(None);
@@ -547,6 +558,14 @@ pub fn App() -> impl IntoView {
     Effect::new(move |_| {
         if state.roundtrip_open.get() {
             state.squadrats_popover_open.set(false);
+            state.roundtrip_note.set(None);
+        } else if state.roundtrip_pending() {
+            state.cancel_active_route();
+            wasm_client.with_value(|c| c.cancel_queued_route());
+            state.loading.set(false);
+            if state.roundtrip_request.get_value().1 {
+                state.waypoints.notify();
+            }
         }
     });
     Effect::new(move |_| {
@@ -735,6 +754,8 @@ pub fn App() -> impl IntoView {
             state.skip_next_route_calc.set(false);
             return;
         }
+
+        state.roundtrip_note.set(None);
 
         // Cancel any active batch free-leg run when the user edits route parameters
         if state.batch_routing_legs.get_untracked() {
@@ -990,9 +1011,9 @@ pub fn App() -> impl IntoView {
             })
             .unwrap_or_else(|| WaypointPt::new(DEFAULT_VIEW.2, DEFAULT_VIEW.1));
         start.direct = false;
-        let radius_km = state.roundtrip_radius_km.get_untracked().clamp(0.1, 100.0);
+        let wanted_km = state.roundtrip_length_km.get_untracked();
         let dir_deg = state.roundtrip_dir_deg.get_untracked();
-        let loop_pts = state.roundtrip_points.get_untracked().clamp(3, 12);
+        let loop_pts = state.roundtrip_points.get_untracked();
         let nogos = state.nogos.get_untracked();
         let polys = state.nogo_polygons.get_untracked();
         let prof = state.active_profile_name();
@@ -1003,74 +1024,100 @@ pub fn App() -> impl IntoView {
         if state.batch_routing_legs.get_untracked() {
             state.cancel_batch_routing();
         }
+        // Closing the popover brings an interrupted route back.
+        let interrupted = if state.roundtrip_pending() {
+            state.roundtrip_request.get_value().1
+        } else {
+            state.loading.get_untracked()
+        };
         let seq = state.cancel_active_route();
+        state.roundtrip_request.set_value((seq, interrupted));
         state.loading.set(true);
         state.error.set(None);
+        state.roundtrip_note.set(None);
+        let is_current = move || state.route_request_seq.get_untracked() == seq;
 
         match backend {
             EngineBackend::Server => {
-                let url = build_roundtrip_url(
-                    &start, radius_km, dir_deg, loop_pts, &nogos, &polys, &prof, &ov, alt,
-                );
                 let controller = web_sys::AbortController::new().ok();
                 let signal = controller.as_ref().map(|c| c.signal());
                 let _ = state.route_abort.try_set_value(controller);
                 spawn_local(async move {
-                    let res = fetch_roundtrip(&url, signal.as_ref())
-                        .await
-                        .map(|(route, wpts)| RoundtripResult {
-                            route,
-                            exports: None,
-                            loop_waypoints: Some(wpts),
-                        });
-                    if state.route_request_seq.get_untracked() != seq {
-                        return;
+                    let calculate = |radius_km| {
+                        let url = build_roundtrip_url(
+                            &start, radius_km, dir_deg, loop_pts, &nogos, &polys, &prof, &ov, alt,
+                        );
+                        let signal = signal.as_ref();
+                        async move {
+                            let res = fetch_roundtrip(&url, signal).await;
+                            is_current().then(|| {
+                                res.map(|(route, wpts)| RoundtripResult {
+                                    route,
+                                    exports: None,
+                                    loop_waypoints: Some(wpts),
+                                })
+                            })
+                        }
+                    };
+                    let found = round_trip::find_loop(
+                        wanted_km,
+                        loop_pts,
+                        RoundtripResult::length_km,
+                        calculate,
+                    );
+                    if let Some(res) = found.await {
+                        let _ = state.route_abort.try_set_value(None);
+                        commit_roundtrip_result(state, wanted_km, res);
                     }
-                    let _ = state.route_abort.try_set_value(None);
-                    commit_roundtrip_result(state, res);
                 });
             }
             EngineBackend::LocalWasm => {
                 let client = wasm_client.with_value(Clone::clone);
                 spawn_local(async move {
                     let source_res = client.resolve_or_fetch_profile_source(&prof).await;
-                    if state.route_request_seq.get_untracked() != seq {
+                    if !is_current() {
                         return;
                     }
-                    match source_res {
-                        Ok(src) => {
-                            let outcome = client
-                                .route_interactive(LocalRouteArgs {
-                                    waypoints: vec![start],
-                                    nogos,
-                                    nogo_polygons: polys,
-                                    profile_source: src,
-                                    overrides: ov,
-                                    alternative_idx: alt,
-                                    roundtrip: Some((radius_km, dir_deg, loop_pts)),
-                                    preview: false,
-                                })
-                                .await;
-                            if state.route_request_seq.get_untracked() != seq {
-                                return;
-                            }
-                            match outcome {
-                                RouteCallOutcome::Completed(res) => {
-                                    commit_roundtrip_result(
-                                        state,
-                                        res.map(|b| RoundtripResult {
-                                            route: b.route,
-                                            exports: Some(b.exports),
-                                            loop_waypoints: b.loop_waypoints,
-                                        }),
-                                    );
-                                }
-                                RouteCallOutcome::Cancelled => {}
-                            }
-                        }
+                    let src = match source_res {
+                        Ok(src) => src,
                         Err(e) => {
-                            commit_roundtrip_result(state, Err(e));
+                            commit_roundtrip_result(state, wanted_km, Err(e));
+                            return;
                         }
+                    };
+                    let calculate = |radius_km| {
+                        let args = LocalRouteArgs {
+                            waypoints: vec![start.clone()],
+                            nogos: nogos.clone(),
+                            nogo_polygons: polys.clone(),
+                            profile_source: src.clone(),
+                            overrides: ov.clone(),
+                            alternative_idx: alt,
+                            roundtrip: Some((radius_km, dir_deg, loop_pts)),
+                            preview: false,
+                        };
+                        let client = &client;
+                        async move {
+                            match client.route_interactive(args).await {
+                                RouteCallOutcome::Completed(res) if is_current() => {
+                                    Some(res.map(|b| RoundtripResult {
+                                        route: b.route,
+                                        exports: Some(b.exports),
+                                        loop_waypoints: b.loop_waypoints,
+                                    }))
+                                }
+                                _ => None,
+                            }
+                        }
+                    };
+                    let found = round_trip::find_loop(
+                        wanted_km,
+                        loop_pts,
+                        RoundtripResult::length_km,
+                        calculate,
+                    );
+                    if let Some(res) = found.await {
+                        commit_roundtrip_result(state, wanted_km, res);
                     }
                 });
             }
@@ -1355,42 +1402,44 @@ pub fn App() -> impl IntoView {
                                     <strong>"Round trip"</strong>
                                     <button class="gpx-ref-close" aria-label="Close round trip" on:click=move |_| state.roundtrip_open.set(false)>"×"</button>
                                 </div>
-                                <p class="hint-sub" style="margin:0 0 8px;">"Start at point A or the center of the map."</p>
+                                <p class="hint-sub">{move || match state.waypoints.read().len() {
+                                    0 => "Starts at the center of the map.",
+                                    1 => "Starts at stop A.",
+                                    _ => "Starts at stop A and replaces the other stops.",
+                                }}</p>
                                 <div class="roundtrip-fields">
                                     <label>
-                                        <span>"Radius (km)"</span>
+                                        <span>"Length (km)"</span>
                                         <input
                                             type="number"
-                                            min="0.5"
-                                            max="100"
-                                            step="0.5"
-                                            prop:value=move || format!("{:.1}", state.roundtrip_radius_km.get())
+                                            inputmode="decimal"
+                                            min=round_trip::LENGTH_KM.0
+                                            max=round_trip::LENGTH_KM.1
+                                            step="any"
+                                            prop:value=move || state.roundtrip_length_km.get().to_string()
                                             on:change=move |ev| {
-                                                if let Ok(v) = event_target_value(&ev).parse::<f64>()
-                                                    && v.is_finite()
-                                                {
-                                                    state.roundtrip_radius_km.set(v.clamp(0.5, 100.0));
-                                                }
+                                                // Setting the old value again also clears unusable input.
+                                                let typed = event_target_value(&ev).parse::<f64>().ok().filter(|v| v.is_finite());
+                                                let km = typed.unwrap_or_else(|| state.roundtrip_length_km.get_untracked());
+                                                state.roundtrip_length_km.set(km.clamp(round_trip::LENGTH_KM.0, round_trip::LENGTH_KM.1));
                                             }
                                         />
                                     </label>
                                     <label>
-                                        <span>"Bearing (°)"</span>
-                                        <input
-                                            type="number"
-                                            min="0"
-                                            max="359"
-                                            step="15"
-                                            prop:value=move || format!("{:.0}", state.roundtrip_dir_deg.get())
-                                            on:change=move |ev| {
-                                                if let Ok(v) = event_target_value(&ev).parse::<f64>()
-                                                    && v.is_finite()
-                                                {
-                                                    state.roundtrip_dir_deg.set(v.rem_euclid(360.0));
-                                                }
+                                        <span>"Direction"</span>
+                                        <select on:change=move |ev| {
+                                            if let Ok(deg) = event_target_value(&ev).parse() {
+                                                state.roundtrip_dir_deg.set(deg);
                                             }
-                                        />
+                                        }>
+                                            {round_trip::DIRECTIONS.map(|(name, deg)| view! {
+                                                <option value=deg selected=move || state.roundtrip_dir_deg.get() == f64::from(deg)>{name}</option>
+                                            }).collect_view()}
+                                        </select>
                                     </label>
+                                </div>
+                                <details class="roundtrip-more">
+                                    <summary>"More options"</summary>
                                     <label>
                                         <span>"Points"</span>
                                         <input
@@ -1406,8 +1455,8 @@ pub fn App() -> impl IntoView {
                                             }
                                         />
                                     </label>
-                                </div>
-                                <button class="primary" style="width:100%;margin-top:8px;" on:click=generate_roundtrip>
+                                </details>
+                                <button class="primary" on:click=generate_roundtrip>
                                     "Generate route"
                                 </button>
                             </div>
@@ -1503,6 +1552,13 @@ pub fn App() -> impl IntoView {
                                         (f64::from(r.distance_m) / 1000.0).round(),
                                     ),
                                 ))}
+                            </div>
+                        })}
+
+                        {move || state.roundtrip_note.get().map(|note| view! {
+                            <div class="map-note" role="status">
+                                {note}
+                                <button class="gpx-ref-close" aria-label="Dismiss" on:click=move |_| state.roundtrip_note.set(None)>"×"</button>
                             </div>
                         })}
 

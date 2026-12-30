@@ -112,9 +112,14 @@ pub struct UiState {
     pub draft_polygon: RwSignal<Vec<(f64, f64)>>,
     pub draw_mode: RwSignal<DrawMode>,
     pub roundtrip_open: RwSignal<bool>,
-    pub roundtrip_radius_km: RwSignal<f64>,
+    pub roundtrip_length_km: RwSignal<f64>,
     pub roundtrip_dir_deg: RwSignal<f64>,
     pub roundtrip_points: RwSignal<usize>,
+    /// Request number of the round trip that has not succeeded yet, and whether it interrupted
+    /// another route.
+    pub roundtrip_request: StoredValue<(u64, bool)>,
+    /// Shown when the closest round trip is far from the wanted length.
+    pub roundtrip_note: RwSignal<Option<String>>,
     pub explore_section: RwSignal<ExploreSection>,
     pub ride_tab: RwSignal<Option<SidebarTab>>,
     pub sidebar_tab: RwSignal<SidebarTab>,
@@ -233,9 +238,11 @@ impl UiState {
             draft_polygon: RwSignal::new(Vec::new()),
             draw_mode: RwSignal::new(DrawMode::Waypoint),
             roundtrip_open: RwSignal::new(false),
-            roundtrip_radius_km: RwSignal::new(5.0),
+            roundtrip_length_km: RwSignal::new(40.0),
             roundtrip_dir_deg: RwSignal::new(45.0),
             roundtrip_points: RwSignal::new(5),
+            roundtrip_request: StoredValue::new((u64::MAX, false)),
+            roundtrip_note: RwSignal::new(None),
             explore_section: RwSignal::new(ExploreSection::Places),
             ride_tab: RwSignal::new(None),
             sidebar_tab: RwSignal::new(SidebarTab::Waypoints),
@@ -412,6 +419,11 @@ impl UiState {
         let next = self.route_request_seq.get_untracked() + 1;
         self.route_request_seq.set(next);
         next
+    }
+
+    /// True while a round trip runs or after it failed, until another route is calculated.
+    pub fn roundtrip_pending(&self) -> bool {
+        self.roundtrip_request.get_value().0 == self.route_request_seq.get_untracked()
     }
 
     pub fn clear_route_preview(&self) {
