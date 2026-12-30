@@ -17,6 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **gzip for MCP JSON answers**: `/mcp` now compresses JSON responses when the client accepts gzip, while SSE streams and plain-text access errors stay uncompressed (`brouter-server`).
 - **Production tile cache**: Cloud Run now runs with `--tile-cache-mb=512`, so more decoded map data stays in memory. Routes in an area an instance has already loaded take about 20% less time; the first route in an area is unchanged. The CLI default stays 128 MiB (`deploy.yml`).
 
+### Fixed
+- **More custom profiles**: The server now keeps up to 20,000 uploaded profiles instead of 1,024. After that, every new upload failed for everyone until old profiles expired. Uploads also no longer count all stored profiles each time (`brouter-service`).
+
 ## [1.1.0] - Faster routing, shared service layer, persistent profile storage, and Cloud Run sizing
 
 ### Added

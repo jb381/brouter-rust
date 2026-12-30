@@ -9,7 +9,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
@@ -29,7 +29,10 @@ const MAX_PROFILE_BYTES: usize = 512 * 1024;
 const MAX_BASE_CACHE_ENTRIES: usize = 256;
 const MAX_OVERRIDE_CACHE_ENTRIES: usize = 128;
 const MAX_MEMORY_CUSTOM_PROFILES: usize = 256;
-const MAX_DISK_CUSTOM_PROFILES: usize = 1024;
+const MAX_DISK_CUSTOM_PROFILES: usize = 20_000;
+/// How long a profile count stays valid. Other instances can add files to a shared directory,
+/// so the limit is approximate.
+const DISK_PROFILE_COUNT_TTL: Duration = Duration::from_secs(600);
 
 /// Built-in engine/parser global variables that routing or compilation may read even if a
 /// `.brf` file does not explicitly assign them in `---context:global`.
@@ -218,6 +221,19 @@ impl BaseCacheEntry {
             last_used: AtomicU64::new(tick),
         }
     }
+}
+
+fn count_profile_files(dir: &Path) -> std::io::Result<usize> {
+    let mut count = 0;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type().is_ok_and(|ft| ft.is_file())
+            && entry.path().extension().and_then(|e| e.to_str()) == Some("brf")
+        {
+            count += 1;
+        }
+    }
+    Ok(count)
 }
 
 fn collect_known_override_keys(profile: &CompiledProfile) -> HashSet<String> {
@@ -454,7 +470,9 @@ pub struct ProfileStore {
     list_cache: RwLock<Option<CachedProfileList>>,
     list_epoch: AtomicU64,
     access_tick: AtomicU64,
-    disk_upload_lock: Mutex<()>,
+    /// Serializes uploads and remembers how many profiles the directory holds, because walking
+    /// a mounted bucket for every upload is slow.
+    disk_upload_lock: Mutex<Option<(Instant, usize)>>,
     max_disk_custom_profiles: usize,
     upload_seq: AtomicU64,
 }
@@ -482,7 +500,7 @@ impl ProfileStore {
             list_cache: RwLock::new(None),
             list_epoch: AtomicU64::new(0),
             access_tick: AtomicU64::new(1),
-            disk_upload_lock: Mutex::new(()),
+            disk_upload_lock: Mutex::new(None),
             max_disk_custom_profiles: MAX_DISK_CUSTOM_PROFILES,
             upload_seq: AtomicU64::new(1),
         })
@@ -1025,7 +1043,7 @@ impl ProfileStore {
 
         let raw_id = full_id.strip_prefix(CUSTOM_PREFIX).unwrap_or(&full_id);
         if let Some(dir) = &self.custom_dir {
-            let _disk_guard = self
+            let mut disk_count = self
                 .disk_upload_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1041,17 +1059,15 @@ impl ProfileStore {
                 Err(e) => return Err(e.into()),
             };
             if !is_existing {
-                let mut count = 0usize;
-                for entry in fs::read_dir(dir)? {
-                    let entry = entry?;
-                    let is_regular = entry.file_type().is_ok_and(|ft| ft.is_file());
-                    let path = entry.path();
-                    if is_regular && path.extension().and_then(|e| e.to_str()) == Some("brf") {
-                        count += 1;
-                        if count >= self.max_disk_custom_profiles {
-                            return Err(ProfileStoreError::LimitReached);
-                        }
-                    }
+                let known = disk_count
+                    .filter(|(at, _)| at.elapsed() < DISK_PROFILE_COUNT_TTL)
+                    .filter(|&(_, count)| count < self.max_disk_custom_profiles);
+                // Recount before refusing: expired profiles may have been deleted meanwhile.
+                if known.is_none() {
+                    *disk_count = Some((Instant::now(), count_profile_files(dir)?));
+                }
+                if disk_count.is_some_and(|(_, count)| count >= self.max_disk_custom_profiles) {
+                    return Err(ProfileStoreError::LimitReached);
                 }
             }
             // Exclusive sibling temporary file + atomic rename across processes
@@ -1075,6 +1091,9 @@ impl ProfileStore {
             before_commit()?;
             fs::rename(&tmp_path, &final_path)?;
             guard.disarm();
+            if !is_existing && let Some((_, count)) = disk_count.as_mut() {
+                *count += 1;
+            }
 
             // Update caches while still holding `disk_upload_lock` so concurrent overwrites
             // to the same custom ID always commit disk and cache in identical order.
@@ -1463,6 +1482,12 @@ mod tests {
             .upload_custom(Some("custom_three"), MINIMAL_BRF)
             .expect_err("cap should reject new profile");
         assert!(matches!(err, ProfileStoreError::LimitReached));
+
+        // A deleted profile makes room again, even though the count is remembered.
+        fs::remove_file(custom_dir.join("two.brf")).unwrap();
+        store
+            .upload_custom(Some("custom_three"), MINIMAL_BRF)
+            .unwrap();
 
         let _ = fs::remove_dir_all(&custom_dir);
     }
