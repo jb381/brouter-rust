@@ -75,25 +75,6 @@ fn filter_web_profiles(list: Vec<ProfileSummary>) -> Vec<ProfileSummary> {
         .collect()
 }
 
-/// Where a route ends, or nothing for a loop. Its length says more than the place.
-fn destination(stops: &[WaypointPt]) -> Option<(f64, f64)> {
-    let (start, end) = (stops.first()?, stops.last()?);
-    (stop_key(start.lon, start.lat) != stop_key(end.lon, end.lat)).then_some((end.lon, end.lat))
-}
-
-/// The destination comes first, because a narrow tab shows only about 20 characters.
-fn page_title(destination: Option<&str>, distance_m: i32) -> String {
-    let length = if distance_m < 1000 {
-        format_distance(distance_m)
-    } else {
-        format!("{:.0} km", f64::from(distance_m) / 1000.0)
-    };
-    match destination {
-        Some(place) => format!("{place}, {length} · BRouter.courses"),
-        None => format!("{length} · BRouter.courses"),
-    }
-}
-
 fn handle_draw_click(state: UiState, lon: f64, lat: f64, on_waypoint: impl FnOnce()) {
     match state.draw_mode.get_untracked() {
         DrawMode::Waypoint if state.area_just_finished.get_value() => {}
@@ -198,6 +179,25 @@ enum ParcoursPillState {
         pt_count: usize,
     },
     Multi(RaceTotals),
+}
+
+/// Where a route ends, or nothing for a loop. Its length says more than the place.
+fn destination(stops: &[WaypointPt]) -> Option<(f64, f64)> {
+    let (start, end) = (stops.first()?, stops.last()?);
+    (stop_key(start.lon, start.lat) != stop_key(end.lon, end.lat)).then_some((end.lon, end.lat))
+}
+
+/// The destination comes first, because a narrow tab shows only about 20 characters.
+fn page_title(destination: Option<&str>, distance_m: i32) -> String {
+    let length = if distance_m < 1000 {
+        format_distance(distance_m)
+    } else {
+        format!("{:.0} km", f64::from(distance_m) / 1000.0)
+    };
+    match destination {
+        Some(place) => format!("{place}, {length} · BRouter.courses"),
+        None => format!("{length} · BRouter.courses"),
+    }
 }
 
 fn commit_route_arc_result(
