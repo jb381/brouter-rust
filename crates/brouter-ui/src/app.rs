@@ -339,7 +339,8 @@ pub fn App() -> impl IntoView {
     let (zoom, lat, lon) = initial_permalink.map_view.unwrap_or(DEFAULT_VIEW);
     state.map_view.set(Some((zoom, lat, lon)));
     // Keep the last public viewport in copied links while viewing a GPS fix.
-    let permalink_view = RwSignal::new(Some((zoom, lat, lon)));
+    let permalink_view = state.public_view;
+    permalink_view.set(Some((zoom, lat, lon)));
 
     // The app rewrites the hash with `replaceState`, which stays silent. This event means
     // a link was pasted into the address bar or the browser went back to an earlier one.
