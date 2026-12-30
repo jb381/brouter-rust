@@ -59,6 +59,16 @@ pub fn format_thousands(n: i32) -> String {
     out
 }
 
+/// Plain words for OSM tag values that are hard to understand.
+fn tag_name(value: &str) -> String {
+    match value {
+        "unspecified" => "unknown".to_owned(),
+        "unclassified" => "minor road".to_owned(),
+        "sett" => "flat cobbles".to_owned(),
+        _ => value.replace(['_', ':'], " "),
+    }
+}
+
 #[component]
 fn BreakdownBar(title: &'static str, items: Vec<TagShare>) -> impl IntoView {
     if items.is_empty() {
@@ -71,27 +81,32 @@ fn BreakdownBar(title: &'static str, items: Vec<TagShare>) -> impl IntoView {
                 {items.iter().map(|it| {
                     let w = format!("{:.2}%", it.percent.max(0.5));
                     let style = format!("width:{w}; background:{};", it.color);
-                    let tip = format!("{}: {:.1}% ({})", it.label, it.percent, format_distance(it.distance_m));
+                    let tip = format!("{}: {:.1}% ({})", tag_name(&it.label), it.percent, format_distance(it.distance_m));
                     view! { <div class="breakdown-seg" style=style title=tip></div> }
                 }).collect_view()}
             </div>
-            <div class="breakdown-legend">
+            <ul class="breakdown-legend">
                 {items.into_iter().map(|it| {
                     let dot_style = format!("background:{};", it.color);
-                    let label = it.label.replace(['_', ':'], " ");
+                    let distance = if it.distance_m >= 1000 {
+                        format!("{:.1} km", f64::from(it.distance_m) / 1000.0)
+                    } else {
+                        format!("{} m", it.distance_m)
+                    };
                     let share = if it.percent < 1.0 {
                         "<1%".to_owned()
                     } else {
                         format!("{:.0}%", it.percent)
                     };
                     view! {
-                        <span class="breakdown-pill" title=format_distance(it.distance_m)>
+                        <li class="breakdown-item">
                             <span class="breakdown-dot" style=dot_style></span>
-                            <span>{format!("{label} {share}")}</span>
-                        </span>
+                            <span class="breakdown-name">{tag_name(&it.label)}</span>
+                            <span>{distance}", "{share}</span>
+                        </li>
                     }
                 }).collect_view()}
-            </div>
+            </ul>
         </div>
     }
     .into_any()
