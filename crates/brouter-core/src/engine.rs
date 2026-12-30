@@ -40,6 +40,16 @@ const MAX_DYNAMIC_RANGE: f64 = 60_000.0;
 const NO_HOLDER: u32 = u32::MAX;
 
 #[inline]
+fn is_dead_end_target(arena: &GraphArena, source: NodeId, target: NodeId) -> bool {
+    for (_, _, t, _) in arena.links_of(target) {
+        if t != source {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
 fn directed_link_idx(arena: &GraphArena, lid: LinkId, target: NodeId) -> usize {
     let rev = usize::from(arena.link(lid).n1 == target);
     (lid.0 as usize) * 2 + rev
@@ -2320,6 +2330,7 @@ impl RoutingEngine {
         let mut best_splice_est: i32 = max_total_cost;
         let mut match_path: Option<(u32, NodeId, usize)> = None;
         let mut nodes_visited = 0usize;
+        let prune_dead_ends = node_limit.is_none() && !self.profile.depends_on_order();
 
         while let Some(path_idx) = open_set.pop() {
             if (nodes_visited & 1023) == 0 {
@@ -2519,6 +2530,25 @@ impl RoutingEngine {
                 let next_id64 = next_node.coord.pack_id();
                 let is_final_link = (current_id64 == end_id1 || current_id64 == end_id2)
                     && (next_id64 == end_id1 || next_id64 == end_id2);
+
+                // Dead-end pruning: a non-hollow target node whose every incident link goes back
+                // to `current_node` can never produce a successor (U-turns are skipped by
+                // `next_nid == source_node`), so evaluating and pushing it is wasted. Final
+                // end-waypoint links are exempt because goal arrival is checked on pop; guide
+                // splice links are exempt because Pass 2 records splice candidates on pop.
+                // Only applied without a node limit after MAX_NODES_ISLAND_CHECK visited nodes so
+                // island-check pair accumulation and the `< 500` island decision stay identical
+                // (every skipped pop would have counted as one more node above the threshold).
+                // Profiles whose results depend on earlier evaluations still evaluate every link.
+                if prune_dead_ends
+                    && nodes_visited >= MAX_NODES_ISLAND_CHECK
+                    && !is_final_link
+                    && is_dead_end_target(&cache.arena, current_node, next_nid)
+                    && !cost_cutting_guide
+                        .is_some_and(|cct| cct.splice_index.contains_key(&next_d_idx))
+                {
+                    continue;
+                }
 
                 // Upstream BRouter approximation: pick the single lowest-cost successor across
                 // incoming holders (preserving Java `RoutingEngine` parity).
