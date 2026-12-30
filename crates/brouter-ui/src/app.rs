@@ -100,17 +100,26 @@ fn ignore_second_click(state: UiState) {
 }
 
 /// Moves the map to a link's view, or around its stops when the link has none.
-fn show_link_on_map(link: &PermalinkState) {
-    if let Some((zoom, lat, lon)) = link.map_view {
+/// `own_view`: the user returns to a view of their own, so it stays exactly as it was.
+fn show_link_on_map(
+    view: Option<(u8, f64, f64)>,
+    stops: Option<(f64, f64, f64, f64)>,
+    own_view: bool,
+) {
+    if let Some((zoom, lat, lon)) = view {
         map_bridge::set_view(lon, lat, zoom);
-    } else if let Some((w, s, e, n)) = link.waypoint_bounds() {
-        map_bridge::fit_geo_bounds(w, s, e, n);
+        if own_view {
+            return;
+        }
+    }
+    if let Some(bounds) = stops {
+        map_bridge::fit_linked_stops(bounds, view.is_some());
     }
 }
 
 /// Opens a link pasted into a running planner. Undo brings the previous stops back.
-fn open_link(state: UiState, link: PermalinkState) {
-    show_link_on_map(&link);
+fn open_link(state: UiState, link: PermalinkState, own_view: bool) {
+    show_link_on_map(link.map_view, link.waypoint_bounds(), own_view);
     if !link.has_plan() {
         return;
     }
@@ -310,10 +319,11 @@ pub fn App() -> impl IntoView {
         .unwrap_or_default();
 
     let permalink_profile = initial_permalink.profile.clone();
-    let fit_initial_link = initial_permalink
-        .map_view
-        .is_none()
-        .then(|| initial_permalink.clone());
+    let (link_view, link_stops) = (initial_permalink.map_view, initial_permalink.waypoint_bounds());
+    // The app marks the addresses it writes, so a reload or Back differs from an opened link.
+    let own_view = web_sys::window()
+        .and_then(|w| w.history().ok()?.state().ok())
+        .is_some_and(|mark| !mark.is_null());
     if !initial_permalink.waypoints.is_empty() {
         state.waypoints.set(initial_permalink.waypoints);
     }
@@ -344,16 +354,17 @@ pub fn App() -> impl IntoView {
 
     // The app rewrites the hash with `replaceState`, which stays silent. This event means
     // a link was pasted into the address bar or the browser went back to an earlier one.
-    let hashchange_handle = window_event_listener(ev::hashchange, move |_| {
+    // `hashchange` comes later, when a finished map move may have replaced the new hash.
+    let popstate_handle = window_event_listener(ev::popstate, move |ev| {
         let link = web_sys::window()
             .and_then(|w| w.location().hash().ok())
             .map(|h| parse_permalink_hash(&h))
             .unwrap_or_default();
-        open_link(state, link);
+        open_link(state, link, !ev.state().is_null());
         // Write the hash again, in case the new one was empty or had no planner state.
         permalink_view.notify();
     });
-    on_cleanup(move || hashchange_handle.remove());
+    on_cleanup(move || popstate_handle.remove());
 
     // Let focused controls handle their own keys before applying planner shortcuts.
     let keydown_handle = window_event_listener(ev::keydown, move |ev: web_sys::KeyboardEvent| {
@@ -533,9 +544,7 @@ pub fn App() -> impl IntoView {
             },
             (lat, lon, zoom),
         );
-        if let Some(link) = &fit_initial_link {
-            show_link_on_map(link);
-        }
+        show_link_on_map(link_view, link_stops, own_view);
         map_bridge::register_enrichment_callbacks(
             move |lon, lat, name| {
                 state.name_stop(lon, lat, name);
@@ -729,7 +738,7 @@ pub fn App() -> impl IntoView {
             && let Ok(history) = win.history()
         {
             let target = if hash.is_empty() { "#" } else { &hash };
-            let _ = history.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(target));
+            let _ = history.replace_state_with_url(&wasm_bindgen::JsValue::TRUE, "", Some(target));
         }
     });
 
