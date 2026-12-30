@@ -1469,7 +1469,9 @@ impl NodesCache {
         let same_replay = replays
             .as_deref_mut()
             .and_then(|replays| replays.get_mut(&tile_key))
-            .filter(|replay| was_woven && replay.version == version);
+            .filter(|replay| {
+                was_woven && replay.version == version && !way_eval.profile().depends_on_order()
+            });
         if let Some(replay) = same_replay {
             if resolve_reverse {
                 unresolved_reverse = std::mem::take(&mut replay.unresolved_reverse);
