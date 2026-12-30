@@ -218,18 +218,28 @@ fn point_reading(
     (distance, format!("{height_m:.0} m"), grade, climb)
 }
 
+/// The point itself, or the closest one inside the visible section. None if it has no points.
+fn visible_index(points: &[RoutePoint], index: usize, window: (f64, f64)) -> Option<usize> {
+    let first = points.partition_point(|p| p.cum_dist_m < window.0);
+    let end = points.partition_point(|p| p.cum_dist_m <= window.1);
+    (first < end).then(|| index.clamp(first, end - 1))
+}
+
 /// The next track point in arrow-key direction, at least one point further and
 /// inside the visible section.
-fn step_index(points: &[RoutePoint], from: usize, step_m: f64, window: (f64, f64)) -> usize {
-    let first = points.partition_point(|p| p.cum_dist_m < window.0);
-    let last = points.partition_point(|p| p.cum_dist_m <= window.1).max(1) - 1;
+fn step_index(
+    points: &[RoutePoint],
+    from: usize,
+    step_m: f64,
+    window: (f64, f64),
+) -> Option<usize> {
     let near = track_index(points, points[from].cum_dist_m + step_m).round() as usize;
     let next = if step_m > 0.0 {
         near.max(from + 1)
     } else {
         near.min(from.saturating_sub(1))
     };
-    next.min(last).max(first.min(last))
+    visible_index(points, next, window)
 }
 
 fn category_label(category: Category) -> &'static str {
@@ -722,7 +732,7 @@ pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoVi
                                 return;
                             }
                             if touch {
-                                set_hovered(Some(nearest()));
+                                set_hovered(visible_index(points, nearest(), (start_m, end_m)));
                             }
                             map_bridge::pan_to(pt.lon, pt.lat);
                         }
@@ -760,7 +770,7 @@ pub fn ElevationChart(state: UiState, tools_open: RwSignal<bool>) -> impl IntoVi
                         let from = state.hovered_point_idx.get_untracked()
                             .filter(|idx| *idx < route.points.len())
                             .unwrap_or(0);
-                        set_hovered(Some(step_index(&route.points, from, step, (start_m, end_m))));
+                        set_hovered(step_index(&route.points, from, step, (start_m, end_m)));
                     };
 
                     let spans = route.climbs.iter().filter_map(|c| {
@@ -1060,15 +1070,16 @@ mod tests {
             grade_pct: 0.0,
         });
         let full = (0.0, 1000.0);
-        assert_eq!(step_index(&points, 0, 1.0, full), 1);
-        assert_eq!(step_index(&points, 1, 1.0, full), 2);
-        assert_eq!(step_index(&points, 3, -1.0, full), 2);
-        assert_eq!(step_index(&points, 0, -1.0, full), 0);
-        assert_eq!(step_index(&points, 0, 1000.0, full), 4);
-        assert_eq!(step_index(&points, 4, 1.0, full), 4);
+        assert_eq!(step_index(&points, 0, 1.0, full), Some(1));
+        assert_eq!(step_index(&points, 1, 1.0, full), Some(2));
+        assert_eq!(step_index(&points, 3, -1.0, full), Some(2));
+        assert_eq!(step_index(&points, 0, -1.0, full), Some(0));
+        assert_eq!(step_index(&points, 0, 1000.0, full), Some(4));
+        assert_eq!(step_index(&points, 4, 1.0, full), Some(4));
         // A zoomed section keeps the point inside it.
-        assert_eq!(step_index(&points, 0, 1.0, (5.0, 600.0)), 1);
-        assert_eq!(step_index(&points, 3, 1.0, (5.0, 600.0)), 3);
+        assert_eq!(step_index(&points, 0, 1.0, (5.0, 600.0)), Some(1));
+        assert_eq!(step_index(&points, 3, 1.0, (5.0, 600.0)), Some(3));
+        assert_eq!(step_index(&points, 3, 1.0, (5.0, 6.0)), None);
     }
 
     #[test]
