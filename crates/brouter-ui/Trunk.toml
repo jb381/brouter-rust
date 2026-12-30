@@ -3,3 +3,141 @@ target = "index.html"
 dist = "dist"
 public_url = "/"
 no_sri = true
+pattern_script = '''
+<script>window.__BR_BOOT={js:"{base}{js}",wasm:"{base}{wasm}"};</script>
+<script type="module">
+const cfg = window.__BR_BOOT;
+const shell = document.getElementById("boot-shell");
+const statusBox = document.getElementById("boot-status");
+const statusText = document.getElementById("boot-status-text");
+const retryBtn = document.getElementById("boot-retry");
+const MAX_ATTEMPTS = 4;
+const RETRY_DELAYS = [500, 1500, 3000];
+let attempt = 0;
+let busy = false;
+let ready = false;
+let retryTimer = null;
+let onlinePending = false;
+
+const stylesReady = (function () {
+  const links = Array.from(document.querySelectorAll("link[data-boot-css]"));
+  return Promise.all(links.map(function (link) {
+    if (link.dataset.bootCss === "loaded" || link.dataset.bootCss === "error" || link.sheet) {
+      return Promise.resolve();
+    }
+    return new Promise(function (resolve) {
+      const done = function () { resolve(); };
+      link.addEventListener("load", done, { once: true });
+      link.addEventListener("error", done, { once: true });
+    });
+  }));
+})();
+
+function setStatus(text) {
+  if (statusText) statusText.textContent = text;
+}
+
+function showLoading(text) {
+  if (shell) {
+    shell.classList.remove("boot-error");
+    shell.setAttribute("aria-busy", "true");
+  }
+  if (statusBox) {
+    statusBox.classList.remove("boot-error");
+    statusBox.setAttribute("aria-busy", "true");
+  }
+  if (retryBtn) retryBtn.hidden = true;
+  setStatus(text || "Loading the route planner…");
+}
+
+function showError() {
+  if (shell) {
+    shell.classList.add("boot-error");
+    shell.setAttribute("aria-busy", "false");
+  }
+  if (statusBox) {
+    statusBox.classList.add("boot-error");
+    statusBox.setAttribute("aria-busy", "false");
+  }
+  setStatus("Couldn't load the route planner. Check your connection and try again.");
+  if (retryBtn) {
+    retryBtn.hidden = false;
+    retryBtn.focus();
+  }
+}
+
+function retryUrl(url, n) {
+  if (n === 0) return url;
+  return url + (url.indexOf("?") >= 0 ? "&" : "?") + "retry=" + n;
+}
+
+function schedule(delay) {
+  if (retryTimer) clearTimeout(retryTimer);
+  retryTimer = setTimeout(function () {
+    retryTimer = null;
+    startAttempt();
+  }, delay);
+}
+
+async function startAttempt() {
+  if (ready || busy) return;
+  busy = true;
+  const n = attempt++;
+  try {
+    const mod = await import(retryUrl(cfg.js, n));
+    await stylesReady;
+    const wasm = await mod.default({ module_or_path: retryUrl(cfg.wasm, n) });
+    busy = false;
+    ready = true;
+    onlinePending = false;
+    window.wasmBindings = mod;
+    dispatchEvent(new CustomEvent("TrunkApplicationStarted", { detail: { wasm } }));
+  } catch (err) {
+    busy = false;
+    if (ready) return;
+    if (onlinePending) {
+      onlinePending = false;
+      if (attempt >= MAX_ATTEMPTS) attempt = 0;
+      setStatus("Loading the route planner… Retrying…");
+      schedule(0);
+      return;
+    }
+    if (attempt >= MAX_ATTEMPTS) {
+      showError();
+      return;
+    }
+    setStatus("Loading the route planner… Retrying (" + attempt + "/" + (MAX_ATTEMPTS - 1) + ")…");
+    const delayIndex = Math.min(n, RETRY_DELAYS.length - 1);
+    schedule(RETRY_DELAYS[delayIndex]);
+  }
+}
+
+window.addEventListener("online", function () {
+  if (ready) return;
+  if (retryTimer) {
+    clearTimeout(retryTimer);
+    retryTimer = null;
+  }
+  if (busy) {
+    onlinePending = true;
+    return;
+  }
+  if (attempt >= MAX_ATTEMPTS) {
+    attempt = 0;
+    showLoading();
+  }
+  startAttempt();
+});
+
+if (retryBtn) {
+  retryBtn.addEventListener("click", function () {
+    if (busy || ready) return;
+    attempt = 0;
+    showLoading();
+    startAttempt();
+  });
+}
+
+startAttempt();
+</script>
+'''

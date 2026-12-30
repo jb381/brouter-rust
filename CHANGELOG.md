@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Instant app shell and startup recovery (`brouter-ui`)**: The page now paints a plain loading shell from HTML before the WASM bundle arrives, retries interrupted bundle downloads with backoff and a Try again button, and requests `/api/profiles` and `/api/segments` with the page load so server cold starts overlap the download (retrying once through the normal client when that early request failed offline).
+
 ## [1.1.0] - Faster routing, shared service layer, persistent profile storage, and Cloud Run sizing
 
 ### Added

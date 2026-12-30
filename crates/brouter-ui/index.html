@@ -5,6 +5,52 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>BRouter.courses · Route planner</title>
   <meta name="theme-color" content="#ffffff" />
+  <script>
+    (function () {
+      function early(path) {
+        try {
+          return fetch(path)
+            .then(function (resp) {
+              if (!resp.ok) return { ok: false, status: resp.status };
+              return resp.text().then(function (text) {
+                return { ok: true, status: resp.status, text: text };
+              });
+            })
+            .catch(function () { return null; });
+        } catch (err) {
+          return Promise.resolve(null);
+        }
+      }
+      window.__brouterBoot = {
+        profiles: early("/api/profiles"),
+        segments: early("/api/segments")
+      };
+    })();
+  </script>
+  <style>
+    #boot-shell {
+      position: fixed; inset: 0; z-index: 2147483000;
+      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      padding: 16px; text-align: center; background: #e9eee9; color: #192634;
+      font: 14px/1.45 Inter, system-ui, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+    #boot-shell [hidden] { display: none !important; }
+    #boot-shell .boot-brand { margin-bottom: 10px; font-size: 20px; font-weight: 700; letter-spacing: -.025em; }
+    #boot-shell .boot-status { display: flex; flex-direction: column; align-items: center; gap: 12px; color: #566675; }
+    #boot-shell.boot-error .boot-status {
+      max-width: min(420px, calc(100vw - 32px)); padding: 12px 14px;
+      border: 1px solid #fca5a5; border-radius: 7px;
+      background: #fff3f4; color: #991b1b; font-size: 13px;
+    }
+    #boot-shell #boot-retry {
+      padding: 8px 12px; border: 1px solid #cdd4db; border-radius: 7px;
+      background: #fff; color: #192634;
+      font: 600 13px/1.4 Inter, system-ui, sans-serif; cursor: pointer;
+    }
+    #boot-shell #boot-retry:hover { background: #f4f6f7; }
+    #boot-shell #boot-retry:focus-visible { outline: 3px solid #6b90ff; outline-offset: 2px; }
+  </style>
   <link rel="icon" type="image/png" sizes="32x32" href="assets/favicon-32.png" />
   <link rel="icon" type="image/svg+xml" href="assets/favicon.svg" />
   <link rel="apple-touch-icon" href="assets/apple-touch-icon.png" />
@@ -12,12 +58,21 @@
   <link data-trunk rel="copy-dir" href="assets" />
   <link data-trunk rel="copy-dir" href="vendor" />
   <link data-trunk rel="copy-file" href="worker-loader.js" />
-  <link rel="stylesheet" href="vendor/leaflet/leaflet.css" />
-  <link data-trunk rel="css" href="style.css" />
+  <link rel="stylesheet" href="vendor/leaflet/leaflet.css" media="print" data-boot-css id="boot-css-leaflet"
+    onload="this.dataset.bootCss='loaded'" onerror="this.dataset.bootCss='error'" />
+  <link data-trunk rel="css" href="style.css" media="print" data-boot-css id="boot-css-app"
+    onload="this.dataset.bootCss='loaded'" onerror="this.dataset.bootCss='error'" />
   <script src="vendor/leaflet/leaflet.js" defer></script>
   <script data-trunk src="map.js" defer></script>
 </head>
 <body>
+  <div id="boot-shell" aria-busy="true">
+    <div class="boot-brand">BRouter.courses</div>
+    <div id="boot-status" class="boot-status" role="status" aria-live="polite" aria-busy="true">
+      <span id="boot-status-text">Loading the route planner…</span>
+      <button id="boot-retry" type="button" hidden>Try again</button>
+    </div>
+  </div>
   <link data-trunk rel="rust" data-bin="brouter-ui" data-wasm-opt="z" />
   <link data-trunk rel="rust" data-type="worker" data-bin="brouter-worker" data-wasm-opt="z" />
 </body>

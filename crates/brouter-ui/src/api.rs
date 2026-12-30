@@ -640,8 +640,78 @@ async fn fetch_json<T: serde::de::DeserializeOwned>(url: &str) -> Result<T, Stri
         .map_err(|e| format!("JSON decode error: {e}"))
 }
 
+fn parse_boot_json<T: serde::de::DeserializeOwned>(
+    status: u16,
+    ok: bool,
+    body: &str,
+) -> Result<T, String> {
+    if !ok {
+        return Err(format!("HTTP {status}"));
+    }
+    serde_json::from_str(body).map_err(|e| format!("JSON decode error: {e}"))
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn take_boot_response(name: &str) -> Option<Result<(u16, bool, String), String>> {
+    use wasm_bindgen::JsCast;
+    let window = web_sys::window()?;
+    let boot = js_sys::Reflect::get(
+        &window,
+        &wasm_bindgen::JsValue::from_str("__brouterBoot"),
+    )
+    .ok()?;
+    if boot.is_undefined() || boot.is_null() {
+        return None;
+    }
+    let key = wasm_bindgen::JsValue::from_str(name);
+    let promise = js_sys::Reflect::get(&boot, &key).ok()?;
+    if promise.is_undefined() || promise.is_null() {
+        return None;
+    }
+    // Single use: a later call must ask the server again instead of reading the startup answer.
+    let _ = js_sys::Reflect::set(&boot, &key, &wasm_bindgen::JsValue::NULL);
+    let promise = promise.dyn_into::<js_sys::Promise>().ok()?;
+    let value = match wasm_bindgen_futures::JsFuture::from(promise).await {
+        Ok(value) => value,
+        Err(_) => return Some(Err("network error".to_owned())),
+    };
+    if value.is_null() || value.is_undefined() {
+        return Some(Err("network error".to_owned()));
+    }
+    let ok = js_sys::Reflect::get(&value, &wasm_bindgen::JsValue::from_str("ok"))
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let status = js_sys::Reflect::get(&value, &wasm_bindgen::JsValue::from_str("status"))
+        .ok()
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0) as u16;
+    let text = js_sys::Reflect::get(&value, &wasm_bindgen::JsValue::from_str("text"))
+        .ok()
+        .and_then(|v| v.as_string())
+        .unwrap_or_default();
+    Some(Ok((status, ok, text)))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn take_boot_response(_name: &str) -> Option<Result<(u16, bool, String), String>> {
+    None
+}
+
+async fn fetch_boot_or_json<T: serde::de::DeserializeOwned>(
+    name: &str,
+    path: &str,
+) -> Result<T, String> {
+    match take_boot_response(name).await {
+        Some(Ok((status, ok, body))) => parse_boot_json(status, ok, &body),
+        // A network failure before the app mounted is retried once through the normal client;
+        // HTTP and decode errors keep the existing fallback behavior.
+        Some(Err(_)) | None => fetch_json(path).await,
+    }
+}
+
 pub async fn fetch_profiles() -> Result<Vec<ProfileSummary>, String> {
-    fetch_json("/api/profiles").await
+    fetch_boot_or_json("profiles", "/api/profiles").await
 }
 
 pub async fn fetch_profile_source(name: &str) -> Result<String, String> {
@@ -695,7 +765,7 @@ pub async fn upload_custom_profile(body: &str) -> Result<String, String> {
 }
 
 pub async fn fetch_segments() -> Result<Vec<SegmentInfo>, String> {
-    fetch_json("/api/segments").await
+    fetch_boot_or_json("segments", "/api/segments").await
 }
 
 pub async fn fetch_version() -> Result<ServerVersionInfo, String> {
@@ -2886,5 +2956,22 @@ mod tests {
         let view_only = parse_permalink_hash("#map=12/50/8");
         assert!(!view_only.has_plan());
         assert_eq!(view_only.waypoint_bounds(), None);
+    }
+
+    #[test]
+    fn boot_responses_use_the_same_success_and_error_shapes_as_fetch_json() {
+        let parsed: Vec<SegmentInfo> = parse_boot_json(
+            200,
+            true,
+            r#"[{"name":"E5_N50","min_lon":0,"min_lat":0,"max_lon":1,"max_lat":1,"size_bytes":7}]"#,
+        )
+        .unwrap();
+        assert_eq!(parsed[0].name, "E5_N50");
+        assert_eq!(parse_boot_json::<Vec<SegmentInfo>>(503, false, "").unwrap_err(), "HTTP 503");
+        assert!(
+            parse_boot_json::<Vec<SegmentInfo>>(200, true, "<html>not json</html>")
+                .unwrap_err()
+                .starts_with("JSON decode error:")
+        );
     }
 }

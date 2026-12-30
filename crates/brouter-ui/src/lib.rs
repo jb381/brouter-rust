@@ -16,6 +16,20 @@ mod worker_protocol;
 /// Entrypoint for the main Leptos CSR Web UI (`brouter-ui`).
 pub fn run_app() {
     console_error_panic_hook::set_once();
+    // The static HTML shell paints while the WASM bundle downloads. Apply the loaded
+    // stylesheets and remove it in the same task as mounting so there is no flash or
+    // input interception; keeping them media="print" avoids fetching the web font early.
+    #[cfg(target_arch = "wasm32")]
+    if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+        for id in ["boot-css-leaflet", "boot-css-app"] {
+            if let Some(link) = doc.get_element_by_id(id) {
+                let _ = link.set_attribute("media", "all");
+            }
+        }
+        if let Some(shell) = doc.get_element_by_id("boot-shell") {
+            shell.remove();
+        }
+    }
     leptos::mount::mount_to_body(app::App);
 }
 
