@@ -11,13 +11,14 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::api::{
     ComputedRoute, PermalinkState, ProfileSummary, WaypointPt,
-    build_roundtrip_url, build_route_url, extract_missing_segment, fetch_profiles, fetch_roundtrip,
-    fetch_route, fetch_segments, format_permalink_hash, is_retryable_error,
+    build_roundtrip_url, build_route_url, fetch_profiles, fetch_roundtrip,
+    fetch_route, fetch_segments, format_permalink_hash,
     parse_permalink_hash, preview_overrides,
 };
 use crate::components::elevation_chart::ElevationChart;
+use crate::components::error_message::ErrorMessage;
 use crate::components::icons::{
-    IconFit, IconGrid, IconLayers, IconLoop, IconMapPin, IconPolygon, IconRedo,
+    IconFit, IconGrid, IconLoop, IconMapPin, IconPolygon, IconRedo,
     IconSettings, IconTrash, IconUndo, IconUpload,
 };
 use crate::components::parcours_panel::{ParcoursUndo, import_gpx_files};
@@ -1423,6 +1424,8 @@ pub fn App() -> impl IntoView {
                             <SquadratsPopover state=state />
                         })}
 
+                        // An error stacks below the open round trip form instead of covering it.
+                        <div class="map-notices">
                         // Floating Round trip Generator popover
                         {move || state.roundtrip_open.get().then(|| view! {
                             <div class="roundtrip-popover">
@@ -1489,6 +1492,8 @@ pub fn App() -> impl IntoView {
                                 </button>
                             </div>
                         })}
+                        <ErrorMessage state=state class="map-error-toast" />
+                        </div>
 
                         // Imported GPX / multi-parcours status pill
                         {move || match parcours_pill.get() {
@@ -1588,45 +1593,6 @@ pub fn App() -> impl IntoView {
                                 {note}
                                 <button class="gpx-ref-close" aria-label="Dismiss" on:click=move |_| state.roundtrip_note.set(None)>"×"</button>
                             </div>
-                        })}
-
-                        {move || state.error.get().map(|err| {
-                            let missing_tile = extract_missing_segment(&err).is_some();
-                            let missing_file = err.contains(".rd5")
-                                && state.engine_backend.get_untracked() == EngineBackend::LocalWasm;
-                            let can_retry = is_retryable_error(&err)
-                                && state.route.read_untracked().is_none()
-                                && state.waypoints.read_untracked().len() >= 2;
-                            view! {
-                                <div class="map-error-toast" role="alert">
-                                    <span class="map-error-msg">{err}</span>
-                                    {missing_file.then(|| view! {
-                                        <button class="map-error-action"
-                                            on:click=move |_| state.open_offline_panel()
-                                        >"Offline routing"</button>
-                                    })}
-                                    {missing_tile.then(|| view! {
-                                        <button
-                                            class="map-error-action"
-                                            title="Show installed .rd5 tile boundaries on the map"
-                                            on:click=move |_| map_bridge::show_segments_overlay()
-                                        >
-                                            <IconLayers />
-                                            <span>"Show tiles"</span>
-                                        </button>
-                                    })}
-                                    {can_retry.then(|| view! {
-                                        <button class="map-error-action"
-                                            on:click=move |_| state.waypoints.notify()
-                                        >"Retry"</button>
-                                    })}
-                                    <button
-                                        class="map-error-dismiss"
-                                        aria-label="Dismiss error"
-                                        on:click=move |_| state.error.set(None)
-                                    >"×"</button>
-                                </div>
-                            }
                         })}
                     </div>
 
