@@ -19,6 +19,7 @@
   let savedLegsLayer = null;
   let segmentLayer = null;
   let poiLayer = null;
+  let poiMarkers = new Map();
   let weatherLayer = null;
   let hoverMarker = null;
   let locationControl = null;
@@ -1835,11 +1836,21 @@
 
     setPois(jsonStr) {
       if (!map || !poiLayer) return;
-      poiLayer.clearLayers();
       const pois = safeParseJson(jsonStr, "setPois");
-      if (!Array.isArray(pois) || pois.length === 0) return;
+      const old = poiMarkers;
+      poiMarkers = new Map();
 
-      for (const poi of pois) {
+      for (const poi of Array.isArray(pois) ? pois : []) {
+        // A route change only alters the distances. Keep those markers, and an open popup.
+        const key = JSON.stringify({ ...poi, route_dist_m: null });
+        const kept = old.get(key);
+        if (kept) {
+          old.delete(key);
+          poiMarkers.set(key, kept);
+          kept.poi = poi;
+          if (kept.isPopupOpen()) kept.getPopup().update();
+          continue;
+        }
         const bg = poi.color || "#2563eb";
         const icon = L.divIcon({
           className: `brouter-poi-icon${poi.pinned ? " poi-pin-pinned" : ""}`,
@@ -1848,15 +1859,18 @@
           iconAnchor: [13, 13],
         });
         const marker = L.marker([poi.lat, poi.lon], { icon }).addTo(poiLayer);
+        marker.poi = poi;
+        poiMarkers.set(key, marker);
         marker.bindTooltip(
           `${escapeHtml(poi.name)} · ${escapeHtml(poi.category_label)}`,
           { direction: "top", offset: [0, -14] }
         );
         // Lazy popup factory: build DOM subtree and listeners only when opened.
-        marker.bindPopup(() => buildPoiPopup(poi, marker), {
+        marker.bindPopup(() => buildPoiPopup(marker.poi, marker), {
           maxWidth: 260,
         });
       }
+      for (const marker of old.values()) poiLayer.removeLayer(marker);
     },
 
     setWeatherPoints(jsonStr) {

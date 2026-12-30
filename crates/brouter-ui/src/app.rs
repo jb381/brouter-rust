@@ -623,11 +623,14 @@ pub fn App() -> impl IntoView {
             });
         });
     });
+    let weather_current = Memo::new(move |_| state.weather_is_current());
     Effect::new(move |_| {
         let tz = state.tz_offset_east_min.get();
+        // Wind arrows are relative to the riding direction, so never show them on another route.
+        let current = weather_current.get();
         state
             .weather_report
-            .with(|report| map_bridge::sync_weather(report.as_ref(), tz));
+            .with(|report| map_bridge::sync_weather(report.as_ref().filter(|_| current), tz));
     });
     // Persist Squadrats preferences in localStorage only when preferences themselves change
     Effect::new(move |_| {
@@ -658,12 +661,10 @@ pub fn App() -> impl IntoView {
         prefs.visible &= state.squadrats_dataset.read().as_ref().is_some_and(|ds| !ds.is_empty());
         map_bridge::sync_squadrats_options(&prefs);
     });
-    // A successful reroute replaces Some(route) directly. All projected
-    // distances and wind bearings belong to the previous geometry.
+    // A successful reroute replaces Some(route) directly.
     Effect::new(move |_| {
         state.route.track();
-        state.clear_pois();
-        state.clear_weather();
+        state.fit_enrichment_to_route();
     });
 
     // Sync URL hash permalink cleanly via history.replaceState (serializing active custom profile ID too)

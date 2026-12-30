@@ -235,7 +235,7 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather & Overlays)", () => {
     const reweRow = page.locator(".poi-item").filter({ hasText: "Rewe City" });
     await reweRow.getByRole("button", { name: "+ Via" }).click();
     await expect(page.locator(".brouter-wpt-icon")).toHaveCount(3);
-    await expect(page.locator(".poi-item")).toHaveCount(0);
+    await expect(page.locator(".poi-item")).toHaveCount(3);
     await expect(page.locator(".pinned-pois-box")).toContainText("Radhaus Mitte");
 
     await sections.getByText("Weather").click();
@@ -255,7 +255,8 @@ test.describe("09 · Explore Enrichment (OSM POIs, Weather & Overlays)", () => {
     await waitForRouteSummary(page);
     await expect(page.locator(".brouter-weather-icon, .ele-weather-badge")).toHaveCount(0);
     await navTab(page, "Explore").click();
-    await expect(page.locator(".weather-report-wrap")).toHaveCount(0);
+    await expect(page.locator(".weather-report-wrap")).toBeVisible();
+    await expect(page.getByText("This forecast is for the previous route.")).toBeVisible();
 
     await nav.getByRole("button", { name: "More" }).click();
     await expect(page.getByRole("button", { name: /Photos/i })).toHaveCount(0);

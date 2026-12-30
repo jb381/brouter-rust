@@ -1655,6 +1655,9 @@ button.tools-toggle[aria-expanded="true"] { color: white; background: var(--acce
 .explore-radius-options label:has(input:focus-visible) { outline: 2px solid var(--text); outline-offset: 1px; }
 .explore-radius-options input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: inherit; }
 .explore-notice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   font-size: 12px;
   line-height: 1.45;
   padding: 8px 10px;
@@ -1662,6 +1665,8 @@ button.tools-toggle[aria-expanded="true"] { color: white; background: var(--acce
   background: var(--surface-subtle);
   color: var(--muted);
 }
+.explore-notice span { flex: 1; min-width: 0; }
+.explore-notice .btn-compact { flex: none; }
 .explore-notice-err { background: #fef2f2; color: #b91c1c; border: 1px solid #fecaca; }
 .pinned-pois-box { gap: 6px; padding: 10px; border-radius: 10px; background: #eff6ff; border: 1px solid #bfdbfe; }
 .pinned-pois-head .field-title { display: inline-flex; align-items: center; gap: 4px; color: var(--accent-hover); }
