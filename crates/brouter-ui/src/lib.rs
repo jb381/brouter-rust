@@ -5,6 +5,7 @@ mod api;
 mod app;
 mod components;
 mod enrichment;
+mod last_used;
 mod map_bridge;
 mod parcours;
 mod round_trip;

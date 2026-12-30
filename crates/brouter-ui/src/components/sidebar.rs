@@ -18,6 +18,7 @@ use crate::components::parcours_panel::ParcoursPanel;
 use crate::components::profile_settings::ProfileSettings;
 use crate::components::version_footer::VersionFooter;
 use crate::components::waypoint_list::WaypointList;
+use crate::last_used;
 use crate::map_bridge;
 use crate::state::{DrawMode, EngineBackend, SidebarTab, UiState};
 use crate::wasm_client::WasmRouterClient;
@@ -173,6 +174,10 @@ pub fn ProfilePicker(state: UiState) -> impl IntoView {
                 prop:value=move || state.selected_profile.get()
                 on:change=move |ev| {
                     let v = event_target_value(&ev);
+                    // A free leg has its own profile.
+                    if state.active_leg.read_untracked().is_none() {
+                        last_used::save_profile(&v);
+                    }
                     state.selected_profile.set(v);
                     state.custom_profile_id.set(None);
                     state.param_overrides.update(|m| m.clear());
