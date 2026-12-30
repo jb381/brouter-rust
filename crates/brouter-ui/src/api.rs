@@ -434,7 +434,7 @@ pub fn trigger_blob_download(filename: &str, mime_type: &str, content: &str) {
 
 /// Reads `(lon, lat)` from a pasted position or from a map link that contains one.
 pub fn parse_lat_lon_query(input: &str) -> Option<(f64, f64)> {
-    position_from_text(input).or_else(|| position_from_link(input))
+    position_from_text(input).or_else(|| position_from_link(input.trim()))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -450,11 +450,16 @@ enum CoordToken {
 /// Anything that does not belong in a position, such as a word, gives `None`.
 fn coord_tokens(text: &str) -> Option<(Vec<CoordToken>, bool)> {
     let chars: Vec<char> = text.chars().collect();
-    let digits_at = |i: usize| chars[i..].iter().take_while(|c| c.is_ascii_digit()).count();
     // "50,1109" has a decimal comma, "12,14" may be two house numbers.
-    let min_decimals = if text.contains(['°', 'º', '˚']) { 1 } else { 4 };
-    let decimal_comma =
-        |i: usize| chars[i] == ',' && !text.contains('.') && digits_at(i + 1) >= min_decimals;
+    let min_decimals = match text {
+        _ if text.contains('.') => usize::MAX,
+        _ if text.contains(['°', 'º', '˚']) => 1,
+        _ => 4,
+    };
+    let decimal_comma = |i: usize| {
+        let decimals = chars[i + 1..].iter().take_while(|c| c.is_ascii_digit());
+        chars[i] == ',' && decimals.count() >= min_decimals
+    };
 
     let mut tokens = Vec::new();
     let mut has_decimals = false;
@@ -469,7 +474,9 @@ fn coord_tokens(text: &str) -> Option<(Vec<CoordToken>, bool)> {
                 }
                 let mut number = String::from(if c == '−' { '-' } else { c });
                 while i < chars.len()
-                    && (chars[i].is_ascii_digit() || chars[i] == '.' || decimal_comma(i))
+                    && (chars[i].is_ascii_digit()
+                        || chars[i] == '.'
+                        || (!number.contains('.') && decimal_comma(i)))
                 {
                     number.push(if chars[i] == ',' { '.' } else { chars[i] });
                     i += 1;
@@ -537,6 +544,9 @@ fn coord_degrees(tokens: &[CoordToken]) -> Option<(f64, Option<char>)> {
 fn position_from_text(input: &str) -> Option<(f64, f64)> {
     use CoordToken::*;
     let text = input.trim().trim_matches(['(', ')', '[', ']']);
+    if text.chars().count() > 100 {
+        return None;
+    }
     let (tokens, has_decimals) = coord_tokens(text)?;
     let letters: Vec<usize> = (0..tokens.len())
         .filter(|&i| matches!(tokens[i], Compass(_)))
@@ -556,8 +566,10 @@ fn position_from_text(input: &str) -> Option<(f64, f64)> {
         .rposition(|t| matches!(t, [Number(_), Unit(0)]))
     {
         tokens.split_at(i)
-    } else {
+    } else if letters.is_empty() {
         tokens.split_at(1)
+    } else {
+        return None; // "50.1 S 8.6" does not say which number is south.
     };
     let (first, second) = (coord_degrees(first)?, coord_degrees(second)?);
     let (lat, lon) = match (first.1, second.1) {
@@ -568,13 +580,16 @@ fn position_from_text(input: &str) -> Option<(f64, f64)> {
     is_valid_lon_lat(lon, lat).then_some((lon, lat))
 }
 
-fn position_from_link(input: &str) -> Option<(f64, f64)> {
-    let link = decode_uri_component(&input.trim().replace('+', " "));
+fn position_from_link(link: &str) -> Option<(f64, f64)> {
     // A shared route is not a place.
     if link.contains("lonlats=") {
         return None;
     }
-    let parts: Vec<&str> = link.split(['?', '&', '#', '/', '!']).collect();
+    // Decoded after the split: an address may contain an encoded "/" or "&".
+    let parts: Vec<String> = link
+        .split(['?', '&', '#', '/'])
+        .map(|part| decode_uri_component(&part.replace('+', " ")))
+        .collect();
     let value = |key: &str| parts.iter().find_map(|part| part.strip_prefix(key));
     let position = |lat: &str, lon: &str| {
         let (lat, lon) = (lat.trim().parse().ok()?, lon.trim().parse().ok()?);
@@ -589,26 +604,24 @@ fn position_from_link(input: &str) -> Option<(f64, f64)> {
 
     // Google Maps writes the place as "!3d50.1109!4d8.6821".
     parts
-        .windows(2)
-        .find_map(|p| position(p[0].strip_prefix("3d")?, p[1].strip_prefix("4d")?))
+        .iter()
+        .find_map(|part| {
+            let (lat, rest) = part.split_once("!3d")?.1.split_once("!4d")?;
+            position(lat, rest.split('!').next()?)
+        })
         .or_else(|| position(value("mlat=")?, value("mlon=")?))
         .or_else(|| {
             ["q=", "query=", "destination=", "ll=", "coordinate="]
                 .into_iter()
                 .find_map(named)
         })
-        .or_else(|| {
-            let i = parts.iter().position(|part| *part == "search")?;
-            position_from_text(parts.get(i + 1)?)
-        })
+        .or_else(|| position_from_text(parts.iter().skip_while(|p| *p != "search").nth(1)?))
         .or_else(|| start_of_list(value("geo:")?))
         // Without a place, take the middle of the visible map.
         .or_else(|| start_of_list(value("@").filter(|_| link.contains("/maps/") && !is_route)?))
         .or_else(|| {
-            let i = parts
-                .iter()
-                .position(|part| part.starts_with("map=") && !is_route)?;
-            position(parts.get(i + 1)?, parts.get(i + 2)?)
+            let mut map = parts.iter().skip_while(|part| !part.starts_with("map="));
+            position(map.nth(1).filter(|_| !is_route)?, map.next()?)
         })
         // "geo:0,0?q=Name" means that the position is not known.
         .filter(|position| *position != (0.0, 0.0))
@@ -3103,6 +3116,7 @@ mod tests {
             "50,1109° N, 8,6821° O",
             "N 50° 06.654 E 008° 40.926",
             "N 50° 06,654' E 008° 40,926'",
+            "50° 06,654,8° 40,926",
             "N50 06.654 E008 40.926",
             "50° 06.654', 8° 40.926'",
             "50 06.654, 8 40.926",
@@ -3190,6 +3204,50 @@ mod tests {
         ] {
             assert_eq!(parse_lat_lon_query(input), None, "{input}");
         }
+    }
+
+    #[test]
+    fn parse_lat_lon_query_needs_a_clear_side_for_a_single_compass_letter() {
+        for input in [
+            "50.1109 S 8.6821",
+            "50.1109 N 8.6821",
+            "8.6821 W 50.1109",
+            "50.5 S 12",
+        ] {
+            assert_eq!(parse_lat_lon_query(input), None, "{input}");
+        }
+        assert_position("50.1109 S, 8.6821", -50.1109, 8.6821);
+        assert_position("50.1109° S 8.6821°", -50.1109, 8.6821);
+    }
+
+    #[test]
+    fn parse_lat_lon_query_keeps_encoded_addresses_in_links_whole() {
+        for input in [
+            "https://www.google.com/maps/search/12,+14%2F16+Main+St/",
+            "geo:0,0?q=12%2C+14%2F16+Main+St",
+            "https://maps.apple.com/?q=12%2C+14+%26+Sons",
+        ] {
+            assert_eq!(parse_lat_lon_query(input), None, "{input}");
+        }
+        // The address is not a position, so the visible map is used.
+        assert_position(
+            "https://www.google.com/maps/search/12,+14%2F16+Main+St/@50.1109,8.6821,17z",
+            50.1109,
+            8.6821,
+        );
+        // Some apps also encode the "!" of the place.
+        assert_position(
+            "https://www.google.com/maps/place/A/@50.2,8.7,17z/data=%213m1%214b1%218m2%213d50.1109%214d8.6821",
+            50.1109,
+            8.6821,
+        );
+    }
+
+    #[test]
+    fn parse_lat_lon_query_refuses_very_long_text() {
+        let spaces = " ".repeat(100);
+        assert_eq!(parse_lat_lon_query(&format!("50.1109,{spaces}8.6821")), None);
+        assert_eq!(parse_lat_lon_query(&"1,1".repeat(34_000)), None);
     }
 
     #[test]
