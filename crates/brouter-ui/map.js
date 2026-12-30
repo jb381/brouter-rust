@@ -446,20 +446,14 @@
     raster.active = false;
   }
 
-  function drawRectPath(ctx, rects, style, stroke, lineWidth) {
+  function fillRectPath(ctx, rects, style) {
     if (!rects.length) return;
-    if (stroke) {
-      ctx.strokeStyle = style;
-      ctx.lineWidth = lineWidth;
-    } else {
-      ctx.fillStyle = style;
-    }
+    ctx.fillStyle = style;
     ctx.beginPath();
     for (let i = 0; i < rects.length; i += 4) {
       ctx.rect(rects[i], rects[i + 1], rects[i + 2], rects[i + 3]);
     }
-    if (stroke) ctx.stroke();
-    else ctx.fill();
+    ctx.fill();
   }
 
   // Separate fills that share a device pixel leave a light seam between two batches. Moving the
@@ -475,7 +469,7 @@
   }
 
   function drawFills(ctx, rects, style, onePath) {
-    if (onePath || rects.length <= RECT_BATCH * 4) return drawRectPath(ctx, rects, style, false);
+    if (onePath || rects.length <= RECT_BATCH * 4) return fillRectPath(ctx, rects, style);
     alignRowsToPixels(ctx, rects);
     drawRectBatches(ctx, rects, style, false);
   }
@@ -500,284 +494,141 @@
     }
   }
 
-  function paintGrid(ctx, coords, data, zoom, routeOnly) {
+  // Same visual language as Squadrats itself: one orange that gets stronger
+  // inside the Yard, flat green for new route tiles, and thin lines only
+  // around areas. Cells never get their own border, so the map stays readable.
+  const SQ_COLORS = {
+    visited: [255, 115, 0],
+    route: [0, 224, 112],
+    outline: "rgba(74, 58, 46, 0.62)",
+    grid: "rgba(54, 60, 92, 0.15)",
+    gridMajor: "rgba(54, 60, 92, 0.42)",
+    uber: "#8a5a00",
+    target: "#663399",
+  };
+
+  // Fills the cells of each layer ({ alpha, keep(key) }) in one color.
+  // Returns whether the canvas contains any cell.
+  function fillTiles(ctx, tiles, view, rgb, layers) {
+    const { x0, y0, count, size, left, top } = view;
+    const small = tiles.keys.size <= 4096;
+    if (!small && size <= 4 && size * ctx.canvas.width / 256 <= 4) {
+      let raster = null;
+      for (const { alpha, keep } of layers) {
+        forEachCell(tiles, x0, y0, count, (x, y, key) => {
+          if (keep && !keep(key)) return;
+          if (!raster) raster = getSquadratsRaster(ctx);
+          addRasterRect(raster, x * size - left, y * size - top, size, size);
+        });
+        if (raster?.touchedCount) compositeRaster(raster, ...rgb, alpha);
+      }
+      flushRaster(ctx);
+      return raster !== null;
+    }
+    let painted = false;
+    for (const { alpha, keep } of layers) {
+      const rects = [];
+      const cells = small ? null : new Uint8Array(count * count);
+      forEachCell(tiles, x0, y0, count, (x, y, key) => {
+        if (keep && !keep(key)) return;
+        if (cells) cells[(y - y0) * count + x - x0] = 1;
+        else rects.push(x * size - left, y * size - top, size, size);
+      });
+      // Large collections: merge neighbors into horizontal runs.
+      for (let i = 0; cells && i < cells.length; i++) {
+        if (!cells[i]) continue;
+        const col = i % count, first = i;
+        while (i + 1 < first - col + count && cells[i + 1]) i++;
+        const y = y0 + (first - col) / count;
+        rects.push((x0 + col) * size - left, y * size - top, (i - first + 1) * size, size);
+      }
+      if (!rects.length) continue;
+      painted = true;
+      drawFills(ctx, rects, `rgba(${rgb}, ${alpha})`, small);
+    }
+    return painted;
+  }
+
+  // Line around a whole area. Edges stay inside their cell so clipping at
+  // Leaflet tile seams never cuts them in half, even above the native zoom.
+  function outlineTiles(ctx, tiles, view, maxTile, w) {
+    const { x0, y0, count, size, left, top } = view;
+    const { keys } = tiles;
+    const rects = [];
+    forEachCell(tiles, x0, y0, count, (x, y, key) => {
+      const px = x * size - left, py = y * size - top;
+      const north = !y || !keys.has(key - 1) ? w : 0;
+      const south = y === maxTile - 1 || !keys.has(key + 1) ? w : 0;
+      if (north) rects.push(px, py, size, w);
+      if (south) rects.push(px, py + size - w, size, w);
+      const vh = size - north - south;
+      if (!keys.has(tileKey((x + maxTile - 1) % maxTile, y))) rects.push(px, py + north, w, vh);
+      if (!keys.has(tileKey((x + 1) % maxTile, y))) rects.push(px + size - w, py + north, w, vh);
+    });
+    drawRectBatches(ctx, rects, SQ_COLORS.outline, false);
+  }
+
+  // `backdrop` marks Squadrats drawn underneath Squadratinhos: a pale area
+  // with a stronger outline, so two layers of orange never look like a Yard.
+  function paintGrid(ctx, coords, data, zoom, routeOnly, backdrop) {
     const size = 256 * 2 ** (coords.z - zoom);
     const count = Math.max(1, 256 / size);
     const tilesAtZ = 2 ** coords.z;
     const wrappedX = ((coords.x % tilesAtZ) + tilesAtZ) % tilesAtZ;
     const left = wrappedX * 256, top = coords.y * 256;
     const x0 = Math.floor(left / size), y0 = Math.floor(top / size);
+    const view = { x0, y0, count, size, left, top };
     const { visited, yard, targets, route, uber } = data;
-    const { opacity, show_grid, show_yard, show_targets, show_route_new, show_uber } = sqOptions;
-    const maxTile = 2 ** zoom;
-    const pixelScale = ctx.canvas.width / 256;
-    const smallData = (routeOnly ? route?.keys.size : visited.keys.size) <= 4096;
-    const pixelMode = !smallData && size <= 4 && size * pixelScale <= 4;
-    const baseX = x0 * size - left, baseY = y0 * size - top;
+    const { show_grid, show_yard, show_targets, show_route_new, show_uber } = sqOptions;
+    const opacity = sqOptions.opacity * (backdrop ? .4 : 1);
     if (routeOnly) {
       if (!show_route_new || !route?.keys.size) return;
-      if (pixelMode) {
-        let raster = null;
-        const strokeRects = size >= 4 ? [] : null;
-        forEachCell(route, x0, y0, count, (x, y) => {
-          if (!raster) raster = getSquadratsRaster(ctx);
-          const px = x * size - left, py = y * size - top;
-          addRasterRect(raster, px, py, size, size);
-          if (strokeRects) strokeRects.push(px + 1, py + 1, size - 2, size - 2);
-        });
-        if (!raster || raster.touchedCount === 0) return;
-        paintedRoutes.add(ctx.canvas);
-        compositeRaster(raster, 5, 194, 131, Math.min(.85, opacity * 1.4));
-        flushRaster(ctx);
-        if (strokeRects) drawRectBatches(ctx, strokeRects, "#00855e", true, 2);
-        return;
-      }
-      let grid = null, rows = null, sparse = null;
-      forEachCell(route, x0, y0, count, (x, y) => {
-        if (grid) {
-          const row = y - y0;
-          grid[row * count + x - x0] = 1;
-          rows[row] = 1;
-        } else {
-          if (!sparse) sparse = [];
-          sparse.push(x, y);
-          if (sparse.length > 256 * 2) {
-            grid = new Uint8Array(count * count);
-            rows = new Uint8Array(count);
-            for (let i = 0; i < sparse.length; i += 2) {
-              const row = sparse[i + 1] - y0;
-              grid[row * count + sparse[i] - x0] = 1;
-              rows[row] = 1;
-            }
-            sparse = null;
-          }
-        }
-      });
-      if (!grid && !sparse) return;
-      if (!grid) {
-        const fillRects = [], strokeRects = size >= 4 ? [] : null;
-        for (let i = 0; i < sparse.length; i += 2) {
-          const px = sparse[i] * size - left, py = sparse[i + 1] * size - top;
-          fillRects.push(px, py, size, size);
-          if (strokeRects) strokeRects.push(px + 1, py + 1, size - 2, size - 2);
-        }
-        paintedRoutes.add(ctx.canvas);
-        drawRectPath(ctx, fillRects, `rgba(5, 194, 131, ${Math.min(.85, opacity * 1.4)})`, false);
-        if (strokeRects) drawRectPath(ctx, strokeRects, "#00855e", true, 2);
-        return;
-      }
-      const routeRuns = [];
-      const strokeRects = size >= 4 ? [] : null;
-      for (let row = 0; row < count; row++) {
-        if (!rows[row]) continue;
-        const offset = row * count, py = baseY + row * size;
-        let col = 0;
-        while (col < count) {
-          if (!grid[offset + col]) {
-            col++;
-            continue;
-          }
-          let end = col + 1;
-          while (end < count && grid[offset + end]) end++;
-          routeRuns.push(baseX + col * size, py, (end - col) * size, size);
-          if (strokeRects) {
-            for (let k = col; k < end; k++) {
-              strokeRects.push(baseX + k * size + 1, py + 1, size - 2, size - 2);
-            }
-          }
-          col = end;
-        }
-      }
-      if (!routeRuns.length) return;
-      paintedRoutes.add(ctx.canvas);
-      drawFills(ctx, routeRuns, `rgba(5, 194, 131, ${Math.min(.85, opacity * 1.4)})`, smallData);
-      if (strokeRects) drawRectBatches(ctx, strokeRects, "#00855e", true, 2);
+      const alpha = Math.min(.85, opacity * 1.9);
+      if (fillTiles(ctx, route, view, SQ_COLORS.route, [{ alpha }])) paintedRoutes.add(ctx.canvas);
       return;
     }
     ctx.save();
-    if (show_grid && size >= 8) {
-      ctx.fillStyle = "rgba(54, 60, 92, 0.19)";
-      ctx.beginPath();
-      // Above the native zoom a cell spans several Leaflet canvases.
-      if (left % size === 0) {
-        for (let x = 0; x < 256; x += size) ctx.rect(x, 0, 1, 256);
-      }
-      if (top % size === 0) {
-        for (let y = 0; y < 256; y += size) ctx.rect(0, y, 256, 1);
-      }
-      ctx.fill();
-    }
+    fillTiles(ctx, visited, view, SQ_COLORS.visited, show_yard && !backdrop ? [
+      { alpha: opacity, keep: key => !yard.has(key) },
+      // Like stacking two layers: clearly stronger at any opacity setting.
+      { alpha: 1 - (1 - opacity) ** 2, keep: key => yard.has(key) },
+    ] : [{ alpha: opacity }]);
 
-    if (pixelMode) {
-      let raster = null;
-      forEachCell(visited, x0, y0, count, (x, y, key) => {
-        if (show_yard && yard.has(key)) return;
-        if (!raster) raster = getSquadratsRaster(ctx);
-        addRasterRect(raster, x * size - left, y * size - top, size, size);
-      });
-      if (raster?.touchedCount) compositeRaster(raster, 239, 89, 107, opacity);
-      if (show_yard) {
-        forEachCell(visited, x0, y0, count, (x, y, key) => {
-          if (!yard.has(key)) return;
-          if (!raster) raster = getSquadratsRaster(ctx);
-          addRasterRect(raster, x * size - left, y * size - top, size, size);
-        });
-        if (raster?.touchedCount) compositeRaster(raster, 156, 74, 166, opacity * 1.12);
-        // Keep edges inside their cell so clipping at Leaflet tile seams
-        // never cuts the perimeter in half, even above the native zoom.
-        const w = Math.min(2, size / 3);
-        forEachCell(visited, x0, y0, count, (x, y, key) => {
-          if (!yard.has(key)) return;
-          if (!raster) raster = getSquadratsRaster(ctx);
-          const px = x * size - left, py = y * size - top;
-          const westX = (x + maxTile - 1) % maxTile;
-          const eastX = (x + 1) % maxTile;
-          const north = !y || !yard.has(key - 1);
-          const south = y === maxTile - 1 || !yard.has(key + 1);
-          const west = !yard.has(tileKey(westX, y));
-          const east = !yard.has(tileKey(eastX, y));
-          if (north) addRasterRect(raster, px, py, size, w);
-          if (south) addRasterRect(raster, px, py + size - w, size, w);
-          const vy = py + (north ? w : 0);
-          const vh = size - (north ? w : 0) - (south ? w : 0);
-          if (west) addRasterRect(raster, px, vy, w, vh);
-          if (east) addRasterRect(raster, px + size - w, vy, w, vh);
-        });
-        if (raster?.touchedCount) compositeRaster(raster, 103, 57, 147, 1);
-      }
-      flushRaster(ctx);
-    } else {
-      let grid = null, rows = null, sparse = null;
-      forEachCell(visited, x0, y0, count, (x, y, key) => {
-        const value = show_yard && yard.has(key) ? 2 : 1;
-        if (grid) {
-          const row = y - y0;
-          grid[row * count + x - x0] = value;
-          rows[row] = 1;
-        } else {
-          if (!sparse) sparse = [];
-          sparse.push(x, y, key, value);
-          if (sparse.length > 256 * 4) {
-            grid = new Uint8Array(count * count);
-            rows = new Uint8Array(count);
-            for (let i = 0; i < sparse.length; i += 4) {
-              const row = sparse[i + 1] - y0;
-              grid[row * count + sparse[i] - x0] = sparse[i + 3];
-              rows[row] = 1;
-            }
-            sparse = null;
-          }
-        }
-      });
-      if (!grid && sparse?.length) {
-        const coralRects = [], yardRects = [], borderRects = [], perimeterRects = [];
-        const w = Math.min(2, size / 3);
-        for (let i = 0; i < sparse.length; i += 4) {
-          const x = sparse[i], y = sparse[i + 1], key = sparse[i + 2], value = sparse[i + 3];
-          const px = x * size - left, py = y * size - top;
-          if (value === 1) coralRects.push(px, py, size, size);
-          else yardRects.push(px, py, size, size);
-          if (size >= 6) borderRects.push(px + .5, py + .5, size - 1, size - 1);
-          if (value === 2) {
-            const westX = (x + maxTile - 1) % maxTile;
-            const eastX = (x + 1) % maxTile;
-            if (!yard.has(tileKey(westX, y))) perimeterRects.push(px, py, w, size);
-            if (!yard.has(tileKey(eastX, y))) perimeterRects.push(px + size - w, py, w, size);
-            if (!y || !yard.has(key - 1)) perimeterRects.push(px, py, size, w);
-            if (y === maxTile - 1 || !yard.has(key + 1)) perimeterRects.push(px, py + size - w, size, w);
-          }
-        }
-        drawRectPath(ctx, coralRects, `rgba(239, 89, 107, ${opacity})`, false);
-        drawRectPath(ctx, yardRects, `rgba(156, 74, 166, ${opacity * 1.12})`, false);
-        if (borderRects.length) drawRectPath(ctx, borderRects, "rgba(169, 45, 80, 0.26)", true, 1);
-        drawRectPath(ctx, perimeterRects, "#673993", false);
-      } else if (grid) {
-        const coralRects = [], yardRects = [], borderRects = [];
-        const perimeterBatches = [];
-        let perimeterBatch = [], perimeterBatchRects = 0;
-        const w = Math.min(2, size / 3);
-        for (let row = 0; row < count; row++) {
-          if (!rows[row]) continue;
-          const offset = row * count, py = baseY + row * size;
-          let col = 0;
-          while (col < count) {
-            const value = grid[offset + col];
-            if (!value) {
-              col++;
-              continue;
-            }
-            let end = col + 1;
-            while (end < count && grid[offset + end] === value) end++;
-            const px = baseX + col * size;
-            if (value === 1) coralRects.push(px, py, (end - col) * size, size);
-            else yardRects.push(px, py, (end - col) * size, size);
-            if (size >= 6) {
-              for (let k = col; k < end; k++) {
-                borderRects.push(baseX + k * size + .5, py + .5, size - 1, size - 1);
-              }
-            }
-            if (value === 2) {
-              for (let k = col; k < end; k++) {
-                if (perimeterBatchRects >= RECT_BATCH - 4) {
-                  perimeterBatches.push(perimeterBatch);
-                  perimeterBatch = [];
-                  perimeterBatchRects = 0;
-                }
-                const x = x0 + k, y = y0 + row;
-                const key = tileKey(x, y);
-                const cellX = baseX + k * size;
-                const westX = (x + maxTile - 1) % maxTile;
-                const eastX = (x + 1) % maxTile;
-                const north = !y || !yard.has(key - 1);
-                const south = y === maxTile - 1 || !yard.has(key + 1);
-                const west = !yard.has(tileKey(westX, y));
-                const east = !yard.has(tileKey(eastX, y));
-                if (north) { perimeterBatch.push(cellX, py, size, w); perimeterBatchRects++; }
-                if (south) { perimeterBatch.push(cellX, py + size - w, size, w); perimeterBatchRects++; }
-                const vy = py + (north ? w : 0);
-                const vh = size - (north ? w : 0) - (south ? w : 0);
-                if (west) { perimeterBatch.push(cellX, vy, w, vh); perimeterBatchRects++; }
-                if (east) { perimeterBatch.push(cellX + size - w, vy, w, vh); perimeterBatchRects++; }
-              }
-            }
-            col = end;
-          }
-        }
-        drawFills(ctx, coralRects, `rgba(239, 89, 107, ${opacity})`, smallData);
-        drawFills(ctx, yardRects, `rgba(156, 74, 166, ${opacity * 1.12})`, smallData);
-        if (borderRects.length) drawRectBatches(ctx, borderRects, "rgba(169, 45, 80, 0.26)", true, 1);
-        if (perimeterBatch.length) perimeterBatches.push(perimeterBatch);
-        for (const batch of perimeterBatches) drawRectBatches(ctx, batch, "#673993", false);
+    // Zoomed further out, the full grid is only noise over the map.
+    if (show_grid && size >= 16) {
+      // Above the native zoom a cell spans several Leaflet canvases.
+      const cols = left % size === 0 ? count : 0;
+      const rows = top % size === 0 ? count : 0;
+      // Every eighth Squadratinho line is also a Squadrat boundary.
+      for (const major of zoom === 17 ? [false, true] : [false]) {
+        const wanted = index => zoom !== 17 || (index % 8 === 0) === major;
+        ctx.fillStyle = major ? SQ_COLORS.gridMajor : SQ_COLORS.grid;
+        ctx.beginPath();
+        for (let i = 0; i < cols; i++) if (wanted(x0 + i)) ctx.rect(i * size, 0, 1, 256);
+        for (let i = 0; i < rows; i++) if (wanted(y0 + i)) ctx.rect(0, i * size, 256, 1);
+        ctx.fill();
       }
     }
+    // Below 4px per cell the lines would cover the areas they surround.
+    if (size >= 4) outlineTiles(ctx, visited, view, 2 ** zoom, backdrop ? 2 : 1);
 
     if (show_targets && size >= 8) {
-      const frames = [], arms = [];
-      const arm = Math.min(9, size / 3);
+      const frames = [];
       forEachCell(targets, x0, y0, count, (x, y) => {
-        const px = x * size - left + 1, py = y * size - top + 1;
-        frames.push(px, py, size - 2, size - 2);
-        arms.push(px, py, arm, 3, px, py, 3, arm);
+        frames.push(x * size - left + 1.5, y * size - top + 1.5, size - 3, size - 3);
       });
-      if (frames.length) {
-        ctx.setLineDash([4, 3]);
-        drawRectBatches(ctx, frames, "#bb6505", true, 1.5);
-        ctx.setLineDash([]);
-        drawRectBatches(ctx, arms, "#bb6505", false);
-      }
+      ctx.setLineDash([4, 3]);
+      drawRectBatches(ctx, frames, SQ_COLORS.target, true, 1.5);
+      ctx.setLineDash([]);
     }
     if (show_uber && uber && uber.size > 0) {
       const span = size * uber.size;
-      const w = Math.min(5, span / 2);
-      const px = uber.x * size - left + w / 2, py = uber.y * size - top + w / 2;
-      const rw = span - w;
-      if (px + rw + w >= 0 && px - w <= 256 && py + rw + w >= 0 && py - w <= 256) {
+      const w = Math.min(zoom === 14 ? 3 : 2, span / 2);
+      const px = uber.x * size - left, py = uber.y * size - top;
+      if (px + span >= 0 && px <= 256 && py + span >= 0 && py <= 256) {
         ctx.lineWidth = w;
-        ctx.strokeStyle = zoom === 14 ? "#714010" : "#ffffff";
-        ctx.strokeRect(px, py, rw, rw);
-        ctx.lineWidth = w * .6;
-        ctx.strokeStyle = zoom === 14 ? "#ffcc44" : "#2659e0";
-        ctx.strokeRect(px, py, rw, rw);
+        ctx.strokeStyle = SQ_COLORS.uber;
+        ctx.strokeRect(px + w / 2, py + w / 2, span - w, span - w);
       }
     }
     ctx.restore();
@@ -796,8 +647,8 @@
     const show17 = hasFine && ((mode === "z17" && coords.z >= 10)
       || (mode === "both" && coords.z >= 13)
       || (mode === "auto" && autoFine));
-    if (show14) paintGrid(ctx, coords, sq14, 14, routeOnly);
-    if (show17) paintGrid(ctx, coords, sq17, 17, routeOnly);
+    if (show14) paintGrid(ctx, coords, sq14, 14, routeOnly, show17);
+    if (show17) paintGrid(ctx, coords, sq17, 17, routeOnly, false);
   }
 
   function repaintSquadrats(routeOnly = false) {
@@ -829,7 +680,7 @@
       },
     });
     // Route edits only repaint the transparent upper grid. Dense visited
-    // tiles, Yard outlines and trophy frames stay in the lower grid.
+    // tiles, area outlines and trophy frames stay in the lower grid.
     function grid(canvases, routeOnly) {
       canvases.clear();
       const layer = new Grid({ pane: "squadratsPane", minZoom: 5, keepBuffer: 1, canvases, routeOnly });

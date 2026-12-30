@@ -189,7 +189,7 @@ fn DisplayControls(state: UiState, #[prop(optional)] compact: bool) -> impl Into
         </label>
         <div class="sq-layers" class:sq-pills=compact>
             {layer!(show_grid, "Grid lines", "Grid", "sq-grid")}
-            {layer!(show_yard, "Yard boundary", "Yard", "sq-yard")}
+            {layer!(show_yard, "Yard", "Yard", "sq-yard")}
             {layer!(show_uber, "Übersquadrat", "Über", "sq-uber")}
             {layer!(show_targets, "Yard 1-tile targets", "Targets", "sq-targets")}
             {layer!(show_route_new, "New route tiles", "Route", "sq-route")}
