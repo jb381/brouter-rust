@@ -964,13 +964,13 @@ impl RoutingEngine {
         node_eval: &mut NodeEvaluator,
         island_pairs: &NodePairSet,
         scratch: &mut EngineScratch,
-    ) -> ParallelLegs {
+    ) -> Result<ParallelLegs> {
         let Some((leg_helper, first_permit)) = self
             .leg_helper
             .as_ref()
             .and_then(|helper| Some((helper, helper()?)))
         else {
-            return ParallelLegs::default();
+            return Ok(ParallelLegs::default());
         };
         let heading = ctx.start_direction;
         let nogos = ctx.all_nogos().to_vec();
@@ -1058,13 +1058,22 @@ impl RoutingEngine {
             }
             // The helper may need a permit to go on after a map download. Holding ours while
             // waiting for it could leave two requests waiting for each other.
-            if !helper.is_finished()
-                && let (Err(panic), _) = with_yielded_permit(|| helper.join())
-            {
+            let (joined, has_permit) = if helper.is_finished() {
+                (helper.join(), true)
+            } else {
+                with_yielded_permit(|| helper.join())
+            };
+            if let Err(panic) = joined {
                 std::panic::resume_unwind(panic);
             }
-        });
-        found.into_inner().unwrap_or_else(PoisonError::into_inner)
+            // Without a permit the time is up or the request was cancelled. A cancelled search
+            // may also have left legs out.
+            if !has_permit || self.cancel.load(AtomicOrdering::Relaxed) {
+                return Err(RoutingError::Cancelled);
+            }
+            Ok(())
+        })?;
+        Ok(found.into_inner().unwrap_or_else(PoisonError::into_inner))
     }
 
     fn do_routing_track(
@@ -1268,7 +1277,7 @@ impl RoutingEngine {
                             &mut node_eval,
                             &island_pairs,
                             &mut scratch,
-                        );
+                        )?;
                     }
                 }
 

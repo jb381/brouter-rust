@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use brouter_codec::MicroCacheBuilder;
 use brouter_core::{
     AltRefCache, MessageData, NogoArea, OsmTrack, OutputFormat, PathElement, RoutingConfig,
-    RoutingEngine, RoutingRequest, TurnInstructionMode, WaypointInput,
+    RoutingEngine, RoutingError, RoutingRequest, TurnInstructionMode, WaypointInput,
 };
 use brouter_expressions::{CompiledProfile, LookupMetadata};
 use brouter_mapaccess::{
@@ -2073,14 +2073,14 @@ impl SegmentSource for NeedsFreePermit {
 
 #[test]
 fn waiting_for_the_helper_leg_frees_the_requests_own_permit() {
-    struct Permit(Arc<AtomicBool>);
+    struct Permit(Arc<AtomicBool>, bool);
     impl brouter_mapaccess::io_context::BlockingWaitYielder for Permit {
         fn release(&mut self) {
             self.0.store(true, Ordering::Relaxed);
         }
         fn reacquire(&mut self, _: &AtomicBool, _: Option<std::time::Instant>) -> bool {
             self.0.store(false, Ordering::Relaxed);
-            true
+            self.1
         }
     }
 
@@ -2096,42 +2096,47 @@ fn waiting_for_the_helper_leg_frees_the_requests_own_permit() {
         .expect("trekking"),
     );
     let (inner, coords) = build_three_corridor_rd5(&lookups);
-    let permit_free = Arc::new(AtomicBool::new(false));
-    let source = Arc::new(NeedsFreePermit {
-        inner,
-        request_thread: std::thread::current().id(),
-        permit_free: Arc::clone(&permit_free),
-        helper_arrived: AtomicBool::new(false),
-        helper_starved: AtomicBool::new(false),
-    });
-    // The engine reads the clock at the start of every leg. Once it has asked for a helper, the
-    // request waits there, so that it cannot finish all legs before the helper has one.
-    let asked = Arc::new(AtomicBool::new(false));
-    let clock = {
-        let (source, asked) = (Arc::clone(&source), Arc::clone(&asked));
-        move || {
-            if asked.load(Ordering::Relaxed)
-                && std::thread::current().id() == source.request_thread
-            {
-                assert!(wait_for(&source.helper_arrived));
+    for permit_comes_back in [true, false] {
+        let permit_free = Arc::new(AtomicBool::new(false));
+        let source = Arc::new(NeedsFreePermit {
+            inner: inner.clone(),
+            request_thread: std::thread::current().id(),
+            permit_free: Arc::clone(&permit_free),
+            helper_arrived: AtomicBool::new(false),
+            helper_starved: AtomicBool::new(false),
+        });
+        // The engine reads the clock at the start of every leg. Once it has asked for a helper, the
+        // request waits there, so that it cannot finish all legs before the helper has one.
+        let asked = Arc::new(AtomicBool::new(false));
+        let clock = {
+            let (source, asked) = (Arc::clone(&source), Arc::clone(&asked));
+            move || {
+                if asked.load(Ordering::Relaxed)
+                    && std::thread::current().id() == source.request_thread
+                {
+                    assert!(wait_for(&source.helper_arrived));
+                }
+                0
             }
-            0
+        };
+        let _request = brouter_mapaccess::io_context::enter_request_io_context(
+            Arc::new(AtomicBool::new(false)),
+            None,
+            Some(Box::new(Permit(Arc::clone(&permit_free), permit_comes_back))),
+        );
+        let stops = [0, 3, 6].map(|i: usize| WaypointInput::from_coord(format!("p{i}"), coords[i]));
+        let result = RoutingEngine::new(Arc::clone(&source) as Arc<dyn SegmentSource>, Arc::clone(&profile))
+            .with_now_ms(Arc::new(clock))
+            .with_leg_helper(Arc::new(move || {
+                asked.store(true, Ordering::Relaxed);
+                Some(Box::new(()))
+            }))
+            .route(&RoutingRequest::new(stops.to_vec()));
+        assert!(!source.helper_starved.load(Ordering::Relaxed));
+        assert!(!permit_free.load(Ordering::Relaxed), "the request asked for its permit back");
+        match result {
+            Ok(_) => assert!(permit_comes_back),
+            Err(err) => assert!(!permit_comes_back && matches!(err, RoutingError::Cancelled)),
         }
-    };
-    let _request = brouter_mapaccess::io_context::enter_request_io_context(
-        Arc::new(AtomicBool::new(false)),
-        None,
-        Some(Box::new(Permit(Arc::clone(&permit_free)))),
-    );
-    let stops = [0, 3, 6].map(|i: usize| WaypointInput::from_coord(format!("p{i}"), coords[i]));
-    RoutingEngine::new(Arc::clone(&source) as Arc<dyn SegmentSource>, profile)
-        .with_now_ms(Arc::new(clock))
-        .with_leg_helper(Arc::new(move || {
-            asked.store(true, Ordering::Relaxed);
-            Some(Box::new(()))
-        }))
-        .route(&RoutingRequest::new(stops.to_vec()))
-        .expect("route");
-    assert!(!source.helper_starved.load(Ordering::Relaxed));
-    assert!(!permit_free.load(Ordering::Relaxed), "the request has its permit back");
+    }
 }
