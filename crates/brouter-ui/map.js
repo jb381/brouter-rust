@@ -44,9 +44,12 @@
   let resizeObserver = null;
   let resizeRaf = null;
   let resizing = false;
-  // The route of an opened link shrinks the map too. Without this, each reload moves its view.
-  let untouched = true;
-  window.addEventListener("pointerdown", () => { untouched = false; }, { capture: true, once: true });
+  // A view set by the app, like that of a link, keeps its center when the route bar opens.
+  // From the next input on, nothing on the map moves.
+  let keepCenter = true;
+  for (const type of ["pointerdown", "keydown", "wheel"]) {
+    window.addEventListener(type, () => { keepCenter = false; }, { capture: true, passive: true });
+  }
 
   const BASE_LAYER_KEY = "brouter_base_layer";
 
@@ -141,15 +144,14 @@
     pane.style.zIndex = "625";
     pane.style.pointerEvents = "none";
     const options = { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 };
-    let fix = null;
+    // Views centered on these are private: found positions, and where a resize then put the center.
+    const privateCenters = [];
     let marker, expiry, messageTimeout, button, status;
     let generation = 0;
     let follow = false;
     let isPrivate = false;
 
-    function keepView() {
-      follow = false;
-    }
+    const keepView = () => { follow = false; };
     map.on("movestart click", keepView);
 
     function announce(message, searching) {
@@ -157,7 +159,6 @@
       status.textContent = message;
       if (!searching) messageTimeout = setTimeout(() => { status.textContent = ""; }, 5000);
     }
-    // The dot goes, but `fix` stays: the map may still be centered on it.
     function hideDot() {
       clearTimeout(expiry);
       marker?.remove();
@@ -169,7 +170,8 @@
       clearTimeout(messageTimeout);
     }
     function showFix(coords, zoom) {
-      fix = L.latLng(coords.latitude, coords.longitude);
+      const fix = L.latLng(coords.latitude, coords.longitude);
+      privateCenters.push(fix);
       if (follow) map.setView(fix, zoom, { animate: false });
       if (marker) marker.setLatLng(fix);
       else marker = L.circleMarker(fix, {
@@ -199,7 +201,7 @@
           showFix(coords, Math.max(map.getZoom(), 15));
           clearTimeout(expiry);
           expiry = setTimeout(hideDot, 60000);
-          announce(map.getBounds().contains(fix)
+          announce(map.getBounds().contains(marker.getLatLng())
             ? `Location snapshot · ±${Math.round(coords.accuracy)} m`
             : "Location found. Press again to go there.");
         }, ({ code }) => {
@@ -214,26 +216,19 @@
     return {
       destroy,
       keepView,
-      // A resize moves the center, kilometers when zoomed out, but nobody has left the fix.
       privateView(center) {
-        isPrivate = fix !== null && (center.distanceTo(fix) < 1000 || (resizing && isPrivate));
+        if (resizing && isPrivate) privateCenters.push(center);
+        isPrivate = privateCenters.some((c) => center.distanceTo(c) < 1000);
         return isPrivate;
       },
     };
-  }
-
-  function reportView() {
-    if (!callbacks.onViewChange || !map) return;
-    const c = map.getCenter();
-    const [lon, lat] = lonLat(c);
-    callbacks.onViewChange(map.getZoom(), lat, lon, locationControl.privateView(c));
   }
 
   // A new width keeps the center. When only the height changes, nothing on the map moves.
   function fitContainer() {
     if (!map) return;
     resizing = true;
-    map.invalidateSize({ pan: untouched || map.getContainer().clientWidth !== map.getSize().x });
+    map.invalidateSize({ pan: keepCenter || map.getContainer().clientWidth !== map.getSize().x });
     resizing = false;
   }
 
@@ -1181,10 +1176,12 @@
 
     fitGeoBounds(west, south, east, north) {
       map?.fitBounds([[south, west], [north, east]], { padding: [40, 40], maxZoom: 17 });
+      keepCenter = true;
     },
 
     setView(lon, lat, zoom) {
       map?.setView([lat, lon], zoom, { animate: false });
+      keepCenter = true;
     },
 
     setSquadratsCallbacks(onVisibleChange) {
@@ -1359,9 +1356,7 @@
         worldCopyJump: true,
         trackResize: false, // the ResizeObserver below does it
       });
-      // Leaflet rounds only the map's step when a held stop pans it, so the stop would drift
-      // away from the finger. Rounding the shared step keeps both together.
-      map.panBy = (step, options) => L.Map.prototype.panBy.call(map, L.point(step)._round(), options);
+      keepCenter = true;
       map.on("baselayerchange", ({ name }) => {
         try {
           localStorage.setItem(BASE_LAYER_KEY, name);
@@ -1433,10 +1428,12 @@
         if (callbacks.onMapClick) callbacks.onMapClick(...lonLat(e.latlng));
       });
 
-      // A stop held at the edge moves the map in every frame, and Safari refuses more than
-      // 100 new addresses in 10 seconds. So the drop reports the view, once.
       map.on("moveend", () => {
-        if (!L.Draggable._dragging) reportView();
+        if (callbacks.onViewChange && map) {
+          const c = map.getCenter();
+          const [lon, lat] = lonLat(c);
+          callbacks.onViewChange(map.getZoom(), lat, lon, locationControl.privateView(c));
+        }
       });
       map.on("moveend zoomend resize", refreshSelectionOnViewChange);
 
@@ -1545,9 +1542,6 @@
           });
           const marker = L.marker([pt.lat, pt.lon], {
             draggable: !isLockedEnd,
-            autoPan: true,
-            autoPanPadding: [40, 70], // the search box covers the top 64 px
-            autoPanSpeed: 5,
             zIndexOffset: 1000,
             icon,
           }).addTo(waypointLayer);
@@ -1561,9 +1555,11 @@
             closeStopPopup();
             openStopPopup(rec, true);
           });
-          marker.on("dragstart", closeStopPopup);
+          marker.on("dragstart", () => {
+            closeStopPopup();
+            locationControl?.keepView();
+          });
           marker.on("dragend", (ev) => {
-            reportView();
             if (marker._wptLocked) return;
             const position = lonLat(ev.target.getLatLng());
             if (callbacks.onWaypointDrag) callbacks.onWaypointDrag(marker._wptIdx, ...position);

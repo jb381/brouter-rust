@@ -1,7 +1,7 @@
 import { test, expect } from "@playwright/test";
 import { TEST_ROUTE, openApp, openPlanner, setupPage, waitForRouteSummary } from "./helpers.mjs";
 
-const { mid, zoom, hash } = TEST_ROUTE;
+const { a, b, mid, zoom, hash } = TEST_ROUTE;
 const EMPTY = `#map=${zoom}/${mid.lat}/${mid.lon}&profile=tretvieh`;
 const HOME = { latitude: 51.1234, longitude: 7.4321, accuracy: 10 };
 const PHONE = { viewport: { width: 390, height: 780 }, isMobile: true, hasTouch: true };
@@ -23,12 +23,10 @@ async function spot(pin) {
   return [box.x + box.width / 2, box.y + box.height / 2];
 }
 
-async function expectSpot(pin, [x, y], tolerance = 1) {
-  await expect(async () => {
-    const [nowX, nowY] = await spot(pin);
-    expect(Math.abs(nowX - x)).toBeLessThanOrEqual(tolerance);
-    expect(Math.abs(nowY - y)).toBeLessThanOrEqual(tolerance);
-  }).toPass({ timeout: 3000 });
+async function expectSpot(pin, [x, y]) {
+  const [nowX, nowY] = await spot(pin);
+  expect(Math.abs(nowX - x)).toBeLessThanOrEqual(1);
+  expect(Math.abs(nowY - y)).toBeLessThanOrEqual(1);
 }
 
 async function expectLinkShowsMap(page) {
@@ -40,10 +38,28 @@ async function expectLinkShowsMap(page) {
   }).toPass({ timeout: 3000 });
 }
 
-// The resize observer answers in the next frame.
-const settle = (page) => page.evaluate(() => new Promise((done) => setTimeout(done, 150)));
+const mapSize = async (page) => {
+  const { width, height } = await page.locator("#brouter-map").boundingBox();
+  return { width, height };
+};
 
-const mapHeight = async (page) => (await page.locator("#brouter-map").boundingBox()).height;
+// Does something that changes the size of the map, and waits until Leaflet has noticed.
+async function resize(page, act) {
+  const before = await mapSize(page);
+  await act();
+  await expect.poll(() => mapSize(page)).not.toEqual(before);
+  await expect(async () => {
+    const [z] = await linkView(page);
+    const { width, height } = await mapSize(page);
+    const shown = await page.evaluate((world) => {
+      const { north, south, east, west } = JSON.parse(window.__brouterMap.getBounds());
+      const y = (lat) => Math.asinh(Math.tan((lat * Math.PI) / 180)) / (2 * Math.PI);
+      return { width: ((east - west) / 360) * world, height: (y(north) - y(south)) * world };
+    }, 256 * 2 ** z);
+    expect(Math.abs(shown.width - width)).toBeLessThan(2);
+    expect(Math.abs(shown.height - height)).toBeLessThan(2);
+  }).toPass({ timeout: 5000 });
+}
 
 // Answers a location request only when the test says so.
 async function mockLocation(page) {
@@ -62,67 +78,40 @@ test.describe("phone", () => {
     await page.touchscreen.tap(150, 300);
     await expect(pins(page)).toHaveCount(1);
     const before = await spot(pins(page).first());
-    const height = await mapHeight(page);
     // Leaflet zooms in when two taps are at most 200 ms apart, even on different places.
     await page.waitForTimeout(300);
-    await page.touchscreen.tap(250, 380);
-    await waitForRouteSummary(page);
-    await settle(page);
-    expect(await mapHeight(page)).toBeLessThan(height - 80);
+    await resize(page, () => page.touchscreen.tap(250, 380));
     await expectSpot(pins(page).first(), before);
     await expectLinkShowsMap(page);
 
-    await page.setViewportSize({ width: 390, height: 700 });
-    await settle(page);
+    await resize(page, () => page.setViewportSize({ width: 390, height: 700 }));
     await expectSpot(pins(page).first(), before);
     await expectLinkShowsMap(page);
     tracker.assertNoErrors();
   });
 
-  test("a link still opens around the center it was shared with", async ({ page }) => {
-    const tracker = await setupPage(page);
-    await openApp(page, hash);
-    await waitForRouteSummary(page);
-    await settle(page);
-    const [, lat, lon] = await linkView(page);
-    expect(lat).toBeCloseTo(mid.lat, 3);
-    expect(lon).toBeCloseTo(mid.lon, 3);
-    await expectLinkShowsMap(page);
-    tracker.assertNoErrors();
-  });
+  const stops = hash.match(/lonlats=.*/)[0];
+  for (const [what, link, lat] of [
+    ["with a view", hash, mid.lat],
+    ["with stops only", `#${stops}`, (a.lat + b.lat) / 2],
+  ]) {
+    test(`a link ${what} keeps its center when the route bar opens`, async ({ page }) => {
+      const tracker = await setupPage(page);
+      await openApp(page, EMPTY);
+      await page.touchscreen.tap(150, 300);
+      await expect(pins(page)).toHaveCount(1);
+      // Pasted into the address bar of a page that has been used already.
+      await resize(page, () => page.evaluate((next) => { location.hash = next; }, link));
+      await expectLinkShowsMap(page);
+      expect(Math.abs((await center(page))[0] - lat)).toBeLessThan(0.0002);
 
-  test("a stop held at the edge moves the map until it is dropped", async ({ page }) => {
-    const tracker = await setupPage(page);
-    await openApp(page, EMPTY);
-    await page.touchscreen.tap(150, 300);
-    await expect(pins(page)).toHaveCount(1);
-    // Safari refuses more than 100 new addresses in 10 seconds.
-    await page.evaluate(() => {
-      const replace = history.replaceState.bind(history);
-      window.__addresses = 0;
-      history.replaceState = (...args) => { window.__addresses++; replace(...args); };
+      await page.reload();
+      await waitForRouteSummary(page);
+      await resize(page, () => page.setViewportSize({ width: 390, height: 700 }));
+      expect(Math.abs((await center(page))[0] - lat)).toBeLessThan(0.0002);
+      tracker.assertNoErrors();
     });
-    const cdp = await page.context().newCDPSession(page);
-    const touch = (type, x, y) =>
-      cdp.send("Input.dispatchTouchEvent", { type, touchPoints: type === "touchEnd" ? [] : [{ x, y }] });
-    const [, , startLon] = await linkView(page);
-    await touch("touchStart", 150, 300);
-    for (const x of [200, 300, 360]) await touch("touchMove", x, 300);
-    // Slowly, because every step of the map used to leave the stop a little behind.
-    for (let x = 361; x <= 380; x++) {
-      await touch("touchMove", x, 300);
-      await page.waitForTimeout(40);
-    }
-    // About half a screen further east.
-    await expect.poll(async () => (await center(page))[1] - startLon).toBeGreaterThan((180 * 360) / (256 * 2 ** zoom));
-    await touch("touchEnd");
-    const dropped = await center(page);
-    await expectSpot(pins(page).first(), [380, 300], 2);
-    await expectLinkShowsMap(page);
-    expect(await center(page)).toEqual(dropped);
-    expect(await page.evaluate(() => window.__addresses)).toBeLessThan(10);
-    tracker.assertNoErrors();
-  });
+  }
 
   test("the location search says so until there is an answer", async ({ page }) => {
     const tracker = await setupPage(page);
@@ -172,41 +161,41 @@ test.describe("phone", () => {
 
 test("the elevation profile leaves the map where it is, the side panel keeps its center", async ({ page }) => {
   const tracker = await setupPage(page);
-  await openApp(page, hash);
-  await waitForRouteSummary(page);
-  await settle(page);
+  await openApp(page, EMPTY);
+  await resize(page, () => page.evaluate((next) => { location.hash = next; }, hash));
   const pin = pins(page).first();
   const before = await spot(pin);
-  const height = await mapHeight(page);
+  // Only with the keyboard: no pointer has been pressed on this page.
   const elevation = page.getByRole("button", { name: "Elevation", exact: true });
-  await elevation.click();
-  await settle(page);
-  expect(await mapHeight(page)).toBeLessThan(height - 80);
-  await expectSpot(pin, before);
-  await expectLinkShowsMap(page);
-  await elevation.click();
-  await settle(page);
-  await expectSpot(pin, before);
+  for (const key of ["Enter", "Space"]) {
+    await resize(page, () => elevation.press(key));
+    await expectSpot(pin, before);
+    await expectLinkShowsMap(page);
+  }
 
   const view = await linkView(page);
-  await openPlanner(page);
-  await settle(page);
+  await resize(page, () => openPlanner(page));
   expect(await linkView(page)).toEqual(view);
   await expectLinkShowsMap(page);
   tracker.assertNoErrors();
 });
 
-test("the mouse moves the map with a stop too", async ({ page }) => {
+test("a late location does not take the map away while a stop is dragged", async ({ page }) => {
   const tracker = await setupPage(page);
+  await mockLocation(page);
   await openApp(page, EMPTY);
   await page.mouse.click(600, 400);
   await expect(pins(page)).toHaveCount(1);
-  const [lat] = await center(page);
+  await page.waitForTimeout(300); // not a double click
+  await locate(page).click();
+  const view = await center(page);
   await page.mouse.move(600, 400);
   await page.mouse.down();
-  await page.mouse.move(600, 40, { steps: 5 });
-  await expect.poll(async () => (await center(page))[0] - lat).toBeGreaterThan(0.001);
+  await page.mouse.move(700, 450, { steps: 3 });
+  await answer(page);
+  expect(await center(page)).toEqual(view);
   await page.mouse.up();
+  await expectSpot(pins(page).first(), [700, 450]);
   tracker.assertNoErrors();
 });
 
@@ -227,8 +216,8 @@ test("a view around the own location stays out of the link after the dot is gone
   }
   await page.clock.runFor(61_000);
   await expect(page.locator(".location-fix")).toHaveCount(0);
-  for (let i = 0; i < 2; i++) {
-    await page.getByRole("button", { name: "Elevation", exact: true }).click();
+  for (const name of ["Elevation", "Zoom out", "Elevation", "Zoom in"]) {
+    await page.getByRole("button", { name, exact: true }).click();
     await page.clock.runFor(500);
     expect(await linkView(page)).toEqual(shared);
   }
