@@ -816,28 +816,18 @@ impl UiState {
         self.weather_error.set(None);
     }
 
-    /// Inserts a POI coordinate as a via-point along the closest leg of the active route
-    /// (or appends cleanly when fewer than two waypoints exist).
+    /// Inserts a stop into the closest leg of the route, or of the lines between the stops while
+    /// there is no route. Appends when fewer than two waypoints exist.
     pub fn insert_via_point_smart(&self, lon: f64, lat: f64) {
         let insert_at = self.waypoints.with_untracked(|wpts| {
-            if wpts.len() < 2 {
-                return None;
-            }
-            self.route.with_untracked(|r| {
-                r.as_ref()
-                    .map(|route| find_via_insert_index(wpts, &route.points, lon, lat))
+            self.route.with_untracked(|route| {
+                let points = route.as_ref().map_or(&[][..], |r| &r.points);
+                find_via_insert_index(wpts, points, lon, lat)
             })
         });
-        if let Some(insert_at) = insert_at {
-            self.push_history();
-            self.waypoints.update(|v| {
-                let pos = insert_at.clamp(1, v.len().saturating_sub(1).max(1));
-                let pos = pos.min(v.len());
-                v.insert(pos, WaypointPt::new(lon, lat));
-            });
-            return;
-        }
-        self.add_waypoint_point(lon, lat);
+        self.push_history();
+        self.waypoints
+            .update(|v| v.insert(insert_at, WaypointPt::new(lon, lat)));
     }
 
     /// Toggles an OSM POI category in the active selection.

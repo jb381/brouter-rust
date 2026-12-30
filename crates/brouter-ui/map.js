@@ -35,6 +35,11 @@
     onPoiAddVia: null,
     onPoiTogglePin: null,
   };
+  let drawing = false;
+  // How far beside a route line a click still counts as on it, in px.
+  const HIT_MOUSE = 12;
+  const HIT_TOUCH = 22;
+  let hitDistance = HIT_MOUSE;
   let resizeObserver = null;
   let resizeRaf = null;
 
@@ -261,14 +266,37 @@
     return null;
   }
 
+  // Laptops with a touch screen have both, so the pointer in use decides, not the device.
+  // Right-clicks have no meaning on these lines and go to the avoid area below.
+  function trackPointer(ev) {
+    hitDistance = ev.type === "contextmenu" ? -1 : ev.pointerType === "touch" ? HIT_TOUCH : HIT_MOUSE;
+  }
+
+  // An invisible wide line that only takes clicks. It costs no drawing time, and it stops
+  // straight at both ends, so a click past the start or destination still adds a new stop.
+  const HitLine = typeof L === "undefined" ? null : L.Polyline.extend({
+    _updatePath() {},
+    _clickTolerance: () => HIT_TOUCH,
+    _containsPoint(p) {
+      if (drawing || hitDistance < 0 || !this._pxBounds?.contains(p)) return false;
+      const max = hitDistance * hitDistance;
+      return this._parts.some((part) => {
+        const last = part.length - 1;
+        for (let i = 0; i < last; i++) {
+          const a = part[i], b = part[i + 1];
+          const dx = b.x - a.x, dy = b.y - a.y;
+          const t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / (dx * dx + dy * dy || 1);
+          if ((t < 0 && i === 0) || (t > 1 && i === last - 1)) continue;
+          const at = Math.max(0, Math.min(1, t));
+          if ((a.x + at * dx - p.x) ** 2 + (a.y + at * dy - p.y) ** 2 <= max) return true;
+        }
+        return false;
+      });
+    },
+  });
+
   function addHitLine(layer, latlngs, tooltip, tooltipOpts, onClick) {
-    const hit = L.polyline(latlngs, {
-      color: "#000000",
-      weight: 14,
-      opacity: 0.001,
-      interactive: true,
-      renderer: vectorRenderer,
-    }).addTo(layer);
+    const hit = new HitLine(latlngs, { renderer: vectorRenderer }).addTo(layer);
     hit.bindTooltip(tooltip, tooltipOpts);
     hit.on("click", (ev) => {
       L.DomEvent.stopPropagation(ev);
@@ -1234,6 +1262,9 @@
       // SVG route-selection highlights always paint above Canvas route polylines.
       vectorRenderer = L.canvas({ padding: 0.5 }).addTo(map);
       svgRenderer = L.svg().addTo(map);
+      for (const type of ["pointerdown", "pointermove", "contextmenu"]) {
+        container.addEventListener(type, trackPointer, true);
+      }
 
       // Segments overlay is optional via Layer Control so dashed boxes don't clutter the map
       squadratsLayer = createSquadratsLayer();
@@ -1502,6 +1533,10 @@
       });
     },
 
+    setDrawing(on) {
+      drawing = on;
+    },
+
     setRouteBinary(coordsFlat, slopeFlat, slopeColors, slopeCounts, useSlope) {
       if (!map || !routeLayer) return;
       if (selRaf !== null) {
@@ -1543,7 +1578,7 @@
         }).addTo(routeLayer);
       }
 
-      // Transparent wider hit target on top so clicking anywhere along the route inserts a via-point
+      // On top, so clicking anywhere along the route inserts a via-point
       routeHitLine = addHitLine(
         routeLayer,
         latlngs,
