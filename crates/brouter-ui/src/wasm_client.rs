@@ -905,7 +905,6 @@ pub fn load_rd5_files_into_wasm(
         let mut loaded: Vec<SegmentInfo> = Vec::new();
         let mut errors = Vec::new();
         let mut last_warn: Option<String> = None;
-        let mut latest_segments: Option<Vec<SegmentInfo>> = None;
 
         for file in rd5_files {
             let name = file.name();
@@ -943,7 +942,8 @@ pub fn load_rd5_files_into_wasm(
                     match res {
                         Ok(reply) => {
                             loaded.push(reply.info);
-                            latest_segments = Some(reply.segments);
+                            // Shown right away: another load or a removal may run in between.
+                            state.local_segments.set(reply.segments);
                             if let Some(w) = reply.memory_warning {
                                 last_warn = Some(w);
                             }
@@ -957,11 +957,8 @@ pub fn load_rd5_files_into_wasm(
                 Err(_) => errors.push(format!("{name} was not loaded: the file could not be read.")),
             }
         }
-        if let Some(segs) = latest_segments {
-            state.local_segments.set(segs);
-            if state.backend_user_gen.get_untracked() == backend_gen {
-                state.engine_backend.set(EngineBackend::LocalWasm);
-            }
+        if !loaded.is_empty() && state.backend_user_gen.get_untracked() == backend_gen {
+            state.engine_backend.set(EngineBackend::LocalWasm);
         }
         let mut parts = Vec::new();
         if !loaded.is_empty() {
