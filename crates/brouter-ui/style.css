@@ -613,7 +613,9 @@ h1 { font: 650 20px/1.3 var(--font); letter-spacing: -.035em; }
   gap: 7px;
   border-radius: 5px;
 }
-.search-result-main:hover { background: var(--accent-soft); }
+/* The first result is the one Enter takes while the field has the focus. */
+.search-result-main:is(:hover, :focus-visible),
+.search-input-row:has(.search-input:focus) + .search-dropdown .search-result-row:first-child .search-result-main { background: var(--accent-soft); }
 .search-pin-icon, .nogo-row-icon {
   display: inline-flex;
   align-items: center;

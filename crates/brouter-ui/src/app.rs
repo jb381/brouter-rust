@@ -23,7 +23,7 @@ use crate::components::icons::{
 };
 use crate::components::parcours_panel::{ParcoursUndo, import_gpx_files};
 use crate::components::profile_editor::ProfileEditorModal;
-use crate::components::search_box::SearchBox;
+use crate::components::search_box::{SearchBox, focus_stop_field, touch_device};
 use crate::components::sidebar::{Sidebar, format_distance};
 use crate::components::squadrats_panel::SquadratsPopover;
 use crate::map_bridge;
@@ -1216,6 +1216,15 @@ pub fn App() -> impl IntoView {
         move |open, _, _| {
             if !open && state.ride_tab.get_untracked().is_some() {
                 state.ride_tab.set(None);
+            }
+            // An empty plan starts with typing. On touch that would bring up the keyboard.
+            if *open
+                && state.sidebar_tab.get_untracked() == SidebarTab::Waypoints
+                && state.waypoints.read_untracked().is_empty()
+                && !touch_device()
+            {
+                focus_stop_field();
+                return;
             }
             let target = if *open { planner_close } else { planner_launch };
             if let Some(button) = target.get_untracked() {
