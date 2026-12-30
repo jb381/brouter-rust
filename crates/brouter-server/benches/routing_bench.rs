@@ -699,6 +699,7 @@ fn bench_server_io_and_cache(c: &mut Criterion) {
         profiles: Arc::clone(&store),
         concurrency: Arc::new(Semaphore::new(4)),
         max_running_time: Duration::from_secs(30),
+        route_cache_bytes: 64 * 1024 * 1024,
         use_rfc_mime_type: false,
         ui_dist_dir: None,
         mcp: None,
