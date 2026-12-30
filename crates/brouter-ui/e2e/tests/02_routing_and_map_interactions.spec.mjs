@@ -46,16 +46,23 @@ test.describe("02 · Routing, Profiles, Alternatives, Direct Legs & Undo/Redo", 
 
   test("switching activity profiles recalculates distinct routes", async ({ page }) => {
     const tracker = await setupPage(page);
+    const signature = (resp) => {
+      const props = resp.features?.[0]?.properties ?? {};
+      return `${props["track-length"]}|${props["total-time"]}|${props.cost}`;
+    };
+    const initialResponse = page.waitForResponse(
+      (r) => r.url().includes("/brouter?") && r.url().includes("profile=tretvieh")
+    );
     await openApp(page, TEST_ROUTE.hash);
     await openPlanner(page);
 
+    const initialSummary = (await page.locator(".nav-stat-strong").textContent())?.trim();
     const initialDist = parseDistanceMeters(await waitForRouteSummary(page));
     expect(initialDist).toBeGreaterThan(TEST_ROUTE.minDistM);
+    const observedSignatures = new Set([signature(await (await initialResponse).json())]);
 
     const picker = page.locator(".nav-profile-select");
-    const observedSignatures = new Map();
-
-    for (const prof of ["fastbike", "gravel", "vibepacking", "tretvieh"]) {
+    for (const prof of ["fastbike", "gravel", "vibepacking"]) {
       const respPromise = page.waitForResponse(
         (r) => r.url().includes("/brouter?") && r.url().includes(`profile=${prof}`)
       );
@@ -63,14 +70,29 @@ test.describe("02 · Routing, Profiles, Alternatives, Direct Legs & Undo/Redo", 
       const resp = await respPromise;
       expect(resp.status()).toBe(200);
       const gj = await resp.json();
-      const props = gj.features?.[0]?.properties ?? {};
-      const dist = Number(props["track-length"]);
+      const dist = Number(gj.features?.[0]?.properties?.["track-length"]);
       expect(dist).toBeGreaterThan(TEST_ROUTE.minDistM);
       await waitForRouteSummary(page);
-      observedSignatures.set(prof, `${dist}|${props["total-time"]}|${props.cost}`);
+      observedSignatures.add(signature(gj));
     }
 
-    expect(new Set(observedSignatures.values()).size).toBeGreaterThanOrEqual(
+    // Switching back to the already loaded profile reuses the cached route.
+    let cachedProfileRequests = 0;
+    const countRequests = (req) => {
+      if (req.url().includes("/brouter?") && req.url().includes("profile=tretvieh")) {
+        cachedProfileRequests += 1;
+      }
+    };
+    page.on("request", countRequests);
+    await picker.selectOption("tretvieh");
+    await expect
+      .poll(async () => (await page.locator(".nav-stat-strong").textContent())?.trim())
+      .toBe(initialSummary);
+    await expect(page.locator(".map-loading-pill")).toHaveCount(0);
+    page.off("request", countRequests);
+    expect(cachedProfileRequests).toBe(0);
+
+    expect(observedSignatures.size).toBeGreaterThanOrEqual(
       TEST_ROUTE.minDistinctProfileDists
     );
 
@@ -84,6 +106,7 @@ test.describe("02 · Routing, Profiles, Alternatives, Direct Legs & Undo/Redo", 
     await openApp(page, TEST_ROUTE.hash);
     await openPlanner(page);
 
+    const mainSummary = (await page.locator(".nav-stat-strong").textContent())?.trim();
     const mainDist = parseDistanceMeters(await waitForRouteSummary(page));
 
     // Switch to Alt 1
@@ -96,12 +119,21 @@ test.describe("02 · Routing, Profiles, Alternatives, Direct Legs & Undo/Redo", 
     expect(alt1Dist).toBeGreaterThan(TEST_ROUTE.minDistM);
     await expect(page.getByRole("button", { name: "Alt 1" })).toHaveAttribute("aria-pressed", "true");
 
-    // Switch back to Main route
-    const mainPromise = page.waitForResponse(
-      (r) => r.url().includes("/brouter?") && r.url().includes("alternativeidx=0")
-    );
+    // Switching back to Main route reuses the cached route without another request.
+    let mainRequests = 0;
+    const countMain = (req) => {
+      if (req.url().includes("/brouter?") && req.url().includes("alternativeidx=0")) {
+        mainRequests += 1;
+      }
+    };
+    page.on("request", countMain);
     await page.getByRole("button", { name: "Main route" }).click();
-    expect((await mainPromise).status()).toBe(200);
+    await expect
+      .poll(async () => (await page.locator(".nav-stat-strong").textContent())?.trim())
+      .toBe(mainSummary);
+    await expect(page.locator(".map-loading-pill")).toHaveCount(0);
+    page.off("request", countMain);
+    expect(mainRequests).toBe(0);
 
     // Toggle Direct beeline leg on waypoint A -> distance drops to straight beeline
     const directPromise = page.waitForResponse(

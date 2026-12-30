@@ -112,7 +112,11 @@ pub fn AlternativesSelector(
                         class="nav-alt-btn"
                         class:active=move || state.alternative_idx.get() == idx
                         aria-pressed=move || (state.alternative_idx.get() == idx).to_string()
-                        on:click=move |_| state.alternative_idx.set(idx)
+                        on:click=move |_| {
+                            if state.alternative_idx.get_untracked() != idx {
+                                state.alternative_idx.set(idx);
+                            }
+                        }
                     >{label}</button>
                 }
             }).collect_view()}
