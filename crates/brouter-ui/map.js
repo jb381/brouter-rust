@@ -456,6 +456,24 @@
     else ctx.fill();
   }
 
+  // Separate fills that share a device pixel leave a light seam between two batches. Moving the
+  // horizontal edges to whole device pixels keeps rows apart, also at 110% browser zoom.
+  function alignRowsToPixels(ctx, rects) {
+    const scale = ctx.canvas.height / 256;
+    for (let i = 0; i < rects.length; i += 4) {
+      const top = Math.round(rects[i + 1] * scale) / scale;
+      const bottom = Math.round((rects[i + 1] + rects[i + 3]) * scale) / scale;
+      rects[i + 1] = top;
+      rects[i + 3] = bottom - top;
+    }
+  }
+
+  function drawFills(ctx, rects, style, onePath) {
+    if (onePath || rects.length <= RECT_BATCH * 4) return drawRectPath(ctx, rects, style, false);
+    alignRowsToPixels(ctx, rects);
+    drawRectBatches(ctx, rects, style, false);
+  }
+
   function drawRectBatches(ctx, rects, style, stroke, lineWidth) {
     if (!rects.length) return;
     const step = RECT_BATCH * 4;
@@ -566,7 +584,7 @@
       }
       if (!routeRuns.length) return;
       paintedRoutes.add(ctx.canvas);
-      drawRectBatches(ctx, routeRuns, `rgba(5, 194, 131, ${Math.min(.85, opacity * 1.4)})`, false);
+      drawFills(ctx, routeRuns, `rgba(5, 194, 131, ${Math.min(.85, opacity * 1.4)})`, smallData);
       if (strokeRects) drawRectBatches(ctx, strokeRects, "#00855e", true, 2);
       return;
     }
@@ -719,8 +737,8 @@
             col = end;
           }
         }
-        drawRectBatches(ctx, coralRects, `rgba(239, 89, 107, ${opacity})`, false);
-        drawRectBatches(ctx, yardRects, `rgba(156, 74, 166, ${opacity * 1.12})`, false);
+        drawFills(ctx, coralRects, `rgba(239, 89, 107, ${opacity})`, smallData);
+        drawFills(ctx, yardRects, `rgba(156, 74, 166, ${opacity * 1.12})`, smallData);
         if (borderRects.length) drawRectBatches(ctx, borderRects, "rgba(169, 45, 80, 0.26)", true, 1);
         if (perimeterBatch.length) perimeterBatches.push(perimeterBatch);
         for (const batch of perimeterBatches) drawRectBatches(ctx, batch, "#673993", false);
@@ -1059,6 +1077,7 @@
         uber: meta.z17_uber, route: route17,
       };
       sq17Locked = Boolean(meta.z17_locked);
+      if (empty) sqRaster = null;
       repaintSquadrats();
     },
 
@@ -1092,7 +1111,10 @@
         settingVisibility = true;
         try {
           if (options.visible) map.addLayer(squadratsLayer);
-          else map.removeLayer(squadratsLayer);
+          else {
+            map.removeLayer(squadratsLayer);
+            sqRaster = null;
+          }
         } finally {
           settingVisibility = false;
         }
