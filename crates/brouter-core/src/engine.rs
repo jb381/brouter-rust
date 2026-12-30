@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use brouter_expressions::{CompiledProfile, NodeEvaluator, WayEvaluator};
 #[cfg(not(target_arch = "wasm32"))]
-use brouter_mapaccess::io_context::{BlockingWaitYielder, RequestIoHandle};
+use brouter_mapaccess::io_context::{BlockingWaitYielder, RequestIoHandle, with_yielded_permit};
 use brouter_mapaccess::{
     GraphArena, LinkId, MatchedWaypoint, NodeId, NodePairSet, NodesCache, SegmentSource,
     TransferNode, WaypointType,
@@ -976,11 +976,14 @@ impl RoutingEngine {
         let nogos = ctx.all_nogos().to_vec();
         let io_context = RequestIoHandle::current();
         let next = AtomicUsize::new(1);
-        let claim = || {
-            legs.get(next.fetch_add(1, AtomicOrdering::Relaxed))
-                .copied()
-        };
         let first_failed = Arc::new(AtomicUsize::new(usize::MAX));
+        // Legs after a failed one are not needed any more.
+        let claim = || {
+            let leg = *legs.get(next.fetch_add(1, AtomicOrdering::Relaxed))?;
+            let needed = leg < first_failed.load(AtomicOrdering::Relaxed)
+                && !self.cancel.load(AtomicOrdering::Relaxed);
+            needed.then_some(leg)
+        };
         let found = Mutex::new(ParallelLegs {
             outcomes: (1..matched.len()).map(|_| None).collect(),
             elevation_types: HashMap::new(),
@@ -1018,7 +1021,7 @@ impl RoutingEngine {
         };
 
         std::thread::scope(|scope| {
-            scope.spawn(|| {
+            let helper = scope.spawn(|| {
                 let mut ctx =
                     SearchContext::new(Arc::clone(&self.profile), cfg.clone(), nogos, heading);
                 let mut cache = NodesCache::new(
@@ -1052,6 +1055,13 @@ impl RoutingEngine {
             while let Some(current) = leg {
                 search(current, model, ctx, cache, way_eval, node_eval, scratch);
                 leg = claim();
+            }
+            // The helper may need a permit to go on after a map download. Holding ours while
+            // waiting for it could leave two requests waiting for each other.
+            if !helper.is_finished()
+                && let (Err(panic), _) = with_yielded_permit(|| helper.join())
+            {
+                std::panic::resume_unwind(panic);
             }
         });
         found.into_inner().unwrap_or_else(PoisonError::into_inner)

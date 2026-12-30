@@ -2032,3 +2032,106 @@ fn parallel_legs_give_the_same_route_as_one_after_the_other() {
         "unchanged legs are reused"
     );
 }
+
+/// Map tiles that the helper thread can only open once the request's own permit is free.
+#[derive(Debug)]
+struct NeedsFreePermit {
+    inner: MemorySegmentSource,
+    request_thread: std::thread::ThreadId,
+    permit_free: Arc<AtomicBool>,
+    helper_arrived: AtomicBool,
+    helper_starved: AtomicBool,
+}
+
+/// Waits for `flag`, but not forever, so that a broken engine fails the test instead of hanging.
+fn wait_for(flag: &AtomicBool) -> bool {
+    let give_up = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !flag.load(Ordering::Relaxed) {
+        if std::time::Instant::now() > give_up {
+            return false;
+        }
+        std::thread::yield_now();
+    }
+    true
+}
+
+impl SegmentSource for NeedsFreePermit {
+    fn list_segments(&self) -> Vec<SegmentBounds> {
+        self.inner.list_segments()
+    }
+
+    fn open_segment(&self, name: &str) -> MapResult<Option<Arc<dyn SegmentReader>>> {
+        if std::thread::current().id() != self.request_thread {
+            self.helper_arrived.store(true, Ordering::Relaxed);
+            if !wait_for(&self.permit_free) {
+                self.helper_starved.store(true, Ordering::Relaxed);
+            }
+        }
+        self.inner.open_segment(name)
+    }
+}
+
+#[test]
+fn waiting_for_the_helper_leg_frees_the_requests_own_permit() {
+    struct Permit(Arc<AtomicBool>);
+    impl brouter_mapaccess::io_context::BlockingWaitYielder for Permit {
+        fn release(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+        fn reacquire(&mut self, _: &AtomicBool, _: Option<std::time::Instant>) -> bool {
+            self.0.store(false, Ordering::Relaxed);
+            true
+        }
+    }
+
+    let lookups = Arc::new(
+        LookupMetadata::from_file("../../fixtures/profiles2/lookups.dat").expect("lookups"),
+    );
+    let profile = Arc::new(
+        CompiledProfile::from_file(
+            "../../fixtures/profiles2/trekking.brf",
+            Arc::clone(&lookups),
+            &HashMap::new(),
+        )
+        .expect("trekking"),
+    );
+    let (inner, coords) = build_three_corridor_rd5(&lookups);
+    let permit_free = Arc::new(AtomicBool::new(false));
+    let source = Arc::new(NeedsFreePermit {
+        inner,
+        request_thread: std::thread::current().id(),
+        permit_free: Arc::clone(&permit_free),
+        helper_arrived: AtomicBool::new(false),
+        helper_starved: AtomicBool::new(false),
+    });
+    // The engine reads the clock at the start of every leg. Once it has asked for a helper, the
+    // request waits there, so that it cannot finish all legs before the helper has one.
+    let asked = Arc::new(AtomicBool::new(false));
+    let clock = {
+        let (source, asked) = (Arc::clone(&source), Arc::clone(&asked));
+        move || {
+            if asked.load(Ordering::Relaxed)
+                && std::thread::current().id() == source.request_thread
+            {
+                assert!(wait_for(&source.helper_arrived));
+            }
+            0
+        }
+    };
+    let _request = brouter_mapaccess::io_context::enter_request_io_context(
+        Arc::new(AtomicBool::new(false)),
+        None,
+        Some(Box::new(Permit(Arc::clone(&permit_free)))),
+    );
+    let stops = [0, 3, 6].map(|i: usize| WaypointInput::from_coord(format!("p{i}"), coords[i]));
+    RoutingEngine::new(Arc::clone(&source) as Arc<dyn SegmentSource>, profile)
+        .with_now_ms(Arc::new(clock))
+        .with_leg_helper(Arc::new(move || {
+            asked.store(true, Ordering::Relaxed);
+            Some(Box::new(()))
+        }))
+        .route(&RoutingRequest::new(stops.to_vec()))
+        .expect("route");
+    assert!(!source.helper_starved.load(Ordering::Relaxed));
+    assert!(!permit_free.load(Ordering::Relaxed), "the request has its permit back");
+}
