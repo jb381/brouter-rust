@@ -4,7 +4,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use brouter_codec::{DecodedTile, TileLink, TileRestriction, TileVisitor, WaypointMatcher};
+use brouter_codec::{
+    DecodedTile, TileLink, TileRestriction, TileVisitor, WaypointMatcher, shrink_morton,
+};
 use brouter_expressions::WayEvaluator;
 use brouter_util::{FastBuildHasher, RawCoord};
 
@@ -255,6 +257,34 @@ impl GraphMemoryStats {
     }
 }
 
+/// Per-tile node directory: Morton-sorted node IDs of a woven tile plus the `NodeId` mapping.
+///
+/// Nodes of a tile were pushed consecutively except for pre-existing border proxies, so only
+/// those proxies need explicit entries in `proxies` (sorted by `node_idx`).
+#[derive(Debug)]
+struct TileDir {
+    lon_base: i32,
+    lat_base: i32,
+    morton_ids: Box<[u32]>,
+    base_node: u32,
+    proxies: Box<[(u32, u32)]>,
+}
+
+impl TileDir {
+    #[inline]
+    fn lookup(&self, coord: RawCoord) -> Option<NodeId> {
+        let m = shrink_morton(self.lon_base, self.lat_base, coord.pack_id());
+        let idx = self.morton_ids.binary_search(&m).ok()? as u32;
+        let p = self.proxies.partition_point(|&(ni, _)| ni < idx);
+        if let Some(&(ni, nid)) = self.proxies.get(p)
+            && ni == idx
+        {
+            return Some(NodeId(nid));
+        }
+        Some(NodeId(self.base_node + idx - p as u32))
+    }
+}
+
 /// Contiguous arena storing all woven OSM nodes, links, and byte blobs with O(1) coordinate lookup.
 #[derive(Debug)]
 pub struct GraphArena {
@@ -266,10 +296,19 @@ pub struct GraphArena {
     interned_descs: Vec<BlobRef>,
     interned_hashes: Vec<u64>,
     desc_slots: Vec<u32>,
-    /// Append-only open-addressed linear-probing table of `NodeId` indices (`EMPTY_NODE_SLOT` = empty).
-    /// Always empty or power-of-two length, bounded to `<= 0.5` load factor (`nodes.len()` entries).
-    /// Avoids duplicating the 8-byte `RawCoord` key already stored in `nodes[slot].coord` (4 B/slot).
+    /// Append-only open-addressed linear-probing table of `NodeId` indices (`EMPTY_NODE_SLOT` = empty),
+    /// used when nodes are not indexed by tile directories (standalone arenas and mixed-divisor fallback).
     by_pos: Vec<u32>,
+    /// Cell size of the active tile directory mode (`0` = legacy `by_pos` mode).
+    tile_cell_size: i32,
+    /// True once mixed tile cell sizes forced permanent fallback to `by_pos` mode.
+    tile_index_failed: bool,
+    /// Woven-tile node directories keyed by `(lon_idx, lat_idx)` for `tile_cell_size`.
+    tile_dirs: HashMap<(i32, i32), TileDir, FastBuildHasher>,
+    /// Coordinate -> `NodeId` for hollow proxies not yet matched to a woven tile (and orphans).
+    proxy_nodes: HashMap<u64, NodeId, FastBuildHasher>,
+    /// Pending proxy node IDs grouped by target tile key, consumed when that tile is woven.
+    pending_proxies: HashMap<(i32, i32), Vec<NodeId>, FastBuildHasher>,
     restrictions: HashMap<NodeId, Vec<TurnRestriction>, FastBuildHasher>,
 }
 
@@ -291,6 +330,11 @@ impl GraphArena {
             interned_hashes: Vec::new(),
             desc_slots: Vec::new(),
             by_pos: Vec::new(),
+            tile_cell_size: 0,
+            tile_index_failed: false,
+            tile_dirs: HashMap::default(),
+            proxy_nodes: HashMap::default(),
+            pending_proxies: HashMap::default(),
             restrictions: HashMap::default(),
         }
     }
@@ -312,6 +356,9 @@ impl GraphArena {
         self.interned_hashes.clear();
         self.desc_slots.fill(0);
         self.by_pos.fill(EMPTY_NODE_SLOT);
+        self.tile_dirs.clear();
+        self.proxy_nodes.clear();
+        self.pending_proxies.clear();
         self.restrictions.clear();
     }
 
@@ -325,13 +372,30 @@ impl GraphArena {
                 .values()
                 .map(|v| v.capacity() * std::mem::size_of::<TurnRestriction>())
                 .sum::<usize>();
+        let tile_dir_bytes = hashmap_approx_bytes(&self.tile_dirs)
+            + self
+                .tile_dirs
+                .values()
+                .map(|d| {
+                    std::mem::size_of::<TileDir>()
+                        + d.morton_ids.len() * std::mem::size_of::<u32>()
+                        + d.proxies.len() * 2 * std::mem::size_of::<u32>()
+                })
+                .sum::<usize>()
+            + hashmap_approx_bytes(&self.proxy_nodes)
+            + hashmap_approx_bytes(&self.pending_proxies)
+            + self
+                .pending_proxies
+                .values()
+                .map(|v| v.capacity() * std::mem::size_of::<NodeId>())
+                .sum::<usize>();
         GraphMemoryStats {
             nodes_bytes: self.nodes.capacity() * std::mem::size_of::<OsmNode>(),
             links_bytes: self.links.capacity() * std::mem::size_of::<OsmLink>(),
             blobs_bytes: self.blobs.capacity()
                 + overflow_bytes
                 + self.interned_descs.capacity() * std::mem::size_of::<BlobRef>(),
-            by_pos_bytes: self.by_pos.capacity() * std::mem::size_of::<u32>(),
+            by_pos_bytes: self.by_pos.capacity() * std::mem::size_of::<u32>() + tile_dir_bytes,
             intern_bytes: self.desc_slots.capacity() * std::mem::size_of::<u32>()
                 + self.interned_hashes.capacity() * std::mem::size_of::<u64>(),
             restrictions_bytes,
@@ -546,9 +610,65 @@ impl GraphArena {
         self.by_pos = table;
     }
 
+    #[inline]
+    fn tile_key(coord: RawCoord, cell_size: i32) -> (i32, i32) {
+        (
+            coord.ilon.div_euclid(cell_size),
+            coord.ilat.div_euclid(cell_size),
+        )
+    }
+
+    /// Switches this arena from legacy `by_pos` indexing to per-tile node directories.
+    fn enable_tile_mode(&mut self, cell_size: i32) {
+        if self.tile_index_failed {
+            return;
+        }
+        if self.tile_cell_size != 0 {
+            if self.tile_cell_size != cell_size {
+                self.fallback_to_legacy();
+            }
+            return;
+        }
+        if cell_size <= 0 || cell_size > 32_768 || self.nodes.iter().any(|node| !node.is_hollow()) {
+            self.tile_index_failed = true;
+            return;
+        }
+        self.tile_cell_size = cell_size;
+        for idx in 0..self.nodes.len() {
+            let coord = self.nodes[idx].coord;
+            let id = NodeId(idx as u32);
+            self.proxy_nodes.insert(coord.pack_id(), id);
+            let key = Self::tile_key(coord, cell_size);
+            self.pending_proxies.entry(key).or_default().push(id);
+        }
+        self.by_pos = Vec::new();
+    }
+
+    /// Permanently falls back to the global `by_pos` hash table for mixed tile cell sizes.
+    fn fallback_to_legacy(&mut self) {
+        let new_cap = (self.nodes.len().saturating_mul(2))
+            .next_power_of_two()
+            .max(BY_POS_INITIAL_CAP);
+        self.tile_cell_size = 0;
+        self.tile_index_failed = true;
+        self.tile_dirs.clear();
+        self.proxy_nodes.clear();
+        self.pending_proxies.clear();
+        self.rehash_by_pos(new_cap);
+    }
+
     /// Looks up an existing `NodeId` by coordinate without inserting a hollow proxy.
     #[inline]
     pub fn node_id(&self, coord: RawCoord) -> Option<NodeId> {
+        if self.tile_cell_size != 0 {
+            let key = Self::tile_key(coord, self.tile_cell_size);
+            if let Some(dir) = self.tile_dirs.get(&key)
+                && let Some(id) = dir.lookup(coord)
+            {
+                return Some(id);
+            }
+            return self.proxy_nodes.get(&coord.pack_id()).copied();
+        }
         let len = self.by_pos.len();
         if len == 0 {
             return None;
@@ -570,6 +690,22 @@ impl GraphArena {
     /// Returns an existing `NodeId` for `coord`, or inserts a new hollow proxy node.
     #[inline]
     pub fn get_or_create_hollow(&mut self, coord: RawCoord) -> NodeId {
+        if self.tile_cell_size != 0 {
+            let key = Self::tile_key(coord, self.tile_cell_size);
+            let dir_lookup = self.tile_dirs.get(&key).map(|dir| dir.lookup(coord));
+            if let Some(Some(id)) = dir_lookup {
+                return id;
+            }
+            if let Some(&id) = self.proxy_nodes.get(&coord.pack_id()) {
+                return id;
+            }
+            let id = self.push_hollow_node(coord);
+            self.proxy_nodes.insert(coord.pack_id(), id);
+            if dir_lookup.is_none() {
+                self.pending_proxies.entry(key).or_default().push(id);
+            }
+            return id;
+        }
         let hash = hash_coord_key(coord.pack_id());
         let len = self.by_pos.len();
         if len != 0 {
@@ -605,6 +741,116 @@ impl GraphArena {
         }
         self.by_pos[idx] = id.0;
         id
+    }
+
+    /// Fills `out` with node IDs for an already-woven tile's nodes, in tile node order.
+    pub fn fill_woven_tile_node_ids(
+        &self,
+        tile_lon_base: i32,
+        tile_lat_base: i32,
+        coords: &[RawCoord],
+        out: &mut Vec<Option<NodeId>>,
+    ) {
+        if self.tile_cell_size != 0 {
+            let key = (
+                tile_lon_base.div_euclid(self.tile_cell_size),
+                tile_lat_base.div_euclid(self.tile_cell_size),
+            );
+            if let Some(dir) = self.tile_dirs.get(&key) {
+                out.clear();
+                out.reserve(dir.morton_ids.len());
+                let proxies = &dir.proxies;
+                let mut pi = 0usize;
+                for idx in 0..dir.morton_ids.len() as u32 {
+                    let nid = if pi < proxies.len() && proxies[pi].0 == idx {
+                        let id = proxies[pi].1;
+                        pi += 1;
+                        id
+                    } else {
+                        dir.base_node + idx - pi as u32
+                    };
+                    out.push(Some(NodeId(nid)));
+                }
+                return;
+            }
+        }
+        out.clear();
+        out.extend(coords.iter().map(|&coord| self.node_id(coord)));
+    }
+
+    /// Weaves all nodes of a decoded tile into the arena, reusing pending hollow border proxies.
+    ///
+    /// New nodes receive the same `NodeId` order as calling [`Self::get_or_create_hollow`] for each
+    /// coordinate: proxies keep their earlier IDs and all other nodes are appended in tile order.
+    pub fn weave_tile_nodes(
+        &mut self,
+        cell_size: i32,
+        tile_lon_base: i32,
+        tile_lat_base: i32,
+        morton_ids: &[u32],
+        coords: &[RawCoord],
+        out: &mut Vec<NodeId>,
+    ) {
+        self.enable_tile_mode(cell_size);
+        out.clear();
+        out.reserve(coords.len());
+        if self.tile_cell_size == 0 {
+            for &coord in coords {
+                let nid = self.get_or_create_hollow(coord);
+                let node = self.node_mut(nid);
+                if node.is_hollow() {
+                    node.set_hollow(false);
+                    node.visit_id = 1;
+                }
+                out.push(nid);
+            }
+            return;
+        }
+        debug_assert_eq!(morton_ids.len(), coords.len());
+        let key = (
+            tile_lon_base.div_euclid(self.tile_cell_size),
+            tile_lat_base.div_euclid(self.tile_cell_size),
+        );
+        let pending = self.pending_proxies.remove(&key).unwrap_or_default();
+        let mut proxy_pairs: Vec<(u32, u32)> = Vec::with_capacity(pending.len());
+        for pid in pending {
+            let coord = self.nodes[pid.0 as usize].coord;
+            let m = shrink_morton(tile_lon_base, tile_lat_base, coord.pack_id());
+            if let Ok(idx) = morton_ids.binary_search(&m) {
+                self.proxy_nodes.remove(&coord.pack_id());
+                proxy_pairs.push((idx as u32, pid.0));
+            }
+        }
+        proxy_pairs.sort_unstable_by_key(|&(idx, _)| idx);
+        let base_node = self.nodes.len() as u32;
+        self.nodes.reserve(coords.len());
+        let mut pi = 0usize;
+        for (node_idx, &coord) in coords.iter().enumerate() {
+            let nid = if pi < proxy_pairs.len() && proxy_pairs[pi].0 == node_idx as u32 {
+                let id = NodeId(proxy_pairs[pi].1);
+                pi += 1;
+                id
+            } else {
+                self.push_hollow_node(coord)
+            };
+            let node = &mut self.nodes[nid.0 as usize];
+            if node.is_hollow() {
+                node.set_hollow(false);
+                node.visit_id = 1;
+            }
+            out.push(nid);
+        }
+        debug_assert_eq!(pi, proxy_pairs.len());
+        self.tile_dirs.insert(
+            key,
+            TileDir {
+                lon_base: tile_lon_base,
+                lat_base: tile_lat_base,
+                morton_ids: morton_ids.to_vec().into_boxed_slice(),
+                base_node,
+                proxies: proxy_pairs.into_boxed_slice(),
+            },
+        );
     }
 
     /// Allocates a new link between `source` and `target` (forward: `n1=source, n2=target`,
@@ -847,6 +1093,7 @@ struct DirectWeaveVisitor<'a> {
     arena: &'a mut GraphArena,
     scratch: &'a mut WeaveScratch,
     unresolved_reverse: &'a mut Vec<RawCoord>,
+    cell_size: i32,
 }
 
 impl TileVisitor for DirectWeaveVisitor<'_> {
@@ -856,17 +1103,15 @@ impl TileVisitor for DirectWeaveVisitor<'_> {
         scratch.way_desc_blobs.resize(tile.way_tag_count(), None);
         scratch.node_desc_blobs.clear();
         scratch.node_desc_blobs.resize(tile.node_tag_count(), None);
-        scratch.direct_node_ids.clear();
-        scratch.direct_node_ids.reserve(coords.len());
-        for &coord in coords {
-            let nid = self.arena.get_or_create_hollow(coord);
-            let node = self.arena.node_mut(nid);
-            if node.is_hollow() {
-                node.set_hollow(false);
-                node.visit_id = 1;
-            }
-            scratch.direct_node_ids.push(nid);
-        }
+        let (lon_base, lat_base) = tile.base_coords();
+        self.arena.weave_tile_nodes(
+            self.cell_size,
+            lon_base,
+            lat_base,
+            tile.morton_ids(),
+            coords,
+            &mut scratch.direct_node_ids,
+        );
     }
 
     fn on_restriction(&mut self, r: &TileRestriction) {
@@ -942,11 +1187,14 @@ struct MatchOnlyVisitor<'a> {
 }
 
 impl TileVisitor for MatchOnlyVisitor<'_> {
-    fn on_nodes(&mut self, _tile: &DecodedTile, coords: &[RawCoord]) {
-        self.scratch.match_node_ids.clear();
-        self.scratch
-            .match_node_ids
-            .extend(coords.iter().map(|&c| self.arena.node_id(c)));
+    fn on_nodes(&mut self, tile: &DecodedTile, coords: &[RawCoord]) {
+        let (lon_base, lat_base) = tile.base_coords();
+        self.arena.fill_woven_tile_node_ids(
+            lon_base,
+            lat_base,
+            coords,
+            &mut self.scratch.match_node_ids,
+        );
     }
 
     fn on_reverse_match(
@@ -1212,6 +1460,7 @@ impl NodesCache {
                 arena: &mut self.arena,
                 scratch: &mut self.weave_scratch,
                 unresolved_reverse: &mut unresolved_reverse,
+                cell_size,
             };
             tile.replay(way_eval, tile_matcher, &mut visitor)?;
             self.mark_woven(lon_degree, lat_degree, sub_idx, divisor);
@@ -1507,6 +1756,7 @@ mod tests {
                 arena: &mut arena,
                 scratch: &mut scratch,
                 unresolved_reverse: &mut unresolved,
+                cell_size: 31_250,
             };
             visitor.on_reverse_match(&reverse_link(c_target), true, &mut matcher);
         }
@@ -1593,6 +1843,74 @@ mod tests {
         b80.insert(6399);
         assert!(b80.contains(6399));
         assert!(!b80.contains(6398));
+    }
+
+    #[test]
+    fn tile_directory_preserves_node_ids_and_lookups() {
+        let cell_size = 31_250;
+        let (lon_base, lat_base) = (188_000_000, 140_000_000);
+        let ids = [5u32, 100, 5_000, 7_000];
+        let coords: Vec<RawCoord> = ids
+            .iter()
+            .map(|&id| brouter_codec::expand_morton(lon_base, lat_base, id))
+            .collect();
+        let mut arena = GraphArena::new();
+        let proxy = arena.get_or_create_hollow(coords[2]);
+        assert_eq!(proxy, NodeId(0));
+
+        let mut out = Vec::new();
+        arena.weave_tile_nodes(
+            cell_size,
+            lon_base,
+            lat_base,
+            &ids,
+            &coords,
+            &mut out,
+        );
+        assert_eq!(out, vec![NodeId(1), NodeId(2), NodeId(0), NodeId(3)]);
+        for (i, &coord) in coords.iter().enumerate() {
+            assert_eq!(arena.node_id(coord), Some(out[i]));
+            assert!(!arena.node(out[i]).is_hollow());
+        }
+        let mut filled = Vec::new();
+        arena.fill_woven_tile_node_ids(lon_base, lat_base, &coords, &mut filled);
+        assert_eq!(
+            filled,
+            out.iter().copied().map(Some).collect::<Vec<Option<NodeId>>>()
+        );
+
+        // A hollow proxy in an adjacent tile is reused in the same node-id slot order.
+        let (nb_lon, nb_lat) = (lon_base + cell_size, lat_base);
+        let nb_ids = [10u32, 200];
+        let nb_coords: Vec<RawCoord> = nb_ids
+            .iter()
+            .map(|&id| brouter_codec::expand_morton(nb_lon, nb_lat, id))
+            .collect();
+        let ext = arena.get_or_create_hollow(nb_coords[1]);
+        assert_eq!(ext, NodeId(4));
+        let mut nb_out = Vec::new();
+        arena.weave_tile_nodes(
+            cell_size,
+            nb_lon,
+            nb_lat,
+            &nb_ids,
+            &nb_coords,
+            &mut nb_out,
+        );
+        assert_eq!(nb_out, vec![NodeId(5), NodeId(4)]);
+
+        // Clearing keeps tile-directory mode active for the next graph generation.
+        arena.clear();
+        let mut out2 = Vec::new();
+        arena.weave_tile_nodes(
+            cell_size,
+            lon_base,
+            lat_base,
+            &ids,
+            &coords,
+            &mut out2,
+        );
+        assert_eq!(out2, vec![NodeId(0), NodeId(1), NodeId(2), NodeId(3)]);
     }
 
     #[test]
