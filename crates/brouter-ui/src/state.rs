@@ -105,7 +105,8 @@ pub struct UiState {
     pub roundtrip_length_km: RwSignal<f64>,
     pub roundtrip_dir_deg: RwSignal<f64>,
     pub roundtrip_points: RwSignal<usize>,
-    /// Request number of the latest round trip, and whether it interrupted another route.
+    /// Request number of the round trip that has not succeeded yet, and whether it interrupted
+    /// another route.
     pub roundtrip_request: StoredValue<(u64, bool)>,
     /// Shown when the closest round trip is far from the wanted length.
     pub roundtrip_note: RwSignal<Option<String>>,
@@ -220,7 +221,7 @@ impl UiState {
             roundtrip_length_km: RwSignal::new(40.0),
             roundtrip_dir_deg: RwSignal::new(45.0),
             roundtrip_points: RwSignal::new(5),
-            roundtrip_request: StoredValue::new((0, false)),
+            roundtrip_request: StoredValue::new((u64::MAX, false)),
             roundtrip_note: RwSignal::new(None),
             explore_section: RwSignal::new(ExploreSection::Places),
             ride_tab: RwSignal::new(None),
@@ -390,9 +391,9 @@ impl UiState {
         next
     }
 
-    pub fn roundtrip_running(&self) -> bool {
-        self.loading.get_untracked()
-            && self.roundtrip_request.get_value().0 == self.route_request_seq.get_untracked()
+    /// True while a round trip runs or after it failed, until another route is calculated.
+    pub fn roundtrip_pending(&self) -> bool {
+        self.roundtrip_request.get_value().0 == self.route_request_seq.get_untracked()
     }
 
     pub fn clear_route_preview(&self) {

@@ -228,6 +228,7 @@ fn commit_roundtrip_result(state: UiState, wanted_km: f64, res: Result<Roundtrip
     state.loading.set(false);
     match res {
         Ok(rt) => {
+            state.roundtrip_request.set_value((u64::MAX, false));
             state
                 .roundtrip_note
                 .set(round_trip::length_note(wanted_km, rt.length_km()));
@@ -559,7 +560,8 @@ pub fn App() -> impl IntoView {
     Effect::new(move |_| {
         if state.roundtrip_open.get() {
             state.squadrats_popover_open.set(false);
-        } else if state.roundtrip_running() {
+            state.roundtrip_note.set(None);
+        } else if state.roundtrip_pending() {
             state.cancel_active_route();
             wasm_client.with_value(|c| c.cancel_queued_route());
             state.loading.set(false);
@@ -1022,7 +1024,7 @@ pub fn App() -> impl IntoView {
             state.cancel_batch_routing();
         }
         // Closing the popover brings an interrupted route back.
-        let interrupted = if state.roundtrip_running() {
+        let interrupted = if state.roundtrip_pending() {
             state.roundtrip_request.get_value().1
         } else {
             state.loading.get_untracked()

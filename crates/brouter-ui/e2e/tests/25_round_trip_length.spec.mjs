@@ -134,6 +134,28 @@ test.describe("25 · Round trip by length", () => {
     await expect(stops(page)).toHaveCount(2);
   });
 
+  test("a failed round trip brings back the route it interrupted", async ({ page }) => {
+    await setupPage(page);
+    await fakeLoops(page, [null, null]);
+    let held = 0;
+    await page.route(/\/brouter\?(?!.*engineMode=4)/, async (route) => {
+      if (held++ === 0) return; // the first calculation never ends
+      await route.continue();
+    });
+    await openForm(page, TEST_ROUTE.hash);
+    // Trying again does not forget the interrupted route.
+    for (let i = 0; i < 2; i += 1) {
+      const answer = page.waitForResponse(/engineMode=4/);
+      await generate(page).click();
+      await answer;
+      await expect(pill(page)).toHaveCount(0);
+    }
+    await page.getByRole("button", { name: "Close round trip" }).click();
+    await waitForRouteSummary(page);
+    await expect(stops(page)).toHaveCount(2);
+    await expect(page.getByRole("alert").filter({ visible: true })).toHaveCount(0);
+  });
+
   test("editing the map while searching commits nothing late", async ({ page }) => {
     await setupPage(page);
     const radii = await fakeLoops(page, [60, 41], { delay: 1500 });
@@ -214,5 +236,11 @@ test.describe("25 · Round trip form on a small phone", () => {
     await generate(page).tap();
     await expect(note(page)).toBeInViewport({ ratio: 1 });
     await expect(form).toBeHidden();
+
+    // The note would cover the form.
+    await page.getByRole("button", { name: "Tools", exact: true }).tap();
+    await page.getByRole("button", { name: "Plan a round trip", exact: true }).tap();
+    await expect(form).toBeVisible();
+    await expect(note(page)).toHaveCount(0);
   });
 });
