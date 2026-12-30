@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Preview for long routes**: While a route with a section over 50 km is calculated, the map shows a dashed preview after a moment and the status says "Preview". It comes from the engine's quick first pass, so it can differ a little from the final route, which replaces it. Works with the server and offline (`brouter-ui`).
+
 ### Changed
 - **Faster `brouter check`**: The default `brouter check` now streams `.rd5` files in large chunks and verifies top-level/trailer metadata, sub-index CRCs and offset bounds, and every micro-tile CRC32 without decoding payloads, so checking the six Central Europe tiles takes under a second instead of ~29 s. It still accepts trailerless legacy containers and reports the same checksum/structure errors. `brouter check --deep` keeps the previous full decode for detecting micro-tiles whose CRC32 is valid but whose encoded contents are malformed (`brouter-mapaccess`, `brouter-server`).
 - **Faster offline tile uploads in the browser**: Loading local `.rd5` tiles into the WebAssembly worker now uses the same checksum-only verification instead of decoding every micro-tile and discarding it, so two large tiles load in about a second instead of ~24 s. Damaged files are still rejected at load time with the same CRC/index errors (micro-tile payloads are also verified again on first decode during routing), and peak WASM memory is slightly lower. As with `brouter check`, a micro-tile whose CRC32 is valid but whose encoded contents are malformed is only detected when routed rather than at upload (`brouter-ui`).
