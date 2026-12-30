@@ -119,7 +119,7 @@ All operations are exposed via the single `brouter` binary (`./target/release/br
 | `serve` | Run the Axum HTTP server + `/mcp` + `/api/docs` + optional Web UI (`--segments`, `--profiles`, `--lookups`, `--custom-profiles`, `--shared-profiles`, `--ui-url`, `--export-dir`, `--ui-dir`, `--bind`, `--threads`, `--timeout-secs`, `--tile-cache-mb`, `--rfc-mime-type`, `--auto-download`, `--segments-base-url`, `--allow-nominatim-fallback`, `--offline`, `--no-mcp`, `--mcp-stateless`, `--mcp-allowed-host`, `--mcp-allowed-origin`, `--mcp-bearer-token`) |
 | `download` | Download and strictly CRC32-verify 5°×5° `.rd5` tiles (`--output`, `--bbox min_lon,min_lat,max_lon,max_lat`, `--base-url`, `--force`, `[TILES...]`) |
 | `route` | Compute a single route on the CLI (`--segments`, `--profile`, `--lookups`, `--lonlats`, `--format gpx\|geojson\|kml\|csv`, `--alternative-idx`, `--timode`, `--param key=val`, `-o`) |
-| `check <path>` | Verify CRC32 checksums and container structure for a `.rd5` file or directory |
+| `check [--deep] <path>` | Verify CRC32 checksums and container structure for a `.rd5` file or directory (fast by default; `--deep` also decodes every micro-tile payload to catch CRC-valid malformed content) |
 | `build-segments` | Compile an OSM `.pbf` + optional `.bef`/`.hgt` DEM tiles into `.rd5` segments |
 | `diff <old> <new> <out.df5>` | Generate a `.df5` delta patch between two `.rd5` segment files |
 | `patch <base> <patch.df5> <out.rd5>` | Apply a `.df5` delta patch to a base `.rd5` file |
@@ -188,6 +188,7 @@ See [`docs/benchmarking.md`](docs/benchmarking.md) for the unified benchmark gui
 ```bash
 # One-time Central Europe tiles for the 1,528-route corpus
 ./target/release/brouter download --output segments-full E5_N45 E5_N50 E10_N45 E10_N50
+# Fast checksum/index check; add --deep to also decode every micro-tile payload
 ./target/release/brouter check segments-full
 
 # Native route-suite run (default presets: smoke 32 / quick 84 / medium 301 / full 1,528)
