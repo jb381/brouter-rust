@@ -20,6 +20,7 @@
   let segmentLayer = null;
   let poiLayer = null;
   let weatherLayer = null;
+  let stopPopup = null;
   let hoverMarker = null;
   let locationControl = null;
   let callbacks = {
@@ -299,7 +300,7 @@
     hit.bindTooltip(tooltip, tooltipOpts);
     hit.on("click", (ev) => {
       L.DomEvent.stopPropagation(ev);
-      onClick(ev);
+      if (!closeStopPopup()) onClick(ev);
     });
     return hit;
   }
@@ -959,6 +960,89 @@
     );
   }
 
+  // Tooltips take HTML, so the same text is read as HTML here.
+  function stopText(rec) {
+    const text = el("div", { class: "poi-popup-title" });
+    text.innerHTML = rec.tip;
+    return text;
+  }
+
+  // What the stop is, without the hint how to use it.
+  const stopName = (rec) => stopText(rec).textContent.replace(/ \((?:drag|anchored)[^)]*\)$/, "");
+
+  function openStopPopup(rec, byKeyboard) {
+    const index = waypointMarkers.indexOf(rec);
+    const content = el(
+      "div",
+      { class: "poi-popup" },
+      stopText(rec),
+      !rec.locked && el(
+        "div",
+        { class: "poi-popup-actions" },
+        el("button", {
+          type: "button",
+          class: "poi-popup-btn",
+          onClick: () => callbacks.onWaypointRightClick?.(index),
+        }, "Remove stop")
+      )
+    );
+    rec.marker.closeTooltip();
+    // Keep it clear of the search box above and the buttons at the right and below.
+    const popup = L.popup({
+      maxWidth: 200,
+      offset: [0, -12],
+      closeOnClick: false,
+      autoPanPaddingTopLeft: [12, 76],
+      autoPanPaddingBottomRight: [64, 96],
+    });
+    popup.index = index;
+    popup.on("remove", () => {
+      stopPopup = null;
+      if (!byKeyboard || !popup.getElement().contains(document.activeElement)) return;
+      // Back to the stop, or to the one that took its place.
+      const next = waypointMarkers[Math.min(index, waypointMarkers.length - 1)];
+      (next?.marker.getElement() ?? map.getContainer()).focus({ preventScroll: true });
+    });
+    popup.setLatLng(rec.marker.getLatLng()).setContent(content).openOn(map);
+    stopPopup = popup;
+    const box = popup.getElement();
+    box.setAttribute("role", "dialog");
+    box.setAttribute("aria-label", stopName(rec));
+    if (byKeyboard) {
+      // Holding Enter must not press the button as well.
+      box.addEventListener("keydown", (ev) => ev.repeat && ev.key !== "Tab" && ev.preventDefault());
+      box.querySelector("button, .leaflet-popup-close-button").focus({ preventScroll: true });
+    }
+  }
+
+  function closeStopPopup() {
+    const open = stopPopup !== null;
+    stopPopup?.close();
+    return open;
+  }
+
+  document.addEventListener("keydown", (ev) => {
+    const at = document.activeElement;
+    if (ev.key !== "Escape" || (at !== document.body && !map?.getContainer().contains(at))) return;
+    if (!closeStopPopup()) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+  }, true);
+
+  function onStopClick(tapped, ev) {
+    const at = map.mouseEventToLatLng(ev.originalEvent);
+    if (drawing) {
+      callbacks.onMapClick?.(...lonLat(at));
+      return;
+    }
+    // Touch areas of close stops overlap, so the nearest stop counts, not the topmost.
+    const distance = (r) => at.distanceTo(r.marker.getLatLng());
+    const rec = waypointMarkers.reduce((a, b) => (distance(b) < distance(a) ? b : a), tapped);
+    const wasOpen = stopPopup?.index === waypointMarkers.indexOf(rec);
+    closeStopPopup();
+    if (!wasOpen) openStopPopup(rec, false);
+  }
+
   function selectionPointAt(points, index) {
     const i = Math.floor(index), t = index - i;
     if (i >= points.length - 1) return points[points.length - 1];
@@ -1466,6 +1550,7 @@
       L.control.scale({ imperial: false, position: "bottomleft" }).addTo(map);
 
       map.on("click", (e) => {
+        if (closeStopPopup()) return;
         if (callbacks.onMapClick) callbacks.onMapClick(...lonLat(e.latlng));
       });
 
@@ -1506,6 +1591,7 @@
       if (!Array.isArray(pts)) return;
       const locked = Boolean(lockEndpoints);
       const count = pts.length;
+      let changed = waypointMarkers.length !== count;
 
       // Remove surplus markers if the waypoint list shrank
       while (waypointMarkers.length > count) {
@@ -1538,6 +1624,7 @@
           marker._wptIdx = idx;
           marker._wptLocked = isLockedEnd;
           if (rec.lat !== pt.lat || rec.lon !== pt.lon) {
+            changed = true;
             marker.setLatLng([pt.lat, pt.lon]);
             rec.lat = pt.lat;
             rec.lon = pt.lon;
@@ -1557,8 +1644,10 @@
           if (rec.tip !== tip) {
             marker.setTooltipContent(tip);
             rec.tip = tip;
+            marker.getElement()?.setAttribute("aria-label", stopName(rec));
           }
           if (rec.locked !== isLockedEnd) {
+            changed = true;
             if (isLockedEnd) marker.dragging?.disable();
             else marker.dragging?.enable();
             rec.locked = isLockedEnd;
@@ -1578,6 +1667,14 @@
           marker._wptIdx = idx;
           marker._wptLocked = isLockedEnd;
           marker.bindTooltip(tip, { direction: "top", offset: [0, -17] });
+          marker.on("click", (ev) => onStopClick(rec, ev));
+          marker.on("keydown", ({ originalEvent: ev }) => {
+            if (drawing || (ev.key !== "Enter" && ev.key !== " ")) return;
+            ev.preventDefault();
+            closeStopPopup();
+            openStopPopup(rec, true);
+          });
+          marker.on("dragstart", closeStopPopup);
           marker.on("dragend", (ev) => {
             if (marker._wptLocked) return;
             const position = lonLat(ev.target.getLatLng());
@@ -1589,7 +1686,7 @@
             L.DomEvent.stopPropagation(ev);
             if (callbacks.onWaypointRightClick) callbacks.onWaypointRightClick(marker._wptIdx);
           });
-          waypointMarkers.push({
+          const rec = {
             marker,
             lat: pt.lat,
             lon: pt.lon,
@@ -1597,9 +1694,13 @@
             label,
             tip,
             locked: isLockedEnd,
-          });
+          };
+          waypointMarkers.push(rec);
+          marker.getElement()?.setAttribute("aria-label", stopName(rec));
+          marker.getElement()?.setAttribute("aria-haspopup", "dialog");
         }
       }
+      if (changed) closeStopPopup();
     },
 
     setNogos(jsonStr) {
@@ -1683,6 +1784,7 @@
 
     setDrawing(on) {
       drawing = on;
+      if (on) closeStopPopup();
     },
 
     setRouteBinary(coordsFlat, slopeFlat, slopeColors, slopeCounts, useSlope) {
