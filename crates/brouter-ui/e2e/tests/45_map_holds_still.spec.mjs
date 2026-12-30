@@ -97,7 +97,8 @@ test.describe("phone", () => {
   ]) {
     test(`a link ${what} keeps its center when the route bar opens`, async ({ page }) => {
       const tracker = await setupPage(page);
-      await openApp(page, EMPTY);
+      // Far away: a short way is animated, and the animation ends at the right center anyway.
+      await openApp(page, `#map=${zoom}/51.5/9.9&profile=tretvieh`);
       await page.touchscreen.tap(150, 300);
       await expect(pins(page)).toHaveCount(1);
       // Pasted into the address bar of a page that has been used already.
