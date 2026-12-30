@@ -281,7 +281,7 @@ impl TileDir {
         {
             return Some(NodeId(nid));
         }
-        Some(NodeId(self.base_node + idx - p as u32))
+        Some(NodeId(self.base_node + (idx - p as u32)))
     }
 }
 
@@ -301,7 +301,7 @@ pub struct GraphArena {
     by_pos: Vec<u32>,
     /// Cell size of the active tile directory mode (`0` = legacy `by_pos` mode).
     tile_cell_size: i32,
-    /// True once mixed tile cell sizes forced permanent fallback to `by_pos` mode.
+    /// True once mixed cell sizes or an irregular tile forced the fallback to `by_pos` mode.
     tile_index_failed: bool,
     /// Woven-tile node directories keyed by `(lon_idx, lat_idx)` for `tile_cell_size`.
     tile_dirs: HashMap<(i32, i32), TileDir, FastBuildHasher>,
@@ -356,6 +356,7 @@ impl GraphArena {
         self.interned_hashes.clear();
         self.desc_slots.fill(0);
         self.by_pos.fill(EMPTY_NODE_SLOT);
+        self.tile_index_failed = false;
         self.tile_dirs.clear();
         self.proxy_nodes.clear();
         self.pending_proxies.clear();
@@ -644,7 +645,7 @@ impl GraphArena {
         self.by_pos = Vec::new();
     }
 
-    /// Permanently falls back to the global `by_pos` hash table for mixed tile cell sizes.
+    /// Falls back to the global `by_pos` hash table until the next [`Self::clear`].
     fn fallback_to_legacy(&mut self) {
         let new_cap = (self.nodes.len().saturating_mul(2))
             .next_power_of_two()
@@ -767,7 +768,7 @@ impl GraphArena {
                         pi += 1;
                         id
                     } else {
-                        dir.base_node + idx - pi as u32
+                        dir.base_node + (idx - pi as u32)
                     };
                     out.push(Some(NodeId(nid)));
                 }
@@ -792,6 +793,21 @@ impl GraphArena {
         out: &mut Vec<NodeId>,
     ) {
         self.enable_tile_mode(cell_size);
+        let key = (
+            tile_lon_base.div_euclid(cell_size),
+            tile_lat_base.div_euclid(cell_size),
+        );
+        // The directory needs distinct sorted IDs inside the tile's own cell. Regular map files
+        // always have them; anything else, or a tile woven again after an error, uses `by_pos`.
+        if self.tile_cell_size != 0
+            && (self.tile_dirs.contains_key(&key)
+                || !morton_ids.windows(2).all(|pair| pair[0] < pair[1])
+                || !coords
+                    .iter()
+                    .all(|&coord| Self::tile_key(coord, cell_size) == key))
+        {
+            self.fallback_to_legacy();
+        }
         out.clear();
         out.reserve(coords.len());
         if self.tile_cell_size == 0 {
@@ -807,10 +823,6 @@ impl GraphArena {
             return;
         }
         debug_assert_eq!(morton_ids.len(), coords.len());
-        let key = (
-            tile_lon_base.div_euclid(self.tile_cell_size),
-            tile_lat_base.div_euclid(self.tile_cell_size),
-        );
         let pending = self.pending_proxies.remove(&key).unwrap_or_default();
         let mut proxy_pairs: Vec<(u32, u32)> = Vec::with_capacity(pending.len());
         for pid in pending {
@@ -1911,6 +1923,56 @@ mod tests {
             &mut out2,
         );
         assert_eq!(out2, vec![NodeId(0), NodeId(1), NodeId(2), NodeId(3)]);
+    }
+
+    /// Irregular tiles must number nodes exactly like `get_or_create_hollow` does.
+    #[test]
+    fn irregular_tiles_fall_back_to_the_global_index() {
+        let cell_size = 31_250;
+        let (lon_base, lat_base) = (188_000_000, 140_000_000);
+        let past_east_border =
+            brouter_codec::shrink_morton(lon_base, lat_base, {
+                RawCoord::new(lon_base + cell_size + 5, lat_base + 7).pack_id()
+            });
+        let duplicate = vec![5u32, 100, 100, 7_000];
+        let mut outside = vec![5u32, 100, past_east_border];
+        outside.sort_unstable();
+        for ids in [duplicate, outside] {
+            let coords: Vec<RawCoord> = ids
+                .iter()
+                .map(|&id| brouter_codec::expand_morton(lon_base, lat_base, id))
+                .collect();
+            let mut expected_arena = GraphArena::new();
+            let mut arena = GraphArena::new();
+            // A border node of the tile is known before the tile itself is woven.
+            for a in [&mut expected_arena, &mut arena] {
+                a.get_or_create_hollow(coords[2]);
+            }
+            let expected: Vec<NodeId> = coords
+                .iter()
+                .map(|&coord| expected_arena.get_or_create_hollow(coord))
+                .collect();
+            let mut out = Vec::new();
+            // Weaving a second time, as after a failed load, must find the same nodes.
+            for _ in 0..2 {
+                arena.weave_tile_nodes(cell_size, lon_base, lat_base, &ids, &coords, &mut out);
+                assert_eq!(out, expected);
+            }
+            for (&coord, &id) in coords.iter().zip(&expected) {
+                assert_eq!(arena.node_id(coord), Some(id));
+            }
+            arena.clear();
+            assert!(!arena.tile_index_failed);
+        }
+
+        let ids = [5u32, 100, 7_000];
+        let coords = ids.map(|id| brouter_codec::expand_morton(lon_base, lat_base, id));
+        let mut arena = GraphArena::new();
+        let (mut first, mut again) = (Vec::new(), Vec::new());
+        arena.weave_tile_nodes(cell_size, lon_base, lat_base, &ids, &coords, &mut first);
+        assert_ne!(arena.tile_cell_size, 0, "a regular tile uses the directory");
+        arena.weave_tile_nodes(cell_size, lon_base, lat_base, &ids, &coords, &mut again);
+        assert_eq!(first, again);
     }
 
     #[test]
