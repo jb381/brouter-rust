@@ -14,10 +14,16 @@ function countRoutes(page) {
   return calls;
 }
 
-const connectionReturns = (page) => page.evaluate(() => window.dispatchEvent(new Event("online")));
-
-/** Time for a request that must not happen. */
-const settle = (page) => page.waitForTimeout(400);
+/**
+ * The app reacts before the next frame. Its route request, if there is one, is therefore sent
+ * and counted before the answer to the request made here.
+ */
+const connectionReturns = (page) =>
+  page.evaluate(async () => {
+    window.dispatchEvent(new Event("online"));
+    for (let i = 0; i < 2; i += 1) await new Promise(requestAnimationFrame);
+    await fetch("/api/version");
+  });
 
 /** Two stops whose route got lost with the connection. */
 async function loseConnection(page) {
@@ -41,7 +47,6 @@ test("the missing route is calculated once when the connection returns", async (
   await waitForRouteSummary(page);
   await expect(alert(page)).toHaveCount(0);
   await connectionReturns(page);
-  await settle(page);
   expect(calls).toHaveLength(1);
   expect(calls[0]).toContain("alternativeidx=1");
 });
@@ -61,7 +66,6 @@ test("a running request is left alone, also while the old message still shows", 
   await expect.poll(() => calls.length).toBe(1);
   await expect(retry(page)).toBeVisible();
   await connectionReturns(page);
-  await settle(page);
   expect(calls).toHaveLength(1);
   release();
   await waitForRouteSummary(page);
@@ -72,7 +76,6 @@ test("other errors and a closed message stay as they are", async ({ page }) => {
   const calls = countRoutes(page);
   await alert(page).getByRole("button", { name: "Dismiss error" }).click();
   await connectionReturns(page);
-  await settle(page);
   expect(calls).toHaveLength(0);
 
   await page.unroute(ROUTE_CALL);
@@ -82,7 +85,6 @@ test("other errors and a closed message stay as they are", async ({ page }) => {
   await expect(alert(page)).toContainText("no track found");
   expect(calls).toHaveLength(1);
   await connectionReturns(page);
-  await settle(page);
   expect(calls).toHaveLength(1);
   await expect(alert(page)).toContainText("no track found");
 });
@@ -101,7 +103,6 @@ test("a failed round trip beside a finished route is not replaced", async ({ pag
 
   const calls = countRoutes(page);
   await connectionReturns(page);
-  await settle(page);
   expect(calls).toHaveLength(0);
   await expect(alert(page)).toContainText("Could not reach the server");
   await expect(page.locator(".roundtrip-popover")).toBeVisible();

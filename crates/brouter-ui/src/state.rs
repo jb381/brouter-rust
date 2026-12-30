@@ -482,7 +482,7 @@ impl UiState {
         self.roundtrip_request.get_value().0 == self.route_request_seq.get_untracked()
     }
 
-    /// True while the stops have no route because the server could not be reached.
+    /// Whether the current error offers "Retry".
     pub fn can_retry_route(&self) -> bool {
         self.error.read_untracked().as_deref().is_some_and(is_retryable_error)
             && self.route.read_untracked().is_none()
