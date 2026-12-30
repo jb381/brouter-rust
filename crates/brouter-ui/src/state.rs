@@ -117,6 +117,8 @@ pub struct UiState {
     pub route_request_seq: RwSignal<u64>,
     pub route_abort: StoredValue<Option<web_sys::AbortController>, LocalStorage>,
     pub route_cache: StoredValue<RefCell<RouteCache>, LocalStorage>,
+    /// First-pass route shown while the full search for a long route is still running.
+    pub route_preview: RwSignal<Option<Arc<ComputedRoute>>>,
     pub hovered_point_idx: RwSignal<Option<usize>>,
     pub editor_open: RwSignal<bool>,
     pub editor_source: RwSignal<String>,
@@ -226,6 +228,7 @@ impl UiState {
             route_request_seq: RwSignal::new(0),
             route_abort: StoredValue::new_local(None),
             route_cache: StoredValue::new_local(RefCell::new(RouteCache::new())),
+            route_preview: RwSignal::new(None),
             hovered_point_idx: RwSignal::new(None),
             editor_open: RwSignal::new(false),
             editor_source: RwSignal::new(String::new()),
@@ -375,9 +378,16 @@ impl UiState {
                 ctrl.abort();
             }
         });
+        self.clear_route_preview();
         let next = self.route_request_seq.get_untracked() + 1;
         self.route_request_seq.set(next);
         next
+    }
+
+    pub fn clear_route_preview(&self) {
+        if self.route_preview.read_untracked().is_some() {
+            self.route_preview.set(None);
+        }
     }
 
     /// Cancels any in-flight batch free-leg routing job.

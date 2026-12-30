@@ -62,6 +62,9 @@ pub struct LocalRouteArgs {
     pub overrides: HashMap<String, String>,
     pub alternative_idx: u8,
     pub roundtrip: Option<(f64, f64, usize)>,
+    /// First-pass route that is only drawn, never exported.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub preview: bool,
 }
 
 /// Minimal zero-dependency single-threaded oneshot channel for bridging Worker callbacks to `async`.
@@ -698,6 +701,7 @@ fn build_route_request(id: u64, args: LocalRouteArgs) -> WorkerRequest {
         overrides: args.overrides,
         alternative_idx: args.alternative_idx,
         roundtrip: args.roundtrip,
+        preview: args.preview,
     }
 }
 
@@ -855,8 +859,7 @@ fn handle_worker_failure(rc: &Rc<RefCell<ClientInner>>, detail: &str) {
 }
 
 /// Resolves after `ms` milliseconds via a browser macrotask timer.
-#[cfg(target_arch = "wasm32")]
-async fn sleep_ms(ms: i32) {
+pub(crate) async fn sleep_ms(ms: i32) {
     let promise = js_sys::Promise::new(&mut |resolve, _reject| {
         if let Some(win) = web_sys::window() {
             let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms);

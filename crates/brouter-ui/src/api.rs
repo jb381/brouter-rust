@@ -323,6 +323,31 @@ pub fn build_route_url(
     url
 }
 
+/// Routes with a shorter longest leg finish quickly enough without a preview.
+const PREVIEW_MIN_LEG_M: f64 = 50_000.0;
+/// Engine setting for the second, exact search pass. Negative values skip that pass.
+const SECOND_PASS_KEY: &str = "pass2coefficient";
+
+/// Profile overrides that make the engine stop after its fast first pass, or `None` when the
+/// route is too short to need a preview. The first pass alone takes a fraction of the time and
+/// finds a similar, but not always the best, route.
+pub fn preview_overrides(
+    waypoints: &[WaypointPt],
+    overrides: &HashMap<String, String>,
+    alternative_idx: u8,
+) -> Option<HashMap<String, String>> {
+    let has_long_leg = waypoints.windows(2).any(|leg| {
+        !leg[0].direct
+            && haversine_m(leg[0].lon, leg[0].lat, leg[1].lon, leg[1].lat) >= PREVIEW_MIN_LEG_M
+    });
+    if alternative_idx != 0 || !has_long_leg || overrides.contains_key(SECOND_PASS_KEY) {
+        return None;
+    }
+    let mut preview = overrides.clone();
+    preview.insert(SECOND_PASS_KEY.to_owned(), "-1".to_owned());
+    Some(preview)
+}
+
 /// Appends user-pinned POIs in BRouter's `pois=lon,lat,name|...` wire format so GPX/GeoJSON/KML
 /// exports include them as named waypoints.
 pub fn append_pois_to_url(mut url: String, pois: &[crate::enrichment::PinnedPoi]) -> String {
@@ -2442,6 +2467,27 @@ pub fn extract_missing_segment(err: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_only_for_long_routed_legs_of_the_main_route() {
+        let near = WaypointPt::new(8.68, 50.11);
+        let far = WaypointPt::new(9.93, 49.79);
+        let none = HashMap::new();
+        let long = [near.clone(), far.clone()];
+
+        let ov = preview_overrides(&long, &none, 0).expect("long route");
+        assert_eq!(ov.get("pass2coefficient").map(String::as_str), Some("-1"));
+        let url = build_route_url(&long, &[], &[], "trekking", &ov, 0, "geojson", 0);
+        assert!(url.ends_with("&profile:pass2coefficient=-1"), "{url}");
+
+        assert!(preview_overrides(&long, &none, 1).is_none(), "alternative");
+        assert!(preview_overrides(&long, &ov, 0).is_none(), "already set");
+        let short = [near.clone(), WaypointPt::new(8.70, 50.12)];
+        assert!(preview_overrides(&short, &none, 0).is_none(), "short route");
+        let mut direct = near;
+        direct.direct = true;
+        assert!(preview_overrides(&[direct, far], &none, 0).is_none(), "straight line");
+    }
 
     #[test]
     fn permalink_round_trip() {

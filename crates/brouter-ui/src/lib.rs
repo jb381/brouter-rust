@@ -213,6 +213,7 @@ pub fn run_worker() {
                     overrides,
                     alternative_idx,
                     roundtrip,
+                    preview,
                 } => {
                     let result = st
                         .store
@@ -226,7 +227,11 @@ pub fn run_worker() {
                             roundtrip,
                         )
                         .map(|bundle| {
-                            let export_id = st.store_exports(bundle.exports);
+                            let export_id = if preview {
+                                0
+                            } else {
+                                st.store_exports(bundle.exports)
+                            };
                             RouteReply {
                                 route: bundle.route,
                                 export_id,

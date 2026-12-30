@@ -185,6 +185,7 @@ pub fn ParcoursPanel(
                                     overrides: leg.param_overrides.clone(),
                                     alternative_idx: leg.alternative_idx,
                                     roundtrip: None,
+                                    preview: false,
                                 })
                                 .await
                                 .map(|b| (b.route, Some(b.exports))),

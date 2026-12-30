@@ -126,6 +126,7 @@ select { cursor: pointer; }
   border-radius: 50%;
   animation: spin 0.75s linear infinite;
   display: inline-block;
+  flex: none;
 }
 
 @keyframes spin {

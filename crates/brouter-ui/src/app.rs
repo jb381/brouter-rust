@@ -13,7 +13,7 @@ use crate::api::{
     ComputedRoute, NogoPolygon, PermalinkState, ProfileSummary, WaypointPt,
     build_roundtrip_url, build_route_url, extract_missing_segment, fetch_profiles, fetch_roundtrip,
     fetch_route, fetch_segments, find_via_insert_index, format_permalink_hash, is_retryable_error,
-    parse_permalink_hash,
+    parse_permalink_hash, preview_overrides,
 };
 use crate::components::elevation_chart::ElevationChart;
 use crate::components::icons::{
@@ -35,12 +35,15 @@ use crate::squadrats::{
 use crate::state::{DrawMode, EngineBackend, RouteColorMode, SidebarTab, UiState};
 use crate::wasm_client::{
     LocalExportHandle, LocalRouteArgs, RouteCallOutcome, WasmRouterClient, file_list_to_vec,
-    load_rd5_files_into_wasm,
+    load_rd5_files_into_wasm, sleep_ms,
 };
 use crate::wasm_engine::{EMBEDDED_PROFILES, offline_fallback_profiles};
 
 // The initial map and a round trip without a start point share the same center.
 const DEFAULT_VIEW: (u8, f64, f64) = (13, 50.109, 8.682);
+// How long the server may take before a long route also gets a preview. Long enough that
+// quick routes and a server that is just starting do not get a second request.
+const PREVIEW_DELAY_MS: i32 = 1_000;
 
 fn sample_gpx_waypoints(coords: &[(f64, f64)], max_pts: usize) -> Vec<WaypointPt> {
     if coords.is_empty() {
@@ -164,6 +167,7 @@ fn commit_route_arc_result(
     res: Result<(Arc<ComputedRoute>, Option<LocalExportHandle>), String>,
 ) {
     state.loading.set(false);
+    state.clear_route_preview();
     match res {
         Ok((route, exports)) => {
             state.error.set(None);
@@ -688,6 +692,11 @@ pub fn App() -> impl IntoView {
             map_bridge::sync_route(route.as_deref(), use_slope);
         });
     });
+    Effect::new(move |_| {
+        state
+            .route_preview
+            .with(|route| map_bridge::sync_route_preview(route.as_deref()));
+    });
     // Swap cached Classic/Slope layers in place without re-transferring coordinates
     Effect::new(move |_| {
         let use_slope = state.route_color_mode.get() == RouteColorMode::Slope;
@@ -777,6 +786,31 @@ pub fn App() -> impl IntoView {
                 let _ = state.route_abort.try_set_value(controller);
                 state.loading.set(true);
 
+                if let Some(preview_ov) = preview_overrides(&wpts, &ov, alt) {
+                    // `preview=1`: the server answers only if it has a free worker right now.
+                    let preview_url = build_route_url(
+                        &wpts, &nogos, &polys, &prof, &preview_ov, alt, "geojson", 0,
+                    ) + "&preview=1";
+                    let signal = signal.clone();
+                    let still_waiting = move || {
+                        state.route_request_seq.get_untracked() == seq
+                            && state.loading.get_untracked()
+                    };
+                    spawn_local(async move {
+                        // Remembered and quick routes arrive first and need no preview.
+                        sleep_ms(PREVIEW_DELAY_MS).await;
+                        if !still_waiting() {
+                            return;
+                        }
+                        // The full request reports any error, so a failed preview stays silent.
+                        if let Ok(route) = fetch_route(&preview_url, signal.as_ref()).await
+                            && still_waiting()
+                        {
+                            state.route_preview.set(Some(Arc::new(route)));
+                        }
+                    });
+                }
+
                 spawn_local(async move {
                     let res = fetch_route(&url, signal.as_ref())
                         .await
@@ -784,7 +818,12 @@ pub fn App() -> impl IntoView {
                     if state.route_request_seq.get_untracked() != seq {
                         return;
                     }
-                    let _ = state.route_abort.try_set_value(None);
+                    // Aborting also stops a preview that is still being calculated.
+                    let _ = state.route_abort.try_update_value(|ctrl| {
+                        if let Some(ctrl) = ctrl.take() {
+                            ctrl.abort();
+                        }
+                    });
                     if cacheable
                         && let Ok((route, _)) = &res
                     {
@@ -803,6 +842,39 @@ pub fn App() -> impl IntoView {
                     }
                     match source_res {
                         Ok(src) => {
+                            // The worker calculates one route at a time, so the preview goes first.
+                            if let Some(preview_ov) = preview_overrides(&wpts, &ov, alt) {
+                                let preview = client
+                                    .route_interactive(LocalRouteArgs {
+                                        waypoints: wpts.clone(),
+                                        nogos: nogos.clone(),
+                                        nogo_polygons: polys.clone(),
+                                        profile_source: src.clone(),
+                                        overrides: preview_ov,
+                                        alternative_idx: alt,
+                                        roundtrip: None,
+                                        preview: true,
+                                    })
+                                    .await;
+                                if state.route_request_seq.get_untracked() != seq {
+                                    return;
+                                }
+                                match preview {
+                                    RouteCallOutcome::Completed(Ok(b)) => {
+                                        state.route_preview.set(Some(Arc::new(b.route)));
+                                    }
+                                    // Profiles without a first pass cannot have a preview.
+                                    RouteCallOutcome::Completed(Err(e))
+                                        if e.contains("no guide track") => {}
+                                    // The full search starts with the same pass and would fail
+                                    // the same way, after the same wait.
+                                    RouteCallOutcome::Completed(Err(e)) => {
+                                        commit_route_result(state, active_leg_key, Err(e));
+                                        return;
+                                    }
+                                    RouteCallOutcome::Cancelled => return,
+                                }
+                            }
                             let outcome = client
                                 .route_interactive(LocalRouteArgs {
                                     waypoints: wpts,
@@ -812,6 +884,7 @@ pub fn App() -> impl IntoView {
                                     overrides: ov,
                                     alternative_idx: alt,
                                     roundtrip: None,
+                                    preview: false,
                                 })
                                 .await;
                             if state.route_request_seq.get_untracked() != seq {
@@ -974,6 +1047,7 @@ pub fn App() -> impl IntoView {
                                     overrides: ov,
                                     alternative_idx: alt,
                                     roundtrip: Some((radius_km, dir_deg, loop_pts)),
+                                    preview: false,
                                 })
                                 .await;
                             if state.route_request_seq.get_untracked() != seq {
@@ -1418,7 +1492,13 @@ pub fn App() -> impl IntoView {
                         {move || state.loading.get().then(|| view! {
                             <div class="map-loading-pill" role="status">
                                 <span class="spinner"></span>
-                                "Computing route…"
+                                {move || state.route_preview.with(|preview| preview.as_ref().map_or_else(
+                                    || "Computing route…".to_owned(),
+                                    |r| format!(
+                                        "Preview, about {} km. Finding the best route…",
+                                        (f64::from(r.distance_m) / 1000.0).round(),
+                                    ),
+                                ))}
                             </div>
                         })}
 

@@ -46,6 +46,7 @@ paths:
       - $ref: '#/components/parameters/ExportWaypoints'
       - $ref: '#/components/parameters/ExportCorrectedWaypoints'
       - $ref: '#/components/parameters/Heading'
+      - $ref: '#/components/parameters/Preview'
       - $ref: '#/components/parameters/EngineMode'
       - $ref: '#/components/parameters/RoundtripDistance'
       - $ref: '#/components/parameters/RoundtripDirection'
@@ -648,6 +649,15 @@ components:
       schema:
         type: integer
 
+    Preview:
+      name: preview
+      in: query
+      required: false
+      description: Set to `1` to answer with `503` at once instead of waiting when no routing worker is free. The web UI uses it for the preview of long routes.
+      schema:
+        type: string
+        enum: ["1"]
+
     Heading:
       name: heading
       in: query
@@ -800,6 +810,8 @@ components:
           type: integer
         heading:
           type: number
+        preview:
+          type: string
         engineMode:
           type: integer
         roundtripDistance:

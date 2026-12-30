@@ -694,7 +694,14 @@ async fn execute_route(state: RouterState, raw_params: HashMap<String, String>) 
     let routes = state.routes.clone();
     let job_profile = profile.clone();
     let overrides = parsed.profile_overrides;
-    let class = classify_route_request(&parsed.request);
+    // A preview runs next to its full route. It must not take a worker others are waiting for,
+    // nor the one kept free for short routes.
+    let is_preview = raw_params.get("preview").is_some_and(|v| v == "1");
+    let class = if is_preview {
+        JobClass::Normal
+    } else {
+        classify_route_request(&parsed.request)
+    };
     let mut req = parsed.request;
     let lookup = tokio::time::timeout(
         state.app.max_running_time.saturating_sub(started.elapsed()),
@@ -705,10 +712,14 @@ async fn execute_route(state: RouterState, raw_params: HashMap<String, String>) 
         Err(_) => Err(JobError::DeadlineExceeded(state.app.max_running_time)),
         Ok(brouter_service::RouteCacheLookup::Hit(routed)) => Ok(Ok((routed, Duration::ZERO))),
         Ok(brouter_service::RouteCacheLookup::Miss(prepared)) => {
+            let mut limits = remaining_job_limits(&state, started);
+            if is_preview {
+                limits = limits.with_max_queue_wait(Duration::ZERO);
+            }
             state
                 .routes
                 .workers()
-                .run(class, remaining_job_limits(&state, started), std::future::pending(), move |job| {
+                .run(class, limits, std::future::pending(), move |job| {
                     routes
                         .route_with_lookup(job, &job_profile, &overrides, &mut req, prepared)
                         .map(|routed| (routed, job.queue_time()))
@@ -1357,6 +1368,45 @@ mod tests {
                 .unwrap();
             assert!(String::from_utf8_lossy(&body).contains("server busy, try again shortly"));
         }
+    }
+
+    #[tokio::test]
+    async fn preview_requests_do_not_wait_for_a_worker() {
+        use tower::ServiceExt;
+
+        let profiles = Arc::new(
+            ProfileStore::new(
+                std::path::Path::new("../../fixtures/profiles2/lookups.dat"),
+                "../../fixtures/profiles2",
+                None,
+                None,
+            )
+            .unwrap(),
+        );
+        let concurrency = Arc::new(Semaphore::new(1));
+        let app = build_router(AppState {
+            segments: Arc::new(brouter_mapaccess::MemorySegmentSource::new()),
+            profiles,
+            concurrency: Arc::clone(&concurrency),
+            max_running_time: Duration::from_secs(20),
+            route_cache_bytes: 0,
+            use_rfc_mime_type: false,
+            ui_dist_dir: None,
+            mcp: None,
+        });
+        let get = |preview: &str| {
+            let uri = format!("/brouter?lonlats=8.72,50.00|8.73,50.01&profile=trekking{preview}");
+            axum::http::Request::get(uri).body(Body::empty()).unwrap()
+        };
+        // An idle worker takes it: the request fails only because there is no map data.
+        let resp = app.clone().oneshot(get("&preview=1")).await.unwrap();
+        assert_ne!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let _busy = concurrency.acquire().await.unwrap();
+        let started = Instant::now();
+        let resp = app.oneshot(get("&preview=1")).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[tokio::test]

@@ -190,6 +190,18 @@ pub fn sync_route(route: Option<&ComputedRoute>, use_slope: bool) {
     call_bridge("setRouteBinary", &args);
 }
 
+/// Shows a first-pass route as a dashed line in place of the active route, or removes it.
+pub fn sync_route_preview(route: Option<&ComputedRoute>) {
+    let flat: Vec<f64> = route
+        .filter(|r| r.points.len() >= 2)
+        .map(|r| r.points.iter().flat_map(|p| [p.lat, p.lon]).collect())
+        .unwrap_or_default();
+    call_bridge(
+        "setRoutePreview",
+        &Array::of1(&Float64Array::from(flat.as_slice())),
+    );
+}
+
 /// Swaps the active route's cached Classic/Slope layers in place without transferring coordinates.
 pub fn set_route_color_mode(use_slope: bool) {
     call_bridge("setRouteColorMode", &Array::of1(&JsValue::from_bool(use_slope)));

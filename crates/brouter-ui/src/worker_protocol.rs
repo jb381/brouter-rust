@@ -57,6 +57,8 @@ pub enum WorkerRequest {
         overrides: HashMap<String, String>,
         alternative_idx: u8,
         roundtrip: Option<(f64, f64, usize)>,
+        /// A preview is never exported, so the worker does not keep its track.
+        preview: bool,
     },
     /// Lazily formats a previously computed route track into GPX/GeoJSON/KML/CSV.
     Export {
