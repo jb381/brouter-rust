@@ -39,7 +39,8 @@ function reloadElement(old, attr, n) {
 }
 
 function styleReady(link, n) {
-  if (link.dataset.bootCss === "loaded" || link.sheet) return Promise.resolve();
+  // `link.sheet` is no proof: a failed stylesheet can have an empty one.
+  if (link.dataset.bootCss === "loaded") return Promise.resolve();
   if (link.dataset.bootCss === "error") return reloadElement(link, "href", n);
   return new Promise(function (resolve, reject) {
     link.addEventListener("load", resolve, { once: true });
