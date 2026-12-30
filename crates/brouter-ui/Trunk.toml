@@ -7,10 +7,9 @@ no_sri = true
 # The script below fetches it just as early instead.
 pattern_preload = '<link rel="modulepreload" href="{base}{js}" crossorigin="anonymous">'
 pattern_script = '''
-<script>window.__BR_BOOT={js:"{base}{js}",wasm:"{base}{wasm}",wasmFetch:fetch("{base}{wasm}")};</script>
+<script>window.__BR_BOOT={js:"{base}{js}",wasm:"{base}{wasm}",wasmFetch:fetch("{base}{wasm}")};__BR_BOOT.wasmFetch.catch(function(){});</script>
 <script type="module">
 const cfg = window.__BR_BOOT;
-cfg.wasmFetch.catch(function () {});
 const shell = document.getElementById("boot-shell");
 const statusBox = document.getElementById("boot-status");
 const statusText = document.getElementById("boot-status-text");
