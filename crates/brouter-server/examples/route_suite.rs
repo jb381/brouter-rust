@@ -38,6 +38,10 @@ use brouter_util::distance;
 use clap::Parser;
 use serde::{Deserialize, Serialize};
 
+// Same allocator as the `brouter` binary.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const REPORT_SCHEMA_VERSION: u32 = 2;
 const BOOTSTRAP_RESAMPLES: usize = 2000;
 

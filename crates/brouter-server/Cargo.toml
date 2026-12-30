@@ -31,6 +31,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+mimalloc = "3"
 
 [dev-dependencies]
 brouter-codec.workspace = true
