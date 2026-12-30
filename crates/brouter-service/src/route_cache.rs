@@ -4,10 +4,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use brouter_core::{
-    AltRefCache, EngineMode, MessageData, OsmTrack, PathElement, RoutingRequest,
-    TurnInstructionMode,
+    AltRefCache, EngineMode, LegCacheKey, MessageData, OsmTrack, PathElement, RoutingCache,
+    RoutingRequest, TurnInstructionMode, WaypointMatchKey,
 };
-use brouter_mapaccess::WaypointCandidate;
+use brouter_mapaccess::{MatchedWaypoint, WaypointCandidate};
 
 use crate::repository::ProfileSourceVersion;
 
@@ -99,6 +99,131 @@ pub(crate) struct RouteKey {
 impl RouteKey {
     fn heap_bytes(&self) -> usize {
         self.base.heap_bytes() + std::mem::size_of::<u8>()
+    }
+}
+
+/// Store/profile identity prefixed to every engine-level (leg) cache key.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct LegCacheNamespace {
+    profile: String,
+    overrides: Vec<(String, String)>,
+    profile_version: ProfileSourceVersion,
+    segment_revision: u64,
+}
+
+impl LegCacheNamespace {
+    pub(crate) fn new(
+        profile: &str,
+        overrides: &HashMap<String, String>,
+        profile_version: ProfileSourceVersion,
+        segment_revision: u64,
+    ) -> Self {
+        let mut override_pairs: Vec<(String, String)> = overrides
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        override_pairs.sort();
+        Self {
+            profile: profile.to_owned(),
+            overrides: override_pairs,
+            profile_version,
+            segment_revision,
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        string_bytes(&self.profile)
+            + self
+                .overrides
+                .iter()
+                .map(|(k, v)| string_bytes(k) + string_bytes(v))
+                .sum::<usize>()
+            + self.overrides.capacity() * std::mem::size_of::<(String, String)>()
+            + std::mem::size_of::<Self>()
+            + 64
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct LegServiceKey {
+    namespace: Arc<LegCacheNamespace>,
+    leg: LegCacheKey,
+}
+
+impl LegServiceKey {
+    fn heap_bytes(&self) -> usize {
+        self.leg.heap_bytes()
+            + self.namespace.heap_bytes()
+            + std::mem::size_of::<Self>()
+            + 32
+    }
+}
+
+/// Per-request view of the shared cache that adds the profile/map namespace to engine keys.
+pub(crate) struct ServiceRoutingCache {
+    cache: Arc<RouteCache>,
+    namespace: Arc<LegCacheNamespace>,
+}
+
+impl ServiceRoutingCache {
+    pub(crate) fn new(cache: Arc<RouteCache>, namespace: LegCacheNamespace) -> Self {
+        Self {
+            cache,
+            namespace: Arc::new(namespace),
+        }
+    }
+}
+
+impl RoutingCache for ServiceRoutingCache {
+    fn get_leg(&self, key: &LegCacheKey) -> Option<Arc<OsmTrack>> {
+        let key = LegServiceKey {
+            namespace: Arc::clone(&self.namespace),
+            leg: key.clone(),
+        };
+        self.cache.get_leg(&key)
+    }
+
+    fn insert_leg(&self, key: LegCacheKey, track: Arc<OsmTrack>) {
+        let key = LegServiceKey {
+            namespace: Arc::clone(&self.namespace),
+            leg: key,
+        };
+        self.cache.insert_leg(key, track);
+    }
+
+    fn get_matched_waypoint(&self, key: &WaypointMatchKey) -> Option<Arc<MatchedWaypoint>> {
+        let key = WaypointMatchServiceKey {
+            namespace: Arc::clone(&self.namespace),
+            waypoint: key.clone(),
+        };
+        self.cache.get_matched_waypoint(&key)
+    }
+
+    fn insert_matched_waypoint(
+        &self,
+        key: WaypointMatchKey,
+        waypoint: Arc<MatchedWaypoint>,
+    ) {
+        let key = WaypointMatchServiceKey {
+            namespace: Arc::clone(&self.namespace),
+            waypoint: key,
+        };
+        self.cache.insert_matched_waypoint(key, waypoint);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct WaypointMatchServiceKey {
+    namespace: Arc<LegCacheNamespace>,
+    waypoint: WaypointMatchKey,
+}
+
+impl WaypointMatchServiceKey {
+    fn heap_bytes(&self) -> usize {
+        self.waypoint.heap_bytes()
+            + self.namespace.heap_bytes()
+            + std::mem::size_of::<Self>()
+            + 32
     }
 }
 
@@ -321,6 +446,8 @@ fn osm_track_heap_bytes(track: &OsmTrack) -> usize {
 enum EntryData {
     Route(Arc<CachedRoute>),
     Refs(Arc<AltRefCache>),
+    Leg(Arc<OsmTrack>),
+    Matched(Arc<MatchedWaypoint>),
 }
 
 #[derive(Debug)]
@@ -334,12 +461,16 @@ struct CacheEntry {
 enum OrderKey {
     Route(Arc<RouteKey>),
     Refs(Arc<RouteBaseKey>),
+    Leg(Arc<LegServiceKey>),
+    Matched(Arc<WaypointMatchServiceKey>),
 }
 
 #[derive(Debug)]
 struct CacheInner {
     routes: HashMap<Arc<RouteKey>, CacheEntry>,
     refs: HashMap<Arc<RouteBaseKey>, CacheEntry>,
+    legs: HashMap<Arc<LegServiceKey>, CacheEntry>,
+    matched: HashMap<Arc<WaypointMatchServiceKey>, CacheEntry>,
     order: VecDeque<(OrderKey, u64)>,
     next_generation: u64,
     used_bytes: usize,
@@ -351,6 +482,8 @@ impl CacheInner {
         Self {
             routes: HashMap::new(),
             refs: HashMap::new(),
+            legs: HashMap::new(),
+            matched: HashMap::new(),
             order: VecDeque::new(),
             next_generation: 1,
             used_bytes: 0,
@@ -367,6 +500,8 @@ impl CacheInner {
     fn compact_order(&mut self) {
         let routes = &self.routes;
         let refs = &self.refs;
+        let legs = &self.legs;
+        let matched = &self.matched;
         self.order.retain(|(key, generation)| match key {
             OrderKey::Route(key) => routes
                 .get(key)
@@ -374,8 +509,21 @@ impl CacheInner {
             OrderKey::Refs(key) => refs
                 .get(key)
                 .is_some_and(|entry| entry.generation == *generation),
+            OrderKey::Leg(key) => legs
+                .get(key)
+                .is_some_and(|entry| entry.generation == *generation),
+            OrderKey::Matched(key) => matched
+                .get(key)
+                .is_some_and(|entry| entry.generation == *generation),
         });
-        if self.order.len() > (self.routes.len() + self.refs.len()).saturating_mul(4) + 64 {
+        if self.order.len()
+            > (self.routes.len()
+                + self.refs.len()
+                + self.legs.len()
+                + self.matched.len())
+            .saturating_mul(4)
+                + 64
+        {
             self.order.shrink_to_fit();
         }
     }
@@ -394,6 +542,18 @@ impl CacheInner {
                     .get(&key)
                     .is_some_and(|entry| entry.generation == generation)
                     .then(|| self.refs.remove(&key))
+                    .flatten(),
+                OrderKey::Leg(key) => self
+                    .legs
+                    .get(&key)
+                    .is_some_and(|entry| entry.generation == generation)
+                    .then(|| self.legs.remove(&key))
+                    .flatten(),
+                OrderKey::Matched(key) => self
+                    .matched
+                    .get(&key)
+                    .is_some_and(|entry| entry.generation == generation)
+                    .then(|| self.matched.remove(&key))
                     .flatten(),
             };
             if let Some(entry) = removed {
@@ -466,6 +626,86 @@ impl CacheInner {
         );
         self.compact_order();
     }
+
+    fn insert_leg(&mut self, key: LegServiceKey, value: Arc<OsmTrack>) {
+        if self.max_bytes == 0 {
+            return;
+        }
+        let key = Arc::new(key);
+        let bytes = osm_track_heap_bytes(&value)
+            + key.heap_bytes()
+            + std::mem::size_of::<CacheEntry>()
+            + 32;
+        if bytes > self.max_bytes / 4 {
+            return;
+        }
+        if let Some(old) = self.legs.remove(&key) {
+            self.used_bytes = self.used_bytes.saturating_sub(old.bytes);
+        }
+        while self.used_bytes.saturating_add(bytes) > self.max_bytes && self.evict_one() {}
+        if self.used_bytes.saturating_add(bytes) > self.max_bytes {
+            return;
+        }
+        let generation = self.next_generation();
+        self.used_bytes += bytes;
+        self.order
+            .push_back((OrderKey::Leg(Arc::clone(&key)), generation));
+        self.legs.insert(
+            key,
+            CacheEntry {
+                data: EntryData::Leg(value),
+                bytes,
+                generation,
+            },
+        );
+        self.compact_order();
+    }
+
+    fn insert_matched_waypoint(&mut self, key: WaypointMatchServiceKey, value: Arc<MatchedWaypoint>) {
+        if self.max_bytes == 0 {
+            return;
+        }
+        let key = Arc::new(key);
+        let bytes = matched_waypoint_heap_bytes(&value)
+            + key.heap_bytes()
+            + std::mem::size_of::<CacheEntry>()
+            + 32;
+        if bytes > self.max_bytes / 4 {
+            return;
+        }
+        if let Some(old) = self.matched.remove(&key) {
+            self.used_bytes = self.used_bytes.saturating_sub(old.bytes);
+        }
+        while self.used_bytes.saturating_add(bytes) > self.max_bytes && self.evict_one() {}
+        if self.used_bytes.saturating_add(bytes) > self.max_bytes {
+            return;
+        }
+        let generation = self.next_generation();
+        self.used_bytes += bytes;
+        self.order
+            .push_back((OrderKey::Matched(Arc::clone(&key)), generation));
+        self.matched.insert(
+            key,
+            CacheEntry {
+                data: EntryData::Matched(value),
+                bytes,
+                generation,
+            },
+        );
+        self.compact_order();
+    }
+}
+
+fn matched_waypoint_heap_bytes(wp: &MatchedWaypoint) -> usize {
+    std::mem::size_of::<MatchedWaypoint>()
+        + string_bytes(&wp.name)
+        + wp.way_nearest.capacity() * std::mem::size_of::<WaypointCandidate>()
+        + wp
+            .way_nearest
+            .iter()
+            .map(|c| string_bytes(&c.name))
+            .sum::<usize>()
+        + 64
 }
 
 /// Locking wrapper around the unified route/reference cache bytes budget.
@@ -541,12 +781,75 @@ impl RouteCache {
             .insert_refs(key, value);
     }
 
+    pub(crate) fn get_leg(&self, key: &LegServiceKey) -> Option<Arc<OsmTrack>> {
+        if self.max_bytes == 0 {
+            return None;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let stored_key = Arc::clone(inner.legs.get_key_value(key)?.0);
+        let access_generation = inner.next_generation();
+        if let Some(entry) = inner.legs.get_mut(key) {
+            entry.generation = access_generation;
+        }
+        inner
+            .order
+            .push_back((OrderKey::Leg(stored_key), access_generation));
+        inner.compact_order();
+        match inner.legs.get(key).map(|entry| &entry.data) {
+            Some(EntryData::Leg(track)) => Some(Arc::clone(track)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn insert_leg(&self, key: LegServiceKey, value: Arc<OsmTrack>) {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert_leg(key, value);
+    }
+
+    pub(crate) fn get_matched_waypoint(
+        &self,
+        key: &WaypointMatchServiceKey,
+    ) -> Option<Arc<MatchedWaypoint>> {
+        if self.max_bytes == 0 {
+            return None;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let stored_key = Arc::clone(inner.matched.get_key_value(key)?.0);
+        let access_generation = inner.next_generation();
+        if let Some(entry) = inner.matched.get_mut(key) {
+            entry.generation = access_generation;
+        }
+        inner
+            .order
+            .push_back((OrderKey::Matched(stored_key), access_generation));
+        inner.compact_order();
+        match inner.matched.get(key).map(|entry| &entry.data) {
+            Some(EntryData::Matched(waypoint)) => Some(Arc::clone(waypoint)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn insert_matched_waypoint(
+        &self,
+        key: WaypointMatchServiceKey,
+        value: Arc<MatchedWaypoint>,
+    ) {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert_matched_waypoint(key, value);
+    }
+
     #[cfg(test)]
     pub(crate) fn stats(&self) -> CacheStats {
         let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         CacheStats {
             route_entries: inner.routes.len(),
             ref_entries: inner.refs.len(),
+            leg_entries: inner.legs.len(),
+            matched_entries: inner.matched.len(),
             used_bytes: inner.used_bytes,
             max_bytes: inner.max_bytes,
         }
@@ -558,6 +861,8 @@ impl RouteCache {
 pub(crate) struct CacheStats {
     pub route_entries: usize,
     pub ref_entries: usize,
+    pub leg_entries: usize,
+    pub matched_entries: usize,
     pub used_bytes: usize,
     pub max_bytes: usize,
 }
@@ -602,7 +907,8 @@ mod tests {
     use super::*;
 
     use brouter_core::{
-        EngineMode, NogoArea, OutputFormat, Poi, RoutingRequest, TurnInstructionMode, WaypointInput,
+        EngineMode, LegCacheKey, NogoArea, OutputFormat, Poi, RoutingRequest,
+        TurnInstructionMode, WaypointInput, WaypointMatchKey,
     };
     use brouter_util::RawCoord;
 
@@ -872,6 +1178,155 @@ mod tests {
         let stats = cache.stats();
         assert!(stats.used_bytes <= stats.max_bytes);
         assert!(cache.get_refs(&base).is_none() || stats.route_entries < 6);
+    }
+
+    fn test_leg_key() -> (LegCacheKey, WaypointMatchKey) {
+        let lookups = Arc::new(
+            brouter_expressions::LookupMetadata::from_file(
+                "../../fixtures/profiles2/lookups.dat",
+            )
+            .unwrap(),
+        );
+        let profile = Arc::new(
+            brouter_expressions::CompiledProfile::from_file(
+                "../../fixtures/profiles2/trekking.brf",
+                lookups,
+                &HashMap::new(),
+            )
+            .unwrap(),
+        );
+        let req = RoutingRequest::new(vec![
+            WaypointInput::from_lon_lat("from", 8.68, 50.11),
+            WaypointInput::from_lon_lat("to", 8.70, 50.10),
+        ]);
+        let cfg = brouter_core::RoutingConfig::from_profile(&profile, &req);
+        let mut start = MatchedWaypoint::new("from", RawCoord::from_lon_lat(8.68, 50.11));
+        start.crosspoint = Some(RawCoord::from_lon_lat(8.68, 50.11));
+        start.node1 = Some(RawCoord::from_lon_lat(8.6801, 50.11));
+        start.node2 = Some(RawCoord::from_lon_lat(8.6799, 50.11));
+        let mut end = MatchedWaypoint::new("to", RawCoord::from_lon_lat(8.70, 50.10));
+        end.crosspoint = Some(RawCoord::from_lon_lat(8.70, 50.10));
+        end.node1 = Some(RawCoord::from_lon_lat(8.7001, 50.10));
+        end.node2 = Some(RawCoord::from_lon_lat(8.6999, 50.10));
+        let leg = LegCacheKey::from_request(&cfg, &[], &start, &end, false, None, None);
+        let wp = WaypointMatchKey::from_request(&req, 0, 250.0, true);
+        (leg, wp)
+    }
+
+    #[test]
+    fn leg_and_matched_entries_share_budget_and_require_identical_namespace() {
+        let (leg_key, wp_key) = test_leg_key();
+        let unit = entry_bytes_probe();
+        let cache = RouteCache::new(unit * 12);
+        let ns = LegCacheNamespace::new(
+            "trekking",
+            &HashMap::new(),
+            ProfileSourceVersion::Memory(1),
+            7,
+        );
+        let leg_service_key = LegServiceKey {
+            namespace: Arc::new(ns.clone()),
+            leg: leg_key.clone(),
+        };
+        cache.insert_leg(leg_service_key.clone(), Arc::new(track_with_nodes(4)));
+        assert_eq!(cache.stats().leg_entries, 1);
+        assert!(cache.get_leg(&leg_service_key).is_some());
+        assert_eq!(cache.stats().route_entries, 0);
+
+        // Profile name, overrides, profile version and segment revision all split the key.
+        let variants = [
+            LegCacheNamespace::new(
+                "mtb",
+                &HashMap::new(),
+                ProfileSourceVersion::Memory(1),
+                7,
+            ),
+            LegCacheNamespace::new(
+                "trekking",
+                &HashMap::from([("avoid_unsafe".to_owned(), "1".to_owned())]),
+                ProfileSourceVersion::Memory(1),
+                7,
+            ),
+            LegCacheNamespace::new(
+                "trekking",
+                &HashMap::new(),
+                ProfileSourceVersion::Memory(2),
+                7,
+            ),
+            LegCacheNamespace::new(
+                "trekking",
+                &HashMap::new(),
+                ProfileSourceVersion::Memory(1),
+                8,
+            ),
+        ];
+        for variant in variants {
+            assert!(
+                cache
+                    .get_leg(&LegServiceKey {
+                        namespace: Arc::new(variant),
+                        leg: leg_key.clone(),
+                    })
+                    .is_none()
+            );
+        }
+
+        let wp_key_service = WaypointMatchServiceKey {
+            namespace: Arc::new(ns.clone()),
+            waypoint: wp_key.clone(),
+        };
+        let mut mwp = MatchedWaypoint::new("from", RawCoord::from_lon_lat(8.68, 50.11));
+        mwp.crosspoint = Some(RawCoord::from_lon_lat(8.68, 50.11));
+        cache.insert_matched_waypoint(wp_key_service.clone(), Arc::new(mwp.clone()));
+        assert_eq!(cache.stats().matched_entries, 1);
+        assert_eq!(cache.get_matched_waypoint(&wp_key_service).unwrap().name, "from");
+        let other_ns = LegCacheNamespace::new(
+            "trekking",
+            &HashMap::new(),
+            ProfileSourceVersion::Memory(1),
+            8,
+        );
+        assert!(
+            cache
+                .get_matched_waypoint(&WaypointMatchServiceKey {
+                    namespace: Arc::new(other_ns),
+                    waypoint: wp_key,
+                })
+                .is_none()
+        );
+
+        // All entry kinds share the one byte budget: route + refs + legs + matched.
+        cache.insert_refs(
+            test_base_key("shared"),
+            AltRefCache {
+                alternatives: vec![vec![vec![1, 2, 3]]],
+            },
+        );
+        cache.insert_route(test_route_key("shared", 0), test_route(track_with_nodes(4)));
+        let stats = cache.stats();
+        assert!(stats.leg_entries == 1 && stats.matched_entries == 1);
+        assert!(stats.route_entries == 1 && stats.ref_entries == 1);
+        assert!(stats.used_bytes <= stats.max_bytes);
+        // Pushing many larger entries evicts older legs and matched entries too.
+        for i in 0..30 {
+            cache.insert_leg(
+                LegServiceKey {
+                    namespace: Arc::new(LegCacheNamespace::new(
+                        &format!("p{i}"),
+                        &HashMap::new(),
+                        ProfileSourceVersion::Memory(1),
+                        7,
+                    )),
+                    leg: leg_key.clone(),
+                },
+                Arc::new(track_with_nodes(4)),
+            );
+        }
+        let stats = cache.stats();
+        assert!(stats.used_bytes <= stats.max_bytes);
+        assert!(stats.leg_entries <= 12);
+        assert!(cache.get_matched_waypoint(&wp_key_service).is_none());
+        assert!(cache.get_leg(&leg_service_key).is_none());
     }
 
     #[test]

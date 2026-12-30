@@ -17,6 +17,7 @@ use brouter_util::{
     lon_lat_to_meter_scales, whole_meters,
 };
 
+use crate::cache::{LegCacheKey, RoutingCache, WaypointMatchKey};
 use crate::config::{
     EngineMode, RoutingConfig, RoutingRequest, SearchContext, SegmentTarget,
 };
@@ -468,12 +469,20 @@ pub struct AltRefCache {
     pub alternatives: Vec<Vec<Vec<u64>>>,
 }
 
+struct WaypointMatchOutcome {
+    matched: Vec<MatchedWaypoint>,
+    retried_range: bool,
+    used_cached_match: bool,
+    pending: Vec<(WaypointMatchKey, MatchedWaypoint)>,
+}
+
 /// BRouter core routing engine.
 pub struct RoutingEngine {
     source: Arc<dyn SegmentSource>,
     profile: Arc<CompiledProfile>,
     cancel: Arc<AtomicBool>,
     now_ms: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
+    route_cache: Option<Arc<dyn RoutingCache>>,
 }
 
 impl std::fmt::Debug for RoutingEngine {
@@ -482,6 +491,7 @@ impl std::fmt::Debug for RoutingEngine {
             .field("source", &self.source)
             .field("profile", &self.profile)
             .field("cancel", &self.cancel)
+            .field("has_route_cache", &self.route_cache.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -493,7 +503,15 @@ impl RoutingEngine {
             profile,
             cancel: Arc::new(AtomicBool::new(false)),
             now_ms: None,
+            route_cache: None,
         }
+    }
+
+    /// Attaches an optional host-provided per-leg cache.
+    #[must_use]
+    pub fn with_route_cache(mut self, cache: Arc<dyn RoutingCache>) -> Self {
+        self.route_cache = Some(cache);
+        self
     }
 
     /// Supplies a monotonic millisecond clock used to enforce `timeout_ms` on targets without
@@ -944,18 +962,83 @@ impl RoutingEngine {
                 .take(cached_prefix)
                 .all(|alt| alt.len() == expected_legs)
         });
+        let request_has_direct = req.waypoints.iter().any(|w| w.is_direct);
         let mut island_frozen = false;
+        let mut matching_retried_range = false;
         let mut island_pairs = NodePairSet::new();
         let mut scratch = EngineScratch::new();
 
         // Outer island-recovery loop (up to 5 freeze cycles matching upstream RoutingEngine)
         let mut final_track: Option<OsmTrack> = None;
         let mut result_refs: Option<AltRefCache> = None;
+        let mut final_pending_matches: Vec<(WaypointMatchKey, MatchedWaypoint)> = Vec::new();
+        let mut final_pending_legs: Vec<(LegCacheKey, Arc<OsmTrack>)> = Vec::new();
         'island_retry: for _retry in 0..6 {
-            // Match waypoints (retrying with dynamic range if enabled)
-            let mut matched =
-                self.match_all_waypoints(req, &cfg, &mut cache, &mut way_eval, &island_pairs)?;
+            // Match waypoints (retrying with dynamic range if enabled). Cached point matches
+            // skip tile weaving, so the per-point cache is only allowed while no island pairs
+            // are frozen and no alternative leg needs a first-leg search from the matching
+            // graph; the range-retry pass below bypasses it completely.
+            let allow_match_cache = !island_frozen && alt_target == 0 && !request_has_direct;
+            let WaypointMatchOutcome {
+                mut matched,
+                retried_range,
+                used_cached_match,
+                pending: mut pending_matches,
+            } = self.match_all_waypoints(
+                req,
+                &cfg,
+                &mut cache,
+                &mut way_eval,
+                &island_pairs,
+                allow_match_cache,
+                allow_match_cache,
+            )?;
+            matching_retried_range = retried_range;
             ctx.check_matched_waypoints_against_nogos(&mut matched)?;
+
+            // A real first leg search starts from the graph woven by matching (plus island
+            // checks). If cached waypoint matches skipped that weaving and the first routed
+            // leg will not be served from the leg cache, redo baseline matching so the
+            // search starts from the identical woven graph.
+            if used_cached_match && !matching_retried_range && !island_frozen {
+                let first_routed = (0..matched.len().saturating_sub(1))
+                    .find(|&leg| matched[leg].wpt_type != WaypointType::Direct);
+                let first_routed_cached = match (alt_target, first_routed, self.route_cache.as_ref()) {
+                    (0, Some(leg), Some(cache_impl)) => {
+                        let start_wp = &matched[leg];
+                        let end_wp = &matched[leg + 1];
+                        let heading_valid = leg == 0 && ctx.start_direction.is_some();
+                        let key = LegCacheKey::from_request(
+                            &cfg,
+                            &req.nogos,
+                            start_wp,
+                            end_wp,
+                            heading_valid,
+                            ctx.start_direction,
+                            None,
+                        );
+                        cache_impl.get_leg(&key).is_some()
+                    }
+                    (_, None, _) => true,
+                    _ => false,
+                };
+                if !first_routed_cached {
+                    let redo = self.match_all_waypoints(
+                        req,
+                        &cfg,
+                        &mut cache,
+                        &mut way_eval,
+                        &island_pairs,
+                        false,
+                        true,
+                    )?;
+                    matched = redo.matched;
+                    pending_matches = redo.pending;
+                    matching_retried_range = redo.retried_range;
+                    ctx.check_matched_waypoints_against_nogos(&mut matched)?;
+                }
+            }
+            final_pending_matches = pending_matches;
 
             // Bounded island connectivity check (inverse direction, MAX_NODES_ISLAND_CHECK)
             let mut island_hit = false;
@@ -1023,6 +1106,7 @@ impl RoutingEngine {
                 }
             }
             let mut retry_for_island = false;
+            let mut pending_legs: Vec<(LegCacheKey, Arc<OsmTrack>)> = Vec::new();
 
             for alt_idx in start_alt..=alt_target {
                 if self.cancel.load(AtomicOrdering::Relaxed) {
@@ -1058,8 +1142,51 @@ impl RoutingEngine {
                         continue;
                     }
 
-                    let leg_res = if is_final_alt {
-                        self.search_routed_leg(
+                    let use_leg_cache = is_final_alt
+                        && alt_idx == 0
+                        && !island_frozen
+                        && !matching_retried_range
+                        && !request_has_direct
+                        && self.route_cache.is_some();
+                    let leg_key = use_leg_cache.then(|| {
+                        let ref_nodes = ref_tracks[leg].as_ref().map(|track| {
+                            let mut ids: Vec<u64> =
+                                track.node_set.iter().copied().collect();
+                            ids.sort_unstable();
+                            ids
+                        });
+                        LegCacheKey::from_request(
+                            &cfg,
+                            &req.nogos,
+                            start_wp,
+                            end_wp,
+                            heading_valid,
+                            ctx.start_direction,
+                            ref_nodes.as_deref(),
+                        )
+                    });
+                    let cached_leg = leg_key
+                        .as_ref()
+                        .and_then(|key| self.route_cache.as_ref()?.get_leg(key));
+                    let leg_res = if let Some(cached) = cached_leg {
+                        if self.cancel.load(AtomicOrdering::Relaxed) {
+                            return Err(RoutingError::Cancelled);
+                        }
+                        // A completed leg search leaves `cache.detailed = true`, so the next
+                        // uncached leg resets the woven graph; reproduce that state without
+                        // running the search.
+                        cache.detailed = true;
+                        ctx.inverse_direction = false;
+                        ctx.start_direction_valid = false;
+                        ctx.restore_nogo_list();
+                        ctx.unset_waypoint();
+                        let seg = (*cached).clone();
+                        cache.ensure_tile_metadata_for_coords(
+                            seg.nodes.iter().map(|n| n.coord),
+                        )?;
+                        Ok(Some(seg))
+                    } else if is_final_alt {
+                        match self.search_routed_leg(
                             start_wp,
                             end_wp,
                             cfg.inverse_routing,
@@ -1072,8 +1199,15 @@ impl RoutingEngine {
                             &mut node_eval,
                             &mut island_pairs,
                             &mut scratch,
-                        )
-                        .map(Some)
+                        ) {
+                            Ok(seg) => {
+                                if let Some(key) = leg_key {
+                                    pending_legs.push((key, Arc::new(seg.clone())));
+                                }
+                                Ok(Some(seg))
+                            }
+                            Err(e) => Err(e),
+                        }
                     } else {
                         // Intermediate alternative (`alt_idx < alt_target`): keep
                         // `cache.detailed = false` and populate `ref_tracks[leg].node_set`
@@ -1175,13 +1309,27 @@ impl RoutingEngine {
                     alternatives: alt_ref_results,
                 });
             }
+            final_pending_legs = pending_legs;
             break 'island_retry;
         }
 
         let track = final_track.ok_or_else(|| RoutingError::NoTrackFound("empty result".into()))?;
+        if !island_frozen
+            && !matching_retried_range
+            && let Some(cache_impl) = self.route_cache.as_ref()
+        {
+            for (key, mut waypoint) in final_pending_matches {
+                waypoint.index_in_track = 0;
+                cache_impl.insert_matched_waypoint(key, Arc::new(waypoint));
+            }
+            for (key, track) in final_pending_legs {
+                cache_impl.insert_leg(key, track);
+            }
+        }
         Ok((track, cfg.turn_instruction_mode, alt_target, result_refs))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn match_all_waypoints(
         &self,
         req: &RoutingRequest,
@@ -1189,7 +1337,9 @@ impl RoutingEngine {
         cache: &mut NodesCache,
         way_eval: &mut WayEvaluator,
         island_pairs: &NodePairSet,
-    ) -> Result<Vec<MatchedWaypoint>> {
+        use_cache: bool,
+        collect: bool,
+    ) -> Result<WaypointMatchOutcome> {
         let mut matched: Vec<MatchedWaypoint> = req
             .waypoints
             .iter()
@@ -1206,14 +1356,54 @@ impl RoutingEngine {
 
         cache.reset_graph();
         cache.detailed = false;
-        let mut ok = cache.match_waypoints_to_nodes(
-            &mut matched,
-            cfg.waypoint_catching_range,
-            island_pairs,
-            way_eval,
-        )?;
+        let lookup_cache = use_cache && self.route_cache.is_some();
+        let keys: Vec<WaypointMatchKey> = if lookup_cache || collect {
+            (0..req.waypoints.len())
+                .map(|idx| {
+                    WaypointMatchKey::from_request(
+                        req,
+                        idx,
+                        cfg.waypoint_catching_range,
+                        cfg.use_dynamic_distance,
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut cached_flags = vec![false; req.waypoints.len()];
+        let mut used_cached_match = false;
+        if lookup_cache {
+            for (i, key) in keys.iter().enumerate() {
+                if let Some(cached) = self.route_cache.as_ref().and_then(|c| c.get_matched_waypoint(key)) {
+                    matched[i] = (*cached).clone();
+                    matched[i].index_in_track = 0;
+                    cached_flags[i] = true;
+                    used_cached_match = true;
+                }
+            }
+        }
 
+        let mut ok = if used_cached_match {
+            cache.match_waypoints_to_nodes_with_skip(
+                &mut matched,
+                cfg.waypoint_catching_range,
+                island_pairs,
+                way_eval,
+                &cached_flags,
+            )?
+        } else {
+            cache.match_waypoints_to_nodes(
+                &mut matched,
+                cfg.waypoint_catching_range,
+                island_pairs,
+                way_eval,
+            )?
+        };
+
+        let mut retried_range = false;
         if !ok && cfg.use_dynamic_distance {
+            retried_range = true;
             cache.reset_graph();
             ok = cache.match_waypoints_to_nodes(
                 &mut matched,
@@ -1228,7 +1418,25 @@ impl RoutingEngine {
         {
             return Err(RoutingError::WaypointNotMapped(missing.name.clone()));
         }
-        Ok(matched)
+        let pending = if (lookup_cache || collect) && !retried_range {
+            keys.iter()
+                .enumerate()
+                .filter(|&(i, _)| !(lookup_cache && cached_flags[i]))
+                .map(|(i, key)| {
+                    let mut waypoint = matched[i].clone();
+                    waypoint.index_in_track = 0;
+                    (key.clone(), waypoint)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Ok(WaypointMatchOutcome {
+            matched,
+            retried_range,
+            used_cached_match,
+            pending,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **Finished-route cache**: `/brouter` and MCP reuse the finished track for identical requests, so repeated downloads and GPX/KML/GeoJSON/CSV exports of the same route no longer recompute the search, and higher alternatives reuse earlier alternatives' reference node sets. Bounded by bytes (`--route-cache-mb`, default 64 MiB, `0` disables), LRU, keyed by the parsed request, profile source snapshot and segment revision, and invalidated when either changes (segment listings are cached for 30 s so new tiles appear within 30 s, and file stamps are checked at most once per second; listing refresh runs in the background) (`brouter-service`, `brouter-core`, `brouter-mapaccess`, `brouter-server`, `brouter-mcp`).
+- **Per-leg and waypoint-match cache**: Editing one point of a multi-point route now reuses the finished tracks of unchanged legs and the snapped-waypoint matches of unchanged points, instead of re-running every leg and re-snapping every point. Shares the same byte-bounded LRU cache (`--route-cache-mb`), keyed by profile source/overrides, segment revision, routing config, no-gos, matched endpoints, heading, and direction/alternative flags, and is bypassed when islands were frozen or matching was retried with a wider range (`brouter-service`, `brouter-core`, `brouter-mapaccess`).
 
 ## [1.1.0] - Faster routing, shared service layer, persistent profile storage, and Cloud Run sizing
 

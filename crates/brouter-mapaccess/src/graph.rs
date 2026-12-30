@@ -1311,11 +1311,36 @@ impl NodesCache {
         island_pairs: &NodePairSet,
         way_eval: &mut WayEvaluator,
     ) -> Result<bool> {
+        self.match_waypoints_to_nodes_with_skip(
+            waypoints,
+            max_distance,
+            island_pairs,
+            way_eval,
+            &[],
+        )
+    }
+
+    /// Like [`Self::match_waypoints_to_nodes`], but skips waypoints flagged in `skip`
+    /// (already matched from cache) and only preloads/replays tiles around the rest.
+    pub fn match_waypoints_to_nodes_with_skip(
+        &mut self,
+        waypoints: &mut [MatchedWaypoint],
+        max_distance: f64,
+        island_pairs: &NodePairSet,
+        way_eval: &mut WayEvaluator,
+        skip: &[bool],
+    ) -> Result<bool> {
         let len = waypoints.len();
+        let skip: Vec<bool> = (0..len)
+            .map(|i| skip.get(i).copied().unwrap_or(false))
+            .collect();
         let needs_snap: Vec<bool> = (0..len)
-            .map(|i| waypoint_needs_snapping(waypoints, i))
+            .map(|i| !skip[i] && waypoint_needs_snapping(waypoints, i))
             .collect();
         for i in 0..len {
+            if skip[i] {
+                continue;
+            }
             if !needs_snap[i] {
                 waypoints[i].crosspoint = Some(waypoints[i].waypoint);
                 if len > 1 && i == len - 1 && waypoints[i - 1].wpt_type == WaypointType::Direct {
@@ -1331,7 +1356,8 @@ impl NodesCache {
         let use_dynamic = max_distance < 0.0;
 
         {
-            let mut matcher = WaypointMatcherImpl::new(waypoints, max_distance, island_pairs);
+            let mut matcher =
+                WaypointMatcherImpl::new_with_skip(waypoints, max_distance, island_pairs, &skip);
             for (idx, &wp) in wp_coords.iter().enumerate() {
                 if !needs_snap[idx] {
                     continue;
@@ -1419,6 +1445,22 @@ impl NodesCache {
                 break;
             }
             scale += 1;
+        }
+        Ok(())
+    }
+
+    /// Opens the per-degree tile metadata for `coords` so post-processing sees the same
+    /// `elevation_type` values that the original searches would have opened for those nodes.
+    pub fn ensure_tile_metadata_for_coords(
+        &mut self,
+        coords: impl Iterator<Item = RawCoord>,
+    ) -> Result<()> {
+        let mut seen: HashSet<(i32, i32), FastBuildHasher> = HashSet::default();
+        for c in coords {
+            let key = (c.ilon / 1_000_000, c.ilat / 1_000_000);
+            if seen.insert(key) {
+                self.ensure_osm_file(key.0, key.1)?;
+            }
         }
         Ok(())
     }

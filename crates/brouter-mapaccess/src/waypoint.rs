@@ -266,11 +266,24 @@ impl<'a> WaypointMatcherImpl<'a> {
         max_distance: f64,
         island_pairs: &'a NodePairSet,
     ) -> Self {
+        Self::new_with_skip(waypoints, max_distance, island_pairs, &[])
+    }
+
+    /// Builds a matcher that leaves the waypoints flagged in `skip` untouched (their
+    /// matched state is restored from a cache) while matching all other waypoints.
+    pub fn new_with_skip(
+        waypoints: &'a mut [MatchedWaypoint],
+        max_distance: f64,
+        island_pairs: &'a NodePairSet,
+        skip: &[bool],
+    ) -> Self {
         let max_distance = max_distance.abs();
 
         let len = waypoints.len();
         for i in 0..len {
-            waypoints[i].radius = max_distance;
+            if !skip.get(i).copied().unwrap_or(false) {
+                waypoints[i].radius = max_distance;
+            }
             if i > 0 && waypoints[i - 1].direction_to_next == -1.0 {
                 let prev = waypoints[i - 1].waypoint;
                 let curr = waypoints[i].waypoint;
@@ -288,7 +301,7 @@ impl<'a> WaypointMatcherImpl<'a> {
         }
 
         let needs_snap: Vec<bool> = (0..len)
-            .map(|i| waypoint_needs_snapping(waypoints, i))
+            .map(|i| !skip.get(i).copied().unwrap_or(false) && waypoint_needs_snapping(waypoints, i))
             .collect();
         let boxes: Vec<WpBox> = waypoints
             .iter()
