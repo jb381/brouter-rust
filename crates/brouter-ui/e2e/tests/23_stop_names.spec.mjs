@@ -301,11 +301,7 @@ test.describe("23 · Stop names", () => {
     await page.getByRole("button", { name: "Clear", exact: true }).click();
     await addWaypointByCoords(page, a.lat, a.lon);
     await page.getByRole("button", { name: "Create round trip" }).click();
-    const popover = page.locator(".roundtrip-popover");
-    const radius = popover.locator('input[type="number"]').first();
-    await radius.fill(String(TEST_ROUTE.roundtripRadiusKm));
-    await radius.dispatchEvent("change");
-    await popover.locator("button.primary").click();
+    await page.locator(".roundtrip-popover button.primary").click();
     await expect.poll(async () => (await lonlats(page)).split(";").length).toBeGreaterThan(2);
     await waitForRouteSummary(page);
 
@@ -313,8 +309,8 @@ test.describe("23 · Stop names", () => {
     await expect(page.locator(".free-leg-card")).toHaveCount(1);
 
     await navTab(page, /More/).click();
-    await page.getByRole("button", { name: "Offline maps & data" }).click();
-    await page.getByRole("button", { name: "Local (WASM)" }).click();
+    await page.getByRole("button", { name: /^Offline (maps & data|routing)$/ }).click();
+    await page.getByRole("button", { name: /^(Local \(WASM\)|On this device)$/ }).click();
     await clickMapFraction(page, 0.4, 0.4);
     await page.waitForTimeout(1200);
     expect(calls.reverse).toHaveLength(0);
