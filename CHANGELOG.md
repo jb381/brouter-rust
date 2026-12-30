@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **gzip for MCP JSON answers**: `/mcp` now compresses JSON responses when the client accepts gzip, while SSE streams and plain-text access errors stay uncompressed (`brouter-server`).
+
 ## [1.1.0] - Faster routing, shared service layer, persistent profile storage, and Cloud Run sizing
 
 ### Added
