@@ -3,8 +3,11 @@ target = "index.html"
 dist = "dist"
 public_url = "/"
 no_sri = true
+# No preload tag for the app file: Safari does not reuse it and downloads the file twice.
+# The script below fetches it just as early instead.
+pattern_preload = '<link rel="modulepreload" href="{base}{js}" crossorigin="anonymous">'
 pattern_script = '''
-<script>window.__BR_BOOT={js:"{base}{js}",wasm:"{base}{wasm}"};</script>
+<script>window.__BR_BOOT={js:"{base}{js}",wasm:"{base}{wasm}",wasmFetch:fetch("{base}{wasm}")};__BR_BOOT.wasmFetch.catch(function(){});</script>
 <script type="module">
 const cfg = window.__BR_BOOT;
 const shell = document.getElementById("boot-shell");
@@ -112,7 +115,7 @@ async function startAttempt() {
     assets.catch(function () {});
     if (!mod) mod = await import(retryUrl(cfg.js, request));
     await assets;
-    const wasm = await mod.default({ module_or_path: retryUrl(cfg.wasm, request) });
+    const wasm = await mod.default({ module_or_path: request ? retryUrl(cfg.wasm, request) : cfg.wasmFetch });
     busy = false;
     ready = true;
     onlinePending = false;
