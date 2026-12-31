@@ -28,8 +28,8 @@ jobs:
 
       - name: Check shell scripts syntax & ShellCheck
         run: |
-          bash -n scripts/release.sh deploy/sync-europe-segments.sh
-          shellcheck -S warning scripts/release.sh deploy/sync-europe-segments.sh
+          bash -n scripts/*.sh deploy/sync-europe-segments.sh
+          shellcheck -S warning scripts/*.sh deploy/sync-europe-segments.sh
 
       - name: Check JavaScript & Playwright E2E syntax
         run: |
