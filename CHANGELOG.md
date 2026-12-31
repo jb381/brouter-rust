@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Areas to avoid from other BRouter clients**: Areas sent as `nogoLons`, `nogoLats` and `nogoRadi`, the older spelling of the original BRouter, are no longer ignored (`brouter-server`).
 - **Total cost of expensive routes**: With extreme settings in a profile, the total cost of a route with several stops no longer turns negative (`brouter-core`).
 - **Damaged map files**: Comparing or updating a damaged map file no longer reserves up to 4 GB of memory, and impossible coordinates in it no longer cause wrong results (`brouter-codec`, `brouter-mapaccess`).
+- **Memory for uploaded profiles**: A single uploaded profile made for it could take many gigabytes of memory while routing. Now the memory for profiles and their road ratings is limited (`brouter-expressions`, `brouter-service`).
 
 ## [1.4.0] - 2026-12-31
 

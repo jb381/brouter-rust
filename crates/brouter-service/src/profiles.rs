@@ -28,6 +28,9 @@ pub const SHARED_PREFIX: &str = "shared_";
 const MAX_PROFILE_BYTES: usize = 512 * 1024;
 const MAX_BASE_CACHE_ENTRIES: usize = 256;
 const MAX_OVERRIDE_CACHE_ENTRIES: usize = 128;
+/// Limit for each of the two caches of compiled profiles. All bundled ones together take 2 MiB,
+/// but a single upload can take 8 MiB.
+const MAX_COMPILED_BYTES: usize = 64 << 20;
 const MAX_MEMORY_CUSTOM_PROFILES: usize = 256;
 const MAX_DISK_CUSTOM_PROFILES: usize = 20_000;
 /// How long a profile count stays valid. Other instances can add files to a shared directory,
@@ -410,23 +413,31 @@ impl<K: Eq + Hash + Clone, V> FastLru<K, V> {
             }
             return;
         }
-        while self.map.len() >= self.max_len {
-            let Some((oldest_key, oldest_gen)) = self.order.pop_front() else {
-                break;
-            };
+        while self.map.len() >= self.max_len && self.remove_oldest() {}
+        self.order.push_back((key.clone(), g));
+        self.map.insert(key, (value, g));
+        if self.order.len() > self.map.len().saturating_mul(4).max(256) {
+            self.compact_order();
+        }
+    }
+
+    /// Returns `false` if there was nothing to remove.
+    fn remove_oldest(&mut self) -> bool {
+        while let Some((oldest_key, oldest_gen)) = self.order.pop_front() {
             if self
                 .map
                 .get(&oldest_key)
                 .is_some_and(|(_, cur_gen)| *cur_gen == oldest_gen)
             {
                 self.map.remove(&oldest_key);
+                return true;
             }
         }
-        self.order.push_back((key.clone(), g));
-        self.map.insert(key, (value, g));
-        if self.order.len() > self.map.len().saturating_mul(4).max(256) {
-            self.compact_order();
-        }
+        false
+    }
+
+    fn values(&self) -> impl Iterator<Item = &V> {
+        self.map.values().map(|(value, _)| value)
     }
 
     fn compact_order(&mut self) {
@@ -728,7 +739,14 @@ impl ProfileStore {
         let Ok(mut guard) = self.base_cache.write() else {
             return;
         };
-        if !guard.contains_key(clean) && guard.len() >= MAX_BASE_CACHE_ENTRIES {
+        guard.remove(clean);
+        let bytes = |cache: &HashMap<String, BaseCacheEntry>| -> usize {
+            cache.values().map(|e| e.profile.memory_bytes()).sum()
+        };
+        while guard.len() >= MAX_BASE_CACHE_ENTRIES
+            || (!guard.is_empty()
+                && bytes(&guard) + entry.profile.memory_bytes() > MAX_COMPILED_BYTES)
+        {
             // Prefer evicting custom/shared profiles so built-in profiles stay hot.
             let victim = guard
                 .iter()
@@ -740,9 +758,8 @@ impl ProfileStore {
                         .min_by_key(|(_, v)| v.last_used.load(Ordering::Relaxed))
                 })
                 .map(|(k, _)| k.clone());
-            if let Some(k) = victim {
-                guard.remove(&k);
-            }
+            let Some(k) = victim else { break };
+            guard.remove(&k);
         }
         guard.insert(clean.to_owned(), entry);
     }
@@ -900,6 +917,11 @@ impl ProfileStore {
                 && latest_ver == version
                 && let Ok(mut guard) = self.override_cache.lock()
             {
+                while guard.values().map(|e| e.profile.memory_bytes()).sum::<usize>()
+                    + compiled.memory_bytes()
+                    > MAX_COMPILED_BYTES
+                    && guard.remove_oldest()
+                {}
                 guard.insert(
                     key.clone(),
                     CacheEntry {
@@ -1528,6 +1550,41 @@ mod tests {
             Arc::ptr_eq(&base_trekking, &base_after),
             "override cache thrashing must never evict base profile cache"
         );
+    }
+
+    #[test]
+    fn huge_profiles_push_each_other_out_of_the_caches() {
+        let profiles_dir = fixtures_profiles_dir();
+        let store = ProfileStore::new(&profiles_dir.join("lookups.dat"), &profiles_dir, None, None)
+            .unwrap();
+        let mut source = "---context:global\nassign speed = 1 # %speed% | x | number\n\
+                          ---context:way\nassign costfactor = speed\n"
+            .to_owned();
+        while source.len() < MAX_PROFILE_BYTES - 100 {
+            source += &format!("assign v{:x} = 1\n", source.len());
+        }
+        source += "---context:node\nassign initialcost = 0\n";
+        let trekking = store.get_compiled("trekking", &HashMap::new()).unwrap();
+        let taken = |store: &ProfileStore| -> [(usize, usize); 2] {
+            let base = store.base_cache.read().unwrap();
+            let overrides = store.override_cache.lock().unwrap();
+            [
+                (base.len(), base.values().map(|e| e.profile.memory_bytes()).sum()),
+                (overrides.len(), overrides.values().map(|e| e.profile.memory_bytes()).sum()),
+            ]
+        };
+        for i in 0..20 {
+            let id = store.upload_custom(Some(&format!("custom_h{i}")), &source).unwrap();
+            let speed = HashMap::from([("speed".to_owned(), "2".to_owned())]);
+            assert!(store.get_compiled(&id, &speed).is_ok());
+            for (kept, bytes) in taken(&store) {
+                assert!(kept > 0 && bytes <= MAX_COMPILED_BYTES, "{kept} profiles, {bytes} bytes");
+            }
+        }
+        assert!(taken(&store).iter().all(|&(kept, _)| kept < 20), "{:?}", taken(&store));
+        let again = store.get_compiled("trekking", &HashMap::new()).unwrap();
+        assert!(Arc::ptr_eq(&trekking, &again), "uploads push out a bundled profile");
+        assert!(store.get_compiled("custom_h0", &HashMap::new()).is_ok());
     }
 
     #[test]

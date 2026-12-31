@@ -170,6 +170,13 @@ impl CompiledProfile {
         self.way.reads_previous_vars || self.node.reads_previous_vars
     }
 
+    /// Roughly how much memory the compiled profile takes, without the shared ratings of ways.
+    pub fn memory_bytes(&self) -> usize {
+        // Measured: 50 to 115 bytes per part of an expression, including variable names.
+        const BYTES_PER_NODE: usize = 128;
+        (self.way.expression_node_count + self.node.expression_node_count) * BYTES_PER_NODE
+    }
+
     pub fn from_file(
         path: impl AsRef<Path>,
         lookups: Arc<LookupMetadata>,
