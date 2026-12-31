@@ -5,6 +5,81 @@ the performance of `brouter-rust`. It covers the route-suite corpus, native and 
 runners, head-to-head Java comparison, Criterion microbenchmarks, the map-creator
 pipeline, the Web UI performance suite, and the CI benchmark workflow.
 
+## Do the routes stay the same?
+
+Work on speed or memory must not change a single route. Three checks answer that. The first two
+run with `cargo test --workspace` and need no downloads.
+
+| Check | Map | Runs | Finds |
+|---|---|---|---|
+| `routing_harness` test | Made-up region, Dreieich | `cargo test`, every pull request | Changed routes, routes that are not the cheapest, caches or threads that influence a route |
+| `route_memory` test | Made-up region | `cargo test`, every pull request | More memory, more allocations, more map tiles read |
+| `scripts/compare_routes.sh` | Four real map files | By hand, and on pull requests that touch routing | Changed routes on real roads |
+
+### Expected routes
+
+`fixtures/golden/routes.json` has one line per request: distance, cost, ascent, time, energy,
+number of points and turns, and hashes of the path and of the whole response. The requests in
+`crates/brouter-server/tests/routing_harness/cases.rs` cover 15 profiles, alternatives, avoided
+areas, all output formats and turn instruction modes, tours, round trips, profile settings, and
+stops in odd places. They run with the map in memory, with a large and a tiny tile cache, from
+four threads at once, with a second thread that helps with later parts of a route, and through the
+HTTP server with its route cache. All of them must give exactly the stored answers.
+
+If a test fails, it says how many routes changed and in what way: a different path, the same
+path with different numbers, or only a different text. If you want that change, accept it:
+
+```bash
+cargo test -p brouter-server --test routing_harness -- --ignored accept_current_routes
+git diff --stat fixtures/golden/routes.json
+```
+
+The diff has one line per changed route, so a reviewer sees what a change does. Pull requests
+that should only make things faster must not touch this file.
+
+### The made-up region
+
+`world.rs` builds a region of about 17 x 17 km in code, where four map files meet. It has about
+4,000 junctions, hills, one-way streets, turn restrictions, roundabouts, a river with two bridges
+and a ferry, dead ends, parallel roads, and villages without a connection. It is the same on every
+machine.
+
+### Cheapest route
+
+The stored routes only show that nothing changed, not that they were right. So `reference.rs`
+searches the same region with a second, simple algorithm that shares no code with the engine
+except the table of meters per degree. Both must find exactly the same cost. This covers road
+types, one-way streets, turn restrictions, turn costs, barriers, and avoided areas, but not
+elevation and not the car model: there the engine uses the same shortcuts as the original
+BRouter, which do not always find the optimum.
+
+### Memory
+
+`fixtures/golden/route-memory.json` has the peak memory, the allocated bytes, the number of
+allocations, and the number of map tiles read for ten routes. These numbers do not depend on how
+fast or busy a machine is. The test fails if one of them grows by more than 10 %. If a number
+gets better, accept it so that the gain is kept:
+
+```bash
+cargo test -p brouter-server --test route_memory -- --ignored accept_current_memory
+```
+
+It does not measure run time. For that, use the benchmarks below, for example
+`cargo bench -p brouter-server --bench region_bench`, which uses the same region.
+
+### Real roads
+
+```bash
+scripts/fetch_test_segments.sh                  # once, about 760 MB
+scripts/compare_routes.sh                       # working tree against origin/main
+scripts/compare_routes.sh --preset full v1.3.0  # all 1,528 routes against a release
+```
+
+The script builds both versions, calculates the same routes with both, and fails if an answer
+differs in a single byte. The `Route Comparison` workflow does the same with the `quick` preset.
+If a pull request also changes `fixtures/golden/routes.json`, the workflow only warns, because
+the change is visible in the review.
+
 ## 1. Quick-Reference Decision Table
 
 | Change area | Minimum recommended benchmark | Also useful |
@@ -272,6 +347,7 @@ All native workspace benchmark targets are declared with `harness = false`:
 | `brouter-mapaccess` | `mapaccess_bench` | Multi-thread tile-cache contention, empty-tile fast path, waypoint snapping, `.rd5` diff/patch, `NodesCache` tile weaving |
 | `brouter-mcp` | `mcp_bench` | Route summarization, JSON serialization, UI permalinks, Photon response parsing, geocode cache (no network I/O) |
 | `brouter-server` | `routing_bench` | Node evaluation/crossing, Dreieich routing, `.rd5` verification, profile/cache concurrency, HTTP metadata, parameter parsing |
+| `brouter-server` | `region_bench` | Routes and tours of 5 to 110 km on the made-up region of the routing harness, without map downloads |
 
 ```bash
 cargo bench -p brouter-codec --bench codec_bench
@@ -282,6 +358,7 @@ cargo bench -p brouter-expressions --bench expr_bench
 cargo bench -p brouter-mapaccess --bench mapaccess_bench
 cargo bench -p brouter-mcp --bench mcp_bench
 cargo bench -p brouter-server --bench routing_bench
+cargo bench -p brouter-server --bench region_bench
 ```
 
 Save and compare a named Criterion baseline:
