@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use brouter_codec::WaypointMatcher;
 use brouter_util::{
     FastBuildHasher, RawCoord, SegmentGeo, direction, direction_diff, lon_lat_to_meter_scales,
+    midpoint,
 };
 
 const MAX_CANDIDATES: usize = 5;
@@ -391,7 +392,7 @@ impl<'a> WaypointMatcherImpl<'a> {
                 continue;
             }
             let s = *seg.get_or_insert_with(|| {
-                let [dlon2m, dlat2m] = lon_lat_to_meter_scales((lat1 + lat2) >> 1);
+                let [dlon2m, dlat2m] = lon_lat_to_meter_scales(midpoint(lat1, lat2));
                 SegmentGeo::new(
                     RawCoord::new(lon1, lat1),
                     RawCoord::new(lon2, lat2),

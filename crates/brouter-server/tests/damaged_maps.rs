@@ -17,9 +17,9 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use brouter_codec::{
-    AccessType, DecodedTile, MicroCacheBuilder, MicroCacheVisitor, TagValueValidator,
-    TagValueWrapper, TileLink, TileRestriction, TileVisitor, UsableTags, WaypointMatcher,
-    decode_micro_cache, expand_morton,
+    AccessType, DecodedTile, MicroCacheBuilder, TagValueValidator,
+    TileLink, TileRestriction, TileVisitor, UsableTags, WaypointMatcher,
+    expand_morton,
 };
 use brouter_core::{RoutingEngine, RoutingRequest, TurnInstructionMode, WaypointInput};
 use brouter_expressions::{CompiledProfile, LookupMetadata, LookupTable, WayEvaluator};
@@ -438,7 +438,7 @@ impl SegmentSource for Replaced {
 }
 
 /// Loads one tile into the engine's graph, matches a stop to it, and follows every link.
-fn weave(source: Arc<Replaced>, profile: Arc<CompiledProfile>, at: RawCoord, match_stops: bool) {
+fn weave(source: Arc<Replaced>, profile: Arc<CompiledProfile>, at: RawCoord) {
     let mut way_eval = WayEvaluator::new(profile);
     let version = MAP.lookups.lookup_version;
     let mut cache = NodesCache::new(source, version, true);
@@ -447,7 +447,7 @@ fn weave(source: Arc<Replaced>, profile: Arc<CompiledProfile>, at: RawCoord, mat
     let mut matcher = WaypointMatcherImpl::new(&mut stops, 20_000.0, &pairs);
     // The second load only matches stops, which has its own way through the tile.
     for _ in 0..2 {
-        let matcher = match_stops.then_some(&mut matcher as &mut dyn WaypointMatcher);
+        let matcher: Option<&mut dyn WaypointMatcher> = Some(&mut matcher);
         if cache.load_tile_for(at.ilon, at.ilat, &mut way_eval, matcher, true).is_err() {
             return;
         }
@@ -527,10 +527,9 @@ fn damaged_tile_contents_never_break_the_decoder() {
             let Ok(damaged) = result else { return false };
             let memory = damaged.memory_bytes();
             assert!(memory < 4 * 1024 + 60 * size, "{size} bytes became {memory}");
-            let match_stops = !overflows_the_matcher(&damaged);
             let source = Replaced::new(base, HashMap::from([(tile.key, Arc::new(damaged))]));
             PEAK.reset_peak_memory();
-            weave(source, profile, tile.center(), match_stops);
+            weave(source, profile, tile.center());
             let peak = PEAK.get_peak_memory();
             // Includes the graph itself and neighbor tiles loaded for reverse links.
             assert!(peak < (1 << 20) + 150 * size, "weaving {size} bytes took {peak}");
@@ -596,9 +595,7 @@ fn routes_over_damaged_tiles_end() {
                             (damage(&mut rng, &mut payload, &[]), payload)
                         }
                     };
-                    if let Ok(damaged) = tile.decode(&payload)
-                        && !overflows_the_matcher(&damaged)
-                    {
+                    if let Ok(damaged) = tile.decode(&payload) {
                         replaced.insert(tile.key, Arc::new(damaged));
                         what += &format!(" tile {:?}: {change};", tile.key);
                         break;
@@ -660,7 +657,6 @@ struct Listing {
     coords: Vec<RawCoord>,
     selevs: Vec<i16>,
     lines: Vec<String>,
-    overflows: bool,
 }
 
 fn node_line(at: RawCoord, selev: i16, tags: Option<&[u8]>) -> String {
@@ -712,26 +708,9 @@ impl TileVisitor for Listing {
             ele = ele.wrapping_add(next());
             shape.push((at, ele));
         }
-        let mut points = vec![from];
-        points.extend(shape.iter().map(|point| point.0));
-        points.push(link.target);
-        self.overflows |= points.windows(2).any(|s| {
-            s[0].ilat.checked_add(s[1].ilat).is_none()
-                || s[1].ilat.checked_sub(s[0].ilat).is_none()
-                || s[1].ilon.checked_sub(s[0].ilon).is_none()
-        });
         let line = link_line(from, link.target, link.is_reverse, link.tags, &shape);
         self.lines.push(line);
     }
-}
-
-/// KNOWN BUG, left out of the tests: waypoint matching does `i32` arithmetic on coordinates that
-/// no real map has, such as `(lat1 + lat2) >> 1` in `waypoint.rs` and `p2.ilon - p1.ilon` in
-/// `SegmentGeo::new` (`geo.rs`). Builds with overflow checks panic there; release builds wrap
-/// around.
-fn overflows_the_matcher(tile: &DecodedTile) -> bool {
-    let mut listing = Listing::default();
-    tile.replay(&mut Everything, None, &mut listing).is_ok() && listing.overflows
 }
 
 fn encoded(table: &LookupTable, tags: &[(&str, &str)]) -> Option<Vec<u8>> {
@@ -927,38 +906,6 @@ fn repack(name: &str, data: &[u8]) -> (PhysicalFile, Squares) {
     (open(data).unwrap(), squares)
 }
 
-/// The size a tile claims to have once decoded.
-#[derive(Default)]
-struct ClaimedSize(usize);
-
-impl MicroCacheVisitor for ClaimedSize {
-    fn on_header(&mut self, _: &[u32], _: &[RawCoord], size: usize) {
-        self.0 = size;
-    }
-    fn on_restriction(&mut self, _: usize, _: i16, _: bool, _: i32, _: i32, _: i32, _: i32) {}
-    fn on_node_meta(&mut self, _: usize, _: i16, _: Option<&TagValueWrapper>) {}
-    fn on_link_start(
-        &mut self,
-        _: usize,
-        _: usize,
-        _: bool,
-        _: i32,
-        _: i32,
-        _: Option<&TagValueWrapper>,
-    ) {
-    }
-    fn on_transfer_node(&mut self, _: i32, _: i32, _: i32, _: Option<&TagValueWrapper>) {}
-    fn on_link_end(
-        &mut self,
-        _: usize,
-        _: usize,
-        _: bool,
-        _: RawCoord,
-        _: Option<&TagValueWrapper>,
-    ) {
-    }
-}
-
 #[test]
 fn damaged_diffs_give_errors() {
     let _turn = my_turn();
@@ -1012,13 +959,6 @@ fn damaged_diffs_give_errors() {
             squares.iter_mut().flatten().flatten().flatten().collect();
         let t = rng.index(tiles.len());
         let what = damage(&mut rng, tiles[t], &[]);
-        // KNOWN BUG, left out of the test: `MicroCache::decode` reserves as much memory as the
-        // tile claims to need (`ByteWriter::with_capacity(net_data_size)`), up to 4 GB.
-        let mut claimed = ClaimedSize::default();
-        let _ = decode_micro_cache(tiles[t], 0, 0, 32, None, None, &mut claimed);
-        if claimed.0 > 1 << 20 {
-            continue;
-        }
         let delta = write_rd5_container_with_minor(
             head.lookup_version,
             head.lookup_minor_version,

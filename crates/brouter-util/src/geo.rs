@@ -39,12 +39,24 @@ pub fn lon_lat_to_meter_scales(ilat: i32) -> [f64; 2] {
     SCALE_CACHE[idx]
 }
 
+/// `(a + b) >> 1` for coordinates whose sum may not fit an `i32`, as in a damaged map.
+#[inline(always)]
+pub fn midpoint(a: i32, b: i32) -> i32 {
+    (a & b) + ((a ^ b) >> 1)
+}
+
+/// `a - b` for coordinates whose difference may not fit an `i32`, as in a damaged map.
+#[inline(always)]
+pub fn difference(a: i32, b: i32) -> f64 {
+    f64::from(a) - f64::from(b)
+}
+
 /// Computes geodesic distance in meters between two integer coordinates.
 #[inline]
 pub fn distance(ilon1: i32, ilat1: i32, ilon2: i32, ilat2: i32) -> f64 {
-    let [kx, ky] = lon_lat_to_meter_scales((ilat1 + ilat2) >> 1);
-    let dlon = f64::from(ilon1 - ilon2) * kx;
-    let dlat = f64::from(ilat1 - ilat2) * ky;
+    let [kx, ky] = lon_lat_to_meter_scales(midpoint(ilat1, ilat2));
+    let dlon = difference(ilon1, ilon2) * kx;
+    let dlat = difference(ilat1, ilat2) * ky;
     (dlat * dlat + dlon * dlon).sqrt()
 }
 
@@ -98,10 +110,10 @@ pub struct AngleResult {
 #[inline]
 pub fn calc_cos_angle(lon0: i32, lat0: i32, lon1: i32, lat1: i32, lon2: i32, lat2: i32) -> f64 {
     let [lon2m, lat2m] = lon_lat_to_meter_scales(lat1);
-    let dx10 = f64::from(lon1 - lon0) * lon2m;
-    let dy10 = f64::from(lat1 - lat0) * lat2m;
-    let dx21 = f64::from(lon2 - lon1) * lon2m;
-    let dy21 = f64::from(lat2 - lat1) * lat2m;
+    let dx10 = difference(lon1, lon0) * lon2m;
+    let dy10 = difference(lat1, lat0) * lat2m;
+    let dx21 = difference(lon2, lon1) * lon2m;
+    let dy21 = difference(lat2, lat1) * lat2m;
 
     let dd2 = (dx10 * dx10 + dy10 * dy10) * (dx21 * dx21 + dy21 * dy21);
     if dd2 == 0.0 {
@@ -122,10 +134,10 @@ pub fn calc_angle(
     lat2: i32,
 ) -> AngleResult {
     let [lon2m, lat2m] = lon_lat_to_meter_scales(lat1);
-    let dx10 = f64::from(lon1 - lon0) * lon2m;
-    let dy10 = f64::from(lat1 - lat0) * lat2m;
-    let dx21 = f64::from(lon2 - lon1) * lon2m;
-    let dy21 = f64::from(lat2 - lat1) * lat2m;
+    let dx10 = difference(lon1, lon0) * lon2m;
+    let dy10 = difference(lat1, lat0) * lat2m;
+    let dx21 = difference(lon2, lon1) * lon2m;
+    let dy21 = difference(lat2, lat1) * lat2m;
 
     let dd2 = (dx10 * dx10 + dy10 * dy10) * (dx21 * dx21 + dy21 * dy21);
     if dd2 == 0.0 {
@@ -164,8 +176,8 @@ pub fn calc_angle(
 /// Bearing angle in degrees (`-180..=180`) from point 1 to point 2 (matching `CheapAngleMeter.getAngle`).
 #[inline]
 pub fn bearing_angle(lon1: i32, lat1: i32, lon2: i32, lat2: i32) -> f64 {
-    let xdiff = f64::from(lat2 - lat1);
-    let ydiff = f64::from(lon2 - lon1);
+    let xdiff = difference(lat2, lat1);
+    let ydiff = difference(lon2, lon1);
     ydiff.atan2(xdiff).to_degrees()
 }
 
@@ -247,8 +259,8 @@ impl SegmentGeo {
         dlon2m: f64,
         dlat2m: f64,
     ) -> Self {
-        let dx = f64::from(p2.ilon - p1.ilon) * dlon2m;
-        let dy = f64::from(p2.ilat - p1.ilat) * dlat2m;
+        let dx = difference(p2.ilon, p1.ilon) * dlon2m;
+        let dy = difference(p2.ilat, p1.ilat) * dlat2m;
         Self {
             p1,
             p2,
@@ -279,10 +291,10 @@ impl SegmentGeo {
     ) -> Option<SegmentProjection> {
         const SQ_REJECT_GUARD: f64 = 1.0 + 16.0 * f64::EPSILON;
 
-        let x1 = f64::from(self.p1.ilon - target.ilon) * self.dlon2m;
-        let y1 = f64::from(self.p1.ilat - target.ilat) * self.dlat2m;
-        let x2 = f64::from(self.p2.ilon - target.ilon) * self.dlon2m;
-        let y2 = f64::from(self.p2.ilat - target.ilat) * self.dlat2m;
+        let x1 = difference(self.p1.ilon, target.ilon) * self.dlon2m;
+        let y1 = difference(self.p1.ilat, target.ilat) * self.dlat2m;
+        let x2 = difference(self.p2.ilon, target.ilon) * self.dlon2m;
+        let y2 = difference(self.p2.ilat, target.ilat) * self.dlat2m;
         let r12 = x1 * x1 + y1 * y1;
         let r22 = x2 * x2 + y2 * y2;
         let max_r2 = max_radius * max_radius;
@@ -387,6 +399,19 @@ impl SegmentGeo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coordinates_of_damaged_maps_do_not_overflow() {
+        let extremes = [i32::MIN, i32::MIN + 1, -7, -1, 0, 1, 8, 140_000_001, i32::MAX];
+        for a in extremes {
+            for b in extremes {
+                let (wide_a, wide_b) = (i64::from(a), i64::from(b));
+                assert_eq!(i64::from(midpoint(a, b)), (wide_a + wide_b) >> 1);
+                assert_eq!(difference(a, b), (wide_a - wide_b) as f64);
+                assert!(distance(a, b, b, a).is_finite());
+            }
+        }
+    }
     use crate::coord::RawCoord;
 
     #[test]

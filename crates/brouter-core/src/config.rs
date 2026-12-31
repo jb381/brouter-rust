@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use brouter_expressions::CompiledProfile;
 use brouter_mapaccess::{MatchedWaypoint, WaypointType};
-use brouter_util::{RawCoord, SegmentGeo, distance, lon_lat_to_meter_scales, whole_meters};
+use brouter_util::{
+    RawCoord, SegmentGeo, difference, distance, lon_lat_to_meter_scales, midpoint, whole_meters,
+};
 
 use crate::error::{Result, RoutingError};
 use crate::nogo::{
@@ -1243,10 +1245,10 @@ impl SearchContext {
         mut lat2: i32,
         accumulated_nogo_cost: f64,
     ) -> SegmentEval {
-        let [dlon2m, dlat2m] = lon_lat_to_meter_scales((lat1 + lat2) >> 1);
+        let [dlon2m, dlat2m] = lon_lat_to_meter_scales(midpoint(lat1, lat2));
         if self.active_target.is_none() && self.active_nogo_count() == 0 {
-            let dx = f64::from(lon2 - lon1) * dlon2m;
-            let dy = f64::from(lat2 - lat1) * dlat2m;
+            let dx = difference(lon2, lon1) * dlon2m;
+            let dy = difference(lat2, lat1) * dlat2m;
             let d = (dy * dy + dx * dx).sqrt();
             return SegmentEval {
                 dist_m: whole_meters(d),

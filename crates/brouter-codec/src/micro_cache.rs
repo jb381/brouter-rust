@@ -366,6 +366,19 @@ pub struct MicroCache {
 
 const REV_NONE: u32 = u32::MAX;
 
+/// `base + offset`, as long as that is a coordinate.
+fn add_offset(base: i32, offset: i32) -> Result<i32> {
+    base.checked_add(offset)
+        .ok_or_else(|| CodecError::CorruptData("coordinate out of range".into()))
+}
+
+/// `value - base`, as long as that is a coordinate offset.
+fn offset_from(base: i32, value: i32) -> Result<i32> {
+    value
+        .checked_sub(base)
+        .ok_or_else(|| CodecError::CorruptData("coordinate out of range".into()))
+}
+
 #[derive(Default)]
 struct CacheDecodeVisitor {
     has_validator: bool,
@@ -396,7 +409,8 @@ impl MicroCacheVisitor for CacheDecodeVisitor {
     fn on_header(&mut self, faid: &[u32], _coords: &[RawCoord], net_data_size: usize) {
         let n = faid.len();
         self.fapos = vec![0; n];
-        self.writer = ByteWriter::with_capacity(net_data_size);
+        // The size comes from the file. Do not reserve gigabytes because a damaged one says so.
+        self.writer = ByteWriter::with_capacity(net_data_size.min(1 << 20));
         self.valid_bits = vec![false; n];
         self.rev_head = vec![REV_NONE; n];
         self.rev_edges = Vec::with_capacity(n);
@@ -733,10 +747,9 @@ impl MicroCache {
                     bc.encode_noisy_number(rbits, 5);
                     let b0 = bc.bit_position();
                     bc.encode_bit(r.read_bool()?); // isPositive
-                    bc.encode_noisy_diff(r.read_i32()? - ilon, 10);
-                    bc.encode_noisy_diff(r.read_i32()? - ilat, 10);
-                    bc.encode_noisy_diff(r.read_i32()? - ilon, 10);
-                    bc.encode_noisy_diff(r.read_i32()? - ilat, 10);
+                    for base in [ilon, ilat, ilon, ilat] {
+                        bc.encode_noisy_diff(offset_from(base, r.read_i32()?)?, 10);
+                    }
                     if pass < 3 {
                         restriction_bits.push_back((bc.bit_position() - b0) as u32);
                     }
@@ -764,8 +777,8 @@ impl MicroCache {
                     let link_body = r.read_data_until(end_ptr)?.unwrap_or(&[]);
                     let mut lr = ByteReader::new(link_body);
 
-                    let ilon_link = ilon + lr.read_var_i32()?;
-                    let ilat_link = ilat + lr.read_var_i32()?;
+                    let ilon_link = add_offset(ilon, lr.read_var_i32()?)?;
+                    let ilat_link = add_offset(ilat, lr.read_var_i32()?)?;
 
                     let sizecode = lr.read_var_u32()?;
                     let is_reverse = (sizecode & 1) != 0;
@@ -795,8 +808,8 @@ impl MicroCache {
                     } else {
                         node_idx_diff.encode_signed(0, &mut bc);
                         bc.encode_bit(is_reverse);
-                        ext_lon_diff.encode_signed(ilon_link - ilon, &mut bc);
-                        ext_lat_diff.encode_signed(ilat_link - ilat, &mut bc);
+                        ext_lon_diff.encode_signed(offset_from(ilon, ilon_link)?, &mut bc);
+                        ext_lat_diff.encode_signed(offset_from(ilat, ilat_link)?, &mut bc);
                     }
 
                     way_tag_coder.encode_tag_value_set(description, bc.inner_mut());
@@ -816,8 +829,8 @@ impl MicroCache {
                         let mut actual_trans = 0u32;
 
                         if let Some(geom) = geometry {
-                            let mut dlon_remaining = ilon_link - ilon;
-                            let mut dlat_remaining = ilat_link - ilat;
+                            let mut dlon_remaining = offset_from(ilon, ilon_link)?;
+                            let mut dlat_remaining = offset_from(ilat, ilat_link)?;
                             let mut gr = ByteReader::new(geom);
                             while gr.has_more_data() {
                                 actual_trans += 1;
@@ -825,8 +838,8 @@ impl MicroCache {
                                 let dlat = gr.read_var_i32()?;
                                 bc.encode_predicted_value(dlon, dlon_remaining / count);
                                 bc.encode_predicted_value(dlat, dlat_remaining / count);
-                                dlon_remaining -= dlon;
-                                dlat_remaining -= dlat;
+                                dlon_remaining = offset_from(dlon, dlon_remaining)?;
+                                dlat_remaining = offset_from(dlat, dlat_remaining)?;
                                 if count > 1 {
                                     count -= 1;
                                 }

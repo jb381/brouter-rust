@@ -20,7 +20,7 @@ use brouter_mapaccess::{
 };
 use brouter_util::{
     FastBuildHasher, RawCoord, SegmentGeo, calc_angle, destination, distance,
-    lon_lat_to_meter_scales, whole_meters,
+    lon_lat_to_meter_scales, midpoint, whole_meters,
 };
 
 use crate::cache::{LegCacheKey, RoutingCache};
@@ -738,7 +738,7 @@ impl RoutingEngine {
                     } else {
                         (n2_ref.coord, n2_ref.selev)
                     };
-                    let [dlon2m, dlat2m] = lon_lat_to_meter_scales((prev_c.ilat + next_c.ilat) >> 1);
+                    let [dlon2m, dlat2m] = lon_lat_to_meter_scales(midpoint(prev_c.ilat, next_c.ilat));
                     let seg = SegmentGeo::new(prev_c, next_c, dlon2m, dlat2m);
                     if let Some(proj) = seg.project_point(cp, best_dist, true)
                         && proj.radius < best_dist
@@ -3217,7 +3217,7 @@ fn collect_guide_ref_nodes(
                 (target_node.coord.ilon, target_node.coord.ilat)
             };
 
-            let [dlon2m, dlat2m] = lon_lat_to_meter_scales((lat1 + lat2) >> 1);
+            let [dlon2m, dlat2m] = lon_lat_to_meter_scales(midpoint(lat1, lat2));
             let seg_geo = SegmentGeo::new(
                 RawCoord::new(lon1, lat1),
                 RawCoord::new(lon2, lat2),
@@ -3247,7 +3247,7 @@ fn collect_guide_ref_nodes(
                         active_target = Some(ep);
                         is_endpoint = true;
                         let [dl2, dlat2] =
-                            lon_lat_to_meter_scales((shortest_coord.ilat + lat2) >> 1);
+                            lon_lat_to_meter_scales(midpoint(shortest_coord.ilat, lat2));
                         let sub_geo = SegmentGeo::new(
                             shortest_coord,
                             RawCoord::new(lon2, lat2),

@@ -16,7 +16,8 @@ pub use crc32::{crc32, crc32_update};
 pub use error::{Result, UtilError};
 pub use filter::{ByteArrayUnifier, FastBuildHasher};
 pub use geo::{
-    AngleResult, SegmentGeo, SegmentProjection, calc_angle, calc_cos_angle, destination, direction,
-    direction_diff, distance, lon_lat_to_meter_scales, normalize_angle, whole_meters,
+    AngleResult, SegmentGeo, SegmentProjection, calc_angle, calc_cos_angle, destination, difference,
+    direction, direction_diff, distance, lon_lat_to_meter_scales, midpoint, normalize_angle,
+    whole_meters,
 };
 pub use xml::{escape_json, escape_xml10, write_escape_json, write_escape_xml10};
