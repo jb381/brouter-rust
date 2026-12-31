@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Places without a map**: The server names the missing map file instead of answering "internal map access error", so the web page can offer to show the installed maps (`brouter-server`).
 - **Round trips from other BRouter clients**: `roundTripDistance`, `roundTripPoints`, `direction` and `allowSamewayback`, as the original BRouter spells them, are no longer ignored (`brouter-server`).
 - **Areas to avoid from other BRouter clients**: Areas sent as `nogoLons`, `nogoLats` and `nogoRadi`, the older spelling of the original BRouter, are no longer ignored (`brouter-server`).
+- **Total cost of expensive routes**: With extreme settings in a profile, the total cost of a route with several stops no longer turns negative (`brouter-core`).
 
 ## [1.4.0] - 2026-12-31
 
