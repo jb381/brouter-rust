@@ -20,24 +20,25 @@ use brouter_mapaccess::{
 };
 use brouter_util::{
     FastBuildHasher, RawCoord, SegmentGeo, calc_angle, destination, distance,
-    lon_lat_to_meter_scales, whole_meters,
+    lon_lat_to_meter_scales, midpoint, whole_meters,
 };
 
 use crate::cache::{LegCacheKey, RoutingCache};
 use crate::config::{
-    EngineMode, RoutingConfig, RoutingRequest, SearchContext, SegmentTarget,
+    EngineMode, Poi, RoutingConfig, RoutingRequest, SearchContext, SegmentTarget,
 };
 use crate::error::{Result, RoutingError};
 use crate::format::{
     export_filename, format_track, format_waypoints_geojson, format_waypoints_gpx,
 };
+use crate::misplaced::{self, Cut, Shortcut};
 use crate::model::{
     DetailCollector, KinematicModelState, KinematicSearchModel, NO_HOLDER, NO_PARENT, PathModel,
     PathState, PrePath, PreparedLink, SearchModel, SearchModelState, SectionGeoEval,
     StdModelState, StdSearchModel, advance_link, advance_prepared_link,
 };
 use crate::open_queue::OpenQueue;
-use crate::track::{MessageData, OsmTrack, PathElement};
+use crate::track::{Detour, MessageData, OsmTrack, PathElement};
 use crate::voice_hints::process_voice_hints;
 
 const MAX_NODES_ISLAND_CHECK: usize = 500;
@@ -738,7 +739,7 @@ impl RoutingEngine {
                     } else {
                         (n2_ref.coord, n2_ref.selev)
                     };
-                    let [dlon2m, dlat2m] = lon_lat_to_meter_scales((prev_c.ilat + next_c.ilat) >> 1);
+                    let [dlon2m, dlat2m] = lon_lat_to_meter_scales(midpoint(prev_c.ilat, next_c.ilat));
                     let seg = SegmentGeo::new(prev_c, next_c, dlon2m, dlat2m);
                     if let Some(proj) = seg.project_point(cp, best_dist, true)
                         && proj.radius < best_dist
@@ -1390,12 +1391,40 @@ impl RoutingEngine {
                     };
 
                     match leg_res {
-                        Ok(Some(seg)) => {
+                        Ok(Some(mut seg)) => {
                             if is_final_alt {
                                 alt_leg_ids
                                     .push(seg.nodes.iter().map(|n| n.coord.pack_id()).collect());
                             }
                             let tt = total_track.as_mut().unwrap();
+                            let range = ctx.config.waypoint_catching_range;
+                            let may_leave_out = cfg.correct_misplaced_via_points
+                                && leg > 0
+                                && matched[leg - 1].wpt_type != WaypointType::Direct
+                                && !req.allow_same_way_back
+                                && !is_wanted_stop(&matched[leg], &req.pois, range);
+                            if may_leave_out
+                                && let Some(cut) = self.leave_out_stop(
+                                    tt,
+                                    &mut seg,
+                                    last_wanted_point(&matched[..leg], &req.pois, range),
+                                    &model,
+                                    &mut ctx,
+                                    &mut cache,
+                                    &mut way_eval,
+                                    &mut node_eval,
+                                    &mut island_pairs,
+                                    &mut scratch,
+                                )?
+                            {
+                                matched[leg].corrected_point = tt.nodes.last().map(|n| n.coord);
+                                for earlier in &mut matched[1..leg] {
+                                    if earlier.index_in_track > cut {
+                                        earlier.index_in_track = cut;
+                                        earlier.corrected_point = Some(tt.nodes[cut].coord);
+                                    }
+                                }
+                            }
                             if leg > 0 {
                                 matched[leg].index_in_track = tt.nodes.len().saturating_sub(1);
                             }
@@ -1527,6 +1556,69 @@ impl RoutingEngine {
             return Err(RoutingError::WaypointNotMapped(missing.name.clone()));
         }
         Ok(matched)
+    }
+
+    /// If the route turns back at a via point that is only a little beside it, cuts off the way
+    /// there (`tt`) and back (`seg`). If so, returns the index of the last point of `tt` that is
+    /// left; new ones may follow in a roundabout. Never cuts before the point `keep` of `tt`.
+    #[allow(clippy::too_many_arguments)]
+    fn leave_out_stop(
+        &self,
+        tt: &mut OsmTrack,
+        seg: &mut OsmTrack,
+        keep: usize,
+        model: &PathModel,
+        ctx: &mut SearchContext,
+        cache: &mut NodesCache,
+        way_eval: &mut WayEvaluator,
+        node_eval: &mut NodeEvaluator,
+        island_pairs: &mut NodePairSet,
+        scratch: &mut EngineScratch,
+    ) -> Result<Option<usize>> {
+        let range = ctx.config.waypoint_catching_range;
+        let max_distance = ctx.config.correct_misplaced_via_points_distance;
+        let after_keep = |cut: Cut| Cut { to: cut.to + keep, ..cut };
+        let cut = match misplaced::find_shortcut(&tt.nodes[keep..], &seg.nodes, max_distance) {
+            None => return Ok(None),
+            Some(Shortcut::Joined(cut)) => {
+                let cut = after_keep(cut);
+                misplaced::join(tt, seg, cut);
+                return Ok(Some(cut.to));
+            }
+            Some(Shortcut::AlongRoundabout(cut)) => after_keep(cut),
+        };
+
+        // Search from the piece of the roundabout before the exit to the one after the entry.
+        let middle = |a: &PathElement, b: &PathElement| {
+            RawCoord::new(midpoint(a.coord.ilon, b.coord.ilon), midpoint(a.coord.ilat, b.coord.ilat))
+        };
+        let (exit, entry) = (&tt.nodes[cut.to], &seg.nodes[cut.from]);
+        let mut ends = [
+            MatchedWaypoint::new("exit", middle(&tt.nodes[cut.to - 1], exit)),
+            MatchedWaypoint::new("entry", middle(entry, &seg.nodes[cut.from + 1])),
+        ];
+        cache.reset_graph();
+        cache.detailed = false;
+        if !cache.match_waypoints_to_nodes(&mut ends, range, island_pairs, way_eval)? {
+            return Ok(None);
+        }
+        let way = self.search_routed_leg(
+            &ends[0], &ends[1], false, false, None, model, ctx, cache, way_eval, node_eval,
+            island_pairs, scratch,
+        );
+        let way = match way {
+            Err(RoutingError::NoTrackFound(_)) => return Ok(None),
+            way => way?,
+        };
+        let Some(piece) = misplaced::roundabout_piece(way, [exit, entry]) else {
+            return Ok(None);
+        };
+        misplaced::cut_end(tt, cut.to);
+        tt.detours.retain(|d| d.node < cut.to);
+        tt.append_track(piece);
+        misplaced::cut_start(seg, cut.from);
+        seg.detours.retain(|d| d.node > 0);
+        Ok(Some(cut.to))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2192,7 +2284,7 @@ impl RoutingEngine {
         let mut cur_state =
             PathState::<M::State>::seed(first_from, cache.arena.node(first_from).selev);
         let mut collector = DetailCollector::new(model.new_detail_accum());
-        let mut detours: HashMap<u64, Vec<MessageData>, FastBuildHasher> = HashMap::default();
+        let mut detours: Vec<Detour> = Vec::new();
         let mut prev_node: Option<NodeId> = None;
 
         let n_edges = guide_edges.len();
@@ -2253,8 +2345,9 @@ impl RoutingEngine {
 
                 // Collect off-route voice-hint detours with permissive evaluation (keeping the
                 // winning route itself strictly validated below).
-                if ctx.config.turn_instruction_mode.code() > 0 {
-                    let cur_id64 = cache.arena.node(cur_node).coord.pack_id();
+                if ctx.config.turn_instruction_mode.code() > 0
+                    && let Some(node) = collector.nodes.len().checked_sub(1)
+                {
                     for &(out_lid, out_nid, _) in outgoing.iter() {
                         if out_lid == lid || out_nid == src_prev {
                             continue;
@@ -2264,7 +2357,8 @@ impl RoutingEngine {
                             continue;
                         }
                         let out_id64 = out_node.coord.pack_id();
-                        if out_id64 == start_id1 || out_id64 == start_id2 {
+                        // A parallel road that ends at the next junction as well is no detour.
+                        if [start_id1, start_id2, edge.to.pack_id()].contains(&out_id64) {
                             continue;
                         }
                         let mut detour_col = collector.detour_from();
@@ -2282,9 +2376,9 @@ impl RoutingEngine {
                             transfer_buf,
                         )
                         .is_some()
-                            && let Some(msg) = detour_col.first_section_message.take()
+                            && let Some(way) = detour_col.first_section_message.take()
                         {
-                            detours.entry(cur_id64).or_default().push(msg);
+                            detours.push(Detour { node, way });
                         }
                     }
                 }
@@ -2347,7 +2441,7 @@ impl RoutingEngine {
         let mut track = OsmTrack::new("brouter");
         track.cost = cur_state.cost;
         track.nodes = collector.nodes;
-        track.detour_map = detours;
+        track.detours = detours;
         Ok(Some(track))
     }
 
@@ -2928,6 +3022,30 @@ enum AstarOutcome {
     NotFound,
 }
 
+/// Whether the route has to go to this stop. Points with a name of their own are there for a
+/// reason, and so are those with a point of interest nearby. Others are called `via1` or `rt1`.
+fn is_wanted_stop(stop: &MatchedWaypoint, pois: &[Poi], range: f64) -> bool {
+    let at = stop.crosspoint.unwrap_or(stop.waypoint);
+    let number = stop.name.strip_prefix("via").or_else(|| stop.name.strip_prefix("rt"));
+    stop.wpt_type == WaypointType::Meeting
+        || !number.is_some_and(|number| number.bytes().all(|b| b.is_ascii_digit()))
+        || pois.iter().any(|poi| {
+            distance(poi.coord.ilon, poi.coord.ilat, at.ilon, at.ilat).round() < range
+        })
+}
+
+/// Index of the last point of the track that has to stay when a later stop is left out: a stop
+/// the route has to go to, or the end of a section that was asked for as a straight line.
+fn last_wanted_point(stops: &[MatchedWaypoint], pois: &[Poi], range: f64) -> usize {
+    (0..stops.len())
+        .rev()
+        .find(|&i| {
+            is_wanted_stop(&stops[i], pois, range)
+                || i > 0 && stops[i - 1].wpt_type == WaypointType::Direct
+        })
+        .map_or(0, |i| stops[i].index_in_track)
+}
+
 fn try_freeze_island(island_pairs: &mut NodePairSet, s_wp: &MatchedWaypoint) -> bool {
     if island_pairs.freeze_count() >= 5 {
         return false;
@@ -3217,7 +3335,7 @@ fn collect_guide_ref_nodes(
                 (target_node.coord.ilon, target_node.coord.ilat)
             };
 
-            let [dlon2m, dlat2m] = lon_lat_to_meter_scales((lat1 + lat2) >> 1);
+            let [dlon2m, dlat2m] = lon_lat_to_meter_scales(midpoint(lat1, lat2));
             let seg_geo = SegmentGeo::new(
                 RawCoord::new(lon1, lat1),
                 RawCoord::new(lon2, lat2),
@@ -3247,7 +3365,7 @@ fn collect_guide_ref_nodes(
                         active_target = Some(ep);
                         is_endpoint = true;
                         let [dl2, dlat2] =
-                            lon_lat_to_meter_scales((shortest_coord.ilat + lat2) >> 1);
+                            lon_lat_to_meter_scales(midpoint(shortest_coord.ilat, lat2));
                         let sub_geo = SegmentGeo::new(
                             shortest_coord,
                             RawCoord::new(lon2, lat2),
@@ -3325,6 +3443,14 @@ fn build_beeline_segment(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_numbered_stops_may_be_left_out() {
+        let at = RawCoord::new(188_000_000, 140_000_000);
+        let is_wanted = |name: &str| is_wanted_stop(&MatchedWaypoint::new(name, at), &[], 40.0);
+        assert!(!["via", "via1", "via12", "rt3"].into_iter().any(is_wanted));
+        assert!(["via Roma", "viaduct", "rt_end", "Rome", "from", "to", ""].into_iter().all(is_wanted));
+    }
 
     #[test]
     fn sparse_link_states_reset_cleanly_across_searches() {

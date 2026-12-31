@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use axum::body::{Body, to_bytes};
 use axum::http::Request;
-use brouter_core::{NogoArea, RouteOutput, RoutingEngine, RoutingRequest, WaypointInput};
+use brouter_core::{NogoArea, OsmTrack, RouteOutput, RoutingEngine, RoutingRequest, WaypointInput};
 use brouter_expressions::{CompiledProfile, LookupMetadata};
 use brouter_mapaccess::{FileSegmentSource, SegmentSource};
 use brouter_server::ProfileStore;
@@ -42,6 +42,7 @@ struct Setup {
     dreieich: Files,
     fine_heights: Files,
     motorway: Files,
+    roundabout: Files,
     lookups: Arc<LookupMetadata>,
     profiles: Arc<ProfileStore>,
 }
@@ -71,6 +72,7 @@ fn setup() -> &'static Setup {
             cases: cases::all(&world),
             region: world.encode(&lookups),
             motorway: World::motorway().encode(&lookups),
+            roundabout: World::roundabout().encode(&lookups),
             fine_heights: world.encode_with_heights(&lookups, 1),
             dreieich,
             world,
@@ -87,6 +89,7 @@ impl Setup {
             Map::Dreieich => &self.dreieich,
             Map::FineHeights => &self.fine_heights,
             Map::Motorway => &self.motorway,
+            Map::Roundabout => &self.roundabout,
         }
     }
 }
@@ -571,5 +574,93 @@ fn unrelated_settings_change_nothing() {
             }
             assert_eq!(answer, expected, "{} with another {key}", case.id);
         }
+    }
+}
+
+#[test]
+fn a_misplaced_stop_only_shortens_the_route() {
+    let coords = |track: &OsmTrack| track.nodes.iter().map(|n| n.coord).collect::<Vec<_>>();
+    let sources = Sources::in_memory();
+    let mut left_out = 0;
+    for case in setup().cases.iter().filter(|c| c.id.starts_with("misplaced/")) {
+        let mut plain = case.clone();
+        plain.params.remove("profile:correctMisplacedViaPoints");
+        let [ours, plain] = [case, &plain].map(|c| run(c, &sources).unwrap().track.unwrap());
+        let id = &case.id;
+        let stops: Vec<_> =
+            ours.matched_waypoints.iter().filter(|w| w.corrected_point.is_some()).collect();
+        if stops.is_empty() {
+            assert_eq!(coords(&ours), coords(&plain), "{id}");
+            continue;
+        }
+        left_out += 1;
+        assert!(ours.distance < plain.distance && ours.cost <= plain.cost, "{id} is not shorter");
+        assert!(ours.total_seconds() <= plain.total_seconds(), "{id} is slower");
+        let ends = |track: &OsmTrack| [track.nodes[0].coord, track.nodes.last().unwrap().coord];
+        for (a, b) in ends(&ours).into_iter().zip(ends(&plain)) {
+            let apart = (a.ilon - b.ilon).abs().max((a.ilat - b.ilat).abs());
+            assert!(apart <= 25, "{id} starts or ends somewhere else");
+        }
+        for stop in stops {
+            assert_eq!(stop.corrected_point, Some(ours.nodes[stop.index_in_track].coord), "{id}");
+        }
+        // Only a roundabout may add points, where it leads past the road to the stop.
+        let known: HashSet<_> = coords(&plain).into_iter().collect();
+        let added = coords(&ours).iter().filter(|&c| !known.contains(c)).count();
+        assert!(added <= usize::from(case.map == Map::Roundabout), "{id} adds {added} points");
+        assert!(ours.nodes.windows(2).all(|w| w[0].cost <= w[1].cost), "{id}: the cost drops");
+    }
+    assert!(left_out >= 30, "only {left_out} stops were left out");
+}
+
+#[test]
+fn leaving_out_a_stop_keeps_the_ones_before_it() {
+    let sources = Sources::in_memory();
+    let mut cut_off = 0;
+    let trips = |c: &&Case| c.id.starts_with("misplaced/") && c.map == Map::Region;
+    for case in setup().cases.iter().filter(trips) {
+        let [start, end, beside, _] =
+            case.param("lonlats").unwrap().split('|').collect::<Vec<_>>()[..] else { panic!() };
+        let route = |params: &[(&str, &str)]| {
+            let mut case = case.clone();
+            case.params.insert("profile:correctMisplacedViaPointsDistance".into(), "0".into());
+            case.params.extend(params.iter().map(|&(key, value)| (key.to_owned(), value.to_owned())));
+            run(&case, &sources).unwrap().track.unwrap()
+        };
+        // The stop to keep is the last corner on the way to the one that may be left out.
+        let way = route(&[("lonlats", &format!("{start}|{beside}"))]).nodes;
+        let Some(corner) = way.len().checked_sub(2).filter(|&i| i > 0) else { continue };
+        let keep = cases::lonlat(way[corner].coord);
+        let stops = ("lonlats", &*format!("{start}|{keep}|{beside}|{end}"));
+        let meeting = ("lonlats", &*format!("{start}|{keep},m|{beside}|{end}"));
+        let place = ("pois", &*format!("{keep},Shop"));
+
+        cut_off += usize::from(route(&[stops]).matched_waypoints[1].corrected_point.is_some());
+        for wanted in [vec![meeting], vec![stops, place], vec![stops, ("straight", "0")]] {
+            let track = route(&wanted);
+            let stop = &track.matched_waypoints[1];
+            assert_eq!(stop.corrected_point, None, "{} leaves out the stop {wanted:?}", case.id);
+            let (at, passed) = (stop.crosspoint.unwrap(), track.nodes[stop.index_in_track].coord);
+            let apart = (at.ilon - passed.ilon).abs().max((at.ilat - passed.ilat).abs());
+            assert!(apart <= 25, "{} misses the stop {wanted:?}", case.id);
+        }
+    }
+    assert!(cut_off >= 10, "without a reason to keep it, only {cut_off} stops were cut off");
+}
+
+#[test]
+fn stops_on_a_road_that_is_cut_off_move_to_where_the_route_leaves_it() {
+    let sources = Sources::in_memory();
+    let id = "misplaced/lanes/north/car-vario";
+    let mut case = setup().cases.iter().find(|c| c.id == id).unwrap().clone();
+    // The first via is where the lanes of the road to the south join, the second is further on.
+    let stops = [(-3_000, 0), (20, -600), (0, -1_400), (0, 2_500)]
+        .map(|(x, y)| cases::lonlat(world::offset(world::CENTER, x, y)));
+    case.params.insert("lonlats".to_owned(), stops.join("|"));
+    let track = run(&case, &sources).unwrap().track.unwrap();
+    let [_, first, second, _] = &track.matched_waypoints[..] else { panic!() };
+    assert!(first.index_in_track < second.index_in_track, "the route goes on in the roundabout");
+    for stop in [first, second] {
+        assert_eq!(stop.corrected_point, Some(track.nodes[stop.index_in_track].coord), "{}", stop.name);
     }
 }

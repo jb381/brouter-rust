@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use brouter_expressions::CompiledProfile;
 use brouter_mapaccess::{MatchedWaypoint, WaypointType};
-use brouter_util::{RawCoord, SegmentGeo, distance, lon_lat_to_meter_scales, whole_meters};
+use brouter_util::{
+    RawCoord, SegmentGeo, difference, distance, lon_lat_to_meter_scales, midpoint, whole_meters,
+};
 
 use crate::error::{Result, RoutingError};
 use crate::nogo::{
@@ -226,6 +228,10 @@ pub struct RoutingConfig {
     pub elevation_max_buffer: i32,
     pub elevation_buffer_reduce: i32,
     pub waypoint_catching_range: f64,
+    /// Leave out the way to a via point and back if it is shorter than the distance below, in
+    /// meters (0 for any length).
+    pub correct_misplaced_via_points: bool,
+    pub correct_misplaced_via_points_distance: f64,
     pub use_dynamic_distance: bool,
     pub show_speed_profile: bool,
     pub inverse_routing: bool,
@@ -245,6 +251,59 @@ pub struct RoutingConfig {
     pub cost_to_left_from_h: [i32; 6],
     pub cost_to_right_from_h: [i32; 6],
     pub timeout_ms: Option<u64>,
+}
+
+/// Variables of a profile that the engine reads itself. A request can set them for every
+/// profile, also for those that do not mention them.
+const ENGINE_VARIABLES: [&str; 38] = [
+    "bikerPower",
+    "C_r",
+    "consider_crossing",
+    "considerTurnRestrictions",
+    "correctMisplacedViaPoints",
+    "correctMisplacedViaPointsDistance",
+    "crossing_Prio_H",
+    "crossing_Prio_L",
+    "elevationbufferreduce",
+    "elevationmaxbuffer",
+    "elevationpenaltybuffer",
+    "f_air",
+    "f_recup",
+    "f_roll",
+    "inverseRouting",
+    "leftWaySpeed",
+    "maxSpeed",
+    "outside_temp",
+    "p_standby",
+    "pass1coefficient",
+    "pass2coefficient",
+    "recup_efficiency",
+    "rightWaySpeed",
+    "S_C_x",
+    "showSpeedProfile",
+    "showtime",
+    "totalMass",
+    "totalweight",
+    "turnAngleDecayTime",
+    "turnInstructionCatchingRange",
+    "turnInstructionMode",
+    "turnInstructionRoundabouts",
+    "use_dynamic_range",
+    "validForBikes",
+    "validForCars",
+    "validForFoot",
+    "vmax",
+    "waypointCatchingRange",
+];
+
+/// Whether the engine reads this variable of a profile itself.
+pub fn is_engine_variable(name: &str) -> bool {
+    let numbered = ["cost_ToLeft_from_H_class", "cost_ToRight_from_H_class"];
+    ENGINE_VARIABLES.contains(&name)
+        || numbered
+            .iter()
+            .filter_map(|prefix| name.strip_prefix(prefix))
+            .any(|class| matches!(class, "1" | "2" | "3" | "4" | "5" | "6"))
 }
 
 impl RoutingConfig {
@@ -283,6 +342,10 @@ impl RoutingConfig {
             elevation_max_buffer: (profile.global_var("elevationmaxbuffer", 10.0) * 1_000_000.0) as i32,
             elevation_buffer_reduce: (profile.global_var("elevationbufferreduce", 0.0) * 10_000.0) as i32,
             waypoint_catching_range: f64::from(profile.global_var("waypointCatchingRange", 250.0)),
+            correct_misplaced_via_points: profile.global_bool("correctMisplacedViaPoints", false),
+            correct_misplaced_via_points_distance: f64::from(
+                profile.global_var("correctMisplacedViaPointsDistance", 400.0),
+            ),
             use_dynamic_distance: profile.global_var("use_dynamic_range", 1.0) == 1.0,
             show_speed_profile: profile.global_bool("showSpeedProfile", false),
             inverse_routing: profile.global_bool("inverseRouting", false),
@@ -1243,10 +1306,10 @@ impl SearchContext {
         mut lat2: i32,
         accumulated_nogo_cost: f64,
     ) -> SegmentEval {
-        let [dlon2m, dlat2m] = lon_lat_to_meter_scales((lat1 + lat2) >> 1);
+        let [dlon2m, dlat2m] = lon_lat_to_meter_scales(midpoint(lat1, lat2));
         if self.active_target.is_none() && self.active_nogo_count() == 0 {
-            let dx = f64::from(lon2 - lon1) * dlon2m;
-            let dy = f64::from(lat2 - lat1) * dlat2m;
+            let dx = difference(lon2, lon1) * dlon2m;
+            let dy = difference(lat2, lat1) * dlat2m;
             let d = (dy * dy + dx * dx).sqrt();
             return SegmentEval {
                 dist_m: whole_meters(d),
@@ -1320,5 +1383,25 @@ impl SearchContext {
             way_fraction,
             shortest_coord,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requests_can_set_everything_the_engine_reads() {
+        let sources = [include_str!("config.rs"), include_str!("model.rs")];
+        let call = ["profile", ".global_"].concat(); // Not in one piece, or it finds itself.
+        let mut count = 0;
+        for call in sources.iter().flat_map(|s| s.split(&call).skip(1)) {
+            let name = call.split('"').nth(1).expect("a name in quotes");
+            assert!(is_engine_variable(&name.replace("{}", "3")), "{name} is missing in the list");
+            count += 1;
+        }
+        assert!(count > ENGINE_VARIABLES.len(), "found only {count}");
+        assert!(!is_engine_variable("cost_ToLeft_from_H_class7"));
+        assert!(!is_engine_variable("unknown"));
     }
 }

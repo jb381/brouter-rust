@@ -20,6 +20,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Stops that no road leads to**: If a stop is cut off and the nearby roads are as well, the server says so within a fraction of a second. Before, it searched the whole map until the time limit, 60 seconds by default, and kept a worker busy (`brouter-core`).
 - **Places without a map**: The server names the missing map file instead of answering "internal map access error", so the web page can offer to show the installed maps (`brouter-server`).
 - **Round trips from other BRouter clients**: `roundTripDistance`, `roundTripPoints`, `direction` and `allowSamewayback`, as the original BRouter spells them, are no longer ignored (`brouter-server`).
+- **Areas to avoid from other BRouter clients**: Areas sent as `nogoLons`, `nogoLats` and `nogoRadi`, the older spelling of the original BRouter, are no longer ignored (`brouter-server`).
+- **Total cost of expensive routes**: With extreme settings in a profile, the total cost of a route with several stops no longer turns negative (`brouter-core`).
+- **Damaged map files**: Reading, comparing or updating a damaged map file no longer reserves gigabytes of memory, and impossible coordinates in it no longer cause wrong results (`brouter-codec`, `brouter-mapaccess`).
+- **Memory for uploaded profiles**: A single uploaded profile made for it could take many gigabytes of memory while routing. Now the memory for profiles and their road ratings is limited (`brouter-expressions`, `brouter-service`).
+- **Busy MCP server**: If all workers stay busy, MCP tools answer after 15 seconds, like the HTTP API, instead of waiting for the whole time limit (`brouter-mcp`).
+- **Turn instructions as in the original BRouter**: About one in ten differed. Among others, there were unneeded ones at junctions where the other road is blocked, and a route that passes a junction twice mixed up its roads (`brouter-core`).
+- **Via points beside the route**: The profile setting `correctMisplacedViaPoints` had no effect. Now the route no longer turns back at a via point that is a little beside it, up to `correctMisplacedViaPointsDistance` (`brouter-core`).
+- **Settings for every profile**: Requests can set everything the engine knows, such as `profile:totalMass`, also for profiles that do not mention it. Before, such settings were ignored (`brouter-service`).
+- **Turn instructions for OruxMaps**: Most turns had the wrong symbol, for example "left" for a right turn (`brouter-core`).
 
 ## [1.4.0] - 2026-12-31
 

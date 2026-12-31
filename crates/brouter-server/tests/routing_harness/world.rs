@@ -204,6 +204,32 @@ impl World {
         world
     }
 
+    /// A map of its own: a roundabout at the center with a road in each direction. The one to the
+    /// south has separate lanes in and out.
+    pub fn roundabout() -> Self {
+        let mut world = Self::default();
+        let mut taken = HashSet::new();
+        let mut node = |x, y| world.add_node(offset(CENTER, x, y), &mut taken);
+        // Counterclockwise from the east.
+        let ring = [(330, 0), (233, 148), (0, 210), (-233, 148), (-330, 0), (-233, -148), (0, -210), (233, -148)]
+            .map(|(x, y)| node(x, y));
+        let [east, north, west] = [node(6_000, 300), node(-200, 4_000), node(-6_000, -300)];
+        let [fork, south] = [node(20, -600), node(0, -5_000)];
+        let road = || vec![("highway", "secondary")];
+        let lane = || vec![("highway", "secondary"), ("oneway", "yes")];
+        for i in 0..8 {
+            let tags = vec![("highway", "secondary"), ("junction", "roundabout")];
+            world.add_edge(ring[i], ring[(i + 1) % 8], tags);
+        }
+        for (i, end) in [(0, east), (2, north), (4, west)] {
+            world.add_edge(ring[i], end, road());
+        }
+        world.add_edge(ring[5], fork, lane());
+        world.add_edge(fork, ring[7], lane());
+        world.add_edge(fork, south, road());
+        world
+    }
+
     pub fn build(seed: u64) -> Self {
         let mut rng = Rng::new(seed);
         let mut world = Self::default();

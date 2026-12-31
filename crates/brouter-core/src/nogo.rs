@@ -1,6 +1,6 @@
 //! Nogo circles, polylines, and closed polygons matching `OsmNodeNamed` & `OsmNogoPolygon`.
 
-use brouter_util::{RawCoord, SegmentGeo, distance, lon_lat_to_meter_scales};
+use brouter_util::{RawCoord, SegmentGeo, difference, distance, lon_lat_to_meter_scales, midpoint};
 
 /// Maximum segment latitude span (in micro-degrees, ~11 km) for which `circle_bbox_short`
 /// is provably conservative. Segments taller than this bypass the circle-lon AABB and grid.
@@ -164,10 +164,10 @@ pub(crate) fn circle_bbox_short(center: RawCoord, radius: f64) -> CircleBBox {
 /// for `seg.d > 0.0`, skipping the unused projection point/way-fraction divisions.
 #[inline]
 pub(crate) fn segment_hits_circle(seg: &SegmentGeo, target: RawCoord, max_radius: f64) -> bool {
-    let x1 = f64::from(seg.p1.ilon - target.ilon) * seg.dlon2m;
-    let y1 = f64::from(seg.p1.ilat - target.ilat) * seg.dlat2m;
-    let x2 = f64::from(seg.p2.ilon - target.ilon) * seg.dlon2m;
-    let y2 = f64::from(seg.p2.ilat - target.ilat) * seg.dlat2m;
+    let x1 = difference(seg.p1.ilon, target.ilon) * seg.dlon2m;
+    let y1 = difference(seg.p1.ilat, target.ilat) * seg.dlat2m;
+    let x2 = difference(seg.p2.ilon, target.ilon) * seg.dlon2m;
+    let y2 = difference(seg.p2.ilat, target.ilat) * seg.dlat2m;
     let r12 = x1 * x1 + y1 * y1;
     let r22 = x2 * x2 + y2 * y2;
     let d = seg.d();
@@ -202,10 +202,10 @@ pub(crate) fn eval_soft_circle_geo(
     target: RawCoord,
     radius: f64,
 ) -> Option<f64> {
-    let x1 = f64::from(seg.p1.ilon - target.ilon) * seg.dlon2m;
-    let y1 = f64::from(seg.p1.ilat - target.ilat) * seg.dlat2m;
-    let x2 = f64::from(seg.p2.ilon - target.ilon) * seg.dlon2m;
-    let y2 = f64::from(seg.p2.ilat - target.ilat) * seg.dlat2m;
+    let x1 = difference(seg.p1.ilon, target.ilon) * seg.dlon2m;
+    let y1 = difference(seg.p1.ilat, target.ilat) * seg.dlat2m;
+    let x2 = difference(seg.p2.ilon, target.ilon) * seg.dlon2m;
+    let y2 = difference(seg.p2.ilat, target.ilat) * seg.dlat2m;
     let r12 = x1 * x1 + y1 * y1;
     let r22 = x2 * x2 + y2 * y2;
     let d = seg.d();
@@ -319,11 +319,11 @@ impl NogoArea {
         lat2: i32,
         total_segment_length: f64,
     ) -> f64 {
-        let [lon2m, lat2m] = lon_lat_to_meter_scales((lat1 + lat2) >> 1);
-        let dx = f64::from(lon2 - lon1) * lon2m;
-        let dy = f64::from(lat2 - lat1) * lat2m;
-        let x1 = f64::from(lon1 - self.center.ilon) * lon2m;
-        let y1 = f64::from(lat1 - self.center.ilat) * lat2m;
+        let [lon2m, lat2m] = lon_lat_to_meter_scales(midpoint(lat1, lat2));
+        let dx = difference(lon2, lon1) * lon2m;
+        let dy = difference(lat2, lat1) * lat2m;
+        let x1 = difference(lon1, self.center.ilon) * lon2m;
+        let y1 = difference(lat1, self.center.ilat) * lat2m;
 
         let a = dx * dx + dy * dy;
         if a == 0.0 {
@@ -396,8 +396,8 @@ impl NogoPolygon {
             let mut dmax = 0.0f64;
             let mut i_max: Option<usize> = None;
             for (i, &p) in self.points.iter().enumerate() {
-                let x1 = f64::from(cx - p.ilon) * dlon2m;
-                let y1 = f64::from(cy - p.ilat) * dlat2m;
+                let x1 = difference(cx, p.ilon) * dlon2m;
+                let y1 = difference(cy, p.ilat) * dlat2m;
                 let dist = (x1 * x1 + y1 * y1).sqrt();
                 if dist <= rad {
                     continue;
@@ -412,13 +412,13 @@ impl NogoPolygon {
             };
             let dd = 0.5 * (1.0 - rad / dmax);
             let p = self.points[idx];
-            cx += (dd * f64::from(p.ilon - cx) + 0.5) as i32;
-            cy += (dd * f64::from(p.ilat - cy) + 0.5) as i32;
+            cx += (dd * difference(p.ilon, cx) + 0.5) as i32;
+            cy += (dd * difference(p.ilat, cy) + 0.5) as i32;
             let scales = lon_lat_to_meter_scales(cy);
             dlon2m = scales[0];
             dlat2m = scales[1];
-            let x1 = f64::from(cx - p.ilon) * dlon2m;
-            let y1 = f64::from(cy - p.ilat) * dlat2m;
+            let x1 = difference(cx, p.ilon) * dlon2m;
+            let y1 = difference(cy, p.ilat) * dlat2m;
             rad = (x1 * x1 + y1 * y1).sqrt();
         }
         (RawCoord::new(cx, cy), rad * 1.001 + 1.0)

@@ -1,7 +1,7 @@
 //! Route track representation, message aggregation, and elevation ascent filtering
 //! matching `MessageData`, `OsmPathElement`, and `OsmTrack`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use brouter_mapaccess::MatchedWaypoint;
@@ -222,6 +222,14 @@ impl AggregatedMessage<'_> {
     }
 }
 
+/// A way that the route does not take at one of its junctions.
+#[derive(Debug, Clone)]
+pub struct Detour {
+    /// Index of the junction in [`OsmTrack::nodes`].
+    pub node: usize,
+    pub way: MessageData,
+}
+
 /// A single point along a computed route (port of `btools.router.OsmPathElement`).
 #[derive(Debug, Clone)]
 pub struct PathElement {
@@ -281,8 +289,8 @@ pub struct OsmTrack {
     pub matched_waypoints: Vec<MatchedWaypoint>,
     pub pois: Vec<Poi>,
     pub voice_hints: Option<VoiceHintList>,
-    /// Detour branches indexed by junction packed node ID (for voice hint generation).
-    pub detour_map: HashMap<u64, Vec<MessageData>, FastBuildHasher>,
+    /// Ways that the route passes by, in the order of its points (for voice hint generation).
+    pub detours: Vec<Detour>,
     /// Fast lookup of node IDs present in this track (for alternative-route penalization).
     pub node_set: HashSet<u64, FastBuildHasher>,
 }
@@ -315,15 +323,8 @@ impl OsmTrack {
         }
         if self.nodes.is_empty() {
             self.nodes = seg.nodes;
-            if self.detour_map.is_empty() {
-                self.detour_map = seg.detour_map;
-            } else if !seg.detour_map.is_empty() {
-                self.detour_map.reserve(seg.detour_map.len());
-                for (k, v) in seg.detour_map {
-                    self.detour_map.entry(k).or_default().extend(v);
-                }
-            }
-            self.cost += seg.cost;
+            self.detours = seg.detours;
+            self.cost = self.cost.saturating_add(seg.cost);
             return;
         }
         let our_size = self.nodes.len();
@@ -359,24 +360,21 @@ impl OsmTrack {
                 }
                 continue;
             }
-            elem.cost += cost_offset;
+            // Each leg stays below 2,000,000,000, but their sum may not fit.
+            elem.cost = elem.cost.saturating_add(cost_offset);
             if let Some(m) = elem.message.as_mut() {
                 m.time += time_offset;
                 m.energy += energy_offset;
             }
             self.nodes.push(elem);
         }
-        if !seg.detour_map.is_empty() {
-            if self.detour_map.is_empty() {
-                self.detour_map = seg.detour_map;
-            } else {
-                self.detour_map.reserve(seg.detour_map.len());
-                for (k, v) in seg.detour_map {
-                    self.detour_map.entry(k).or_default().extend(v);
-                }
-            }
-        }
-        self.cost += seg.cost;
+        let first_node = if merge_junction { our_size - 1 } else { our_size };
+        self.detours.extend(
+            seg.detours
+                .into_iter()
+                .map(|d| Detour { node: d.node + first_node, way: d.way }),
+        );
+        self.cost = self.cost.saturating_add(seg.cost);
     }
 
     /// Interpolates missing (`i16::MIN`) elevations across bridges, tunnels, and start/end
@@ -620,10 +618,10 @@ impl OsmTrack {
                     f(&prev);
                 } else {
                     row.linkdist += prev.linkdist;
-                    row.linkelevationcost += prev.linkelevationcost;
-                    row.linkturncost += prev.linkturncost;
-                    row.linknodecost += prev.linknodecost;
-                    row.linkinitcost += prev.linkinitcost;
+                    row.linkelevationcost = row.linkelevationcost.saturating_add(prev.linkelevationcost);
+                    row.linkturncost = row.linkturncost.saturating_add(prev.linkturncost);
+                    row.linknodecost = row.linknodecost.saturating_add(prev.linknodecost);
+                    row.linkinitcost = row.linkinitcost.saturating_add(prev.linkinitcost);
                 }
             }
             current = Some(row);
@@ -650,6 +648,23 @@ impl OsmTrack {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cost_of_many_expensive_legs_stays_positive() {
+        let leg = |ilat| {
+            let mut leg = OsmTrack::new("leg");
+            let node = |ilat, cost| PathElement::new(RawCoord::new(188_000_000, ilat), 0, cost, None);
+            leg.nodes = vec![node(ilat, 0), node(ilat + 1_000, 1_900_000_000)];
+            leg.cost = 1_900_000_000;
+            leg
+        };
+        let mut track = OsmTrack::new("track");
+        for ilat in [140_000_000, 140_001_000, 140_002_000] {
+            track.append_track(leg(ilat));
+        }
+        assert_eq!(track.cost, i32::MAX);
+        assert!(track.nodes.is_sorted_by_key(|node| node.cost), "{:?}", track.nodes);
+    }
 
     #[test]
     fn post_elevation_check_ignores_max_incline_and_non_numeric_incline() {

@@ -165,6 +165,10 @@ const UNSET_ENTRY: u32 = u32::MAX;
 const MAX_CACHE_ENTRIES: usize = 131_072;
 /// About 1 MiB per profile. Further ways are still cached for the length of one request.
 const MAX_SHARED_CACHE_ENTRIES: usize = 4_096;
+/// A profile decides how many way outputs its node context reads, so these are limited in bytes
+/// as well. No bundled profile reaches either limit.
+const MAX_OUTPUT_BYTES: usize = 32 << 20;
+const MAX_SHARED_OUTPUT_BYTES: usize = 1 << 20;
 
 #[derive(Debug, Clone)]
 struct SharedWayEntry {
@@ -228,6 +232,9 @@ pub struct WayEvaluator {
     last_entry: Option<usize>,
     last_offset: usize,
     n_outputs: usize,
+    /// Most ways kept in this evaluator and in `shared`.
+    max_entries: usize,
+    max_shared_entries: usize,
     /// Results shared with other requests for the same compiled profile. `None` if a result can
     /// depend on the ways evaluated before it.
     shared: Option<Arc<Mutex<SharedWayCache>>>,
@@ -241,6 +248,12 @@ impl WayEvaluator {
         let lookup_data = profile.lookups.way.new_lookup_data();
         let n_outputs = profile.way.output_var_indices.len();
         let store_outputs = profile.node_uses_way_outputs;
+        let output_bytes = if store_outputs {
+            2 * n_outputs * std::mem::size_of::<f32>()
+        } else {
+            0
+        };
+        let entries_within = |bytes: usize| bytes.checked_div(output_bytes).unwrap_or(usize::MAX);
         let vm_stack = vec![0.0f32; profile.way.program.max_stack];
         let shared = (!profile.way.reads_previous_vars)
             .then(|| Arc::clone(&profile.way_eval_cache));
@@ -260,6 +273,9 @@ impl WayEvaluator {
             last_entry: None,
             last_offset: 0,
             n_outputs,
+            max_entries: entries_within(MAX_OUTPUT_BYTES).clamp(1, MAX_CACHE_ENTRIES),
+            max_shared_entries: entries_within(MAX_SHARED_OUTPUT_BYTES)
+                .min(MAX_SHARED_CACHE_ENTRIES),
             shared,
         }
     }
@@ -298,6 +314,20 @@ impl WayEvaluator {
         index
     }
 
+    /// Forgets all ways if there is no room for another one.
+    fn make_room(&mut self) {
+        if self.entries.len() < self.max_entries {
+            return;
+        }
+        self.entries.clear();
+        self.outputs_slab.clear();
+        self.ptr_cache.clear();
+        self.bytes_cache.clear();
+        self.id_cache.clear();
+        self.last_entry = None;
+        self.last_offset = 0;
+    }
+
     fn intern(&mut self, ab: &[u8]) -> usize {
         let hash = FastBuildHasher.hash_one(ab);
         if let Some(&i) = self
@@ -309,15 +339,7 @@ impl WayEvaluator {
         if let Some(index) = self.import_shared(ab, hash) {
             return index;
         }
-        if self.entries.len() == MAX_CACHE_ENTRIES {
-            self.entries.clear();
-            self.outputs_slab.clear();
-            self.ptr_cache.clear();
-            self.bytes_cache.clear();
-            self.id_cache.clear();
-            self.last_entry = None;
-            self.last_offset = 0;
-        }
+        self.make_room();
         let key: Arc<[u8]> = Arc::from(ab);
         let index = self.entries.len();
         if !key.is_empty() {
@@ -379,15 +401,7 @@ impl WayEvaluator {
             })
         };
         let (key, fwd, rev, outputs) = found?;
-        if self.entries.len() == MAX_CACHE_ENTRIES {
-            self.entries.clear();
-            self.outputs_slab.clear();
-            self.ptr_cache.clear();
-            self.bytes_cache.clear();
-            self.id_cache.clear();
-            self.last_entry = None;
-            self.last_offset = 0;
-        }
+        self.make_room();
         let index = self.entries.len();
         if !key.is_empty() {
             self.ptr_cache.insert(key.as_ptr() as usize, index);
@@ -420,7 +434,7 @@ impl WayEvaluator {
         let Some(mut shared) = self.shared.as_ref().and_then(|shared| shared.lock().ok()) else {
             return;
         };
-        if shared.entries.len() >= MAX_SHARED_CACHE_ENTRIES {
+        if shared.entries.len() >= self.max_shared_entries {
             return;
         }
         let entry = &self.entries[index];
@@ -1115,6 +1129,69 @@ mod tests {
         let alone = last_way_after(&[]);
         assert_ne!(last_way_after(&ways[..3]), alone);
         assert_eq!(last_way_after(&[]), alone);
+    }
+
+    #[test]
+    fn a_profile_with_many_way_outputs_keeps_to_the_memory_limit() {
+        const OUTPUTS: usize = 11_000;
+        let lookups =
+            Arc::new(LookupMetadata::from_file("../../fixtures/profiles2/lookups.dat").unwrap());
+        let mut way = "assign costfactor = switch highway=primary 2 1\n".to_owned();
+        let mut node = String::new();
+        for i in 0..OUTPUTS {
+            way += &format!("assign v{i} = switch highway=primary {i} 1\n");
+            node += &format!("assign w{i} = way:v{i}\n");
+        }
+        let source = format!(
+            "---context:global\n---context:way\n{way}---context:node\n{node}\
+             assign initialcost = way:v77\n"
+        );
+        let compile = |source: &str| {
+            let overrides = HashMap::new();
+            CompiledProfile::compile("many", source, Arc::clone(&lookups), &overrides, false)
+        };
+        let profile = Arc::new(compile(&source).unwrap());
+        let ways = encoded_ways(&lookups);
+        let mut eval = WayEvaluator::new(Arc::clone(&profile));
+        assert!(eval.max_entries * eval.n_outputs * 8 <= MAX_OUTPUT_BYTES);
+        assert!(eval.max_shared_entries * eval.n_outputs * 8 <= MAX_SHARED_OUTPUT_BYTES);
+
+        // Different tags for each way, so that every one needs an entry.
+        let names = lookups.way.new_lookup_data().len();
+        let mut distinct = std::collections::HashSet::new();
+        for round in 0..2 {
+            for i in 1..names {
+                for value in [2, 3] {
+                    let mut data = lookups.way.new_lookup_data();
+                    data[i] = value;
+                    let Some(tags) = lookups.way.encode(&data) else { continue };
+                    let first = eval.evaluate(false, &tags);
+                    assert_eq!(format!("{first:?}"), format!("{:?}", eval.evaluate(false, &tags)));
+                    distinct.insert(tags);
+                }
+            }
+            assert_eq!(eval.evaluate(false, &ways[2]).cost_factor, 2.0, "round {round}");
+            assert!(eval.current_outputs().contains(&77.0));
+        }
+        assert!(distinct.len() > 2 * eval.max_entries / 3, "only {} ways", distinct.len());
+        let (_, slab) = eval.cache_memory_stats();
+        assert!(slab <= 2 * MAX_OUTPUT_BYTES, "{slab} bytes of outputs");
+
+        // The bundled profiles never reach the limits.
+        for entry in fs::read_dir("../../fixtures/profiles2").unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "brf") {
+                let eval = WayEvaluator::new(Arc::new(
+                    compile(&fs::read_to_string(&path).unwrap()).unwrap(),
+                ));
+                assert_eq!(
+                    (eval.max_entries, eval.max_shared_entries),
+                    (MAX_CACHE_ENTRIES, MAX_SHARED_CACHE_ENTRIES),
+                    "{}",
+                    path.display()
+                );
+            }
+        }
     }
 
     #[test]

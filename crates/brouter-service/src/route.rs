@@ -18,7 +18,9 @@ use crate::route_cache::{
     CachedRoute, DEFAULT_ROUTE_CACHE_BYTES, LegCacheNamespace, RouteBaseKey, RouteCache,
     ServiceRoutingCache, build_route_base_key, request_uses_route_cache,
 };
-use crate::worker::{JobContext, WorkerPool};
+use crate::worker::{JobContext, JobLimits, WorkerPool};
+
+const MAX_QUEUE_WAIT: Duration = Duration::from_secs(15);
 
 /// Failure to load the profile or to compute the route.
 #[derive(Debug, Error)]
@@ -105,6 +107,12 @@ impl RouteService {
     /// Total per-request budget covering queueing and execution.
     pub fn timeout(&self) -> Duration {
         self.timeout
+    }
+
+    /// Budget of a job for the routing workers that arrived `spent` ago. Waiting for a worker ends
+    /// after a while, so a busy server answers soon enough for the client to try again.
+    pub fn job_limits(&self, spent: Duration) -> JobLimits {
+        JobLimits::new(self.timeout.saturating_sub(spent)).with_max_queue_wait(MAX_QUEUE_WAIT)
     }
 
     /// Cache pre-check for callers that want to answer hits without taking a routing worker

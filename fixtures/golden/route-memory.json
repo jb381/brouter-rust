@@ -1,12 +1,12 @@
 {
-  "alternative/gravel/0/3": {"peak_bytes":1384853,"allocated_bytes":2018619,"allocations":3138,"tiles_read":43,"bytes_read":53806},
-  "alternative/tour/0/3": {"peak_bytes":1598686,"allocated_bytes":2781610,"allocations":5901,"tiles_read":48,"bytes_read":57840},
-  "avoid/many/trekking/0": {"peak_bytes":826831,"allocated_bytes":1200238,"allocations":2112,"tiles_read":23,"bytes_read":28004},
-  "output/geojson/3": {"peak_bytes":992523,"allocated_bytes":1718087,"allocations":3596,"tiles_read":33,"bytes_read":40286},
+  "alternative/gravel/0/3": {"peak_bytes":1379453,"allocated_bytes":1993575,"allocations":3084,"tiles_read":43,"bytes_read":53806},
+  "alternative/tour/0/3": {"peak_bytes":1579038,"allocated_bytes":2709638,"allocations":5640,"tiles_read":48,"bytes_read":57840},
+  "avoid/many/trekking/0": {"peak_bytes":823743,"allocated_bytes":1181490,"allocations":2063,"tiles_read":23,"bytes_read":28004},
+  "output/geojson/3": {"peak_bytes":972931,"allocated_bytes":1652559,"allocations":3447,"tiles_read":33,"bytes_read":40286},
   "place/info/3/geojson": {"peak_bytes":603654,"allocated_bytes":973998,"allocations":1971,"tiles_read":32,"bytes_read":43326},
-  "profile/car-vario/5": {"peak_bytes":1248975,"allocated_bytes":1921788,"allocations":3439,"tiles_read":45,"bytes_read":55918},
-  "profile/shortest/5": {"peak_bytes":745366,"allocated_bytes":1019820,"allocations":1572,"tiles_read":16,"bytes_read":19670},
-  "profile/trekking/5": {"peak_bytes":858077,"allocated_bytes":1248671,"allocations":2117,"tiles_read":25,"bytes_read":31078},
-  "round_trip/45/many": {"peak_bytes":902717,"allocated_bytes":1626880,"allocations":3838,"tiles_read":24,"bytes_read":35067},
-  "tour/12/trekking": {"peak_bytes":1786595,"allocated_bytes":4065537,"allocations":11224,"tiles_read":48,"bytes_read":57840}
+  "profile/car-vario/5": {"peak_bytes":1235191,"allocated_bytes":1895328,"allocations":3367,"tiles_read":45,"bytes_read":55918},
+  "profile/shortest/5": {"peak_bytes":744030,"allocated_bytes":1005416,"allocations":1534,"tiles_read":16,"bytes_read":19670},
+  "profile/trekking/5": {"peak_bytes":851333,"allocated_bytes":1228011,"allocations":2066,"tiles_read":25,"bytes_read":31078},
+  "round_trip/45/many": {"peak_bytes":896445,"allocated_bytes":1587828,"allocations":3728,"tiles_read":24,"bytes_read":35067},
+  "tour/12/trekking": {"peak_bytes":1710459,"allocated_bytes":3812325,"allocations":10562,"tiles_read":48,"bytes_read":57840}
 }

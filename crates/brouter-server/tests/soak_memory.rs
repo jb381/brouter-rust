@@ -1,5 +1,5 @@
 //! The server keeps no memory from one request to the next, and its route cache keeps to its
-//! budget.
+//! budget. So does the cache of compiled profiles.
 //!
 //! This is a separate test program because its allocator counts everything in the process.
 
@@ -8,13 +8,14 @@ mod common;
 mod world;
 
 use std::alloc::System;
+use std::collections::HashMap;
 use std::pin::pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use brouter_expressions::LookupMetadata;
+use brouter_expressions::{CompiledProfile, LookupMetadata};
 use brouter_mapaccess::source::SegmentBounds;
 use brouter_mapaccess::{MemorySegmentSource, Result as MapResult, SegmentReader, SegmentSource};
 use brouter_server::ProfileStore;
@@ -35,6 +36,13 @@ const ROUNDS: u64 = 40;
 /// collections that grow differently from run to run, and still finds 400 bytes per round.
 const TOLERANCE_BYTES: i64 = 16 << 10;
 const WORKERS: usize = 2;
+const UPLOADS: usize = 20;
+
+/// The allocator counts for the whole process, so the tests take turns.
+fn my_turn() -> MutexGuard<'static, ()> {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 fn live_bytes() -> usize {
     let stats = INSTRUMENTED_SYSTEM.stats();
@@ -219,8 +227,64 @@ fn held_by_server(server: Server) -> usize {
     before - live_bytes()
 }
 
+/// A profile of about the largest size that may be uploaded, with many of these lines.
+fn largest_profile(global: impl Fn(usize) -> String, way: &str) -> String {
+    const ENOUGH: usize = (512 << 10) - 3_000;
+    let mut source = String::from("---context:global\n");
+    while way.is_empty() && source.len() < ENOUGH {
+        source += &global(source.len());
+    }
+    source += "---context:way\nassign costfactor = 1\n";
+    while source.len() < ENOUGH {
+        source += way;
+    }
+    source + "---context:node\nassign initialcost = 0\n"
+}
+
+#[test]
+fn profiles_take_no_more_memory_than_counted() {
+    let _turn = my_turn();
+    let lookups = Arc::new(LookupMetadata::from_file(common::profiles_dir().join("lookups.dat")).unwrap());
+    let options = "a,".repeat(1_000);
+    let all_global = |line: &dyn Fn(usize) -> String| largest_profile(line, "");
+    let all_way = |line: &str| largest_profile(|_| String::new(), line);
+    let shapes = [
+        ("tiny", "---context:way\nassign costfactor 1\n---context:node\nassign initialcost 0\n".to_owned()),
+        ("trekking", std::fs::read_to_string(common::profiles_dir().join("trekking.brf")).unwrap()),
+        ("variables", all_global(&|i| format!("assign v{i:x} = 1\n"))),
+        ("short names", all_global(&|i| format!("assign {i:x} 1\n"))),
+        ("long names", all_global(&|i| format!("assign {}{i} = 1\n", "v".repeat(1_000)))),
+        ("parameters", all_global(&|i| format!("# %{i:x}% | | number\n"))),
+        ("choices", all_global(&|i| format!("# %{i:x}% | | [{options}]\n"))),
+        ("expressions", all_way("assign costfactor = add 1 costfactor\n")),
+        ("negations", all_way("assign costfactor = not not not not not costfactor\n")),
+    ];
+    for (name, source) in shapes {
+        let before = live_bytes();
+        let profile = CompiledProfile::compile(name, &source, Arc::clone(&lookups), &HashMap::new(), false).unwrap();
+        let taken = live_bytes() - before;
+        let counted = profile.memory_bytes();
+        assert!(taken <= counted, "{name}: {taken} bytes, but only {counted} counted");
+        println!("{name}: {taken} of {counted}");
+        drop(profile);
+
+        // The store keeps 64 MiB of compiled profiles, and the uploaded text.
+        let store = common::new_profile_store(None);
+        let before = live_bytes();
+        for i in 0..UPLOADS {
+            let id = store.upload_custom(Some(&format!("custom_memory{i}")), &source).unwrap();
+            store.get_compiled(&id, &HashMap::new()).unwrap();
+        }
+        let taken = live_bytes() - before;
+        println!("{UPLOADS} times {name}: {taken}");
+        let budget = (64 << 20) + UPLOADS * (source.len() + 1_000);
+        assert!(taken <= budget, "{UPLOADS} times {name} takes {taken} bytes, more than {budget}");
+    }
+}
+
 #[test]
 fn requests_leave_nothing_behind_and_the_cache_keeps_its_budget() {
+    let _turn = my_turn();
     // One blocking thread makes the order of the work, and with it the memory, repeatable.
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()

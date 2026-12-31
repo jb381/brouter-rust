@@ -61,7 +61,9 @@ paths:
         Computes a route or point query using the specified `.brf` profile and installed `.rd5`
         segment tiles. Dynamic `.brf` profile variables may be overridden with additional
         query parameters of the form `profile:<var>=<value>` (max 64 overrides; keys and values
-        max 128 bytes each).
+        max 128 bytes each). Variables that the engine reads itself, such as `totalMass`,
+        `inverseRouting` or `correctMisplacedViaPoints`, work with every profile. Other variables
+        that the profile does not mention are ignored.
 
         Minimum waypoint count depends on `engineMode`:
         - `0` (Routing) / `1` (Seed): at least 2 waypoints
@@ -595,6 +597,10 @@ components:
         max 500,000 m radius).
         Negative finite weights are treated as strict hard no-gos (omitting `weight` also
         creates a hard no-go). Non-finite weights (`NaN`, `inf`, `-inf`) are rejected with `400`.
+
+        The original BRouter's older spelling `nogoLons`, `nogoLats` and `nogoRadi` also works:
+        one value per circle in each, separated by commas. All three need the same number of
+        values. The limit of 256 circles counts both spellings together.
       schema:
         type: string
       example: '8.722,50.000,150'
