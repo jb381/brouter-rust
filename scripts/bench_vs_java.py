@@ -7,9 +7,11 @@ with identical thread budgets, measuring:
   2. Differential parity across routes (classic 32-case matrix or a corpus preset)
      (distance, filtered/plain ascent, cost, time, energy, voice hints, geometry,
       canonical geometry SHA-256)
-  3. Interleaved randomized AB/BA warm-cache latency trials & paired significance
+  3. Interleaved randomized AB/BA warm-cache latency trials
   4. Interleaved multi-worker concurrent throughput windows (1, 4, 8 workers)
   5. Idle, warm, steady, peak & HWM memory footprint (RSS sampler + Docker cgroup)
+
+Exits non-zero if a request failed or parity broke (--no-strict-parity allows the latter).
 """
 
 from __future__ import annotations
@@ -35,14 +37,16 @@ from typing import Any
 
 from bench_common import (
     ProcessMemorySampler,
+    allocate_free_port,
     canonical_geometry_sha256,
-    classify_change,
+    compare_latencies,
     fmt_opt as _fmt_opt,
+    format_comparison,
     latency_stats,
-    paired_bootstrap_ci,
     read_docker_cgroup_memory_mb,
     read_proc_rss_mb,
     resolve_preset,
+    route_cache_off_args,
 )
 
 
@@ -279,6 +283,7 @@ class ServerHarness:
             "--tile-cache-mb",
             str(self.tile_cache_mb),
             "--no-mcp",
+            *route_cache_off_args(self.rust_bin),
         ]
         with open(self.rust_stderr_path, "wb") as errf:
             self.rust_proc = subprocess.Popen(
@@ -469,14 +474,6 @@ def _order_hash(seed: int, *parts: Any) -> int:
     return hashlib.sha256(material).digest()[0]
 
 
-_CLASS_BADGE = {
-    "significant_speedup": "🟢 speedup",
-    "significant_regression": "🔴 regression",
-    "within_noise": "⚪ noise",
-    "insufficient_data": "⚠️ insufficient data",
-}
-
-
 def render_java_markdown(report: dict[str, Any]) -> str:
     meta = report.get("meta", {})
     lines: list[str] = ["# BRouter Rust vs Java Differential Benchmark", ""]
@@ -583,30 +580,21 @@ def render_java_markdown(report: dict[str, Any]) -> str:
         lines.append("## Warm-Cache Latency (interleaved AB/BA trials)")
         lines.append("")
         if wov:
-            lines.append(
-                f"Overall: **{_CLASS_BADGE.get(wov.get('classification', 'insufficient_data'), '⚪ noise')}** — "
-                f"median change **{_fmt_opt(wov.get('pct_delta'), 2, True)}%** "
-                f"(95% CI [{_fmt_opt(wov.get('ci_low_pct'), 2, True)}%, "
-                f"{_fmt_opt(wov.get('ci_high_pct'), 2, True)}%], "
-                f"p={_fmt_opt(wov.get('p_value'), 4)})"
-            )
+            lines.append(f"Overall, Rust against Java: {format_comparison(wov)}")
             lines.append("")
         lines.append(
-            "| Case | Cat | Runs | Rust med | Java med | Speedup | Rust p95 | Java p95 | Δ% | 95% CI | Status |"
+            "| Case | Cat | Runs | Rust med | Java med | Speedup | Rust p95 | Java p95 | Δ% |"
         )
-        lines.append("|---|---|---|---|---|---|---|---|---|---|---|")
+        lines.append("|---|---|---|---|---|---|---|---|---|")
         for r in warm:
             if r.get("error"):
-                lines.append(f"| `{r.get('case')}` | {r.get('category')} | ERROR {r.get('error')} |" + " |" * 8)
+                lines.append(f"| `{r.get('case')}` | {r.get('category')} | ERROR {r.get('error')} |" + " |" * 6)
                 continue
             lines.append(
                 f"| `{r.get('case')}` | {r.get('category')} | {r.get('runs')} | "
                 f"{_fmt_opt(r.get('rust_median_ms'))} ms | {_fmt_opt(r.get('java_median_ms'))} ms | "
                 f"{_fmt_opt(r.get('speedup'))}x | {_fmt_opt(r.get('rust_p95_ms'))} ms | "
-                f"{_fmt_opt(r.get('java_p95_ms'))} ms | {_fmt_opt(r.get('pct_delta'), 2, True)}% | "
-                f"[{_fmt_opt(r.get('ci_low_pct'), 2, True)}%, "
-                f"{_fmt_opt(r.get('ci_high_pct'), 2, True)}%] | "
-                f"{_CLASS_BADGE.get(r.get('classification', 'insufficient_data'), '⚪ noise')} |"
+                f"{_fmt_opt(r.get('java_p95_ms'))} ms | {_fmt_opt(r.get('pct_delta'), 2, True)}% |"
             )
         lines.append("")
 
@@ -642,13 +630,18 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--suite", type=Path, default=None, help="Optional route-suite routes.json")
     ap.add_argument("--preset", type=str, default=None, help="Optional corpus preset name (requires suite)")
     ap.add_argument("--threads", type=int, default=4)
-    ap.add_argument("--java-port", type=int, default=17778)
-    ap.add_argument("--rust-port", type=int, default=17779)
+    ap.add_argument("--java-port", type=int, default=None, help="Default: a free port")
+    ap.add_argument("--rust-port", type=int, default=None, help="Default: a free port")
     ap.add_argument("--tile-cache-mb", type=int, default=128)
     ap.add_argument("--concurrency-secs", type=float, default=6.0)
     ap.add_argument("--cold-starts", type=int, default=3, help="Repeated cold-start measurements")
     ap.add_argument("--seed", type=int, default=42, help="Seed for AB/BA interleaving")
-    ap.add_argument("--strict-parity", action="store_true", help="Exit non-zero if any route exceeds parity thresholds")
+    ap.add_argument(
+        "--strict-parity",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Exit non-zero if any route exceeds parity thresholds (failed requests always do)",
+    )
     ap.add_argument("--skip-bench", action="store_true", help="Run differential parity matrix only (skip warm/concurrency benchmarks)")
     ap.add_argument("--out", type=Path, default=None, help="Write JSON report to this path")
     ap.add_argument("--markdown-out", type=Path, default=None, help="Write Markdown report to this path")
@@ -700,14 +693,15 @@ def main(argv: list[str] | None = None) -> int:
         segments=args.segments.resolve(),
         profiles=args.profiles.resolve(),
         threads=args.threads,
-        java_port=args.java_port,
-        rust_port=args.rust_port,
+        java_port=args.java_port or allocate_free_port(),
+        rust_port=args.rust_port or allocate_free_port(),
         tile_cache_mb=args.tile_cache_mb,
         probe_case=cases[0],
     )
 
     try:
         print(f"=== 1. Cold-Start Benchmark ({args.cold_starts} runs, launch -> first HTTP 200 route) ===")
+        request_failures: list[str] = []
         rust_cold_samples: list[float] = []
         java_cold_samples: list[float] = []
         for i in range(args.cold_starts):
@@ -723,6 +717,7 @@ def main(argv: list[str] | None = None) -> int:
                         java_cold_samples.append(harness.start_java())
                         harness.stop_java()
                 except Exception as e:
+                    request_failures.append(f"cold start {side}, run {i}: {e}")
                     print(f"Cold start {side} failed on run {i}: {e}", file=sys.stderr)
             print(
                 f"  run {i + 1}/{args.cold_starts}: "
@@ -774,6 +769,7 @@ def main(argv: list[str] | None = None) -> int:
                     "java_error": j_err,
                 }
                 parity_results.append(entry)
+                request_failures.append(f"{case.name}: rust={r_err} java={j_err}")
                 print(f"{case.name:32s} ERROR rust={r_err} java={j_err}")
                 continue
 
@@ -872,7 +868,7 @@ def main(argv: list[str] | None = None) -> int:
 
             whdr = (
                 f"{'Case':32s} {'Cat':9s} {'Rust med':10s} {'Java med':10s} "
-                f"{'Speedup':8s} {'Rust p95':10s} {'Java p95':10s} {'Status':22s}"
+                f"{'Speedup':8s} {'Rust p95':10s} {'Java p95':10s}"
             )
             print(whdr)
             print("-" * len(whdr))
@@ -880,7 +876,6 @@ def main(argv: list[str] | None = None) -> int:
             for c in bench_cases:
                 r_times: list[float] = []
                 j_times: list[float] = []
-                pairs: list[tuple[float, float]] = []
                 errors: list[str] = []
                 for run_idx in range(c.bench_runs):
                     rust_first = _order_hash(args.seed, "warm", c.name, run_idx) % 2 == 0
@@ -898,7 +893,7 @@ def main(argv: list[str] | None = None) -> int:
                     if r_ms is not None and j_ms is not None:
                         r_times.append(r_ms)
                         j_times.append(j_ms)
-                        pairs.append((j_ms, r_ms))  # baseline Java, candidate Rust
+                request_failures.extend(f"{c.name} (warm): {e}" for e in errors)
                 if not r_times or not j_times:
                     warm_results.append(
                         {
@@ -916,10 +911,6 @@ def main(argv: list[str] | None = None) -> int:
                 r_med = r_st["median"]
                 j_med = j_st["median"]
                 speedup = j_med / r_med if r_med > 0 else 0.0
-                boot = paired_bootstrap_ci(pairs)
-                classification = classify_change(
-                    boot["pct_delta"], boot["ci_low_pct"], boot["ci_high_pct"], boot["p_value"], 5.0
-                )
                 case_median_pairs.append((j_med, r_med))
                 warm_results.append(
                     {
@@ -936,32 +927,17 @@ def main(argv: list[str] | None = None) -> int:
                         "rust_mean_ms": round(r_st["mean"], 2),
                         "java_mean_ms": round(j_st["mean"], 2),
                         "speedup": round(speedup, 2),
-                        "pct_delta": round(boot["pct_delta"], 3) if boot["pct_delta"] is not None else None,
-                        "ci_low_pct": round(boot["ci_low_pct"], 3) if boot["ci_low_pct"] is not None else None,
-                        "ci_high_pct": round(boot["ci_high_pct"], 3) if boot["ci_high_pct"] is not None else None,
-                        "p_value": boot["p_value"],
-                        "classification": classification,
+                        "pct_delta": round((r_med / j_med - 1.0) * 100.0, 3) if j_med > 0 else None,
                         "errors": errors,
                     }
                 )
                 print(
                     f"{c.name:32s} {c.category:9s} {r_med:7.2f} ms {j_med:7.2f} ms {speedup:6.2f}x "
-                    f"{r_st['p95']:7.2f} ms {j_st['p95']:7.2f} ms "
-                    f"{_CLASS_BADGE.get(classification, classification):22s}"
+                    f"{r_st['p95']:7.2f} ms {j_st['p95']:7.2f} ms"
                 )
-            if case_median_pairs:
-                boot_all = paired_bootstrap_ci(case_median_pairs)
-                warm_overall = {
-                    **boot_all,
-                    "n_cases": len(case_median_pairs),
-                    "classification": classify_change(
-                        boot_all["pct_delta"],
-                        boot_all["ci_low_pct"],
-                        boot_all["ci_high_pct"],
-                        boot_all["p_value"],
-                        5.0,
-                    ),
-                }
+            if case_median_pairs:  # baseline Java, candidate Rust
+                warm_overall = compare_latencies(case_median_pairs)
+                print(f"Overall: {format_comparison(warm_overall)}")
 
             print(
                 f"\n=== 4. Concurrent Throughput ({args.concurrency_secs:.0f}s per side, interleaved windows) ==="
@@ -1002,6 +978,8 @@ def main(argv: list[str] | None = None) -> int:
                     if j_conc["req_per_sec"] > 0
                     else 0.0
                 )
+                if rust_errs or java_errs:
+                    request_failures.append(f"{workers} workers: rust={rust_errs} java={java_errs} failed requests")
                 concurrency_results.append(
                     {"workers": workers, "rust": r_conc, "java": j_conc, "throughput_ratio": ratio}
                 )
@@ -1129,6 +1107,7 @@ def main(argv: list[str] | None = None) -> int:
             },
             "parity": parity_results,
             "parity_failures": parity_failures,
+            "request_failures": request_failures,
             "cold_first_hit": cold_first_hit,
             "warm_latency": warm_results,
             "warm_overall": warm_overall,
@@ -1146,12 +1125,17 @@ def main(argv: list[str] | None = None) -> int:
             args.markdown_out.write_text(md, encoding="utf-8")
             print(f"Wrote Markdown report to {args.markdown_out}")
 
-        if args.strict_parity and parity_failures:
-            print("\nSTRICT PARITY FAILED:", file=sys.stderr)
-            for f in parity_failures:
-                print(f"  - {f}", file=sys.stderr)
-            return 1
-        return 0
+        failed = False
+        for title, found in (
+            ("REQUESTS FAILED", request_failures),
+            ("STRICT PARITY FAILED", parity_failures if args.strict_parity else []),
+        ):
+            if found:
+                failed = True
+                print(f"\n{title}:", file=sys.stderr)
+                for f in found:
+                    print(f"  - {f}", file=sys.stderr)
+        return 1 if failed else 0
     finally:
         harness.cleanup()
 

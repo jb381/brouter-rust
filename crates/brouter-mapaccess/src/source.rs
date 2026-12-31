@@ -1484,4 +1484,91 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// A directory with one file whose first degree square holds a tile of `nodes[i]` nodes at
+    /// sub index `i`.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn tiles_of_sizes(name: &str, nodes: &[usize]) -> std::path::PathBuf {
+        let mut subs = vec![None; 1024];
+        for (sub, &count) in nodes.iter().enumerate() {
+            let (lon_idx, lat_idx) = (180 * 32 + sub as i32, 90 * 32);
+            let mut tile = brouter_codec::MicroCacheBuilder::new(lon_idx, lat_idx, 32);
+            let mut ids: Vec<u64> = (0..count as i32)
+                .map(|n| {
+                    let (dlon, dlat) = (n % 1_000, n / 1_000);
+                    brouter_util::RawCoord::new(lon_idx * 31_250 + dlon, lat_idx * 31_250 + dlat)
+                        .pack_id()
+                })
+                .collect();
+            ids.sort_by_key(|&id| tile.shrink_id(id));
+            ids.into_iter().for_each(|id| tile.finish_node(id));
+            subs[sub] = Some(tile.finish().encode().unwrap());
+        }
+        let mut squares: [Option<Vec<Option<Vec<u8>>>>; 25] = std::array::from_fn(|_| None);
+        squares[0] = Some(subs);
+        let file = crate::rd5_diff::write_rd5_container(11, 1_700_000_000, 3, &squares);
+        let dir = std::env::temp_dir().join(format!("tile-cache-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("E0_N0.rd5"), file).unwrap();
+        dir
+    }
+
+    /// What one entry costs on top of the tile itself.
+    #[cfg(not(target_arch = "wasm32"))]
+    const SLOT_BYTES: usize = 64;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn recently_used_tiles_outlive_unused_ones() {
+        let dir = tiles_of_sizes("recent", &[100; 6]);
+        let source = FileSegmentSource::new(&dir);
+        let file = source.open_osm_file(180, 90, None).unwrap().unwrap();
+        let size = file.read_tile(0).unwrap().unwrap().memory_bytes() + SLOT_BYTES;
+        // Room for four of the six equal tiles.
+        let source = source.with_tile_cache_bytes(4 * size);
+        let read = |sub| source.read_tile(&file, sub).unwrap().unwrap();
+        let first: Vec<_> = (0..4).map(read).collect();
+        read(4); // evicts tile 0
+        read(1); // uses tile 1 again
+        read(5); // must evict a tile that was not used since, not tile 1
+        assert_eq!(source.tile_cache_stats(), (4, 4 * size));
+        assert!(Arc::ptr_eq(&first[1], &read(1)), "the tile in use was evicted");
+        assert!(Arc::ptr_eq(&first[3], &read(3)), "more than needed was evicted");
+        assert!(!Arc::ptr_eq(&first[2], &read(2)), "the unused tile is still cached");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn cache_keeps_to_its_budget_and_takes_every_tile_that_fits() {
+        // The last tile is about 1.5 MiB, as large as a very dense city.
+        let nodes = [1, 2_000, 10, 500, 4_000, 90, 3, 1_200, 300_000];
+        let dir = tiles_of_sizes("budget", &nodes);
+        let plain = FileSegmentSource::new(&dir);
+        let file = plain.open_osm_file(180, 90, None).unwrap().unwrap();
+        let sizes: Vec<usize> = (0..nodes.len())
+            .map(|sub| file.read_tile(sub).unwrap().unwrap().memory_bytes() + SLOT_BYTES)
+            .collect();
+        let largest = *sizes.iter().max().unwrap();
+        assert!((1 << 20..2 << 20).contains(&largest), "{largest}");
+
+        // From one that just fits the largest tile to budgets that are split into shards. Each
+        // shard holds at least 2 MiB, so only tiles beyond that could ever be turned away.
+        for budget in [largest, largest + 20_000, 3 << 20, 4 << 20, 16 << 20, 128 << 20] {
+            let source = plain.clone().with_tile_cache_bytes(budget);
+            for sub in (0..nodes.len()).chain((0..nodes.len()).rev()) {
+                let read = || source.read_tile(&file, sub).unwrap().unwrap();
+                let tile = read();
+                assert!(Arc::ptr_eq(&tile, &read()), "tile {sub} not cached within {budget}");
+                let (entries, used) = source.tile_cache_stats();
+                assert!(used <= budget, "{used} bytes cached, budget {budget}");
+                assert!(entries > 0);
+            }
+            if budget >= 16 << 20 {
+                let all = (sizes.len(), sizes.iter().sum());
+                assert_eq!(source.tile_cache_stats(), all, "budget {budget}");
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

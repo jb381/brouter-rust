@@ -9,8 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **Safety net for routing changes**: Tests now compare more than 400 routes with stored answers, check the cheapest route with a second search algorithm, and limit memory use. `scripts/compare_routes.sh` and a new workflow compare real routes between two versions (`brouter-server`).
+- **Tests for everything a change can break**: Stored answers of the original BRouter 1.7.10, a second evaluator for profiles, damaged map files, a full or slow server, and memory leaks (`brouter-server`).
+- **Speed check for pull requests**: `scripts/compare_routes.sh --speed` counts the instructions and memory that real routes need, and pull requests fail if they grow. The web app has a limit for its download size.
 
 ### Changed
+- **Benchmarks measure routing**: The route benchmarks no longer measure cached answers, need a baseline to pass, and judge a change by its total time.
 - **Time for straight sections**: A section drawn as a straight line now counts with the profile's normal speed on flat ground. Before, 23 km took one second, so time and energy of such routes were too low (`brouter-core`).
 
 ### Fixed

@@ -215,9 +215,10 @@ fn bench_way_eval_uncached(c: &mut Criterion) {
             .expect("compile profile"),
         );
         group.bench_function(target, |b| {
-            b.iter_batched(
-                || WayEvaluator::new(Arc::clone(&profile)),
-                |mut ev| {
+            // A cloned profile starts with an empty shared way cache; an `Arc` clone would not.
+            b.iter_batched_ref(
+                || WayEvaluator::new(Arc::new(CompiledProfile::clone(&profile))),
+                |ev| {
                     let mut sum = 0.0f32;
                     for ab in &corpus {
                         let wb = ev.evaluate(false, ab);

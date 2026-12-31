@@ -29,8 +29,8 @@ use brouter_core::{EngineMode, OsmTrack, OutputFormat, RoutingEngine, format_tra
 use brouter_mapaccess::{FileSegmentSource, SegmentSource};
 use brouter_server::ProfileStore;
 use brouter_server::bench_stats::{
-    LatencyStats, MemorySnapshot, PairedBootstrapResult, RssSampler, Significance,
-    paired_bootstrap_ci, quantile, read_proc_memory_mb, sha256_hex, sha256_keyed_shuffle,
+    DEFAULT_THRESHOLD_PCT, LatencyComparison, LatencyStats, MemorySnapshot, RssSampler, Verdict,
+    compare_latencies, quantile, read_proc_memory_mb, sha256_hex, sha256_keyed_shuffle,
     stratified_indices,
 };
 use brouter_server::params::parse_route_params;
@@ -43,7 +43,6 @@ use serde::{Deserialize, Serialize};
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const REPORT_SCHEMA_VERSION: u32 = 2;
-const BOOTSTRAP_RESAMPLES: usize = 2000;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -63,11 +62,11 @@ struct Cli {
     #[arg(long, default_value = "fixtures/profiles2")]
     profiles: PathBuf,
 
-    /// List available corpus and built-in presets, then exit.
+    /// List the presets of the suite file, then exit.
     #[arg(long)]
     list_presets: bool,
 
-    /// Run a named preset (`smoke`, `quick`, `fast`, `medium`, `full`, or corpus alias).
+    /// Run a preset stored in the suite file, by name or alias.
     #[arg(long)]
     preset: Option<String>,
 
@@ -103,7 +102,8 @@ struct Cli {
     #[arg(long)]
     limit: Option<usize>,
 
-    /// Number of worker threads (1 = sequential latency benchmark, >1 = concurrent throughput).
+    /// Number of worker threads (1 = single-threaded latency, >1 = concurrent throughput, with
+    /// later legs of a route searched on an extra thread).
     #[arg(long, default_value_t = 1)]
     threads: usize,
 
@@ -163,15 +163,15 @@ struct Cli {
     #[arg(long)]
     compare_baseline: Option<PathBuf>,
 
-    /// Exit non-zero on statistically significant paired-bootstrap latency regression.
+    /// Exit non-zero if the overall verdict is slower (needs `--compare-baseline`).
     #[arg(long)]
     fail_on_regression: bool,
 
-    /// Minimum relative delta percent for bootstrap significance (default 5.0).
-    #[arg(long, default_value_t = 5.0)]
+    /// Smallest change in percent that counts as slower or faster.
+    #[arg(long, default_value_t = DEFAULT_THRESHOLD_PCT)]
     regression_threshold_pct: f64,
 
-    /// Exit non-zero on functional parity differences (IDs/status/metrics/hashes).
+    /// Exit non-zero on functional parity differences (needs `--compare-baseline`).
     #[arg(long)]
     fail_on_parity: bool,
 
@@ -491,126 +491,33 @@ struct ComparisonReport {
     status_regression_count: usize,
     status_fix_count: usize,
     parity: ParityReport,
-    overall: PairedBootstrapResult,
-    by_category: BTreeMap<String, PairedBootstrapResult>,
-    by_profile: BTreeMap<String, PairedBootstrapResult>,
+    overall: LatencyComparison,
+    by_category: BTreeMap<String, LatencyComparison>,
+    by_profile: BTreeMap<String, LatencyComparison>,
     top_regressions: Vec<RouteDelta>,
     top_improvements: Vec<RouteDelta>,
 }
 
-/// Built-in fallback presets used when the corpus does not define `presets` (or omits a preset).
-#[derive(Debug, Clone, Copy)]
-struct BuiltinPreset {
-    name: &'static str,
-    aliases: &'static [&'static str],
-    size: usize,
-    description: &'static str,
-}
-
-const BUILTIN_PRESETS: &[BuiltinPreset] = &[
-    BuiltinPreset {
-        name: "smoke",
-        aliases: &["tiny", "ci"],
-        size: 12,
-        description: "Tiny deterministic stratified smoke sample",
-    },
-    BuiltinPreset {
-        name: "quick",
-        aliases: &["pr", "default"],
-        size: 50,
-        description: "Quick deterministic stratified PR check",
-    },
-    BuiltinPreset {
-        name: "fast",
-        aliases: &["quickish"],
-        size: 100,
-        description: "Fast deterministic stratified subset",
-    },
-    BuiltinPreset {
-        name: "medium",
-        aliases: &["standard"],
-        size: 250,
-        description: "Medium deterministic stratified subset",
-    },
-    BuiltinPreset {
-        name: "full",
-        aliases: &["all", "complete"],
-        size: usize::MAX,
-        description: "Entire corpus",
-    },
-];
-
-fn find_builtin_preset(name: &str) -> Option<&'static BuiltinPreset> {
-    BUILTIN_PRESETS.iter().find(|preset| {
-        preset.name == name || preset.aliases.iter().any(|alias| alias == &name)
-    })
-}
-
-enum PresetSelection {
-    All,
-    Ids(Vec<String>),
-    Stratified { size: usize },
-}
-
-struct ResolvedPreset {
-    canonical_name: String,
-    selection: PresetSelection,
-}
-
-fn resolve_preset(suite: &RouteSuite, requested: &str) -> Result<ResolvedPreset, String> {
-    let found = suite.presets.iter().find(|(name, def)| {
-        name.as_str() == requested || def.aliases.iter().any(|alias| alias == requested)
-    });
-    if let Some((canonical, def)) = found {
-        let selection = if def.all {
-            PresetSelection::All
-        } else if !def.route_ids.is_empty() {
-            PresetSelection::Ids(def.route_ids.clone())
-        } else {
-            let size = def
-                .extra
-                .get("size")
-                .or_else(|| def.extra.get("max_routes"))
-                .or_else(|| def.extra.get("count"))
-                .and_then(serde_json::Value::as_u64)
-                .map(|n| n as usize)
-                .or_else(|| find_builtin_preset(requested).map(|p| p.size))
-                .or_else(|| find_builtin_preset(canonical).map(|p| p.size))
-                .ok_or_else(|| {
-                    format!(
-                        "preset `{requested}` has no `route_ids`, no `all: true`, and no `size` metadata"
-                    )
-                })?;
-            PresetSelection::Stratified { size }
-        };
-        return Ok(ResolvedPreset {
-            canonical_name: canonical.clone(),
-            selection,
-        });
-    }
-    if let Some(builtin) = find_builtin_preset(requested) {
-        let selection = if builtin.size == usize::MAX {
-            PresetSelection::All
-        } else {
-            PresetSelection::Stratified {
-                size: builtin.size,
-            }
-        };
-        return Ok(ResolvedPreset {
-            canonical_name: builtin.name.to_owned(),
-            selection,
-        });
-    }
-    let mut available: Vec<String> = suite.presets.keys().cloned().collect();
-    for builtin in BUILTIN_PRESETS {
-        if !available.iter().any(|name| name == builtin.name) {
-            available.push(builtin.name.to_owned());
-        }
-    }
-    Err(format!(
-        "unknown preset `{requested}` (available: {})",
-        available.join(", ")
-    ))
+/// Looks up a preset of the suite by name or alias. Returns its name and the route ids, or `None`
+/// for all routes.
+fn resolve_preset(
+    suite: &RouteSuite,
+    requested: &str,
+) -> Result<(String, Option<Vec<String>>), String> {
+    let (name, def) = suite
+        .presets
+        .iter()
+        .find(|(name, def)| {
+            name.as_str() == requested || def.aliases.iter().any(|alias| alias == requested)
+        })
+        .ok_or_else(|| {
+            let available: Vec<&str> = suite.presets.keys().map(String::as_str).collect();
+            format!(
+                "unknown preset `{requested}` (available: {})",
+                available.join(", ")
+            )
+        })?;
+    Ok((name.clone(), (!def.all).then(|| def.route_ids.clone())))
 }
 
 fn print_presets(suite: &RouteSuite) {
@@ -618,10 +525,8 @@ fn print_presets(suite: &RouteSuite) {
     for (name, def) in &suite.presets {
         let kind = if def.all {
             "all routes".to_owned()
-        } else if !def.route_ids.is_empty() {
-            format!("{} routes", def.route_ids.len())
         } else {
-            "deterministic stratified fallback".to_owned()
+            format!("{} routes", def.route_ids.len())
         };
         let aliases = if def.aliases.is_empty() {
             String::new()
@@ -629,26 +534,6 @@ fn print_presets(suite: &RouteSuite) {
             format!(" (aliases: {})", def.aliases.join(", "))
         };
         println!("  {name}{aliases}: {} [{kind}]", def.description);
-    }
-    for builtin in BUILTIN_PRESETS {
-        let exists = suite.presets.contains_key(builtin.name)
-            || suite
-                .presets
-                .values()
-                .any(|def| def.aliases.iter().any(|alias| alias == builtin.name));
-        if !exists {
-            let kind = if builtin.size == usize::MAX {
-                "all routes".to_owned()
-            } else {
-                format!("{} stratified routes", builtin.size)
-            };
-            println!(
-                "  {name} (built-in; aliases: {aliases}): {desc} [{kind}]",
-                name = builtin.name,
-                aliases = builtin.aliases.join(", "),
-                desc = builtin.description,
-            );
-        }
     }
 }
 
@@ -1012,6 +897,7 @@ struct ExecEnv<'a> {
     profiles: &'a ProfileStore,
     timeout_ms: u64,
     hash_output: bool,
+    leg_helper: bool,
 }
 
 fn execute_case(
@@ -1089,8 +975,10 @@ fn execute_case(
                 .with_tile_cache_bytes(env.fresh_cache_bytes),
         ),
     };
-    let engine =
-        RoutingEngine::new(source, compiled).with_leg_helper(Arc::new(|| Some(Box::new(()))));
+    let mut engine = RoutingEngine::new(source, compiled);
+    if env.leg_helper {
+        engine = engine.with_leg_helper(Arc::new(|| Some(Box::new(()))));
+    }
 
     enum StageOutcome {
         Ready {
@@ -1616,25 +1504,12 @@ fn build_comparison(
         });
     }
 
-    let overall = paired_bootstrap_ci(&all_pairs, BOOTSTRAP_RESAMPLES, seed, threshold_pct);
-    let by_category: BTreeMap<String, PairedBootstrapResult> = cat_pairs
-        .into_iter()
-        .map(|(k, pairs)| {
-            (
-                k,
-                paired_bootstrap_ci(&pairs, BOOTSTRAP_RESAMPLES, seed, threshold_pct),
-            )
-        })
-        .collect();
-    let by_profile: BTreeMap<String, PairedBootstrapResult> = prof_pairs
-        .into_iter()
-        .map(|(k, pairs)| {
-            (
-                k,
-                paired_bootstrap_ci(&pairs, BOOTSTRAP_RESAMPLES, seed, threshold_pct),
-            )
-        })
-        .collect();
+    let compare_group = |(name, pairs): (String, Vec<(f64, f64)>)| {
+        (name, compare_latencies(&pairs, threshold_pct, seed))
+    };
+    let overall = compare_latencies(&all_pairs, threshold_pct, seed);
+    let by_category = cat_pairs.into_iter().map(compare_group).collect();
+    let by_profile = prof_pairs.into_iter().map(compare_group).collect();
 
     route_deltas.sort_by(|a, b| {
         b.delta_pct
@@ -1690,27 +1565,13 @@ fn build_comparison(
     }
 }
 
-fn print_bootstrap_line(label: &str, result: &PairedBootstrapResult) {
-    println!(
-        "{label:<28} n={:<5} {:.2}ms -> {:.2}ms ({:+.2}%) CI95=[{:+.2}%, {:+.2}%] p={:.4} [{}]",
-        result.n_pairs,
-        result.baseline_median_ms,
-        result.candidate_median_ms,
-        result.delta_pct,
-        result.ci_low_pct,
-        result.ci_high_pct,
-        result.p_value,
-        result.significance.badge()
-    );
-}
-
 fn print_comparison(cmp: &ComparisonReport) {
     println!("\n=== Baseline Comparison vs {} ===", cmp.baseline_path);
     println!(
         "Throughput: {:.2} -> {:.2} routes/s ({:+.2}%)",
         cmp.baseline_routes_per_sec, cmp.current_routes_per_sec, cmp.throughput_change_pct
     );
-    print_bootstrap_line("Overall", &cmp.overall);
+    println!("Overall {}", cmp.overall);
     println!(
         "Functional parity: missing_ids={}, extra_ids={}, status_regressions={}, status_fixes={}, metric_mismatches={}",
         cmp.missing_ids.len(),
@@ -1753,13 +1614,13 @@ fn print_comparison(cmp: &ComparisonReport) {
     if !cmp.by_category.is_empty() {
         println!("\n--- By Category ---");
         for (name, result) in &cmp.by_category {
-            print_bootstrap_line(name, result);
+            println!("{name:<28} {result}");
         }
     }
     if !cmp.by_profile.is_empty() {
         println!("\n--- By Profile ---");
         for (name, result) in &cmp.by_profile {
-            print_bootstrap_line(name, result);
+            println!("{name:<28} {result}");
         }
     }
     if !cmp.top_regressions.is_empty() {
@@ -1834,22 +1695,11 @@ fn render_stats_md(md: &mut String, map: &BTreeMap<String, LatencyStats>) {
     md.push('\n');
 }
 
-fn render_bootstrap_md(md: &mut String, heading: &str, map: &BTreeMap<String, PairedBootstrapResult>) {
+fn render_groups_md(md: &mut String, heading: &str, map: &BTreeMap<String, LatencyComparison>) {
     md.push_str(&format!("### {heading}\n\n"));
-    md.push_str("| Group | Pairs | Baseline p50 | Candidate p50 | Delta % | 95% CI | p-value | Significance |\n");
-    md.push_str("|---|---:|---:|---:|---:|---|---:|---|\n");
-    for (k, r) in map {
-        md.push_str(&format!(
-            "| `{k}` | {} | {:.2} ms | {:.2} ms | {:+.2}% | [{:+.2}%, {:+.2}%] | {:.4} | `{}` |\n",
-            r.n_pairs,
-            r.baseline_median_ms,
-            r.candidate_median_ms,
-            r.delta_pct,
-            r.ci_low_pct,
-            r.ci_high_pct,
-            r.p_value,
-            r.significance.badge()
-        ));
+    md.push_str("| Group | Comparison |\n|---|---|\n");
+    for (name, result) in map {
+        md.push_str(&format!("| `{name}` | {result} |\n"));
     }
     md.push('\n');
 }
@@ -1867,18 +1717,7 @@ fn render_comparison_md(md: &mut String, cmp: &ComparisonReport) {
         "- **Throughput:** {:.2} -> {:.2} routes/s ({:+.2}%)\n",
         cmp.baseline_routes_per_sec, cmp.current_routes_per_sec, cmp.throughput_change_pct
     ));
-    md.push_str(&format!(
-        "- **Overall paired bootstrap:** n={}, {:.2} -> {:.2} ms, delta={:+.2}% (95% CI [{:+.2}%, {:+.2}%], p={:.4}) **{}** ({})\n",
-        cmp.overall.n_pairs,
-        cmp.overall.baseline_median_ms,
-        cmp.overall.candidate_median_ms,
-        cmp.overall.delta_pct,
-        cmp.overall.ci_low_pct,
-        cmp.overall.ci_high_pct,
-        cmp.overall.p_value,
-        cmp.overall.significance.badge(),
-        cmp.overall.significance.label(),
-    ));
+    md.push_str(&format!("- **Overall:** {}\n", cmp.overall));
     md.push_str(&format!(
         "- **IDs:** missing={} extra={} | **Status:** regressions={} fixes={}\n",
         cmp.missing_ids.len(),
@@ -1949,10 +1788,10 @@ fn render_comparison_md(md: &mut String, cmp: &ComparisonReport) {
     }
 
     if !cmp.by_category.is_empty() {
-        render_bootstrap_md(md, "By Category", &cmp.by_category);
+        render_groups_md(md, "By Category", &cmp.by_category);
     }
     if !cmp.by_profile.is_empty() {
-        render_bootstrap_md(md, "By Profile", &cmp.by_profile);
+        render_groups_md(md, "By Profile", &cmp.by_profile);
     }
 
     if !cmp.top_regressions.is_empty() {
@@ -2156,33 +1995,17 @@ fn select_routes(suite: &RouteSuite, cli: &Cli) -> Result<(Vec<RouteCase>, Optio
 
     let mut resolved_preset_name: Option<String> = None;
     if let Some(requested) = &cli.preset {
-        let preset = resolve_preset(suite, requested)?;
-        resolved_preset_name = Some(preset.canonical_name);
-        match preset.selection {
-            PresetSelection::All => {}
-            PresetSelection::Ids(ids) => {
-                let id_set: HashSet<&str> = ids.iter().map(String::as_str).collect();
-                let known_ids: HashSet<&str> = suite.routes.iter().map(|r| r.id.as_str()).collect();
-                for id in &ids {
-                    if !known_ids.contains(id.as_str()) {
-                        eprintln!(
-                            "warning: preset `{requested}` references missing route id `{id}`"
-                        );
-                    }
+        let (name, ids) = resolve_preset(suite, requested)?;
+        resolved_preset_name = Some(name);
+        if let Some(ids) = ids {
+            let id_set: HashSet<&str> = ids.iter().map(String::as_str).collect();
+            let known_ids: HashSet<&str> = suite.routes.iter().map(|r| r.id.as_str()).collect();
+            for id in &ids {
+                if !known_ids.contains(id.as_str()) {
+                    eprintln!("warning: preset `{requested}` references missing route id `{id}`");
                 }
-                selected.retain(|r| id_set.contains(r.id.as_str()));
             }
-            PresetSelection::Stratified { size } => {
-                let strata: Vec<(String, String)> = selected
-                    .iter()
-                    .map(|r| (r.category.clone(), r.profile.clone()))
-                    .collect();
-                let count = size.min(selected.len());
-                let order = stratified_indices(&strata, count, cli.seed);
-                let picked: Vec<RouteCase> =
-                    order.into_iter().map(|idx| selected[idx].clone()).collect();
-                selected = picked;
-            }
+            selected.retain(|r| id_set.contains(r.id.as_str()));
         }
     }
 
@@ -2262,6 +2085,14 @@ fn main() -> ExitCode {
         eprintln!("error: --strict-parity requires output hashing (remove --no-hash-output)");
         return ExitCode::FAILURE;
     }
+    if (cli.fail_on_regression || cli.fail_on_parity || cli.strict_parity)
+        && cli.compare_baseline.is_none()
+    {
+        eprintln!(
+            "error: --fail-on-regression, --fail-on-parity and --strict-parity need --compare-baseline"
+        );
+        return ExitCode::from(2);
+    }
 
     // Read/parse the baseline up front so unreadable or malformed baselines fail immediately.
     let baseline = if let Some(path) = &cli.compare_baseline {
@@ -2327,6 +2158,7 @@ fn main() -> ExitCode {
         profiles: profiles.as_ref(),
         timeout_ms: cli.timeout_ms,
         hash_output,
+        leg_helper: threads > 1,
     };
 
     if !cli.quiet {
@@ -2634,25 +2466,10 @@ fn main() -> ExitCode {
     let mut gate_failures: Vec<String> = Vec::new();
     if let Some(cmp) = &report.comparison {
         if cli.fail_on_regression {
-            let mut regressions = Vec::new();
-            if cmp.overall.significance == Significance::SignificantRegression {
-                regressions.push("overall".to_owned());
-            }
-            for (name, res) in &cmp.by_category {
-                if res.significance == Significance::SignificantRegression {
-                    regressions.push(format!("category:{name}"));
-                }
-            }
-            for (name, res) in &cmp.by_profile {
-                if res.significance == Significance::SignificantRegression {
-                    regressions.push(format!("profile:{name}"));
-                }
-            }
-            if !regressions.is_empty() {
-                gate_failures.push(format!(
-                    "significant latency regression detected in {}",
-                    regressions.join(", ")
-                ));
+            if cmp.overall.n_pairs == 0 {
+                gate_failures.push("no route succeeded in both runs".to_owned());
+            } else if cmp.overall.verdict == Verdict::Slower {
+                gate_failures.push(format!("latency regression, {}", cmp.overall));
             }
         }
         if (cli.fail_on_parity || cli.strict_parity)
@@ -2741,15 +2558,12 @@ fn main() -> ExitCode {
     for failure in &gate_failures {
         eprintln!("Gate failure: {failure}");
     }
-    let mut failed = !gate_failures.is_empty() || calibrate_failed;
-    if calibrating {
-        if report.overall.fail > 0 && !cli.allow_partial_calibrate {
-            failed = true;
-        }
-    } else if report.overall.fail > 0 {
-        failed = true;
-    }
-    if failed {
+    // Failed routes fail the run, except in a calibration that allows them and compares nothing.
+    let failures_allowed = calibrating && cli.allow_partial_calibrate && baseline.is_none();
+    if !gate_failures.is_empty()
+        || calibrate_failed
+        || (report.overall.fail > 0 && !failures_allowed)
+    {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS

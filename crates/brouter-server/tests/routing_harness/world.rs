@@ -118,7 +118,7 @@ pub struct Restriction {
     pub to: RawCoord,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct World {
     pub nodes: Vec<Node>,
     pub edges: Vec<Edge>,
@@ -181,14 +181,32 @@ fn road_tags(line: usize, vertical: bool, rng: &mut Rng) -> Tags {
 }
 
 impl World {
+    /// A map of its own: a motorway heading east from the center, with an exit on the right and
+    /// one on the left.
+    pub fn motorway() -> Self {
+        let mut world = Self::default();
+        let mut taken = HashSet::new();
+        let oneway = |highway| vec![("highway", highway), ("oneway", "yes")];
+        let main: Vec<usize> =
+            (0..6).map(|i| world.add_node(offset(CENTER, i * 6_000, 0), &mut taken)).collect();
+        for pair in main.windows(2) {
+            world.add_edge(pair[0], pair[1], oneway("motorway"));
+        }
+        for (exit, side) in [(1, -1), (3, 1)] {
+            let from = world.nodes[main[exit]].coord;
+            // The ramp splits after 20 m, so two instructions follow each other closely.
+            let mut node = |x, y| world.add_node(offset(from, x, side * y), &mut taken);
+            let [fork, other, end] = [node(250, 90), node(4_000, 700), node(3_000, 4_000)];
+            world.add_edge(main[exit], fork, oneway("motorway_link"));
+            world.add_edge(fork, other, oneway("motorway_link"));
+            world.add_edge(fork, end, oneway("motorway_link"));
+        }
+        world
+    }
+
     pub fn build(seed: u64) -> Self {
         let mut rng = Rng::new(seed);
-        let mut world = Self {
-            nodes: Vec::new(),
-            edges: Vec::new(),
-            restrictions: Vec::new(),
-            islands: Vec::new(),
-        };
+        let mut world = Self::default();
         let mut taken = HashSet::new();
         world.add_grid(&mut rng, &mut taken);
         world.add_dead_ends(&mut rng, &mut taken);
@@ -422,6 +440,15 @@ impl World {
 
     /// Encodes the region as `.rd5` files, sorted by name.
     pub fn encode(&self, lookups: &LookupMetadata) -> Vec<(String, Vec<u8>)> {
+        self.encode_with_heights(lookups, 3)
+    }
+
+    /// `arc_seconds` tells how fine the heights are. Climbs are filtered differently for 1.
+    pub fn encode_with_heights(
+        &self,
+        lookups: &LookupMetadata,
+        arc_seconds: u8,
+    ) -> Vec<(String, Vec<u8>)> {
         let cell_of = |c: RawCoord| (c.ilon / CELL, c.ilat / CELL);
         let ends = self.edge_ends();
         let mut cells: BTreeMap<(i32, i32), Vec<usize>> = BTreeMap::new();
@@ -491,8 +518,12 @@ impl World {
             .into_iter()
             .map(|(name, squares)| {
                 let name = format!("{}.rd5", name.trim_end_matches(".rd5"));
-                let data =
-                    write_rd5_container(lookups.lookup_version, 1_700_000_000, 3, &squares);
+                let data = write_rd5_container(
+                    lookups.lookup_version,
+                    1_700_000_000,
+                    arc_seconds,
+                    &squares,
+                );
                 (name, data)
             })
             .collect()

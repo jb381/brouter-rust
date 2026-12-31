@@ -1,0 +1,9 @@
+[
+  {"name": "minority_much_slower", "groups": [[60, 100, 100], [40, 100, 150]], "verdict": "slower", "expected": [20.0, 15.5, 25.0, 17.607902252, 13.393533913, 22.474487139]},
+  {"name": "everything_5_percent_slower", "groups": [[50, 100, 105], [50, 20, 21]], "verdict": "slower", "expected": [5.0, 5.0, 5.0, 5.0, 5.0, 5.0]},
+  {"name": "everything_faster", "groups": [[10, 100, 70], [10, 1000, 700]], "verdict": "faster", "expected": [-30.0, -30.0, -30.0, -30.0, -30.0, -30.0]},
+  {"name": "pure_noise", "groups": [[10, 100, 101], [10, 100, 99], [10, 100, 100.5], [10, 100, 99.5]], "verdict": "same", "expected": [0.0, -0.25, 0.2375, -0.003125084, -0.252625069, 0.23438358]},
+  {"name": "too_noisy", "groups": [[5, 100, 60], [5, 100, 160]], "verdict": "inconclusive", "expected": [10.0, -20.0, 40.0, -2.020410289, -26.996278973, 31.500146361]},
+  {"name": "long_routes_slower_short_faster", "groups": [[90, 10, 9], [10, 1000, 1200]], "verdict": "slower", "expected": [17.52293578, 14.193548387, 18.503562945, -7.373259193, -8.958362827, -5.760557709]},
+  {"name": "one_route", "groups": [[1, 100, 200]], "verdict": "inconclusive", "expected": [100.0, 100.0, 100.0, 100.0, 100.0, 100.0]}
+]

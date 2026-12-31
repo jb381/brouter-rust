@@ -5,26 +5,45 @@ the performance of `brouter-rust`. It covers the route-suite corpus, native and 
 runners, head-to-head Java comparison, Criterion microbenchmarks, the map-creator
 pipeline, the Web UI performance suite, and the CI benchmark workflow.
 
-## Do the routes stay the same?
+## Did my change break, slow down, or bloat anything?
 
-Work on speed or memory must not change a single route. Three checks answer that. The first two
-run with `cargo test --workspace` and need no downloads.
+```bash
+cargo test --workspace                    # correct?       about 1 minute, no downloads
+scripts/fetch_test_segments.sh            # once, about 760 MB of maps
+scripts/compare_routes.sh --speed         # same real routes, and no slower? about 5 minutes
+```
 
-| Check | Map | Runs | Finds |
-|---|---|---|---|
-| `routing_harness` test | Made-up region, Dreieich | `cargo test`, every pull request | Changed routes, routes that are not the cheapest, caches or threads that influence a route |
-| `route_memory` test | Made-up region | `cargo test`, every pull request | More memory, more allocations, more map tiles read |
-| `scripts/compare_routes.sh` | Four real map files | By hand, and on pull requests that touch routing | Changed routes on real roads |
+The second command compares the working tree with the commit where the branch left `main` and
+ends with a clear answer. Pull requests run both. What is protected, and by what:
+
+| What | Check | Fails if |
+|---|---|---|
+| Routes, times, energy, turn instructions, output files | `routing_harness` test, stored answers | anything changes |
+| Cheapest route | `routing_harness` test, second search algorithm on five regions | the cost is not the lowest possible |
+| Agreement with the original BRouter | `routing_harness` test, stored answers of Java BRouter 1.7.10 | the original finds a better route, or other numbers on the same path |
+| Routes on real roads | `scripts/compare_routes.sh`, Route Comparison workflow | anything changes, without the label `routes-change` |
+| CPU work | `--speed`, Route Comparison workflow | 0.5 % more instructions in total or 2 % for one kind of route, without the label `slower-ok` |
+| Memory | `route_memory` test; `--speed` with real maps | 3 % more memory or allocations on the made-up map; 10 % more peak memory on real ones |
+| Map reading | `route_memory` test | 3 % more tiles or bytes read |
+| Road ratings from profiles | `reference_evaluator` test, second evaluator | any value differs |
+| Damaged map files | `damaged_maps` test | a crash, an endless search, huge allocations, or wrong data without an error |
+| Server under load: queue, time limits, cancelling, caches | `service_limits` test | a worker is lost, a cache stops working, a limit is ignored |
+| Memory leaks | `soak_memory` test | memory grows from round to round |
+| Download size of the web app | CI, web UI job | above the limits in `ci.yml` |
+
+Times are not on this list on purpose. On a shared machine they vary by 10 % and more between two
+runs of the same program. The number of executed instructions varies by about 0.02 %.
 
 ### Expected routes
 
 `fixtures/golden/routes.json` has one line per request: distance, cost, ascent, time, energy,
 number of points and turns, and hashes of the path and of the whole response. The requests in
 `crates/brouter-server/tests/routing_harness/cases.rs` cover 15 profiles, alternatives, avoided
-areas, all output formats and turn instruction modes, tours, round trips, profile settings, and
-stops in odd places. They run with the map in memory, with a large and a tiny tile cache, from
-four threads at once, with a second thread that helps with later parts of a route, and through the
-HTTP server with its route cache. All of them must give exactly the stored answers.
+areas, all output formats and turn instruction modes, tours, round trips, profile settings,
+motorway exits, finer height data, and stops in odd places. They run with the map in memory, with
+a large and a tiny tile cache, from four threads at once, with a second thread that helps with
+later parts of a route, and through the HTTP server with its route cache. All of them must give
+exactly the stored answers.
 
 If a test fails, it says how many routes changed and in what way: a different path, the same
 path with different numbers, or only a different text. If you want that change, accept it:
@@ -51,34 +70,53 @@ searches the same region with a second, simple algorithm that shares no code wit
 except the table of meters per degree. Both must find exactly the same cost. This covers road
 types, one-way streets, turn restrictions, turn costs, barriers, and avoided areas, but not
 elevation and not the car model: there the engine uses the same shortcuts as the original
-BRouter, which do not always find the optimum.
+BRouter, which do not always find the optimum. Four more regions, built from other seeds, catch
+mistakes that need an arrangement of roads the main region lacks.
+
+### The original BRouter
+
+`fixtures/golden/java.json` has the answers of the original BRouter 1.7.10 to the same requests, so
+the comparison runs without Java. Both programs differ in known ways, listed at the top of
+`java.rs`. The test therefore checks what must hold anyway: every stop is placed at least as close,
+no route costs more than 1 % more (3 % for alternatives), and on the same path the distance and
+number of points are equal and time and energy agree. After adding requests, ask Java again:
+
+```bash
+scripts/record_java_answers.py            # needs Docker, takes about a minute
+```
 
 ### Memory
 
 `fixtures/golden/route-memory.json` has the peak memory, the allocated bytes, the number of
-allocations, and the number of map tiles read for ten routes. These numbers do not depend on how
-fast or busy a machine is. The test fails if one of them grows by more than 10 %. If a number
+allocations, and the map tiles and bytes read for ten routes. These numbers do not depend on how
+fast or busy a machine is. The test fails if one of them grows by more than 3 %. If a number
 gets better, accept it so that the gain is kept:
 
 ```bash
 cargo test -p brouter-server --test route_memory -- --ignored accept_current_memory
 ```
 
-It does not measure run time. For that, use the benchmarks below, for example
-`cargo bench -p brouter-server --bench region_bench`, which uses the same region.
-
-### Real roads
+### Real roads and speed
 
 ```bash
-scripts/fetch_test_segments.sh                  # once, about 760 MB
-scripts/compare_routes.sh                       # working tree against origin/main
-scripts/compare_routes.sh --preset full v1.3.0  # all 1,528 routes against a release
+scripts/compare_routes.sh                         # routes only
+scripts/compare_routes.sh --speed                 # also instructions, time, and memory
+scripts/compare_routes.sh --preset full v1.3.0    # all 1,528 routes against a release
 ```
 
 The script builds both versions, calculates the same routes with both, and fails if an answer
-differs in a single byte. The `Route Comparison` workflow does the same with the `quick` preset.
-If a pull request also changes `fixtures/golden/routes.json`, the workflow only warns, because
-the change is visible in the review.
+differs in a single byte. With `--speed` it also runs 25 routes of all kinds in
+[valgrind](https://valgrind.org) and compares the number of executed instructions. Install valgrind
+for this (`apt install valgrind`); without it, only times are compared, and these are only as good
+as the machine is idle.
+
+Instructions do not show everything: a change that jumps around in memory more can be slower with
+the same number of instructions. The times in the output give a hint. To be sure, run it on an idle
+machine with `--rounds 20`, and see the benchmarks below for single functions.
+
+The Route Comparison workflow runs the same script for every pull request that touches routing. If a
+difference is intended, add the label `routes-change` or `slower-ok`. The label stays visible, so
+the review sees that something changed on purpose.
 
 ## 1. Quick-Reference Decision Table
 
@@ -178,7 +216,8 @@ Key options:
     (`--tile-cache-mib`).
   - `tile-disabled` disables the micro-tile LRU (`0` MiB cache).
   - `cold-source` creates a fresh `FileSegmentSource` per route.
-- `--threads 1` measures sequential latency; `>1` measures concurrent throughput.
+- `--threads 1` measures sequential latency on a single thread; `>1` measures concurrent
+  throughput and lets an extra thread search later legs of a route.
 - `--json-out` writes schema v2 JSON; `--markdown-out` writes the Markdown summary.
 - `--timeout-ms`, `--fail-fast`, `--quiet`, `--hash-output` (default enabled) and
   `--no-hash-output` are also available.
@@ -200,16 +239,17 @@ distance bucket.
   --markdown-out /tmp/route-suite-new.md
 ```
 
-- `--compare-baseline <json>` (accepts schema v1 or v2 reports) aggregates per-route
-  medians, computes a paired bootstrap (2,000 resamples seeded by `--seed`) with 95%
-  confidence intervals and p-values, and reports significance badges globally, by
-  category, and by profile. It also reports top 10 regressions/improvements,
-  throughput change, missing/extra route IDs, status regressions/fixes, and functional
-  parity across route metrics and output hashes.
-- `--regression-threshold-pct` sets the minimum relative delta for significance
-  (default `5.0`).
-- `--fail-on-regression` exits nonzero when the overall, any category, or any profile
-  comparison is a statistically significant regression.
+- `--compare-baseline <json>` (accepts schema v1 or v2 reports) takes the median of each route's
+  trials and compares two numbers: the total time of all routes, and the geometric mean of the
+  change per route. Each comes with a 95 % interval (2,000 bootstrap resamples of routes, seeded by
+  `--seed`). The first catches a few slow routes getting slower, the second many fast ones. It also
+  reports the top 10 changes, missing or extra routes, and functional parity.
+- The verdict is `slower` or `faster` if the interval of either number excludes 0 and the change is
+  at least `--regression-threshold-pct` (default `5.0`), `inconclusive` if the interval is wider
+  than that, and `same` otherwise. `run_route_suite.py` and `bench_vs_java.py` use the same rules;
+  `scripts/bench_verdict_vectors.json` keeps the implementations in step.
+- `--fail-on-regression` exits nonzero if the overall verdict is `slower`. Results per category and
+  profile are only information. All gates need `--compare-baseline`.
 - `--fail-on-parity` exits nonzero on missing/extra IDs, status regressions, or metric
   mismatches. `--strict-parity` upgrades parity checks to require byte-for-byte
   `formatted_sha256` equality (missing hashes on either side count as mismatches) and
@@ -220,8 +260,9 @@ distance bucket.
 ## 5. HTTP Runner & Interleaved A/B Binary Comparison (`scripts/run_route_suite.py`)
 
 Runs the corpus against any BRouter-compatible HTTP server. With no `--url`, it
-auto-starts a local `brouter serve` process (default `--bin target/release/brouter`,
-`--port 17781`).
+auto-starts a local `brouter serve` process (default `--bin target/release/brouter`) on a free
+port. The server runs without its cache for finished routes, so repeated requests are really
+calculated again. If you start a server yourself for `--url`, give it `--route-cache-mb 0`.
 
 ```bash
 # Single-target HTTP run (auto-started local brouter serve)
@@ -271,13 +312,11 @@ Key options:
   `--offset`, `--id-prefix`, `--limit`, `--seed`, `--shuffle [seed]`.
 - `--compare <previous.json>` compares a single-target run against a saved JSON
   report. A/B runs compare baseline vs candidate automatically.
-- Comparison reports use paired bootstrap 95% confidence intervals and p-values with
-  significance classifications/badges (`🟢 speedup`, `🔴 regression`, `⚪ noise`,
-  `⚠️ insufficient data`).
-- Gates: `--fail-on-regression` exits nonzero on a significant overall regression;
-  `--fail-on-parity` exits nonzero on parity differences. `--strict-parity` enables
-  byte-for-byte `formatted_sha256` parity comparison (pair it with `--fail-on-parity`
-  to gate). `--regression-threshold-pct` defaults to `5.0`.
+- `--baseline-profiles` gives the baseline its own profiles, for a change that includes profiles.
+- Gates, all of which need a baseline: `--fail-on-regression` exits nonzero if the overall verdict
+  is `slower` (see section 4), `--fail-on-parity` on parity differences. `--strict-parity` requires
+  the same response byte for byte and implies `--fail-on-parity`.
+  `--regression-threshold-pct` defaults to `5.0`.
 
 JSON reports are schema v2 with `mode: "single"` or `mode: "ab"`; Markdown reports
 include metadata, tables by category/profile/distance bucket, stage timings, memory,
@@ -299,12 +338,11 @@ python3 scripts/bench_vs_java.py \
   --threads 4 --cold-starts 3 --concurrency-secs 6 \
   --out /tmp/java-bench.json --markdown-out /tmp/java-bench.md
 
-# Corpus preset differential run with strict parity gate
+# Corpus preset
 python3 scripts/bench_vs_java.py \
   --rust-bin target/release/brouter \
   --java-dir /path/to/java-brouter \
   --suite fixtures/route-suite/routes.json --preset quick \
-  --strict-parity \
   --out /tmp/java-quick.json --markdown-out /tmp/java-quick.md
 ```
 
@@ -319,18 +357,18 @@ What it measures:
   filtered/plain ascend, cost, time, energy, voice hints, geometry distance metrics,
   and canonical geometry SHA-256.
 - **Interleaved warm-cache latency**: randomized AB/BA trials (classic cases run 10
-  short / 7 medium / 3 long; corpus cases run 3 normal, 2 long, 1 ultra) with paired
-  bootstrap 95% CI, p-values, and significance badges.
+  short / 7 medium / 3 long; corpus cases run 3 normal, 2 long, 1 ultra), judged as in section 4.
 - **Concurrent throughput**: two interleaved windows at 1, 4, and 8 workers
   with `--concurrency-secs` (default `6.0`) in total per side.
 - **Memory**: idle, warm, steady median, and peak.
 - **Parity gates**: length/cost within 0.25%, filtered/plain ascent within max(5 m,
   2%), energy within max(10 J, 3%), time within 3% (except `straight` cases), voice
   hints for `timode` cases, geometry median ≤ 350 m / max ≤ 1000 m, and canonical
-  geometry SHA-256 match. `--strict-parity` exits nonzero on failures.
+  geometry SHA-256 match. The script exits nonzero on failures; `--no-strict-parity` tolerates
+  parity differences, but not failed requests.
   `--skip-bench` skips the warm-cache latency and concurrent-throughput benchmarks
   (cold-start and parity measurements still run).
-- Options: `--threads`, `--tile-cache-mb`, `--seed`, `--java-port`, `--rust-port`,
+- Options: `--threads`, `--tile-cache-mb`, `--seed`,
   `--profiles`, `--segments`, `--out`, `--markdown-out`.
 
 ## 7. Rust Microbenchmarks (Criterion)
@@ -433,7 +471,9 @@ routing, and drawing on the map. The browser test guide explains the report and 
 ## 10. CI Benchmark Workflow
 
 Start it by hand under **Actions → Route Suite Benchmark → Run workflow**
-([`route-suite-bench.yml`](../.github/workflows/route-suite-bench.yml)).
+([`route-suite-bench.yml`](../.github/workflows/route-suite-bench.yml)). It is for detailed
+numbers; the checks for pull requests are in
+[the overview](#did-my-change-break-slow-down-or-bloat-anything).
 
 | Input | Default | Purpose |
 |---|---|---|
@@ -441,13 +481,12 @@ Start it by hand under **Actions → Route Suite Benchmark → Run workflow**
 | `trials` | `2` | Trials per route (native + A/B runners) |
 | `warmup` | `all` | Untimed warmup (`all` or count) |
 | `threads` | `4` | Server/worker threads |
-| `cache_mode` | `warm` | Native cache mode: `warm` / `tile-disabled` / `cold-source` |
+| `cache_mode` | `warm` | `warm` / `tile-disabled` / `cold-source` (a new server per trial in the A/B run) |
 | `category` | empty | Optional category filter |
 | `profile` | empty | Optional profile filter |
-| `baseline_run_id` | empty | Download `route-suite-benchmark-report` JSON/Markdown from a previous workflow run |
 | `baseline_ref` | empty | Build a baseline git ref in `baseline-src/` and run an interleaved A/B comparison |
-| `strict_parity` | `false` | Fail if any output differs by a byte |
-| `fail_on_regression` | `false` | Gate on significant paired-bootstrap regression |
+| `strict_parity` | `false` | Require the same output byte for byte (needs `baseline_ref`) |
+| `fail_on_regression` | `false` | Fail if the overall verdict is `slower` (needs `baseline_ref`) |
 | `run_criterion` | `false` | Run optional Criterion microbenchmark job |
 | `run_map_creator` | `false` | Run optional map-creator Dreieich benchmark job |
 
@@ -455,7 +494,7 @@ The run's summary page shows the reports. They are also kept as artifacts for 30
 
 | Artifact | Created |
 |---|---|
-| `route-suite-benchmark-report` | Always. Use the run's ID as `baseline_run_id` to compare a later run with it. |
-| `route-suite-ab-report` | With `baseline_ref`. More reliable, because both versions run on the same machine in turns. |
+| `route-suite-benchmark-report` | Always |
+| `route-suite-ab-report` | With `baseline_ref`. Both versions run on the same machine in turns. |
 | `criterion-benchmark-report` | With `run_criterion` |
 | `map-creator-benchmark-report` | With `run_map_creator` |
