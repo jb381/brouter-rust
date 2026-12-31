@@ -118,7 +118,10 @@ select { cursor: pointer; }
 .nav-stats > span { display: flex; flex-direction: column; }
 .nav-stats small { color: var(--muted); font: 550 11px/1.45 var(--font); }
 .nav-stats { color: var(--text); font: 650 16px/1.35 var(--font); font-variant-numeric: tabular-nums; white-space: nowrap; }
-.nav-stat-strong { font-weight: 700; color: var(--text); }
+.nav-stat-strong { font-weight: 700; }
+/* The old route's details step back while a new one is calculated. The delay skips quick answers. */
+.nav-stats[aria-busy="true"] { color: var(--muted); transition: color 0s .15s; }
+.route-summary[aria-busy="true"] { opacity: .65; transition: opacity 0s .15s; }
 .spinner {
   width: 12px;
   height: 12px;
