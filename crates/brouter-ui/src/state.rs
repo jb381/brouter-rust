@@ -12,7 +12,7 @@ use serde::de::DeserializeOwned;
 
 use crate::api::{
     ComputedRoute, NogoCircle, NogoPolygon, ProfileSummary, SegmentInfo, WaypointPt,
-    find_via_insert_index,
+    find_via_insert_index, is_retryable_error,
 };
 use crate::enrichment::{
     FoundPlaces, OsmPoi, PinnedPoi, PoiCategory, PoiSearch, RouteWeatherReport, route_areas_touch,
@@ -111,6 +111,8 @@ pub struct UiState {
     pub wasm_status: RwSignal<Option<String>>,
     pub backend_user_gen: RwSignal<u64>,
     pub skip_next_route_calc: RwSignal<bool>,
+    /// Calculates the same route again without rebuilding the stop list.
+    pub route_retry: Trigger,
     pub selected_profile: RwSignal<String>,
     pub custom_profile_id: RwSignal<Option<String>>,
     pub param_overrides: RwSignal<HashMap<String, String>>,
@@ -269,6 +271,7 @@ impl UiState {
             wasm_status: RwSignal::new(None),
             backend_user_gen: RwSignal::new(0),
             skip_next_route_calc: RwSignal::new(false),
+            route_retry: Trigger::new(),
             selected_profile: RwSignal::new("tretvieh".to_owned()),
             custom_profile_id: RwSignal::new(None),
             param_overrides: RwSignal::new(HashMap::new()),
@@ -524,6 +527,18 @@ impl UiState {
     /// True while a round trip runs or after it failed, until another route is calculated.
     pub fn roundtrip_pending(&self) -> bool {
         self.roundtrip_request.get_value().0 == self.route_request_seq.get_untracked()
+    }
+
+    /// Whether the current error offers "Retry".
+    pub fn can_retry_route(&self) -> bool {
+        self.error.read_untracked().as_deref().is_some_and(is_retryable_error)
+            && self.route.read_untracked().is_none()
+            && self.waypoints.read_untracked().len() >= 2
+    }
+
+    pub fn retry_route(&self) {
+        self.error.set(None);
+        self.route_retry.notify();
     }
 
     pub fn clear_route_preview(&self) {

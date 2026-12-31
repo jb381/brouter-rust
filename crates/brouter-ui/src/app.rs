@@ -414,6 +414,18 @@ pub fn App() -> impl IntoView {
         map_bridge::watch_close(on_top.get().map(|open| move || open.set(false)));
     });
 
+    // A route that got lost with the connection comes back with it.
+    let online_handle = window_event_listener(ev::online, move |_| {
+        if state.can_retry_route()
+            && state.engine_backend.get_untracked() == EngineBackend::Server
+            && !state.loading.get_untracked()
+            && !state.batch_routing_legs.get_untracked()
+        {
+            state.retry_route();
+        }
+    });
+    on_cleanup(move || online_handle.remove());
+
     // Let focused controls handle their own keys before applying planner shortcuts.
     let keydown_handle = window_event_listener(ev::keydown, move |ev: web_sys::KeyboardEvent| {
         if ev.default_prevented() || ev.is_composing() || ev.alt_key() {
@@ -839,6 +851,7 @@ pub fn App() -> impl IntoView {
 
     // Reactive route computation supporting both Server API (with AbortController) and Local WASM
     Effect::new(move |_| {
+        state.route_retry.track();
         let wpts = state.waypoints.get();
         let nogos = state.nogos.get();
         let polys = state.nogo_polygons.get();
