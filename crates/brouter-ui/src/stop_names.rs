@@ -4,6 +4,7 @@
 use std::collections::VecDeque;
 
 use leptos::prelude::*;
+use serde::{Deserialize, Serialize};
 use wasm_bindgen_futures::spawn_local;
 
 use crate::api::reverse_place;
@@ -24,7 +25,7 @@ fn stop_key(lon: f64, lat: f64) -> StopKey {
     ((lon * 1e6).round() as i64, (lat * 1e6).round() as i64)
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct StopNames(VecDeque<(StopKey, String)>);
 
 impl StopNames {

@@ -7,6 +7,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use leptos::prelude::*;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 
 use crate::api::{
     ComputedRoute, NogoCircle, NogoPolygon, ProfileSummary, SegmentInfo, WaypointPt,
@@ -226,6 +228,31 @@ fn default_clock_utc_and_tz() -> (i64, i32) {
     {
         (1_781_600_400, 0) // 2026-06-16T09:00:00Z deterministic default for native unit tests
     }
+}
+
+/// Keeps `signal` for a reload of this browser tab. Nothing is sent anywhere, and blocked or
+/// full storage only means that it is not remembered.
+pub fn keep_for_reload<T>(signal: RwSignal<T>, key: &'static str)
+where
+    T: Serialize + DeserializeOwned + Send + Sync + 'static,
+{
+    let storage = || web_sys::window()?.session_storage().ok().flatten();
+    let saved = storage().and_then(|tab| tab.get_item(key).ok().flatten());
+    if let Some(value) = saved.and_then(|json| serde_json::from_str(&json).ok()) {
+        signal.set(value);
+    }
+    Effect::watch(
+        move || signal.with(|value| serde_json::to_string(value).ok()),
+        move |json, old, _| {
+            if old != Some(json)
+                && let Some(json) = json
+                && let Some(tab) = storage()
+            {
+                let _ = tab.set_item(key, json);
+            }
+        },
+        false,
+    );
 }
 
 impl UiState {
