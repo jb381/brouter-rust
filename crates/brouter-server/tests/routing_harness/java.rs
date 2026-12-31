@@ -52,10 +52,13 @@ struct Route {
     hints: String,
 }
 
-/// Cases and points where Java lists a side road twice, with two different angles, or a road of
-/// the way to a stop that it left out.
-const JAVA_COUNTS_ROADS_WRONG: [(&str, usize); 2] =
-    [("profile/vibepacking/2", 92), ("misplaced/car-vario/5", 64)];
+/// Cases and points where Java lists a side road twice, with two different angles, or roads as
+/// seen from a way that it does not take.
+const JAVA_COUNTS_ROADS_WRONG: [(&str, usize); 3] = [
+    ("profile/vibepacking/2", 92),
+    ("misplaced/car-vario/5", 64),
+    ("misplaced/hiking-mountain/5", 36),
+];
 
 fn meters(a: RawCoord, b: RawCoord) -> f64 {
     let scale = (f64::from(a.ilat - 90_000_000) / 1e6).to_radians().cos();
@@ -130,7 +133,8 @@ fn the_original_brouter_is_never_better() {
             // Alternatives avoid the route before them, so they inherit its small differences.
             let percent = if case.param("alternativeidx").is_some() { 3 } else { 1 };
             check(
-                cost <= java.cost + java.cost * percent / 100,
+                // One step of 25 cm in the heights can be all of a short climb.
+                cost <= java.cost + java.cost * percent / 100 + 20,
                 format!("costs {cost}, in Java {}", java.cost),
             );
         }
@@ -153,7 +157,8 @@ fn the_original_brouter_is_never_better() {
             ("seconds", seconds, java.seconds, 3 + java.seconds * inexact(1) / 100),
             ("energy", energy, java.energy, java.energy * inexact(2) / 100 + if short { 30_000 } else { 500 }),
         ] {
-            let comparable = left_out.is_empty() || allowed == 0;
+            // The legs are so short that the wrong heights at their ends are too important.
+            let comparable = !leaves_out_stops || allowed == 0;
             check(!comparable || (ours - theirs).abs() <= allowed, format!("{name} {ours}, in Java {theirs}"));
         }
         if case.param("profile:inverseRouting").is_some() {
@@ -191,6 +196,6 @@ fn the_original_brouter_is_never_better() {
     }
     assert!(wrong.is_empty(), "{} differences:\n  {}", wrong.len(), wrong.join("\n  "));
     // Raise these if we get closer to the original.
-    assert!(same_path >= 315, "only {same_path} of {compared} routes take the same path as in Java");
-    assert!(same_hints >= 12_300, "only {same_hints} turn instructions are the same as in Java");
+    assert!(same_path >= 420, "only {same_path} of {compared} routes take the same path as in Java");
+    assert!(same_hints >= 12_600, "only {same_hints} turn instructions are the same as in Java");
 }

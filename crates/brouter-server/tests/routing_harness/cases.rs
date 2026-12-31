@@ -554,9 +554,12 @@ impl Builder<'_> {
                 let mut wanted = case.clone().with("pois", "8.71145,49.999761,Shop");
                 wanted.id.push_str("/with_poi");
                 cases.push(wanted);
-                let mut far = case.with("profile:correctMisplacedViaPointsDistance", "15");
+                let mut far = case.clone().with("profile:correctMisplacedViaPointsDistance", "15");
                 far.id.push_str("/too_far");
                 cases.push(far);
+                let mut export = case.with("exportCorrectedWaypoints", "1");
+                export.id.push_str("/exported");
+                cases.push(export);
             }
         }
         let [west, stop] = [(-3_000, 0), (0, -1_400)].map(|(x, y)| offset(CENTER, x, y));
@@ -570,7 +573,7 @@ impl Builder<'_> {
         }
         self.cases.extend(cases.into_iter().map(|mut case| {
             case.id.insert_str(0, "misplaced/");
-            case.with("profile:correctMisplacedViaPoints", "1").with("exportCorrectedWaypoints", "1")
+            case.with("profile:correctMisplacedViaPoints", "1")
         }));
     }
 }
