@@ -74,13 +74,41 @@ pub fn SearchBox(
     };
 
     let on_keydown = move |ev: KeyboardEvent| {
-        if ev.key() == "Enter" {
-            ev.prevent_default();
-            run_search();
-        } else if ev.key() == "Escape" && open.get_untracked() {
-            ev.prevent_default();
-            ev.stop_propagation();
-            open.set(false);
+        // Enter also confirms a word typed with an input method. Safari then only sets the code.
+        if ev.is_composing() || ev.key_code() == 229 {
+            return;
+        }
+        let Some(field) = input_ref.get_untracked() else {
+            return;
+        };
+        let from = event_target::<web_sys::Element>(&ev);
+        match ev.key().as_str() {
+            "Enter" if from == **field => {
+                ev.prevent_default();
+                // A held key must not pick a place the person has not seen yet.
+                if ev.repeat() || searching.get_untracked() {
+                    return;
+                }
+                match first_result(&field) {
+                    Some(result) => result.click(),
+                    None => run_search(),
+                }
+            }
+            "Escape" if open.get_untracked() => {
+                ev.prevent_default();
+                ev.stop_propagation();
+                let _ = field.focus();
+                seq.update(|s| *s += 1);
+                searching.set(false);
+                open.set(false);
+            }
+            key @ ("ArrowDown" | "ArrowUp") => {
+                if let Some(next) = next_result(&field, &from, key == "ArrowDown") {
+                    ev.prevent_default();
+                    let _ = next.focus();
+                }
+            }
+            _ => {}
         }
     };
 
@@ -101,7 +129,9 @@ pub fn SearchBox(
     };
 
     view! {
-        <div class=if stop.is_some() { "stop-search" } else { "map-search-box" } class:stop-add=stop == Some("+")>
+        <div class=if stop.is_some() { "stop-search" } else { "map-search-box" } class:stop-add=stop == Some("+")
+            on:keydown=on_keydown
+        >
             <div class="search-input-row">
                 {match stop {
                     Some("+") => view! { <span class="search-leading-icon"><IconPlus /></span> }.into_any(),
@@ -126,7 +156,6 @@ pub fn SearchBox(
                         open.set(false);
                         query.set(v);
                     }
-                    on:keydown=on_keydown
                 />
                 {move || (!query.get().is_empty()).then(|| view! {
                     <button
@@ -162,7 +191,7 @@ pub fn SearchBox(
                     _ => "Add",
                 };
                 view! {
-                    <div class="search-dropdown">
+                    <div class="search-dropdown" role="group" aria-label="Search results">
                         {is_loading.then(|| view! {
                             <div class="search-status">"Searching OpenStreetMap…"</div>
                         })}
@@ -185,6 +214,11 @@ pub fn SearchBox(
                                             open.set(false);
                                             if stop.is_none() {
                                                 query.set(String::new());
+                                                if ev.detail() == 0
+                                                    && let Some(field) = input_ref.get_untracked()
+                                                {
+                                                    let _ = field.focus();
+                                                }
                                             }
                                             map_bridge::pan_to_zoom(lon, lat, 13);
                                             if stop == Some("B") {
@@ -224,7 +258,49 @@ pub fn SearchBox(
                     </div>
                 }
             })}
+            <span class="visually-hidden" role="status">{move || {
+                if !open.get() {
+                    return String::new();
+                }
+                if searching.get() {
+                    return "Searching…".to_owned();
+                }
+                let list = results.read();
+                match list.first() {
+                    None => search_err.get().unwrap_or_default(),
+                    Some(first) => format!(
+                        "Places found: {}. Press Enter for {} or use the arrow keys.",
+                        list.len(),
+                        first.stop_name.as_ref().unwrap_or(&first.title)
+                    ),
+                }
+            }}</span>
         </div>
+    }
+}
+
+fn result_in(parent: &web_sys::Element) -> Option<web_sys::HtmlElement> {
+    parent.query_selector(".search-result-main").ok()??.dyn_into().ok()
+}
+
+fn first_result(field: &web_sys::Element) -> Option<web_sys::HtmlElement> {
+    result_in(&field.closest(".stop-search, .map-search-box").ok()??)
+}
+
+/// Where an arrow key leads. Up from the first result goes back to the field.
+fn next_result(
+    field: &web_sys::HtmlElement,
+    from: &web_sys::Element,
+    down: bool,
+) -> Option<web_sys::HtmlElement> {
+    match from.closest(".search-result-row").ok()? {
+        None if down => first_result(field),
+        None => None,
+        Some(row) if down => result_in(&row.next_element_sibling()?),
+        Some(row) => match row.previous_element_sibling() {
+            Some(row) => result_in(&row),
+            None => Some(field.clone()),
+        },
     }
 }
 
@@ -245,9 +321,22 @@ fn focus_next_field(ev: &web_sys::MouseEvent) {
     let touch = ev
         .dyn_ref::<web_sys::PointerEvent>()
         .is_some_and(|ev| ev.pointer_type() == "touch");
-    if touch {
-        return;
+    if !touch && !touch_device() {
+        focus_stop_field();
     }
+}
+
+/// Whether fingers are the main way to point. WebKit can report a tap's click as a mouse.
+pub fn touch_device() -> bool {
+    window()
+        .match_media("(pointer: coarse)")
+        .ok()
+        .flatten()
+        .is_some_and(|query| query.matches())
+}
+
+/// Puts the focus in the first stop field that can be used.
+pub fn focus_stop_field() {
     request_animation_frame(|| {
         if let Ok(Some(input)) = document().query_selector(".stop-search input:enabled")
             && let Ok(input) = input.dyn_into::<web_sys::HtmlElement>()

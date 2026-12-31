@@ -53,6 +53,7 @@ web-sys = { version = "0.3", features = [
     "AbortSignal",
     "History",
     "Location",
+    "MediaQueryList",
     "Navigator",
     "Clipboard",
     "Storage",
