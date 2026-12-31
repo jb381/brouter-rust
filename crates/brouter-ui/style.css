@@ -500,6 +500,8 @@ h1 { font: 650 20px/1.3 var(--font); letter-spacing: -.035em; }
 .tool-btn.tool-active { color: white; background: var(--accent); }
 .tool-btn.tool-active:hover:enabled { background: var(--accent-hover); }
 .tool-divider:not(:has(~ .tool-btn:not([hidden]))) { display: none; }
+/* The open layers list covers the zoom and location buttons, not the other way round. */
+#brouter-map .leaflet-top { z-index: 1001; }
 #brouter-map .leaflet-control-layers {
   margin: var(--inset);
   max-width: calc(100% - 32px);
