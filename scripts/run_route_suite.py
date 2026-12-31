@@ -33,7 +33,6 @@ import json
 import math
 import re
 import shutil
-import socket
 import subprocess
 import sys
 import tempfile
@@ -47,17 +46,20 @@ from pathlib import Path
 from typing import Any
 
 from bench_common import (
+    DEFAULT_THRESHOLD_PCT,
     ProcessMemorySampler,
     aggregate_by_route_id,
+    allocate_free_port,
     canonical_geometry_sha256,
     compare_reports,
     deterministic_shuffle,
-    fmt_opt as _fmt_opt,
+    format_comparison,
     latency_stats,
     list_presets,
     parse_server_timing,
     render_markdown_report,
     resolve_preset,
+    route_cache_off_args,
     sha256_bytes,
     stratified_sample,
     summarize_by_distance_bucket,
@@ -557,22 +559,12 @@ def run_one(
 # ---------------------------------------------------------------------------
 
 
-def allocate_free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
-
-
 @dataclass
 class ServerProcess:
     proc: subprocess.Popen[bytes]
     tmp_dir: Path
     stderr_path: Path
-    port: int
-
-    @property
-    def base_url(self) -> str:
-        return f"http://127.0.0.1:{self.port}"
+    base_url: str
 
     def stderr_tail(self, max_chars: int = 2000) -> str:
         try:
@@ -598,13 +590,13 @@ def start_local_server(
     bin_path: Path,
     segments: Path,
     profiles: Path,
-    port: int,
     threads: int,
     timeout_s: int,
     *,
     tile_cache_mb: int | None = 128,
     timing_headers: bool = False,
 ) -> ServerProcess:
+    port = allocate_free_port()  # a server left over on a fixed port could answer instead
     tmp = Path(tempfile.mkdtemp(prefix="brouter-suite-"))
     custom = tmp / "custom"
     custom.mkdir()
@@ -625,6 +617,7 @@ def start_local_server(
         "--timeout-secs",
         str(timeout_s),
         "--no-mcp",
+        *route_cache_off_args(bin_path),
     ]
     if tile_cache_mb is not None:
         cmd += ["--tile-cache-mb", str(int(tile_cache_mb))]
@@ -636,9 +629,8 @@ def start_local_server(
             stdout=subprocess.DEVNULL,
             stderr=errf,
         )
-    handle = ServerProcess(proc=proc, tmp_dir=tmp, stderr_path=stderr_path, port=port)
+    handle = ServerProcess(proc, tmp, stderr_path, f"http://127.0.0.1:{port}")
     deadline = time.perf_counter() + 20.0
-    probe = f"http://127.0.0.1:{port}/api/profiles"
     while time.perf_counter() < deadline:
         rc = proc.poll()
         if rc is not None:
@@ -654,7 +646,7 @@ def start_local_server(
             resp = conn.getresponse()
             resp.read()
             conn.close()
-            if resp.status == 200:
+            if resp.status == 200 and proc.poll() is None:
                 return handle
         except Exception:
             time.sleep(0.05)
@@ -800,13 +792,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--bin", type=Path, default=Path("target/release/brouter"))
     ap.add_argument("--segments", type=Path, default=Path("segments-full"))
     ap.add_argument("--profiles", type=Path, default=Path("fixtures/profiles2"))
-    ap.add_argument("--port", type=int, default=17781)
     ap.add_argument("--server-threads", "--threads", dest="server_threads", type=int, default=4)
     ap.add_argument("--workers", type=int, default=1, help="Concurrent HTTP client workers")
     ap.add_argument("--category", action="append", default=[])
     ap.add_argument("--profile", action="append", default=[])
     ap.add_argument("--tag", action="append", default=[])
-    ap.add_argument("--preset", type=str, default=None, help="Corpus preset name (smoke|quick|fast|medium|full)")
+    ap.add_argument("--preset", type=str, default=None, help="Preset stored in the suite file (see --list-presets)")
     ap.add_argument("--list-presets", action="store_true", help="List available corpus presets and exit")
     ap.add_argument("--stratified", type=_non_negative_int, default=None, help="Deterministic stratified sample size")
     ap.add_argument("--offset", type=_non_negative_int, default=0, help="Skip first N selected routes")
@@ -852,16 +843,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--markdown-out", type=Path, default=None, help="Write Markdown report to this path")
     ap.add_argument("--compare", type=Path, default=None, help="Compare against a previous JSON report")
     ap.add_argument("--fail-fast", action="store_true", help="Stop at the first failed request")
-    ap.add_argument("--fail-on-regression", action="store_true", help="Exit non-zero on significant overall regression")
-    ap.add_argument("--regression-threshold-pct", type=float, default=5.0)
+    ap.add_argument("--fail-on-regression", action="store_true", help="Exit non-zero if the overall verdict is slower")
+    ap.add_argument(
+        "--regression-threshold-pct",
+        type=float,
+        default=DEFAULT_THRESHOLD_PCT,
+        help="Smallest change that counts as slower or faster",
+    )
     ap.add_argument("--fail-on-parity", action="store_true", help="Exit non-zero if parity diffs are detected")
     ap.add_argument(
         "--strict-parity",
         action="store_true",
-        help="Enable byte-for-byte formatted SHA-256 parity comparison",
+        help="Require byte-for-byte equal responses (implies --fail-on-parity)",
     )
     ap.add_argument("--baseline-bin", type=Path, default=None, help="Baseline binary for A/B comparison")
     ap.add_argument("--candidate-bin", type=Path, default=None, help="Candidate binary for A/B comparison")
+    ap.add_argument("--baseline-profiles", type=Path, default=None, help="Profiles of --baseline-bin (default: --profiles)")
     ap.add_argument("--baseline-url", type=str, default=None, help="Baseline server URL for A/B comparison")
     ap.add_argument("--candidate-url", type=str, default=None, help="Candidate server URL for A/B comparison")
     ap.add_argument("--quiet", action="store_true")
@@ -895,6 +892,27 @@ def resolve_warmup_cases(cases: list[dict[str, Any]], warmup: int | str) -> list
     return []
 
 
+def gates_failed(args: argparse.Namespace, comparison: dict[str, Any]) -> bool:
+    """Print every requested gate that failed; only the overall result counts."""
+    failures: list[str] = []
+    overall = comparison["overall"]
+    if args.fail_on_regression:
+        if not overall["n_pairs"]:
+            failures.append("REGRESSION GATE FAILED: no route succeeded in both runs")
+        elif overall["verdict"] == "slower":
+            failures.append(f"REGRESSION GATE FAILED: {format_comparison(overall)}")
+    if args.fail_on_parity and (
+        comparison["parity_total"] > 0
+        or comparison["missing_ids"]
+        or comparison["extra_ids"]
+        or comparison["status_regressions"]
+    ):
+        failures.append("PARITY GATE FAILED: parity differences detected")
+    for failure in failures:
+        print(failure, file=sys.stderr)
+    return bool(failures)
+
+
 # ---------------------------------------------------------------------------
 # Single-target execution
 # ---------------------------------------------------------------------------
@@ -919,7 +937,6 @@ def run_single_target(
                 args.bin.resolve(),
                 args.segments.resolve(),
                 args.profiles.resolve(),
-                args.port,
                 args.server_threads,
                 max(1, int(args.timeout_secs)),
                 tile_cache_mb=tile_cache_mb,
@@ -991,7 +1008,6 @@ def run_single_target(
                     args.bin.resolve(),
                     args.segments.resolve(),
                     args.profiles.resolve(),
-                    args.port,
                     args.server_threads,
                     max(1, int(args.timeout_secs)),
                     tile_cache_mb=tile_cache_mb,
@@ -1109,16 +1125,7 @@ def run_single_target(
             )
             report["comparison"] = comparison
             print(f"\n=== Comparison vs {args.compare} ===")
-            ov = comparison["overall"]
-            print(
-                f"Classification: {ov['classification']} | "
-                f"p50: {_fmt_opt(ov.get('baseline_median_ms'))} -> "
-                f"{_fmt_opt(ov.get('candidate_median_ms'))} "
-                f"({_fmt_opt(ov.get('pct_delta'), 2, True)}% "
-                f"CI [{_fmt_opt(ov.get('ci_low_pct'), 2, True)}, "
-                f"{_fmt_opt(ov.get('ci_high_pct'), 2, True)}], "
-                f"p={_fmt_opt(ov.get('p_value'), 4)})"
-            )
+            print(format_comparison(comparison["overall"]))
             print(
                 f"Parity diffs: {comparison['parity_total']} | "
                 f"missing={len(comparison['missing_ids'])} extra={len(comparison['extra_ids'])} | "
@@ -1141,18 +1148,8 @@ def run_single_target(
             print(f"Wrote Markdown report to {args.markdown_out}")
 
         exit_code = 1 if overall["failed"] > 0 else 0
-        if comparison is not None:
-            if args.fail_on_regression and comparison["overall"]["classification"] == "significant_regression":
-                print("REGRESSION GATE FAILED: significant overall latency regression", file=sys.stderr)
-                exit_code = 1
-            if args.fail_on_parity and (
-                comparison["parity_total"] > 0
-                or comparison["missing_ids"]
-                or comparison["extra_ids"]
-                or comparison["status_regressions"]
-            ):
-                print("PARITY GATE FAILED: parity differences detected", file=sys.stderr)
-                exit_code = 1
+        if comparison is not None and gates_failed(args, comparison):
+            exit_code = 1
         return report, fails, exit_code
     finally:
         if server is not None:
@@ -1186,40 +1183,22 @@ def run_ab_comparison(
     targets: list[ABTarget] = []
     try:
         if bin_mode:
-            port_a = allocate_free_port()
-            port_b = allocate_free_port()
-            while port_b == port_a:
-                port_b = allocate_free_port()
-            srv_a = start_local_server(
-                args.baseline_bin.resolve(),
-                args.segments.resolve(),
-                args.profiles.resolve(),
-                port_a,
-                args.server_threads,
-                max(1, int(args.timeout_secs)),
-                tile_cache_mb=tile_cache_mb,
-                timing_headers=args.timing_headers,
-            )
-            try:
-                srv_b = start_local_server(
-                    args.candidate_bin.resolve(),
+            for label, binary, profiles in (
+                ("baseline", args.baseline_bin, args.baseline_profiles or args.profiles),
+                ("candidate", args.candidate_bin, args.profiles),
+            ):
+                server = start_local_server(
+                    binary.resolve(),
                     args.segments.resolve(),
-                    args.profiles.resolve(),
-                    port_b,
+                    profiles.resolve(),
                     args.server_threads,
                     max(1, int(args.timeout_secs)),
                     tile_cache_mb=tile_cache_mb,
                     timing_headers=args.timing_headers,
                 )
-            except Exception:
-                srv_a.stop()
-                shutil.rmtree(srv_a.tmp_dir, ignore_errors=True)
-                raise
-            ta = ABTarget("baseline", srv_a.base_url, srv_a, ProcessMemorySampler(srv_a.proc.pid))
-            tb = ABTarget("candidate", srv_b.base_url, srv_b, ProcessMemorySampler(srv_b.proc.pid))
-            ta.sampler.mark_idle()  # type: ignore[union-attr]
-            tb.sampler.mark_idle()  # type: ignore[union-attr]
-            targets = [ta, tb]
+                sampler = ProcessMemorySampler(server.proc.pid)
+                sampler.mark_idle()
+                targets.append(ABTarget(label, server.base_url, server, sampler))
         else:
             targets = [
                 ABTarget("baseline", str(args.baseline_url).rstrip("/")),
@@ -1292,14 +1271,13 @@ def run_ab_comparison(
             if args.cache_mode == "cold-process" and trial > 0 and bin_mode:
                 for target in targets:
                     assert target.server is not None
-                    port = target.server.port
                     target.server.stop()
                     shutil.rmtree(target.server.tmp_dir, ignore_errors=True)
+                    baseline = target.label == "baseline"
                     target.server = start_local_server(
-                        (args.baseline_bin if target.label == "baseline" else args.candidate_bin).resolve(),
+                        (args.baseline_bin if baseline else args.candidate_bin).resolve(),
                         args.segments.resolve(),
-                        args.profiles.resolve(),
-                        port,
+                        ((args.baseline_profiles if baseline else None) or args.profiles).resolve(),
                         args.server_threads,
                         max(1, int(args.timeout_secs)),
                         tile_cache_mb=tile_cache_mb,
@@ -1342,7 +1320,9 @@ def run_ab_comparison(
             res = [r for r in all_results if r.get("role") == target.label]
             mem = target.sampler.stop() if target.sampler is not None else None
             grouped = summarize_results_grouped(res)
-            rps = round(len(res) / wall_s, 2) if wall_s > 0 else 0.0
+            # Requests alternate between the targets, so each one's time is only its own requests.
+            busy_s = sum(r["latency_ms"] for r in res) / 1000.0
+            rps = round(len(res) / busy_s, 2) if busy_s > 0 else 0.0
             return {
                 "schema_version": 2,
                 "mode": "single",
@@ -1361,7 +1341,7 @@ def run_ab_comparison(
                 "trials": args.trials,
                 "warmup": args.warmup,
                 "seed": args.seed,
-                "wall_time_secs": wall_s,
+                "wall_time_secs": busy_s,
                 "routes_per_sec": rps,
                 "server_memory_mb": mem,
                 "stage_timings": compute_stage_timings(res) if args.timing_headers else None,
@@ -1412,7 +1392,6 @@ def run_ab_comparison(
         }
 
         print("\n==================== INTERLEAVED A/B SUMMARY ====================")
-        ov = comparison["overall"]
         print(
             f"Baseline: {targets[0].base_url} | Candidate: {targets[1].base_url}"
         )
@@ -1421,14 +1400,7 @@ def run_ab_comparison(
             f"Baseline pass {baseline_report['overall']['passed']}/{baseline_report['overall']['count']} | "
             f"Candidate pass {candidate_report['overall']['passed']}/{candidate_report['overall']['count']}"
         )
-        print(
-            f"Overall: {ov['classification']} | p50 {_fmt_opt(ov.get('baseline_median_ms'))} -> "
-            f"{_fmt_opt(ov.get('candidate_median_ms'))} ms "
-            f"({_fmt_opt(ov.get('pct_delta'), 2, True)}% "
-            f"CI [{_fmt_opt(ov.get('ci_low_pct'), 2, True)}%, "
-            f"{_fmt_opt(ov.get('ci_high_pct'), 2, True)}%], "
-            f"p={_fmt_opt(ov.get('p_value'), 4)})"
-        )
+        print(f"Overall: {format_comparison(comparison['overall'])}")
         print(
             f"Parity diffs: {comparison['parity_total']} | "
             f"missing={len(comparison['missing_ids'])} extra={len(comparison['extra_ids'])} | "
@@ -1450,16 +1422,7 @@ def run_ab_comparison(
             print(f"Wrote Markdown report to {args.markdown_out}")
 
         exit_code = 1 if (fails > 0 or comparison["status_regressions"]) else 0
-        if args.fail_on_regression and ov["classification"] == "significant_regression":
-            print("REGRESSION GATE FAILED: significant overall latency regression", file=sys.stderr)
-            exit_code = 1
-        if args.fail_on_parity and (
-            comparison["parity_total"] > 0
-            or comparison["missing_ids"]
-            or comparison["extra_ids"]
-            or comparison["status_regressions"]
-        ):
-            print("PARITY GATE FAILED: parity differences detected", file=sys.stderr)
+        if gates_failed(args, comparison):
             exit_code = 1
         return combined, fails, exit_code
     finally:
@@ -1505,6 +1468,14 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("--baseline-url and --candidate-url must be supplied together")
     if ab_bin_any and ab_url_any:
         ap.error("cannot combine binary A/B mode with URL A/B mode")
+    if args.strict_parity and not args.hash_output:
+        ap.error("--strict-parity compares hashes; remove --no-hash-output")
+    args.fail_on_parity = args.fail_on_parity or args.strict_parity
+    if (args.fail_on_regression or args.fail_on_parity) and not (args.compare or ab_bin_any or ab_url_any):
+        ap.error(
+            "--fail-on-regression, --fail-on-parity and --strict-parity need a baseline: "
+            "--compare, --baseline-bin/--candidate-bin or --baseline-url/--candidate-url"
+        )
 
     if args.limit is not None and not (args.preset or args.stratified is not None or args.category):
         print(

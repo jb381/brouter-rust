@@ -58,63 +58,16 @@ class TestStatistics(unittest.TestCase):
         self.assertEqual(empty["count"], 0)
         self.assertEqual(empty["mean"], 0.0)
 
-    def test_paired_bootstrap_and_classification(self) -> None:
-        speedup_pairs = [(100.0, 50.0 + (i % 3)) for i in range(10)]
-        boot = bc.paired_bootstrap_ci(speedup_pairs, n_resamples=500, seed=42)
-        self.assertEqual(boot["n"], 10)
-        self.assertLess(boot["pct_delta"], -40.0)
-        self.assertLess(boot["ci_high_pct"], 0.0)
-        self.assertLess(boot["p_value"], 0.05)
-        self.assertEqual(
-            bc.classify_change(
-                boot["pct_delta"], boot["ci_low_pct"], boot["ci_high_pct"], boot["p_value"]
-            ),
-            "significant_speedup",
-        )
-        # Deterministic bootstrap with same seed.
-        boot2 = bc.paired_bootstrap_ci(speedup_pairs, n_resamples=500, seed=42)
-        self.assertEqual(boot["ci_low_pct"], boot2["ci_low_pct"])
-        self.assertEqual(boot["ci_high_pct"], boot2["ci_high_pct"])
-
-        regression_pairs = [(100.0, 120.0 + (i % 3)) for i in range(10)]
-        boot_r = bc.paired_bootstrap_ci(regression_pairs, n_resamples=500, seed=1)
-        self.assertEqual(
-            bc.classify_change(
-                boot_r["pct_delta"], boot_r["ci_low_pct"], boot_r["ci_high_pct"], boot_r["p_value"]
-            ),
-            "significant_regression",
-        )
-
-        noise_pairs = [(100.0, 101.0), (100.0, 99.0), (100.0, 100.5), (100.0, 99.5),
-                       (100.0, 100.0), (100.0, 101.0), (100.0, 99.0), (100.0, 100.0)]
-        boot_n = bc.paired_bootstrap_ci(noise_pairs, n_resamples=500, seed=7)
-        self.assertEqual(
-            bc.classify_change(
-                boot_n["pct_delta"],
-                boot_n["ci_low_pct"],
-                boot_n["ci_high_pct"],
-                boot_n["p_value"],
-            ),
-            "within_noise",
-        )
-        # Below threshold even if CI significant:
-        self.assertEqual(
-            bc.classify_change(-2.0, -3.0, -1.0, 0.001, threshold_pct=5.0),
-            "within_noise",
-        )
-        # Empty / insufficient data:
-        empty_boot = bc.paired_bootstrap_ci([])
-        self.assertEqual(empty_boot["n"], 0)
-        self.assertIsNone(empty_boot["pct_delta"])
-        self.assertEqual(
-            bc.classify_change(
-                empty_boot["pct_delta"],
-                empty_boot["ci_low_pct"],
-                empty_boot["ci_high_pct"],
-                empty_boot["p_value"],
-            ),
-            "insufficient_data",
-        )
+    def test_verdicts_match_the_vectors_shared_with_rust(self) -> None:
+        keys = [f"{m}_{k}" for m in ("total", "geomean") for k in ("change_pct", "ci_low_pct", "ci_high_pct")]
+        cases = json.loads((SCRIPTS_DIR / "bench_verdict_vectors.json").read_text(encoding="utf-8"))
+        for case in cases:
+            pairs = [(b, c) for n, b, c in case["groups"] for _ in range(n)]
+            got = bc.compare_latencies(pairs)
+            self.assertEqual(got["verdict"], case["verdict"], case["name"])
+            for key, expected in zip(keys, case["expected"]):
+                self.assertAlmostEqual(got[key], expected, places=6, msg=case["name"])
+        self.assertEqual(bc.compare_latencies([])["verdict"], "inconclusive")
 
 
 def _make_suite(n: int = 24) -> dict:
@@ -163,66 +116,18 @@ class TestSelectionAndPresets(unittest.TestCase):
         self.assertEqual(len(bc.stratified_sample(cases, 100, seed=1)), len(cases))
         self.assertEqual(bc.stratified_sample(cases, 0, seed=1), [])
 
-    def test_resolve_preset_named_alias_and_fallback(self) -> None:
-        suite = _make_suite(24)
-        suite["presets"] = {
-            "quick": {"count": 6, "seed": 42, "description": "six"},
-            "fast": "quick",
-            "aliased": {"alias": "fast"},
-            "full": {"count": None},
-        }
-        q = bc.resolve_preset(suite, "quick")
-        self.assertEqual(len(q), 6)
-        self.assertEqual(
-            [c["id"] for c in bc.resolve_preset(suite, "fast")],
-            [c["id"] for c in q],
-        )
-        self.assertEqual(
-            [c["id"] for c in bc.resolve_preset(suite, "aliased")],
-            [c["id"] for c in q],
-        )
-        self.assertEqual(len(bc.resolve_preset(suite, "full")), 24)
-        with self.assertRaises(ValueError):
-            bc.resolve_preset(suite, "does-not-exist")
-
-        # Generator-style preset metadata: route_ids + aliases list, no explicit "fast" key.
-        ids = [c["id"] for c in suite["routes"][:5]]
-        gen_style = {
-            "schema_version": 1,
-            "routes": suite["routes"],
-            "presets": {
-                "quick": {
-                    "description": "q",
-                    "aliases": ["fast"],
-                    "all": False,
-                    "count": len(ids),
-                    "route_ids": ids,
-                },
-                "full": {"aliases": [], "all": True, "count": 24, "route_ids": []},
-            },
-        }
-        self.assertEqual([c["id"] for c in bc.resolve_preset(gen_style, "quick")], ids)
-        self.assertEqual([c["id"] for c in bc.resolve_preset(gen_style, "fast")], ids)
-        self.assertEqual(len(bc.resolve_preset(gen_style, "full")), 24)
-        listed_gen = bc.list_presets(gen_style)
-        self.assertEqual(listed_gen["fast"]["alias"], "quick")
-
-        # Older v1 suite without presets uses deterministic built-in stratification.
-        v1 = {"schema_version": 1, "routes": _make_suite(24)["routes"]}
-        quick_v1 = bc.resolve_preset(v1, "quick")
-        fast_v1 = bc.resolve_preset(v1, "fast")
-        self.assertEqual(len(quick_v1), 24)  # count 100 > 24 routes => all
-        self.assertEqual([c["id"] for c in fast_v1], [c["id"] for c in quick_v1])
-        smoke = bc.resolve_preset(v1, "smoke")
-        self.assertEqual(len(smoke), 20)
-        self.assertEqual(len(bc.resolve_preset(v1, "smoke")), len(smoke))
-
-    def test_list_presets(self) -> None:
+    def test_presets_come_from_the_suite(self) -> None:
         suite = _make_suite(6)
-        suite["presets"] = {"quick": {"count": 2, "description": "q"}, "fast": "quick"}
-        listed = bc.list_presets(suite)
-        self.assertIn("quick", listed)
-        self.assertEqual(listed["fast"]["alias"], "quick")
+        ids = [c["id"] for c in suite["routes"][:3]]
+        suite["presets"] = {
+            "quick": {"aliases": ["fast"], "route_ids": ids, "count": 3},
+            "full": {"all": True},
+        }
+        self.assertEqual([c["id"] for c in bc.resolve_preset(suite, "fast")], ids)
+        self.assertEqual(len(bc.resolve_preset(suite, "full")), 6)
+        with self.assertRaises(ValueError):
+            bc.resolve_preset(suite, "smoke")
+        self.assertEqual(bc.list_presets(suite)["fast"]["alias"], "quick")
 
 
 class TestHashingAndTiming(unittest.TestCase):
@@ -440,8 +345,8 @@ class TestAggregationAndComparison(unittest.TestCase):
         cmp_exact = bc.compare_reports(baseline, candidate, exact_parity=True)
         fields_exact = {(d["id"], d["field"]) for d in cmp_exact["parity_diffs"]}
         self.assertIn(("parity_reg", "formatted_sha256"), fields_exact)
-        self.assertEqual(cmp["overall"]["classification"], "significant_speedup")
-        self.assertEqual(cmp["overall"]["n"], 9)  # r0..r7 + parity_reg (status_reg candidate failed)
+        self.assertEqual(cmp["overall"]["verdict"], "faster")
+        self.assertEqual(cmp["overall"]["n_pairs"], 9)  # r0..r7 + parity_reg (status_reg candidate failed)
         self.assertIn("short", cmp["by_category"])
         self.assertIn("long", cmp["by_category"])
         self.assertIn("by_profile", cmp)
@@ -470,7 +375,7 @@ class TestAggregationAndComparison(unittest.TestCase):
             "## Parity",
             "## Top 10 Regressions",
             "## Top 10 Improvements",
-            "🟢 speedup",
+            "🟢 faster",
             "MiB",
         ):
             self.assertIn(expected, md)
@@ -492,21 +397,8 @@ class TestAggregationAndComparison(unittest.TestCase):
         self.assertIn("Baseline", md_ab)
         self.assertIn("Candidate", md_ab)
 
-        # Noise/regression badge rendering.
-        self.assertIn("🔴 regression", bc.render_markdown_report(
-            candidate,
-            {"overall": {"classification": "significant_regression", "pct_delta": 12.0,
-                         "ci_low_pct": 5.0, "ci_high_pct": 20.0, "p_value": 0.01,
-                         "baseline_median_ms": 100.0, "candidate_median_ms": 112.0, "n": 8},
-             "parity_diffs": [], "missing_ids": [], "extra_ids": [], "status_regressions": []},
-        ))
-        self.assertIn("⚪ noise", bc.render_markdown_report(
-            candidate,
-            {"overall": {"classification": "within_noise", "pct_delta": 1.0,
-                         "ci_low_pct": -2.0, "ci_high_pct": 4.0, "p_value": 0.5,
-                         "baseline_median_ms": 100.0, "candidate_median_ms": 101.0, "n": 8},
-             "parity_diffs": [], "missing_ids": [], "extra_ids": [], "status_regressions": []},
-        ))
+        slower = bc.compare_reports(candidate, baseline)
+        self.assertIn("🔴 slower", bc.render_markdown_report(candidate, slower))
 
 
 class TestValidationAndCLI(unittest.TestCase):
@@ -609,14 +501,33 @@ class TestValidationAndCLI(unittest.TestCase):
                 out = proc.stderr + proc.stdout
                 self.assertTrue(">=" in out or "> 0" in out or "must be" in out, out)
 
+    def test_gates_without_a_baseline_are_an_error(self) -> None:
+        for flags in (["--fail-on-regression"], ["--fail-on-parity"], ["--strict-parity"]):
+            with self.subTest(flags=flags):
+                proc = subprocess.run(
+                    [sys.executable, str(SCRIPTS_DIR / "run_route_suite.py"), *flags],
+                    capture_output=True,
+                    text=True,
+                    cwd=SCRIPTS_DIR.parent,
+                )
+                self.assertEqual(proc.returncode, 2, proc.stderr)
+                self.assertIn("need a baseline", proc.stderr)
+
+    def test_route_cache_flag_only_for_binaries_that_have_it(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            binary = Path(td) / "brouter"
+            for help_text, expected in (("--route-cache-mb <MB>", ["--route-cache-mb", "0"]), ("--threads", [])):
+                binary.write_text(f"#!/bin/sh\necho '{help_text}'\n", encoding="utf-8")
+                binary.chmod(0o755)
+                self.assertEqual(bc.route_cache_off_args(binary), expected)
+
     def test_cli_list_presets(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "suite.json"
             suite = _make_suite(6)
             suite["presets"] = {
                 "smoke": {"count": 2, "description": "smoke"},
-                "quick": {"count": 4},
-                "fast": "quick",
+                "quick": {"count": 4, "aliases": ["fast"]},
             }
             p.write_text(json.dumps(suite), encoding="utf-8")
             proc = subprocess.run(

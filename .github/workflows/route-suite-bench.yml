@@ -29,7 +29,7 @@ on:
         type: string
         default: "4"
       cache_mode:
-        description: "Segment tile cache mode"
+        description: "Segment tile cache mode (A/B runs restart the server per trial for cold-source)"
         required: false
         type: choice
         default: warm
@@ -47,23 +47,18 @@ on:
         required: false
         type: string
         default: ""
-      baseline_run_id:
-        description: "Optional previous workflow run ID to download route-suite-benchmark-report from"
-        required: false
-        type: string
-        default: ""
       baseline_ref:
         description: "Optional git ref/commit/tag to build and run as an interleaved A/B baseline"
         required: false
         type: string
         default: ""
       strict_parity:
-        description: "Require byte-for-byte formatted output parity against baseline"
+        description: "Require byte-for-byte formatted output parity (needs baseline_ref)"
         required: false
         type: boolean
         default: false
       fail_on_regression:
-        description: "Fail on statistically significant paired-bootstrap latency regression"
+        description: "Fail if the overall verdict is slower (needs baseline_ref)"
         required: false
         type: boolean
         default: false
@@ -80,7 +75,6 @@ on:
 
 permissions:
   contents: read
-  actions: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -95,6 +89,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
+      - name: Refuse checks that have no baseline
+        if: inputs.baseline_ref == '' && (inputs.strict_parity || inputs.fail_on_regression)
+        run: |
+          echo "::error::strict_parity and fail_on_regression compare with a baseline: set baseline_ref or untick them."
+          exit 2
+
       - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
@@ -106,15 +106,6 @@ jobs:
 
       - name: Build brouter CLI and native route_suite runner
         run: cargo build --release --locked -p brouter-server --bin brouter --example route_suite
-
-      - name: Download baseline report from previous run
-        if: inputs.baseline_run_id != ''
-        uses: actions/download-artifact@v4
-        with:
-          name: route-suite-benchmark-report
-          path: baseline
-          run-id: ${{ inputs.baseline_run_id }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Cache segments-full tiles
         uses: actions/cache@v4
@@ -134,9 +125,6 @@ jobs:
           BENCH_CACHE_MODE: ${{ inputs.cache_mode }}
           BENCH_CATEGORY: ${{ inputs.category }}
           BENCH_PROFILE: ${{ inputs.profile }}
-          BENCH_BASELINE_RUN_ID: ${{ inputs.baseline_run_id }}
-          BENCH_STRICT_PARITY: ${{ inputs.strict_parity }}
-          BENCH_FAIL_ON_REGRESSION: ${{ inputs.fail_on_regression }}
         run: |
           set -euo pipefail
           args=(
@@ -156,15 +144,6 @@ jobs:
           fi
           if [[ -n "${BENCH_PROFILE}" ]]; then
             args+=(--profile "${BENCH_PROFILE}")
-          fi
-          if [[ -n "${BENCH_BASELINE_RUN_ID}" ]]; then
-            args+=(--compare-baseline baseline/route-suite-report.json)
-          fi
-          if [[ "${BENCH_STRICT_PARITY}" == "true" ]]; then
-            args+=(--strict-parity)
-          fi
-          if [[ "${BENCH_FAIL_ON_REGRESSION}" == "true" ]]; then
-            args+=(--fail-on-regression)
           fi
           ./target/release/examples/route_suite "${args[@]}"
 
@@ -187,6 +166,7 @@ jobs:
           BENCH_TRIALS: ${{ inputs.trials }}
           BENCH_WARMUP: ${{ inputs.warmup }}
           BENCH_THREADS: ${{ inputs.threads }}
+          BENCH_CACHE_MODE: ${{ inputs.cache_mode }}
           BENCH_CATEGORY: ${{ inputs.category }}
           BENCH_PROFILE: ${{ inputs.profile }}
           BENCH_STRICT_PARITY: ${{ inputs.strict_parity }}
@@ -201,8 +181,10 @@ jobs:
             --trials "${BENCH_TRIALS}"
             --warmup "${BENCH_WARMUP}"
             --threads "${BENCH_THREADS}"
+            --cache-mode "${BENCH_CACHE_MODE/cold-source/cold-process}"
             --timing-headers
             --baseline-bin baseline-src/target/release/brouter
+            --baseline-profiles baseline-src/fixtures/profiles2
             --candidate-bin target/release/brouter
             --out ab-report.json
             --markdown-out ab-report.md
@@ -229,7 +211,6 @@ jobs:
           BENCH_WARMUP: ${{ inputs.warmup }}
           BENCH_THREADS: ${{ inputs.threads }}
           BENCH_CACHE_MODE: ${{ inputs.cache_mode }}
-          BENCH_BASELINE_RUN_ID: ${{ inputs.baseline_run_id }}
           BENCH_BASELINE_REF: ${{ inputs.baseline_ref }}
         run: |
           set -euo pipefail
@@ -246,7 +227,6 @@ jobs:
             echo "| Cache mode | \`${BENCH_CACHE_MODE}\` |"
             echo "| Threads | ${BENCH_THREADS} |"
             echo "| Runner | \`${RUNNER_NAME}\` |"
-            echo "| Baseline run ID | ${BENCH_BASELINE_RUN_ID:-none} |"
             echo "| Baseline ref | ${BENCH_BASELINE_REF:-none} |"
             echo ""
             if [[ -f route-suite-report.md ]]; then

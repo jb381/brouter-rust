@@ -254,71 +254,95 @@ impl LatencyStats {
     }
 }
 
-/// Classification of a paired latency comparison.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+// The same definition, field names and random generator as `compare_latencies` in
+// `scripts/bench_common.py`; `scripts/bench_verdict_vectors.json` is tested on both.
+
+/// Smallest change of total or geometric mean time that counts as slower or faster.
+pub const DEFAULT_THRESHOLD_PCT: f64 = 5.0;
+const BOOTSTRAP_RESAMPLES: usize = 2000;
+const EPS: f64 = 1e-9;
+
+/// Outcome of a latency comparison. The order matters: the overall verdict is the smaller of the
+/// verdicts of the two metrics.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Significance {
-    /// Candidate is significantly faster than baseline.
-    SignificantSpeedup,
-    /// Candidate is significantly slower than baseline.
-    SignificantRegression,
-    /// Delta is within the configured noise band or confidence interval straddles zero.
-    WithinNoise,
-    /// Not enough paired samples to run a bootstrap comparison.
-    InsufficientData,
+pub enum Verdict {
+    /// The candidate is slower.
+    Slower,
+    /// The candidate is faster.
+    Faster,
+    /// The interval is too wide to tell.
+    #[default]
+    Inconclusive,
+    /// No change of at least the threshold.
+    Same,
 }
 
-impl Significance {
-    /// Returns a compact uppercase badge suitable for console and Markdown reports.
-    pub fn badge(self) -> &'static str {
-        match self {
-            Self::SignificantSpeedup => "SPEEDUP",
-            Self::SignificantRegression => "REGRESSION",
-            Self::WithinNoise => "NOISE",
-            Self::InsufficientData => "INSUFFICIENT",
-        }
-    }
-
-    /// Returns a human-readable label.
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::SignificantSpeedup => "Significant speedup",
-            Self::SignificantRegression => "Significant regression",
-            Self::WithinNoise => "Within noise",
-            Self::InsufficientData => "Insufficient data",
-        }
-    }
-}
-
-impl std::fmt::Display for Significance {
+impl std::fmt::Display for Verdict {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.label())
+        f.write_str(match self {
+            Self::Slower => "slower",
+            Self::Faster => "faster",
+            Self::Inconclusive => "inconclusive",
+            Self::Same => "same",
+        })
     }
 }
 
-/// Result of a deterministic paired bootstrap comparison of `(baseline, candidate)` pairs.
-///
-/// Positive `delta_pct` means the candidate is slower (latency regression).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct PairedBootstrapResult {
-    /// Number of paired route observations.
+/// Comparison of `(baseline, candidate)` times, one pair per route. Positive means slower.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LatencyComparison {
+    /// Number of compared routes.
     pub n_pairs: usize,
-    /// Median baseline latency in milliseconds.
+    /// Median baseline route time in milliseconds.
     pub baseline_median_ms: f64,
-    /// Median candidate latency in milliseconds.
+    /// Median candidate route time in milliseconds.
     pub candidate_median_ms: f64,
-    /// Candidate minus baseline median latency in milliseconds.
-    pub delta_ms: f64,
-    /// Relative latency delta in percent.
-    pub delta_pct: f64,
-    /// Lower bound of the bootstrap 95% confidence interval in percent.
-    pub ci_low_pct: f64,
-    /// Upper bound of the bootstrap 95% confidence interval in percent.
-    pub ci_high_pct: f64,
-    /// Two-sided bootstrap p-value.
-    pub p_value: f64,
-    /// Significance classification.
-    pub significance: Significance,
+    /// Change of the total time in percent.
+    pub total_change_pct: f64,
+    /// Lower end of its 95 % bootstrap interval.
+    pub total_ci_low_pct: f64,
+    /// Upper end of its 95 % bootstrap interval.
+    pub total_ci_high_pct: f64,
+    /// Change of the geometric mean of the per-route ratios in percent.
+    pub geomean_change_pct: f64,
+    /// Lower end of its 95 % bootstrap interval.
+    pub geomean_ci_low_pct: f64,
+    /// Upper end of its 95 % bootstrap interval.
+    pub geomean_ci_high_pct: f64,
+    /// Overall verdict.
+    pub verdict: Verdict,
+}
+
+impl std::fmt::Display for LatencyComparison {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}: total time {:+.1}% (95% CI {:+.1}% to {:+.1}%), geometric mean {:+.1}% \
+             (95% CI {:+.1}% to {:+.1}%), {} routes",
+            self.verdict,
+            self.total_change_pct,
+            self.total_ci_low_pct,
+            self.total_ci_high_pct,
+            self.geomean_change_pct,
+            self.geomean_ci_low_pct,
+            self.geomean_ci_high_pct,
+            self.n_pairs
+        )
+    }
+}
+
+fn metric_verdict((change, low, high): (f64, f64, f64), threshold: f64) -> Verdict {
+    if low > 0.0 && change >= threshold - EPS {
+        Verdict::Slower
+    } else if high < 0.0 && change <= -threshold + EPS {
+        Verdict::Faster
+    } else if high - low > threshold + EPS {
+        Verdict::Inconclusive
+    } else {
+        Verdict::Same
+    }
 }
 
 struct SplitMix64 {
@@ -339,110 +363,74 @@ impl SplitMix64 {
     }
 }
 
-/// Runs a deterministic paired bootstrap confidence interval for `(baseline_ms, candidate_ms)`
-/// pairs.
-///
-/// `threshold_pct` is the minimum absolute relative delta required to classify a result as a
-/// significant speedup or regression (in addition to the 95% CI excluding zero and `p < 0.05`).
-pub fn paired_bootstrap_ci(
-    pairs: &[(f64, f64)],
-    n_resamples: usize,
-    seed: u64,
-    threshold_pct: f64,
-) -> PairedBootstrapResult {
-    let n_pairs = pairs.len();
-    if n_pairs == 0 {
-        return PairedBootstrapResult {
-            n_pairs: 0,
-            baseline_median_ms: 0.0,
-            candidate_median_ms: 0.0,
-            delta_ms: 0.0,
-            delta_pct: 0.0,
-            ci_low_pct: 0.0,
-            ci_high_pct: 0.0,
-            p_value: 1.0,
-            significance: Significance::InsufficientData,
-        };
-    }
-
-    let mut base: Vec<f64> = pairs.iter().map(|p| p.0).collect();
-    let mut cand: Vec<f64> = pairs.iter().map(|p| p.1).collect();
-    base.sort_by(|a, b| a.total_cmp(b));
-    cand.sort_by(|a, b| a.total_cmp(b));
-    let baseline_median_ms = quantile(&base, 0.5);
-    let candidate_median_ms = quantile(&cand, 0.5);
-    let delta_ms = candidate_median_ms - baseline_median_ms;
-    let delta_pct = if baseline_median_ms.abs() > 1e-12 {
-        delta_ms / baseline_median_ms * 100.0
-    } else {
-        0.0
+/// Compares `(baseline_ms, candidate_ms)` pairs, one per route (median of its trials): the change
+/// of the total time and of the geometric mean of the per-route ratios, each with a 95 % bootstrap
+/// interval over routes.
+pub fn compare_latencies(pairs: &[(f64, f64)], threshold_pct: f64, seed: u64) -> LatencyComparison {
+    let pairs: Vec<(f64, f64)> = pairs
+        .iter()
+        .copied()
+        .filter(|&(b, c)| b > 0.0 && c > 0.0 && (b + c).is_finite())
+        .collect();
+    let n = pairs.len();
+    let mut out = LatencyComparison {
+        n_pairs: n,
+        ..LatencyComparison::default()
     };
-
-    if n_pairs < 2 || n_resamples == 0 {
-        return PairedBootstrapResult {
-            n_pairs,
-            baseline_median_ms,
-            candidate_median_ms,
-            delta_ms,
-            delta_pct,
-            ci_low_pct: 0.0,
-            ci_high_pct: 0.0,
-            p_value: 1.0,
-            significance: Significance::InsufficientData,
-        };
+    if n == 0 {
+        return out;
     }
-
-    let mut rng = SplitMix64::new(seed ^ 0xa076_1d64_78bd_642f);
-    let mut boot = Vec::with_capacity(n_resamples);
-    let mut sample_base = Vec::with_capacity(n_pairs);
-    let mut sample_cand = Vec::with_capacity(n_pairs);
-    for _ in 0..n_resamples {
-        sample_base.clear();
-        sample_cand.clear();
-        for _ in 0..n_pairs {
-            let idx = (rng.next_u64() % n_pairs as u64) as usize;
-            sample_base.push(pairs[idx].0);
-            sample_cand.push(pairs[idx].1);
+    let median = |mut values: Vec<f64>| {
+        values.sort_by(f64::total_cmp);
+        quantile(&values, 0.5)
+    };
+    out.baseline_median_ms = median(pairs.iter().map(|p| p.0).collect());
+    out.candidate_median_ms = median(pairs.iter().map(|p| p.1).collect());
+    let logs: Vec<f64> = pairs.iter().map(|(b, c)| (c / b).ln()).collect();
+    let changes = |indices: &[usize]| {
+        let (mut base, mut cand, mut log) = (0.0, 0.0, 0.0);
+        for &i in indices {
+            base += pairs[i].0;
+            cand += pairs[i].1;
+            log += logs[i];
         }
-        sample_base.sort_by(|a, b| a.total_cmp(b));
-        sample_cand.sort_by(|a, b| a.total_cmp(b));
-        let bm = quantile(&sample_base, 0.5);
-        let cm = quantile(&sample_cand, 0.5);
-        let rel = if bm.abs() > 1e-12 {
-            (cm - bm) / bm * 100.0
-        } else {
-            0.0
-        };
-        boot.push(rel);
-    }
-    boot.sort_by(|a, b| a.total_cmp(b));
-    let ci_low_pct = quantile(&boot, 0.025);
-    let ci_high_pct = quantile(&boot, 0.975);
-    let le_zero = boot.iter().filter(|&&d| d <= 0.0).count();
-    let ge_zero = boot.iter().filter(|&&d| d >= 0.0).count();
-    let tail = le_zero.min(ge_zero) as f64;
-    let p_value = (2.0 * (tail + 1.0) / (n_resamples as f64 + 1.0)).min(1.0);
-
-    let threshold = threshold_pct.abs();
-    let significance = if delta_pct <= -threshold && ci_high_pct < 0.0 && p_value < 0.05 {
-        Significance::SignificantSpeedup
-    } else if delta_pct >= threshold && ci_low_pct > 0.0 && p_value < 0.05 {
-        Significance::SignificantRegression
-    } else {
-        Significance::WithinNoise
+        let geomean = (log / indices.len() as f64).exp();
+        [(cand / base - 1.0) * 100.0, (geomean - 1.0) * 100.0]
     };
-
-    PairedBootstrapResult {
-        n_pairs,
-        baseline_median_ms,
-        candidate_median_ms,
-        delta_ms,
-        delta_pct,
-        ci_low_pct,
-        ci_high_pct,
-        p_value,
-        significance,
+    let mut rng = SplitMix64::new(seed);
+    let mut indices = vec![0; n];
+    let mut boot: [Vec<f64>; 2] = Default::default();
+    for _ in 0..BOOTSTRAP_RESAMPLES {
+        indices.fill_with(|| (rng.next_u64() % n as u64) as usize);
+        for (samples, change) in boot.iter_mut().zip(changes(&indices)) {
+            samples.push(change);
+        }
     }
+    let point = changes(&(0..n).collect::<Vec<_>>());
+    let [total, geomean] = std::array::from_fn(|m| {
+        boot[m].sort_by(f64::total_cmp);
+        (
+            point[m],
+            quantile(&boot[m], 0.025),
+            quantile(&boot[m], 0.975),
+        )
+    });
+    (
+        out.total_change_pct,
+        out.total_ci_low_pct,
+        out.total_ci_high_pct,
+    ) = total;
+    (
+        out.geomean_change_pct,
+        out.geomean_ci_low_pct,
+        out.geomean_ci_high_pct,
+    ) = geomean;
+    // One route says nothing about the others.
+    if n > 1 {
+        let threshold = threshold_pct.abs();
+        out.verdict = metric_verdict(total, threshold).min(metric_verdict(geomean, threshold));
+    }
+    out
 }
 
 /// Selects `n` deterministic, balanced indices across `(category, profile)` strata.
@@ -734,39 +722,41 @@ mod tests {
     }
 
     #[test]
-    fn paired_bootstrap_detects_speedup_regression_noise_and_insufficient() {
-        let speedup: Vec<(f64, f64)> = (0..24)
-            .map(|i| (100.0 + f64::from(i % 5), 80.0 + f64::from(i % 5)))
-            .collect();
-        let res = paired_bootstrap_ci(&speedup, 1000, 7, 5.0);
-        assert_eq!(res.significance, Significance::SignificantSpeedup);
-        assert!(res.delta_pct < -15.0);
-        assert!(res.ci_high_pct < 0.0);
-        assert!(res.p_value < 0.05);
-        assert_eq!(res, paired_bootstrap_ci(&speedup, 1000, 7, 5.0));
-
-        let regression: Vec<(f64, f64)> = (0..24)
-            .map(|i| (100.0 + f64::from(i % 5), 126.0 + f64::from(i % 5)))
-            .collect();
-        let reg = paired_bootstrap_ci(&regression, 1000, 7, 5.0);
-        assert_eq!(reg.significance, Significance::SignificantRegression);
-        assert!(reg.delta_pct > 20.0);
-        assert!(reg.ci_low_pct > 0.0);
-
-        let noise: Vec<(f64, f64)> = (0..24)
-            .map(|i| {
-                let base = 100.0 + f64::from(i % 5);
-                (base, base * (1.0 + f64::from(i % 3 - 1) * 0.005))
-            })
-            .collect();
-        let noise_res = paired_bootstrap_ci(&noise, 1000, 7, 5.0);
-        assert_eq!(noise_res.significance, Significance::WithinNoise);
-
-        let one = paired_bootstrap_ci(&[(100.0, 80.0)], 1000, 7, 5.0);
-        assert_eq!(one.significance, Significance::InsufficientData);
-        let none = paired_bootstrap_ci(&[], 1000, 7, 5.0);
-        assert_eq!(none.significance, Significance::InsufficientData);
-        assert_eq!(none.n_pairs, 0);
+    fn verdicts_match_the_vectors_shared_with_python() {
+        #[derive(Deserialize)]
+        struct Case {
+            name: String,
+            groups: Vec<(usize, f64, f64)>,
+            verdict: Verdict,
+            expected: [f64; 6],
+        }
+        let cases: Vec<Case> =
+            serde_json::from_str(include_str!("../../../scripts/bench_verdict_vectors.json"))
+                .expect("vectors");
+        for case in cases {
+            let pairs: Vec<(f64, f64)> = case
+                .groups
+                .iter()
+                .flat_map(|&(n, base, cand)| std::iter::repeat_n((base, cand), n))
+                .collect();
+            let got = compare_latencies(&pairs, DEFAULT_THRESHOLD_PCT, 42);
+            assert_eq!(got.verdict, case.verdict, "{}: {got}", case.name);
+            let values = [
+                got.total_change_pct,
+                got.total_ci_low_pct,
+                got.total_ci_high_pct,
+                got.geomean_change_pct,
+                got.geomean_ci_low_pct,
+                got.geomean_ci_high_pct,
+            ];
+            for (value, expected) in values.iter().zip(case.expected) {
+                assert!((value - expected).abs() < 1e-6, "{}: {got}", case.name);
+            }
+        }
+        assert_eq!(
+            compare_latencies(&[], 5.0, 42).verdict,
+            Verdict::Inconclusive
+        );
     }
 
     #[test]

@@ -10,15 +10,15 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import random
 import re
+import socket
 import statistics
 import subprocess
 import threading
 import time
 from collections import defaultdict
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Iterable, Iterator, Sequence
 
 
 # ---------------------------------------------------------------------------
@@ -113,174 +113,83 @@ def latency_stats(values: Iterable[float]) -> dict[str, Any]:
     }
 
 
-def _normalize_pairs(pairs: Iterable[Any]) -> list[tuple[float, float]]:
-    out: list[tuple[float, float]] = []
-    for item in pairs:
-        try:
-            if isinstance(item, dict):
-                base = item.get("baseline", item.get("base", item.get("java")))
-                cand = item.get("candidate", item.get("cand", item.get("rust")))
-            else:
-                base, cand = item[0], item[1]
-            b = float(base)
-            c = float(cand)
-        except (TypeError, ValueError, IndexError, KeyError):
-            continue
-        if not (math.isfinite(b) and math.isfinite(c)) or b <= 0:
-            continue
-        out.append((b, c))
+# The same definition, field names and random generator as
+# `brouter_server::bench_stats::compare_latencies`; bench_verdict_vectors.json is tested on both.
+BOOTSTRAP_RESAMPLES = 2000
+DEFAULT_THRESHOLD_PCT = 5.0
+_EPS = 1e-9
+
+
+def _splitmix64(seed: int) -> Iterator[int]:
+    mask = (1 << 64) - 1
+    while True:
+        seed = (seed + 0x9E3779B97F4A7C15) & mask
+        z = ((seed ^ (seed >> 30)) * 0xBF58476D1CE4E5B9) & mask
+        z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & mask
+        yield z ^ (z >> 31)
+
+
+def _metric_verdict(change: float, low: float, high: float, threshold: float) -> str:
+    if low > 0.0 and change >= threshold - _EPS:
+        return "slower"
+    if high < 0.0 and change <= -threshold + _EPS:
+        return "faster"
+    return "inconclusive" if high - low > threshold + _EPS else "same"
+
+
+def compare_latencies(
+    pairs: Iterable[tuple[float, float]],
+    threshold_pct: float = DEFAULT_THRESHOLD_PCT,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Compare ``(baseline_ms, candidate_ms)`` pairs, one per route (median of its trials).
+
+    Reports the change of the total time and of the geometric mean of the per-route ratios,
+    each with a 95 % bootstrap interval over routes. Positive means the candidate is slower.
+    """
+    kept = [(float(b), float(c)) for b, c in pairs if b > 0 and c > 0 and math.isfinite(b + c)]
+    n = len(kept)
+    out: dict[str, Any] = {"n_pairs": n, "verdict": "inconclusive"}
+    for key in ("baseline_median_ms", "candidate_median_ms"):
+        out[key] = None
+    for name in ("total", "geomean"):
+        for key in ("change_pct", "ci_low_pct", "ci_high_pct"):
+            out[f"{name}_{key}"] = None
+    if not kept:
+        return out
+    out["baseline_median_ms"] = statistics.median(b for b, _ in kept)
+    out["candidate_median_ms"] = statistics.median(c for _, c in kept)
+    logs = [math.log(c / b) for b, c in kept]
+
+    def changes(indices: Sequence[int]) -> tuple[float, float]:
+        total = sum(kept[i][1] for i in indices) / sum(kept[i][0] for i in indices)
+        geomean = math.exp(sum(logs[i] for i in indices) / len(indices))
+        return (total - 1.0) * 100.0, (geomean - 1.0) * 100.0
+
+    rng = _splitmix64(seed)
+    boot = [changes([next(rng) % n for _ in range(n)]) for _ in range(BOOTSTRAP_RESAMPLES)]
+    verdicts = []
+    for name, change, samples in zip(("total", "geomean"), changes(range(n)), zip(*boot)):
+        ordered = sorted(samples)
+        low, high = quantile(ordered, 0.025), quantile(ordered, 0.975)
+        out.update({f"{name}_change_pct": change, f"{name}_ci_low_pct": low, f"{name}_ci_high_pct": high})
+        verdicts.append(_metric_verdict(change, low, high, abs(threshold_pct)))
+    if n > 1:  # one route says nothing about the others
+        out["verdict"] = next(v for v in ("slower", "faster", "inconclusive", "same") if v in verdicts)
     return out
 
 
-def _sign_test_p(diffs: Sequence[float]) -> float:
-    """Exact two-sided sign test p-value (normal approximation for n > 1000)."""
-    nz = [d for d in diffs if d != 0.0]
-    n = len(nz)
-    if n == 0:
-        return 1.0
-    pos = sum(1 for d in nz if d > 0)
-    neg = n - pos
-    k = min(pos, neg)
-    if n <= 1000:
-        tail = sum(math.comb(n, i) for i in range(0, k + 1)) / (2.0**n)
-        return min(1.0, 2.0 * tail)
-    # Normal approximation with continuity correction.
-    mean = n / 2.0
-    sd = math.sqrt(n / 4.0)
-    if sd == 0:
-        return 1.0
-    z = (abs(k - mean) - 0.5) / sd
-    return min(1.0, math.erfc(-z / math.sqrt(2.0)))
+def format_comparison(stats: dict[str, Any]) -> str:
+    def part(name: str) -> str:
+        return (
+            f"{_fmt_pct(stats.get(f'{name}_change_pct'))} (95% CI "
+            f"{_fmt_pct(stats.get(f'{name}_ci_low_pct'))} to {_fmt_pct(stats.get(f'{name}_ci_high_pct'))})"
+        )
 
-
-def _wilcoxon_signed_rank_p(diffs: Sequence[float]) -> float:
-    """Two-sided Wilcoxon signed-rank p-value (normal approximation, tie-corrected)."""
-    nz = [d for d in diffs if d != 0.0]
-    n = len(nz)
-    if n == 0:
-        return 1.0
-    abs_sorted = sorted(abs(d) for d in nz)
-    # Average ranks for ties.
-    ranks: dict[float, float] = {}
-    i = 0
-    while i < n:
-        j = i
-        while j + 1 < n and abs_sorted[j + 1] == abs_sorted[i]:
-            j += 1
-        avg_rank = (i + 1 + j + 1) / 2.0
-        ranks[abs_sorted[i]] = avg_rank
-        i = j + 1
-    w_plus = sum(ranks[abs(d)] for d in nz if d > 0)
-    mean = n * (n + 1) / 4.0
-    # Variance with tie correction.
-    tie_counts = defaultdict(int)
-    for v in abs_sorted:
-        tie_counts[v] += 1
-    tie_term = sum(t * (t * t - 1) for t in tie_counts.values())
-    var = (n * (n + 1) * (2 * n + 1) - tie_term) / 24.0
-    if var <= 0:
-        return 1.0
-    z = (w_plus - mean) / math.sqrt(var)
-    return min(1.0, math.erfc(abs(z) / math.sqrt(2.0)))
-
-
-def paired_bootstrap_ci(
-    pairs: Iterable[Any],
-    n_resamples: int = 3000,
-    seed: int = 42,
-    alpha: float = 0.05,
-) -> dict[str, Any]:
-    """Paired bootstrap confidence interval + sign-test / Wilcoxon p-values.
-
-    ``pairs`` is a sequence of ``(baseline_ms, candidate_ms)`` tuples (or dicts
-    with ``baseline``/``candidate`` keys). Positive percentage deltas mean the
-    candidate is slower (regression); negative means faster (speedup).
-    """
-    norm = _normalize_pairs(pairs)
-    n = len(norm)
-    empty: dict[str, Any] = {
-        "n": n,
-        "pct_delta": None,
-        "delta_ms": None,
-        "ci_low_pct": None,
-        "ci_high_pct": None,
-        "ci_low_ms": None,
-        "ci_high_ms": None,
-        "p_value": None,
-        "sign_test_p": None,
-        "wilcoxon_p_value": None,
-        "speedup": None,
-        "alpha": alpha,
-        "n_resamples": n_resamples,
-    }
-    if n == 0:
-        return empty
-
-    pcts = [(c / b - 1.0) * 100.0 for b, c in norm]
-    deltas = [c - b for b, c in norm]
-    pct_delta = statistics.median(pcts)
-    delta_ms = statistics.median(deltas)
-    base_med = statistics.median([b for b, _ in norm])
-    cand_med = statistics.median([c for _, c in norm])
-    speedup = (cand_med / base_med) if base_med > 0 else None
-
-    empty["pct_delta"] = pct_delta
-    empty["delta_ms"] = delta_ms
-    empty["speedup"] = speedup
-    if n < 2:
-        return empty
-
-    rng = random.Random(seed)
-    boot_pct: list[float] = []
-    boot_delta: list[float] = []
-    for _ in range(max(1, n_resamples)):
-        sample = [norm[rng.randrange(n)] for _ in range(n)]
-        boot_pct.append(statistics.median([(c / b - 1.0) * 100.0 for b, c in sample]))
-        boot_delta.append(statistics.median([c - b for b, c in sample]))
-    boot_pct.sort()
-    boot_delta.sort()
-    lo_p = quantile(boot_pct, alpha / 2.0 * 100.0)
-    hi_p = quantile(boot_pct, (1.0 - alpha / 2.0) * 100.0)
-    lo_m = quantile(boot_delta, alpha / 2.0 * 100.0)
-    hi_m = quantile(boot_delta, (1.0 - alpha / 2.0) * 100.0)
-
-    sign_p = _sign_test_p(deltas)
-    wilcoxon_p = _wilcoxon_signed_rank_p(deltas)
-    empty.update(
-        {
-            "ci_low_pct": lo_p,
-            "ci_high_pct": hi_p,
-            "ci_low_ms": lo_m,
-            "ci_high_ms": hi_m,
-            "p_value": sign_p,
-            "sign_test_p": sign_p,
-            "wilcoxon_p_value": wilcoxon_p,
-        }
+    return (
+        f"{stats.get('verdict', 'inconclusive')}: total time {part('total')}, "
+        f"geometric mean {part('geomean')}, {stats.get('n_pairs', 0)} routes"
     )
-    return empty
-
-
-def classify_change(
-    pct_delta: float | None,
-    ci_low: float | None,
-    ci_high: float | None,
-    p_value: float | None,
-    threshold_pct: float = 5.0,
-) -> str:
-    """Classify a paired comparison into speedup / regression / noise."""
-    if (
-        pct_delta is None
-        or ci_low is None
-        or ci_high is None
-        or p_value is None
-        or not all(math.isfinite(x) for x in (pct_delta, ci_low, ci_high, p_value))
-    ):
-        return "insufficient_data"
-    if p_value < 0.05 and ci_high < 0.0 and pct_delta <= -abs(threshold_pct):
-        return "significant_speedup"
-    if p_value < 0.05 and ci_low > 0.0 and pct_delta >= abs(threshold_pct):
-        return "significant_regression"
-    return "within_noise"
 
 
 # ---------------------------------------------------------------------------
@@ -343,201 +252,28 @@ def stratified_sample(cases: Sequence[dict[str, Any]], count: int, seed: int = 4
     return selected
 
 
-BUILTIN_PRESETS: dict[str, dict[str, Any]] = {
-    "smoke": {
-        "count": 20,
-        "seed": 7,
-        "description": "Fast 20-route stratified smoke check across all categories & profiles",
-    },
-    "quick": {
-        "count": 100,
-        "seed": 42,
-        "description": "100-route stratified quick benchmark",
-    },
-    "fast": {"alias": "quick", "description": "Alias for quick"},
-    "medium": {
-        "count": 400,
-        "seed": 42,
-        "description": "400-route stratified medium benchmark",
-    },
-    "full": {
-        "count": None,
-        "seed": 42,
-        "description": "Complete route corpus",
-    },
-}
-
-
-def _resolve_alias(config: Any, presets: dict[str, Any], name: str) -> tuple[str, Any]:
-    seen: set[str] = set()
-    cur_name = name
-    cur_cfg = config
-    while isinstance(cur_cfg, str) or (isinstance(cur_cfg, dict) and "alias" in cur_cfg):
-        if cur_name in seen:
-            raise ValueError(f"Preset alias cycle involving {cur_name!r}")
-        seen.add(cur_name)
-        target = cur_cfg if isinstance(cur_cfg, str) else str(cur_cfg["alias"])
-        if target not in presets:
-            raise ValueError(f"Preset {cur_name!r} aliases unknown preset {target!r}")
-        cur_name = target
-        cur_cfg = presets[target]
-    return cur_name, cur_cfg
-
-
-def _preset_aliases(presets: dict[str, Any]) -> dict[str, str]:
-    """Collect alias -> canonical preset name mappings (string, alias field, aliases list)."""
-    aliases: dict[str, str] = {}
-    for name, cfg in presets.items():
-        if isinstance(cfg, str):
-            aliases.setdefault(name, cfg)
-        elif isinstance(cfg, dict):
-            if "alias" in cfg:
-                aliases.setdefault(name, str(cfg["alias"]))
-            for alias in cfg.get("aliases") or []:
-                aliases.setdefault(str(alias), name)
-    return aliases
-
-
 def list_presets(suite_data: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    """Return a name -> metadata mapping of available presets (suite + builtins)."""
+    """Return a name -> metadata mapping of the presets stored in the suite."""
     out: dict[str, dict[str, Any]] = {}
-    suite_presets = suite_data.get("presets") if isinstance(suite_data, dict) else None
-    source = suite_presets if isinstance(suite_presets, dict) and suite_presets else BUILTIN_PRESETS
-    for name in sorted(source.keys()):
-        cfg = source[name]
-        direct_alias: str | None = None
-        if isinstance(cfg, str):
-            direct_alias = cfg
-        elif isinstance(cfg, dict) and "alias" in cfg:
-            direct_alias = str(cfg["alias"])
-        try:
-            _, resolved = _resolve_alias(cfg, source, name)
-        except ValueError:
-            resolved = cfg
-        meta: dict[str, Any] = {"description": "", "count": None, "alias": direct_alias}
-        if isinstance(resolved, str):
-            meta["alias"] = direct_alias or resolved
-        elif isinstance(resolved, dict):
-            meta["description"] = str(resolved.get("description", ""))
-            meta["count"] = resolved.get("count", resolved.get("limit", resolved.get("sample_size")))
-            if "alias" in resolved and meta["alias"] is None:
-                meta["alias"] = resolved["alias"]
-        elif isinstance(resolved, list):
-            meta["count"] = len(resolved)
-        elif isinstance(resolved, int):
-            meta["count"] = resolved
-        if isinstance(cfg, dict) and cfg.get("description"):
-            meta["description"] = str(cfg["description"])
-        elif direct_alias and not meta["description"]:
-            meta["description"] = f"Alias for {direct_alias}"
+    for name, cfg in sorted((suite_data.get("presets") or {}).items()):
+        meta = {"description": cfg.get("description", ""), "count": cfg.get("count"), "alias": None}
         out[name] = meta
-        if isinstance(cfg, dict):
-            for alias in cfg.get("aliases") or []:
-                alias_name = str(alias)
-                if alias_name in source or alias_name in out:
-                    continue
-                out[alias_name] = {
-                    "description": f"Alias for {name}",
-                    "count": meta["count"],
-                    "alias": name,
-                }
+        for alias in cfg.get("aliases", []):
+            out[alias] = {**meta, "alias": name}
     return out
 
 
-def _resolve_preset_config(
-    presets: dict[str, Any], preset_name: str
-) -> tuple[str, Any]:
-    if preset_name in presets:
-        return _resolve_alias(presets[preset_name], presets, preset_name)
-    aliases = _preset_aliases(presets)
-    if preset_name in aliases:
-        target = aliases[preset_name]
-        if target in presets:
-            return _resolve_alias(presets[target], presets, target)
-    raise ValueError(
-        f"Unknown preset {preset_name!r}. Available: {', '.join(sorted(presets.keys()))}"
-    )
-
-
 def resolve_preset(suite_data: dict[str, Any], preset_name: str) -> list[dict[str, Any]]:
-    """Resolve a named preset to a deterministic list of route cases.
-
-    Supports schema v2 top-level ``presets`` maps (including string/``alias``
-    aliases and ``aliases: ["fast"]`` declarations such as ``fast -> quick``)
-    and falls back to built-in deterministic stratified presets for older v1
-    suites without ``presets``.
-    """
+    """Return the route cases of a preset stored in the suite (by name or alias)."""
     routes: list[dict[str, Any]] = list(suite_data.get("routes", []))
-    suite_presets = suite_data.get("presets")
-    if isinstance(suite_presets, dict) and suite_presets:
-        presets = suite_presets
-    else:
-        presets = BUILTIN_PRESETS
-    try:
-        _, cfg = _resolve_preset_config(presets, preset_name)
-    except ValueError:
-        if presets is not BUILTIN_PRESETS and preset_name in BUILTIN_PRESETS:
-            presets = BUILTIN_PRESETS
-            _, cfg = _resolve_preset_config(presets, preset_name)
-        else:
-            raise
-    seed = 42
-    description = ""
-
-    ids: list[str] | None = None
-    categories: set[str] | None = None
-    profiles: set[str] | None = None
-    tags: set[str] | None = None
-    count: int | None = None
-    strategy = "stratified"
-
-    if isinstance(cfg, int):
-        count = cfg
-    elif isinstance(cfg, list):
-        ids = [str(x) for x in cfg]
-    elif isinstance(cfg, dict):
-        seed = int(cfg.get("seed", 42))
-        description = str(cfg.get("description", ""))
-        raw_ids = cfg.get("ids", cfg.get("route_ids", cfg.get("routes")))
-        if raw_ids is not None and not cfg.get("all"):
-            ids = [str(x) for x in raw_ids]
-        elif cfg.get("all"):
-            ids = None
-        if cfg.get("categories") is not None:
-            categories = {str(x) for x in cfg.get("categories", [])}
-        elif cfg.get("category") is not None:
-            categories = {str(cfg["category"])}
-        if cfg.get("profiles") is not None:
-            profiles = {str(x) for x in cfg.get("profiles", [])}
-        elif cfg.get("profile") is not None:
-            profiles = {str(cfg["profile"])}
-        if cfg.get("tags") is not None:
-            tags = {str(x) for x in cfg.get("tags", [])}
-        if cfg.get("count", cfg.get("limit", cfg.get("sample_size"))) is not None:
-            count = int(cfg.get("count", cfg.get("limit", cfg.get("sample_size"))))
-        strategy = str(cfg.get("strategy", "stratified")).lower()
-    elif cfg is None:
-        count = None
-
-    selected = routes
-    if ids is not None:
-        by_id = {str(r.get("id")): r for r in routes}
-        selected = [by_id[i] for i in ids if i in by_id]
-    if categories is not None:
-        selected = [r for r in selected if str(r.get("category")) in categories]
-    if profiles is not None:
-        selected = [r for r in selected if str(r.get("profile")) in profiles]
-    if tags is not None:
-        selected = [r for r in selected if tags.intersection(r.get("tags", []))]
-    if count is not None and ids is None:
-        if count <= 0:
-            return []
-        if count >= len(selected):
-            return list(selected)
-        if strategy in ("head", "first", "slice"):
-            return list(selected[:count])
-        return stratified_sample(selected, count, seed=seed)
-    return list(selected)
+    presets = suite_data.get("presets") or {}
+    for name, cfg in presets.items():
+        if preset_name == name or preset_name in cfg.get("aliases", []):
+            if cfg.get("all"):
+                return routes
+            by_id = {str(r.get("id")): r for r in routes}
+            return [by_id[i] for i in cfg.get("route_ids", []) if i in by_id]
+    raise ValueError(f"Unknown preset {preset_name!r}. Available: {', '.join(sorted(presets))}")
 
 
 # ---------------------------------------------------------------------------
@@ -660,6 +396,23 @@ def parse_server_timing(header_value: str) -> dict[str, float]:
             if dur is not None and name:
                 out[name] = dur
     return out
+
+
+def allocate_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def route_cache_off_args(bin_path: Path | str) -> list[str]:
+    """``serve`` arguments that stop benchmarks from timing lookups of finished routes.
+
+    Older binaries without the flag get nothing.
+    """
+    help_text = subprocess.run(
+        [str(bin_path), "serve", "--help"], capture_output=True, text=True, timeout=30
+    ).stdout
+    return ["--route-cache-mb", "0"] if "--route-cache-mb" in help_text else []
 
 
 # ---------------------------------------------------------------------------
@@ -973,52 +726,10 @@ def aggregate_by_route_id(results: Sequence[dict[str, Any]]) -> dict[str, dict[s
     return aggregated
 
 
-def _comparison_stats_from_pairs(pairs: list[tuple[float, float]], threshold: float) -> dict[str, Any]:
-    if not pairs:
-        return {
-            "n": 0,
-            "baseline_median_ms": None,
-            "candidate_median_ms": None,
-            "pct_delta": None,
-            "delta_ms": None,
-            "ci_low_pct": None,
-            "ci_high_pct": None,
-            "ci_low_ms": None,
-            "ci_high_ms": None,
-            "p_value": None,
-            "wilcoxon_p_value": None,
-            "classification": "insufficient_data",
-        }
-    boot = paired_bootstrap_ci(pairs)
-    base_med = statistics.median([b for b, _ in pairs])
-    cand_med = statistics.median([c for _, c in pairs])
-    classification = classify_change(
-        boot["pct_delta"],
-        boot["ci_low_pct"],
-        boot["ci_high_pct"],
-        boot["p_value"],
-        threshold_pct=threshold,
-    )
-    return {
-        "n": len(pairs),
-        "baseline_median_ms": base_med,
-        "candidate_median_ms": cand_med,
-        "pct_delta": boot["pct_delta"],
-        "delta_ms": boot["delta_ms"],
-        "ci_low_pct": boot["ci_low_pct"],
-        "ci_high_pct": boot["ci_high_pct"],
-        "ci_low_ms": boot["ci_low_ms"],
-        "ci_high_ms": boot["ci_high_ms"],
-        "p_value": boot["p_value"],
-        "wilcoxon_p_value": boot["wilcoxon_p_value"],
-        "classification": classification,
-    }
-
-
 def compare_reports(
     baseline: dict[str, Any],
     candidate: dict[str, Any],
-    regression_threshold_pct: float = 5.0,
+    regression_threshold_pct: float = DEFAULT_THRESHOLD_PCT,
     exact_parity: bool = False,
 ) -> dict[str, Any]:
     """Compare paired routes between two route-suite reports (v1 or v2)."""
@@ -1112,14 +823,14 @@ def compare_reports(
                     }
                 )
 
-    overall = _comparison_stats_from_pairs(latency_pairs, regression_threshold_pct)
+    overall = compare_latencies(latency_pairs, regression_threshold_pct)
 
     def grouped_comparison(key: str) -> dict[str, Any]:
         groups: dict[str, list[tuple[float, float]]] = defaultdict(list)
         for rp in route_pairs:
             groups[str(rp.get(key, ""))].append((rp["baseline_ms"], rp["candidate_ms"]))
         return {
-            name: _comparison_stats_from_pairs(pairs, regression_threshold_pct)
+            name: compare_latencies(pairs, regression_threshold_pct)
             for name, pairs in sorted(groups.items())
         }
 
@@ -1129,7 +840,7 @@ def compare_reports(
             (rp["baseline_ms"], rp["candidate_ms"])
         )
     by_distance_bucket = {
-        name: _comparison_stats_from_pairs(by_distance[name], regression_threshold_pct)
+        name: compare_latencies(by_distance[name], regression_threshold_pct)
         for name in DISTANCE_BUCKET_ORDER
         if name in by_distance
     }
@@ -1172,16 +883,12 @@ def compare_reports(
     }
 
 
-_CLASS_BADGE = {
-    "significant_speedup": "🟢 speedup",
-    "significant_regression": "🔴 regression",
-    "within_noise": "⚪ noise",
-    "insufficient_data": "⚠️ insufficient data",
+VERDICT_BADGE = {
+    "faster": "🟢 faster",
+    "slower": "🔴 slower",
+    "same": "⚪ same",
+    "inconclusive": "⚠️ inconclusive",
 }
-
-
-def _class_badge(status: str | None) -> str:
-    return _CLASS_BADGE.get(status or "insufficient_data", "⚪ noise")
 
 
 def _fmt_ms(v: Any, digits: int = 2) -> str:
@@ -1316,26 +1023,21 @@ def render_markdown_report(
     # ---- Comparison banner ----
     if comparison:
         ov = comparison.get("overall", {}) or {}
-        status = ov.get("classification", "insufficient_data")
-        lines.append("## Comparison")
-        lines.append("")
-        lines.append(
-            f"**{_class_badge(status)}** — median latency change **{_fmt_pct(ov.get('pct_delta'))}** "
-            f"(95% CI {_fmt_pct(ov.get('ci_low_pct'))} to {_fmt_pct(ov.get('ci_high_pct'))}, "
-            f"p={_fmt_num(ov.get('p_value'), 4)})"
-        )
-        lines.append("")
-        lines.append("| Metric | Baseline | Candidate | Δ% | Δ ms | 95% CI (Δ%) | p-value | Status |")
-        lines.append("|---|---|---|---|---|---|---|---|")
-        lines.append(
-            f"| Overall ({ov.get('n', 0)} paired) | "
-            f"{_fmt_ms(ov.get('baseline_median_ms'))} | "
-            f"{_fmt_ms(ov.get('candidate_median_ms'))} | "
-            f"{_fmt_pct(ov.get('pct_delta'))} | "
-            f"{_fmt_num(ov.get('delta_ms'), 2)} | "
-            f"[{_fmt_pct(ov.get('ci_low_pct'))}, {_fmt_pct(ov.get('ci_high_pct'))}] | "
-            f"{_fmt_num(ov.get('p_value'), 4)} | {_class_badge(status)} |"
-        )
+        badge = VERDICT_BADGE[ov.get("verdict", "inconclusive")]
+        lines += [
+            "## Comparison",
+            "",
+            f"**{badge}** over {ov.get('n_pairs', 0)} paired routes; median route "
+            f"{_fmt_ms(ov.get('baseline_median_ms'))} → {_fmt_ms(ov.get('candidate_median_ms'))}",
+            "",
+            "| Metric | Change | 95% CI |",
+            "|---|---|---|",
+        ]
+        for name, label in (("total", "Total time"), ("geomean", "Geometric mean per route")):
+            lines.append(
+                f"| {label} | {_fmt_pct(ov.get(f'{name}_change_pct'))} | "
+                f"[{_fmt_pct(ov.get(f'{name}_ci_low_pct'))}, {_fmt_pct(ov.get(f'{name}_ci_high_pct'))}] |"
+            )
         lines.append("")
 
     def group_table(title: str, key: str, group_key_name: str) -> None:
@@ -1346,7 +1048,7 @@ def render_markdown_report(
                 for name, cstat in comparison[key].items():
                     groups[name] = {
                         "passed": 0,
-                        "count": cstat.get("n", 0),
+                        "count": cstat.get("n_pairs", 0),
                         "p50_ms": None,
                         "p95_ms": None,
                         "p99_ms": None,
@@ -1359,7 +1061,7 @@ def render_markdown_report(
         lines.append(f"## {title}")
         lines.append("")
         lines.append(
-            f"| {group_key_name} | Pass/Fail | p50 | p95 | p99 | IQR | Mean | Δ% | Status |"
+            f"| {group_key_name} | Pass/Fail | p50 | p95 | p99 | IQR | Mean | Total Δ% | Verdict |"
         )
         lines.append("|---|---|---|---|---|---|---|---|---|")
         for name in sorted(groups.keys()):
@@ -1386,8 +1088,8 @@ def render_markdown_report(
                 if group_iqr is None and s.get("q75_ms") is not None and s.get("q25_ms") is not None:
                     group_iqr = float(s["q75_ms"]) - float(s["q25_ms"])
                 iqr_s = _fmt_ms(group_iqr)
-            delta = _fmt_pct(cstat.get("pct_delta")) if cstat else "n/a"
-            status_cell = _class_badge(cstat.get("classification")) if cstat else "—"
+            delta = _fmt_pct(cstat.get("total_change_pct")) if cstat else "n/a"
+            status_cell = VERDICT_BADGE[cstat["verdict"]] if cstat else "—"
             lines.append(
                 f"| {name} | {pass_fail} | {p50} | {p95} | {p99} | {iqr_s} | {mean} | "
                 f"{delta} | {status_cell} |"

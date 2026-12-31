@@ -8,19 +8,15 @@
 
 mod common;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use brouter_core::{EngineMode, OutputFormat, RoutingEngine, format_track};
 use brouter_mapaccess::{FileSegmentSource, SegmentSource};
 use brouter_server::ProfileStore;
-use brouter_server::bench_stats::{
-    LatencyStats, RssSampler, Significance, paired_bootstrap_ci, quantile, sha256_hex,
-    sha256_keyed_shuffle, stratified_indices,
-};
 use brouter_server::params::parse_route_params;
 use brouter_util::distance;
 use serde::Deserialize;
@@ -544,173 +540,6 @@ fn verify_single_route(
     }
 
     Ok(())
-}
-
-#[test]
-fn bench_stats_sha256_matches_nist_vectors() {
-    assert_eq!(
-        sha256_hex(b""),
-        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    );
-    assert_eq!(
-        sha256_hex(b"abc"),
-        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-    );
-    assert_eq!(
-        sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
-        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
-    );
-    assert_eq!(
-        sha256_hex(b"hello world"),
-        "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"
-    );
-    assert_eq!(sha256_hex(b"abc").len(), 64);
-}
-
-#[test]
-fn bench_stats_quantiles_iqr_mad_cv() {
-    let data = [1.0, 2.0, 3.0, 4.0];
-    assert_eq!(quantile(&data, 0.0), 1.0);
-    assert_eq!(quantile(&data, 0.25), 1.75);
-    assert_eq!(quantile(&data, 0.5), 2.5);
-    assert_eq!(quantile(&data, 0.75), 3.25);
-    assert_eq!(quantile(&data, 1.0), 4.0);
-    assert_eq!(quantile(&[], 0.5), 0.0);
-    assert_eq!(quantile(&[9.0], 0.95), 9.0);
-
-    let stats = LatencyStats::from_samples(&[5.0, 1.0, 3.0, 2.0, 4.0], 5, 0, 4200.0);
-    assert_eq!(stats.count, 5);
-    assert_eq!(stats.pass, 5);
-    assert_eq!(stats.fail, 0);
-    assert_eq!(stats.total_ms, 15.0);
-    assert_eq!(stats.min_ms, 1.0);
-    assert_eq!(stats.max_ms, 5.0);
-    assert_eq!(stats.mean_ms, 3.0);
-    assert_eq!(stats.median_ms, 3.0);
-    assert_eq!(stats.p50_ms, 3.0);
-    assert_eq!(stats.q25_ms, 2.0);
-    assert_eq!(stats.q75_ms, 4.0);
-    assert_eq!(stats.iqr_ms, 2.0);
-    assert_eq!(stats.mad_ms, 1.0);
-    assert!((stats.stddev_ms - 2.0_f64.sqrt()).abs() < 1e-12);
-    assert!((stats.cv - 2.0_f64.sqrt() / 3.0).abs() < 1e-12);
-    assert_eq!(stats.total_distance_m, 4200.0);
-    assert_eq!(stats.p90_ms, 4.6);
-    assert_eq!(stats.p95_ms, 4.8);
-    assert_eq!(stats.p99_ms, 4.96);
-
-    let empty = LatencyStats::from_samples(&[], 0, 0, 0.0);
-    assert_eq!(empty.count, 0);
-    assert_eq!(empty.mean_ms, 0.0);
-    assert_eq!(empty.iqr_ms, 0.0);
-}
-
-#[test]
-fn bench_stats_paired_bootstrap_speedup_regression_noise() {
-    let speedup: Vec<(f64, f64)> = (0..30)
-        .map(|i| (100.0 + f64::from(i % 7), 78.0 + f64::from(i % 7)))
-        .collect();
-    let fast = paired_bootstrap_ci(&speedup, 1500, 123, 5.0);
-    assert_eq!(fast.n_pairs, 30);
-    assert_eq!(fast.significance, Significance::SignificantSpeedup);
-    assert!(fast.delta_pct < -15.0);
-    assert!(fast.ci_high_pct < 0.0);
-    assert!(fast.p_value < 0.05);
-    assert_eq!(fast, paired_bootstrap_ci(&speedup, 1500, 123, 5.0));
-    assert_eq!(fast.significance.badge(), "SPEEDUP");
-
-    let regression: Vec<(f64, f64)> = (0..30)
-        .map(|i| (100.0 + f64::from(i % 7), 127.0 + f64::from(i % 7)))
-        .collect();
-    let slow = paired_bootstrap_ci(&regression, 1500, 123, 5.0);
-    assert_eq!(slow.significance, Significance::SignificantRegression);
-    assert!(slow.delta_pct > 20.0);
-    assert!(slow.ci_low_pct > 0.0);
-    assert_eq!(slow.significance.badge(), "REGRESSION");
-
-    let noise: Vec<(f64, f64)> = (0..30)
-        .map(|i| {
-            let base = 100.0 + f64::from(i % 7);
-            let jitter = f64::from(i % 3 - 1) * 0.4;
-            (base, base + jitter)
-        })
-        .collect();
-    let noisy = paired_bootstrap_ci(&noise, 1500, 123, 5.0);
-    assert_eq!(noisy.significance, Significance::WithinNoise);
-    assert_eq!(noisy.significance.badge(), "NOISE");
-
-    let single = paired_bootstrap_ci(&[(100.0, 80.0)], 1500, 123, 5.0);
-    assert_eq!(single.significance, Significance::InsufficientData);
-    assert_eq!(single.n_pairs, 1);
-    let empty = paired_bootstrap_ci(&[], 1500, 123, 5.0);
-    assert_eq!(empty.significance, Significance::InsufficientData);
-    assert_eq!(empty.n_pairs, 0);
-}
-
-#[test]
-fn bench_stats_stratified_coverage_and_deterministic_shuffle() {
-    let keys = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"];
-    let order = sha256_keyed_shuffle(&keys, 7);
-    assert_eq!(order, sha256_keyed_shuffle(&keys, 7));
-    let mut sorted = order.clone();
-    sorted.sort_unstable();
-    assert_eq!(sorted, (0..keys.len()).collect::<Vec<_>>());
-    let other = sha256_keyed_shuffle(&keys, 8);
-    assert_eq!(other.len(), keys.len());
-    assert_ne!(order, other);
-    let sorted_other = {
-        let mut v = other;
-        v.sort_unstable();
-        v
-    };
-    assert_eq!(sorted_other, (0..keys.len()).collect::<Vec<_>>());
-
-    let mut strata = Vec::new();
-    for category in ["micro", "short", "medium", "long"] {
-        for profile in ["trekking", "fastbike", "car-vario"] {
-            let count = if category == "micro" { 15 } else { 8 };
-            for _ in 0..count {
-                strata.push((category.to_owned(), profile.to_owned()));
-            }
-        }
-    }
-    let sample = stratified_indices(&strata, 24, 55);
-    assert_eq!(sample.len(), 24);
-    assert_eq!(sample, stratified_indices(&strata, 24, 55));
-    let unique: BTreeSet<usize> = sample.iter().copied().collect();
-    assert_eq!(unique.len(), 24);
-    assert!(sample.iter().all(|&idx| idx < strata.len()));
-    let mut counts: BTreeMap<(String, String), usize> = BTreeMap::new();
-    for &idx in &sample {
-        *counts.entry(strata[idx].clone()).or_default() += 1;
-    }
-    assert_eq!(counts.len(), 12, "every (category, profile) stratum covered");
-    assert!(counts.values().all(|&c| c >= 1));
-    let min = *counts.values().min().unwrap();
-    let max = *counts.values().max().unwrap();
-    assert!(max - min <= 2, "stratified allocation not balanced: {counts:?}");
-
-    let all = stratified_indices(&strata, strata.len() + 10, 55);
-    assert_eq!(all, (0..strata.len()).collect::<Vec<_>>());
-    assert!(stratified_indices(&strata, 0, 55).is_empty());
-
-    let subset = stratified_indices(&strata, 5, 55);
-    assert_eq!(subset.len(), 5);
-    let distinct_strata: BTreeSet<_> = subset.iter().map(|&i| strata[i].clone()).collect();
-    assert_eq!(distinct_strata.len(), 5);
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn bench_stats_rss_sampler_snapshot() {
-    let sampler = RssSampler::start_with_interval(Duration::from_millis(5));
-    std::thread::sleep(Duration::from_millis(25));
-    let snapshot = sampler.finish(10.0, 12.0).expect("linux memory snapshot");
-    assert_eq!(snapshot.idle_mb, 10.0);
-    assert_eq!(snapshot.warm_mb, 12.0);
-    assert!(snapshot.steady_median_mb > 0.0);
-    assert!(snapshot.peak_mb >= snapshot.steady_median_mb);
-    assert!(snapshot.hwm_mb > 0.0);
 }
 
 #[test]
