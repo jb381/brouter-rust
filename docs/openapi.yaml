@@ -595,6 +595,10 @@ components:
         max 500,000 m radius).
         Negative finite weights are treated as strict hard no-gos (omitting `weight` also
         creates a hard no-go). Non-finite weights (`NaN`, `inf`, `-inf`) are rejected with `400`.
+
+        The original BRouter's older spelling `nogoLons`, `nogoLats` and `nogoRadi` also works:
+        one value per circle in each, separated by commas. All three need the same number of
+        values.
       schema:
         type: string
       example: '8.722,50.000,150'

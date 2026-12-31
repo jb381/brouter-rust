@@ -269,6 +269,42 @@ pub fn parse_nogos(raw: &str) -> Result<Vec<NogoArea>, ParamError> {
     Ok(nogos)
 }
 
+/// Parses the older spelling of `nogos`: `nogoLons`, `nogoLats` and `nogoRadi` with one value per
+/// circle, separated by commas. Unlike upstream, this never drops a circle silently.
+fn parse_nogo_lists(params: &HashMap<String, String>) -> Result<Vec<NogoArea>, ParamError> {
+    const NAMES: [&str; 3] = ["nogoLons", "nogoLats", "nogoRadi"];
+    let lists = NAMES.map(|name| {
+        get_nonempty(params, name).map(|raw| raw.trim_end_matches(',').split(',').collect::<Vec<_>>())
+    });
+    if lists.iter().all(Option::is_none) {
+        return Ok(Vec::new());
+    }
+    for (name, list) in NAMES.into_iter().zip(&lists) {
+        if list.is_none() {
+            return Err(ParamError::Missing(name));
+        }
+    }
+    let [lons, lats, radii] = lists.map(Option::unwrap_or_default);
+    if lons.len() != lats.len() || lons.len() != radii.len() {
+        return Err(ParamError::Invalid {
+            name: "nogoLats",
+            message: format!(
+                "nogoLons, nogoLats and nogoRadi need the same number of values, got {}, {} and {}",
+                lons.len(),
+                lats.len(),
+                radii.len()
+            ),
+        });
+    }
+    let circles: Vec<String> = lons
+        .iter()
+        .zip(lats)
+        .zip(radii)
+        .map(|((lon, lat), radius)| format!("{lon},{lat},{radius}"))
+        .collect();
+    parse_nogos(&circles.join("|"))
+}
+
 /// Upstream's spelling of a parameter, accepted if ours is missing.
 fn or_upstream(params: &HashMap<String, String>, ours: &'static str, upstream: &'static str) -> &'static str {
     if get_nonempty(params, ours).is_none() && get_nonempty(params, upstream).is_some() {
@@ -396,6 +432,7 @@ pub fn parse_route_params(
 
     let mut request = RoutingRequest::new(waypoints);
 
+    request.nogos = parse_nogo_lists(params)?;
     if let Some(n) = get_nonempty(params, "nogos") {
         request.nogos.extend(parse_nogos(n)?);
     }
@@ -555,6 +592,28 @@ mod tests {
             parsed.request.track_name.as_deref(),
             Some("My Route ..2026")
         );
+    }
+
+    #[test]
+    fn older_nogo_lists_mean_the_same_as_nogos() {
+        let parse = |extra: &[(&str, &str)]| {
+            let mut pairs = vec![("lonlats", "8.68,50.11|8.24,50.07"), ("profile", "trekking")];
+            pairs.extend(extra);
+            parse_route_params(&params_from(&pairs)).map(|parsed| parsed.request.nogos)
+        };
+        let lists = [("nogoLons", "8.5,8.6"), ("nogoLats", "50.1,50.2"), ("nogoRadi", "150,75.5")];
+        let nogos = [("nogos", "8.5,50.1,150|8.6,50.2,75.5")];
+        assert_eq!(
+            format!("{:?}", parse(&lists).unwrap()),
+            format!("{:?}", parse(&nogos).unwrap())
+        );
+        // Both spellings together add up.
+        assert_eq!(parse(&[&lists[..], &nogos[..]].concat()).unwrap().len(), 4);
+
+        for incomplete in [&lists[..1], &lists[1..], &[lists[0], lists[1], ("nogoRadi", "150")]] {
+            assert!(parse(incomplete).is_err(), "{incomplete:?}");
+        }
+        assert!(parse(&[lists[0], lists[1], ("nogoRadi", "150,x")]).is_err());
     }
 
     #[test]
