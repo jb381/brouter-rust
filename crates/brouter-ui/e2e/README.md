@@ -31,10 +31,14 @@ Without the small tiles in `segments/`, the offline tests are skipped. The serve
 ## Run
 
 ```bash
-npm test                                          # everything
-npx playwright test tests/26_avoid_areas.spec.mjs --project=chromium-desktop  # one file
-npm run test:headed                               # with a visible browser
-npm run report                                    # open the last report
+# Everything
+npm test
+# One file
+npx playwright test tests/26_avoid_areas.spec.mjs --project=chromium-desktop
+# With a visible browser
+npm run test:headed
+# Open the last report
+npm run report
 ```
 
 Rebuild the web planner before each run after you change it: the tests use `crates/brouter-ui/dist`.
@@ -55,8 +59,10 @@ Each file in `tests/` covers one topic, and its name says which. Add to a matchi
 `07_frontend_performance.spec.mjs` measures start-up, online routing, hovering over the elevation graph, offline routing, and drawing on the map. To compare two versions, build and run each, then compare the files:
 
 ```bash
-PERF_JSON_OUT=/tmp/frontend-perf-baseline.json npm run test:perf   # old version
-PERF_JSON_OUT=/tmp/frontend-perf.json npm run test:perf            # new version
+# Old version
+PERF_JSON_OUT=/tmp/frontend-perf-baseline.json npm run test:perf
+# New version
+PERF_JSON_OUT=/tmp/frontend-perf.json npm run test:perf
 
 npm run perf:compare -- \
   --baseline /tmp/frontend-perf-baseline.json \
@@ -66,4 +72,4 @@ npm run perf:compare -- \
 
 A time counts as a regression if it is more than 20% and more than 15 ms worse. Change this with `--max-regression-pct` and `--max-regression-abs-ms`. Other values, such as MB/s, only use the percentage. With `--fail-on-regression`, the command exits with an error if there is one.
 
-Compare only runs with the same map files; the report warns if they differ. The offline part needs tiles below 25 MB, and the 180 km route needs `segments-full/`.
+Compare only runs with the same map files. The report warns if one run used `segments-full/` and the other the Dreieich tiles, but not if the files themselves differ. The offline part needs tiles below 25 MB, and the 180 km route needs `segments-full/`.

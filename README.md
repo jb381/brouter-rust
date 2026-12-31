@@ -39,7 +39,7 @@ You need Rust 1.89 or newer and a C compiler. The web planner also needs `rustup
 
 ```bash
 cargo build --release -p brouter-server --bin brouter
-(cd crates/brouter-ui && trunk build --release)          # optional: web planner
+(cd crates/brouter-ui && trunk build --release)
 
 mkdir -p segments-full custom-profiles exports
 ./target/release/brouter download --output segments-full E5_N50
@@ -50,8 +50,10 @@ mkdir -p segments-full custom-profiles exports
   --profiles fixtures/profiles2 \
   --custom-profiles custom-profiles \
   --export-dir exports \
-  --ui-dir crates/brouter-ui/dist                        # leave out without the web planner
+  --ui-dir crates/brouter-ui/dist
 ```
+
+Without the web planner, leave out the `trunk build` line and `--ui-dir`.
 
 ### Check that it works
 

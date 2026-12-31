@@ -38,8 +38,8 @@ cargo build --release -p brouter-server --bin brouter
 ./target/release/brouter check --deep segments-full
 ```
 
-`brouter download` skips tiles that are already there and valid; `--force` downloads them
-again.
+`brouter download` skips files that are already there without checking them. Use
+`brouter check` to verify them, and `--force` to download them again.
 
 ## 3. Route Suite Presets
 
@@ -93,7 +93,7 @@ Key options:
 
 - `--preset <smoke|quick|fast|medium|full>` or `--stratified N` (seeded by `--seed`).
 - Filters: `--category`, `--profile`, `--tag` (all repeatable), `--id-prefix`,
-  `--offset`, `--limit`, and deterministic `--shuffle [seed]`.
+  `--offset`, `--limit`, and deterministic `--shuffle <seed>`.
 - `--trials N` (alias `--repeat`): repeat each selected route `N` times (default `1`).
 - `--warmup all` warms every selected route once untimed before measurement; an
   integer `N` warms the first `N` selected routes.

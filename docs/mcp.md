@@ -94,7 +94,8 @@ GPX and GeoJSON are left out of answers by default. To get a file, use `export_r
 - `--threads` sets how many routes are calculated at once (default 4). One more short route can run while all are busy (`--express-permits`).
 - `--timeout-secs` limits waiting and calculating together (default 60). Cancelled requests stop early.
 - `geocode` asks [Photon](https://photon.komoot.io/), with up to 4 requests at once. With `--allow-nominatim-fallback`, it asks Nominatim if Photon is unavailable, at most once per second.
-- `--offline` turns `geocode` off.
+- `--offline` turns `geocode` off. It cannot be combined with `--auto-download`.
+- `--tile-cache-mb` (default 128) and `--route-cache-mb` or `BROUTER_ROUTE_CACHE_MB` (default 64) limit the memory for map data and finished routes. `0` turns a cache off.
 
 `brouter mcp --help` lists all options. The program logs to stderr, so stdout only has MCP messages. Set `RUST_LOG=warn` for fewer messages.
 
@@ -103,7 +104,7 @@ GPX and GeoJSON are left out of answers by default. To get a file, use `export_r
 By default, `brouter serve` listens on `127.0.0.1`, so only programs on the same computer can connect. `/mcp` also checks each request:
 
 - **Host names**: Requests must be addressed to `localhost`, `127.0.0.1` or `::1`. Add others with `--mcp-allowed-host`; they require a token.
-- **Web pages**: Requests from pages on other origins are rejected with `403`. Allow an origin with `--mcp-allowed-origin`.
+- **Web pages**: Pages from `http://localhost`, `http://127.0.0.1` and `http://[::1]` may connect, on any port. Pages from other origins get `403`; allow one with `--mcp-allowed-origin`.
 - **Token**: `--mcp-bearer-token` or, better, the `BROUTER_MCP_TOKEN` environment variable. Clients send it as `Authorization: Bearer <token>`.
 
 To offer `/mcp` to other computers, change `--bind`, set a token, allow the host name they use, and put HTTPS in front. Always set a token when you change `--bind`: the host name check does not stop programs, because they can send any name. The token protects only `/mcp`, not `/brouter` or `/api`.

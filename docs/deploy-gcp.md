@@ -18,17 +18,22 @@ The MCP tool `export_route_gpx` is not available here, because the service has n
 
 ## 1. Set up the Google Cloud project
 
-The commands use the names of brouter.courses. For your own installation, change `PROJECT_ID` and set `GITHUB_REPO` to your fork. The project needs a billing account before the APIs can be enabled, so run part 1 first, link the account with the commented command, and then continue with part 2.
+The commands use the names of brouter.courses. For your own installation, change `PROJECT_ID`, set `GITHUB_REPO` to your fork and `PUBLIC_DOMAIN` to your domain. The project needs a billing account before the APIs can be enabled, so run part 1 first, link the account with the commented command, and then continue with part 2.
 
-Run these commands once in a terminal with `gcloud` authenticated (`gcloud auth login`), or directly in **Google Cloud Shell**.
+Run these commands once in a Bash terminal with `gcloud` authenticated (`gcloud auth login`), or directly in **Google Cloud Shell**.
 
 ```bash
 # --- Configure these values ---
-export PROJECT_ID="brouter-courses"              # must be globally unique in GCP
-export REGION="europe-west1"                     # Belgium (Tier-1 pricing; matches firebase.json)
-export BUCKET="${PROJECT_ID}-segments"           # globally unique GCS bucket name
-export PROFILES_BUCKET="${PROJECT_ID}-custom-profiles" # globally unique GCS bucket name
-export GITHUB_REPO="jb381/brouter-rust"          # owner/repo allowed to deploy
+# Project ID and bucket names must be globally unique
+export PROJECT_ID="brouter-courses"
+export BUCKET="${PROJECT_ID}-segments"
+export PROFILES_BUCKET="${PROJECT_ID}-custom-profiles"
+# Belgium: Tier-1 pricing, and the region in firebase.json
+export REGION="europe-west1"
+# Repository that may deploy
+export GITHUB_REPO="jb381/brouter-rust"
+# Domain of the web planner and the MCP endpoint
+export PUBLIC_DOMAIN="brouter.courses"
 
 # 1) Create (or select) your GCP project & link your billing account (with credits)
 gcloud projects create "$PROJECT_ID" --name="BRouter Courses" || true
@@ -116,7 +121,7 @@ for bucket in "$BUCKET" "$PROFILES_BUCKET"; do
     --role="roles/storage.objectUser"
 done
 
-# Create the Bearer token secret for https://brouter.courses/mcp
+# Create the Bearer token secret for the MCP endpoint
 export MCP_TOKEN="$(openssl rand -hex 32)"
 printf '%s' "$MCP_TOKEN" | gcloud secrets create brouter-mcp-token \
   --replication-policy="user-managed" \
@@ -176,7 +181,7 @@ echo "GCP_RUNTIME_SA       = ${RUNTIME_SA}"
 echo "GCS_SEGMENTS_BUCKET  = ${BUCKET}"
 echo "GCS_PROFILES_BUCKET  = ${PROFILES_BUCKET}"
 echo ""
-echo "=== Save your MCP Bearer token (for https://brouter.courses/mcp) ==="
+echo "=== Save your MCP Bearer token (for https://${PUBLIC_DOMAIN}/mcp) ==="
 echo "BROUTER_MCP_TOKEN    = ${MCP_TOKEN}"
 ```
 
@@ -264,13 +269,13 @@ These steps use `brouter.courses` and the registrar INWX as the example.
 
 ## 6. Connect an MCP client
 
-Add this to your client, with the token from step 1:
+Add this to your client, with your domain and the token from step 1:
 
 ```json
 {
   "mcpServers": {
     "brouter": {
-      "url": "https://brouter.courses/mcp",
+      "url": "https://YOUR_DOMAIN/mcp",
       "headers": {
         "Authorization": "Bearer YOUR_BROUTER_MCP_TOKEN"
       }
@@ -279,12 +284,12 @@ Add this to your client, with the token from step 1:
 }
 ```
 
-To test it from the command line:
+To test it from the command line, with `PUBLIC_DOMAIN` set as in step 1:
 
 ```bash
 MCP_TOKEN="$(gcloud secrets versions access latest --secret=brouter-mcp-token)"
 
-curl -sS -X POST https://brouter.courses/mcp \
+curl -sS -X POST "https://${PUBLIC_DOMAIN:?set it to your domain first}/mcp" \
   -H "Authorization: Bearer ${MCP_TOKEN}" \
   -H "Content-Type: application/json" \
   -H "Accept: application/json, text/event-stream" \
@@ -308,12 +313,12 @@ openssl rand -hex 32 | tr -d '\n' | gcloud secrets versions add brouter-mcp-toke
 
 **Without a bucket for custom profiles** (set up before 1.1.0): Uploaded profiles are lost when an instance stops. Set `PROJECT_ID`, `REGION`, `PROFILES_BUCKET` and `RUNTIME_SA` as in step 1. Then run the commands there that create the profiles bucket, its lifecycle rule and its access rule. Add the GitHub variable `GCS_PROFILES_BUCKET` and deploy again.
 
-**Without deployments from tags** (set up before 0.4.0): Allow GitHub Actions to sign in from tags:
+**Without deployments from tags** (set up before 0.4.0): Set `PROJECT_ID` and `GITHUB_REPO` as in step 1, then allow GitHub Actions to sign in from tags:
 
 ```bash
 gcloud iam workload-identity-pools providers update-oidc github-provider \
   --project="$PROJECT_ID" \
   --location="global" \
   --workload-identity-pool="github-pool" \
-  --attribute-condition="assertion.repository=='jb381/brouter-rust' && (assertion.ref=='refs/heads/main' || assertion.ref.startsWith('refs/tags/v'))"
+  --attribute-condition="assertion.repository=='${GITHUB_REPO}' && (assertion.ref=='refs/heads/main' || assertion.ref.startsWith('refs/tags/v'))"
 ```
