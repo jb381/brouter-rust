@@ -5,6 +5,8 @@ usage() {
   cat <<'TXT'
 Usage: scripts/compare_routes.sh [options] [<git ref>]
 
+Did a change alter any route, and with --speed, did it make anything slower?
+
 Calculates the same real-world routes with <git ref> and with the working tree,
 and fails if any answer differs in a single byte. Without a ref it compares with
 the commit where this branch left origin/main.
@@ -13,10 +15,16 @@ Both versions use the same map files, but each uses its own profiles, so a
 changed profile shows up as changed routes.
 
 Options:
+  --speed             also compare instructions, time, and memory, and fail if
+                      they grow (see scripts/compare_speed.py)
+  --rounds <n>        timed runs per version with --speed (default: 6)
   --preset <name>     smoke, quick (default), medium, or full
   --segments <dir>    map files (default: segments-full)
   --threads <n>       routes calculated at the same time (default: 4)
   --out <dir>         reports (default: target/compare-routes)
+
+Exit status: 0 no difference, 10 routes differ, 20 more expensive, 30 both,
+anything else: the comparison did not work.
 
 Get the map files with: scripts/fetch_test_segments.sh
 TXT
@@ -26,14 +34,17 @@ preset=quick
 segments="segments-full"
 threads=4
 out="target/compare-routes"
+speed=
+rounds=6
 ref=
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --preset | --segments | --threads | --out)
+    --preset | --segments | --threads | --out | --rounds)
       [[ $# -ge 2 ]] || { usage >&2; exit 2; }
       declare "${1#--}=$2"
       shift 2
       ;;
+    --speed) speed=1; shift ;;
     -h | --help) usage; exit 0 ;;
     -*) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
     *) ref="$1"; shift ;;
@@ -85,12 +96,30 @@ echo "Calculating routes with ${base:0:12} ..."
 "${out}/route_suite-before" "${common[@]}" --profiles "${source_dir}/fixtures/profiles2" \
   --json-out "${out}/before.json" >"${out}/before.log"
 echo "Calculating routes with the working tree ..."
-"${out}/route_suite-after" "${common[@]}" --profiles fixtures/profiles2 \
+result=0
+if "${out}/route_suite-after" "${common[@]}" --profiles fixtures/profiles2 \
   --compare-baseline "${out}/before.json" --strict-parity \
-  --json-out "${out}/after.json" --markdown-out "${out}/report.md" >"${out}/after.log" 2>&1 || {
+  --json-out "${out}/after.json" --markdown-out "${out}/report.md" >"${out}/after.log" 2>&1; then
+  grep "Functional parity" "${out}/after.log" || true
+  echo "All routes of the preset '${preset}' are identical to ${base:0:12}."
+else
   cat "${out}/after.log"
+  grep --quiet "Functional parity" "${out}/after.log" || exit 1 # not even compared
   echo "Routes differ from ${base:0:12}. Details: ${out}/report.md" >&2
-  exit 1
-}
-grep "Functional parity" "${out}/after.log" || true
-echo "All routes of the preset '${preset}' are identical to ${base:0:12}."
+  result=10
+fi
+
+if [[ -n "$speed" ]]; then
+  echo "Comparing speed ..."
+  speed_result=0
+  python3 scripts/compare_speed.py --suite fixtures/route-suite/routes.json \
+    --segments "$segments" --out "$out" --rounds "$rounds" \
+    --before "${out}/route_suite-before" --before-profiles "${source_dir}/fixtures/profiles2" \
+    --after "${out}/route_suite-after" --after-profiles fixtures/profiles2 || speed_result=$?
+  case "$speed_result" in
+    0) ;;
+    20) result=$((result + 20)) ;;
+    *) exit "$speed_result" ;;
+  esac
+fi
+exit "$result"

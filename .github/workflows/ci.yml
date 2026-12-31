@@ -23,8 +23,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Check Python scripts syntax
-        run: python3 -m py_compile scripts/*.py
+      - name: Check Python scripts
+        run: |
+          python3 -m py_compile scripts/*.py
+          python3 scripts/test_bench_common.py
 
       - name: Check shell scripts syntax & ShellCheck
         run: |
@@ -239,6 +241,27 @@ jobs:
       - name: Build release Web UI
         working-directory: crates/brouter-ui
         run: trunk build --release --locked
+
+      # Phones download these files before anything works. Raise a limit only on purpose.
+      - name: Check the download size
+        working-directory: crates/brouter-ui/dist
+        run: |
+          set -euo pipefail
+          failed=0
+          check() { # <what> <limit in KB> <files>...
+            local size
+            size=$(cat "${@:3}" | gzip -9 | wc -c)
+            echo "| $1 | $((size / 1000)) KB | $2 KB |" >> "$GITHUB_STEP_SUMMARY"
+            if ((size > $2 * 1000)); then
+              echo "::error::$1 is $((size / 1000)) KB compressed, the limit is $2 KB."
+              failed=1
+            fi
+          }
+          printf '### Download size (compressed)\n| Part | Size | Limit |\n|---|---:|---:|\n' >> "$GITHUB_STEP_SUMMARY"
+          check "App" 900 brouter-ui-*_bg.wasm
+          check "Offline routing" 275 brouter-worker_bg.wasm
+          check "Scripts and styles" 105 ./*.js ./*.css vendor/leaflet/leaflet.{js,css}
+          exit "$failed"
 
       - name: Upload Web UI bundle for E2E tests
         uses: actions/upload-artifact@v7
