@@ -26,6 +26,7 @@ use crate::components::profile_editor::ProfileEditorModal;
 use crate::components::search_box::{SearchBox, focus_stop_field, touch_device};
 use crate::components::sidebar::{Sidebar, format_distance};
 use crate::components::squadrats_panel::SquadratsPopover;
+use crate::last_used;
 use crate::map_bridge;
 use crate::parcours::{FreeLegKey, RaceTotals, SavedFreeLeg, compute_race_totals};
 use crate::round_trip;
@@ -348,6 +349,8 @@ pub fn App() -> impl IntoView {
         } else {
             state.selected_profile.set(prof);
         }
+    } else if let Some(prof) = last_used::profile() {
+        state.selected_profile.set(prof);
     }
     if !initial_permalink.profile_overrides.is_empty() {
         state.param_overrides.set(initial_permalink.profile_overrides);
@@ -355,7 +358,10 @@ pub fn App() -> impl IntoView {
     if let Some(alt) = initial_permalink.alternative_idx {
         state.alternative_idx.set(alt);
     }
-    let (zoom, lat, lon) = initial_permalink.map_view.unwrap_or(DEFAULT_VIEW);
+    let (zoom, lat, lon) = initial_permalink
+        .map_view
+        .or_else(last_used::view)
+        .unwrap_or(DEFAULT_VIEW);
     state.map_view.set(Some((zoom, lat, lon)));
     // Keep the last public viewport in copied links while viewing a GPS fix.
     let permalink_view = state.public_view;
@@ -455,7 +461,7 @@ pub fn App() -> impl IntoView {
                                 // Keep linked custom/non-catalog profile active instead of silently rewriting it
                                 state.custom_profile_id.set(Some(linked.clone()));
                             }
-                        } else if !catalog.iter().any(|p| p.name == "tretvieh")
+                        } else if !catalog.iter().any(|p| p.name == initial_selected)
                             && let Some(first) = catalog.first()
                         {
                             state.selected_profile.set(first.name.clone());
@@ -698,6 +704,9 @@ pub fn App() -> impl IntoView {
             .weather_report
             .with(|report| map_bridge::sync_weather(report.as_ref().filter(|_| current), tz));
     });
+    // Resizing the map reports a new view on every frame, so wait until it rests.
+    let mut save_view = debounce(std::time::Duration::from_millis(300), last_used::save_view);
+    Effect::new(move |_| save_view(permalink_view.get()));
     // Persist Squadrats preferences in localStorage only when preferences themselves change
     Effect::new(move |_| {
         let prefs = state.squadrats_prefs.get();
