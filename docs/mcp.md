@@ -92,7 +92,7 @@ GPX and GeoJSON are left out of answers by default. To get a file, use `export_r
 ## Limits
 
 - `--threads` sets how many routes are calculated at once (default 4). One more short route can run while all are busy (`--express-permits`).
-- `--timeout-secs` limits waiting and calculating together (default 60). Cancelled requests stop early.
+- `--timeout-secs` limits waiting and calculating together (default 60). If no worker gets free within 15 seconds, the call fails. Cancelled requests stop early.
 - `geocode` asks [Photon](https://photon.komoot.io/), with up to 4 requests at once. With `--allow-nominatim-fallback`, it asks Nominatim if Photon is unavailable, at most once per second.
 - `--offline` turns `geocode` off. It cannot be combined with `--auto-download`.
 - `--tile-cache-mb` (default 128) and `--route-cache-mb` or `BROUTER_ROUTE_CACHE_MB` (default 64) limit the memory for map data and finished routes. `0` turns a cache off.

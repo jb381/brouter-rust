@@ -24,7 +24,7 @@ use brouter_mcp::{
     BrouterMcpServer, McpConfig, StreamableHttpServerConfig, streamable_http_service,
 };
 use brouter_service::{
-    JobClass, JobError, JobLimits, ProfileRepository, ProfileStore, ProfileStoreError, RouteError,
+    JobClass, JobError, ProfileRepository, ProfileStore, ProfileStoreError, RouteError,
     RouteService, WorkerPool, classify_route_request,
 };
 use flate2::Compression;
@@ -126,7 +126,6 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 const MAX_MCP_BODY_BYTES: usize = 1_000_000;
-const MAX_QUEUE_WAIT: Duration = Duration::from_secs(15);
 
 /// Case-insensitive RFC 6750 `Bearer <token>` prefix parser.
 fn strip_bearer_prefix(header: &str) -> Option<&str> {
@@ -664,17 +663,6 @@ async fn handle_route_body(
     execute_route(state, query).await
 }
 
-/// Time budget for jobs that compete for a routing worker.
-fn job_limits(state: &RouterState) -> JobLimits {
-    JobLimits::new(state.app.max_running_time).with_max_queue_wait(MAX_QUEUE_WAIT)
-}
-
-/// Like [`job_limits`], minus the time already spent since `started`.
-fn remaining_job_limits(state: &RouterState, started: Instant) -> JobLimits {
-    let remaining = state.app.max_running_time.saturating_sub(started.elapsed());
-    JobLimits::new(remaining).with_max_queue_wait(MAX_QUEUE_WAIT)
-}
-
 async fn execute_route(state: RouterState, raw_params: HashMap<String, String>) -> Response {
     let started = Instant::now();
     let parsed = match parse_route_params(&raw_params) {
@@ -712,7 +700,7 @@ async fn execute_route(state: RouterState, raw_params: HashMap<String, String>) 
         Err(_) => Err(JobError::DeadlineExceeded(state.app.max_running_time)),
         Ok(brouter_service::RouteCacheLookup::Hit(routed)) => Ok(Ok((routed, Duration::ZERO))),
         Ok(brouter_service::RouteCacheLookup::Miss(prepared)) => {
-            let mut limits = remaining_job_limits(&state, started);
+            let mut limits = state.routes.job_limits(started.elapsed());
             if is_preview {
                 limits = limits.with_max_queue_wait(Duration::ZERO);
             }
@@ -880,7 +868,7 @@ async fn upload_profile_inner(state: RouterState, id: Option<String>, body: Byte
         .workers()
         .run(
             JobClass::Upload,
-            job_limits(&state),
+            state.routes.job_limits(Duration::ZERO),
             std::future::pending(),
             move |job| {
                 profiles.upload_custom_with_hook(id.as_deref(), &text, || {

@@ -212,7 +212,7 @@ impl BrouterMcpServer {
         T: Send + 'static,
         F: FnOnce(&JobContext) -> Result<T, String> + Send + 'static,
     {
-        let limits = JobLimits::new(self.routes.timeout());
+        let limits = self.routes.job_limits(Duration::ZERO);
         self.run_on(self.routes.workers(), ctx, class, limits, work)
             .await
     }
@@ -235,7 +235,7 @@ impl BrouterMcpServer {
                 return Err(JobError::DeadlineExceeded(timeout).to_string());
             }
         };
-        let limits = JobLimits::new(timeout.saturating_sub(started.elapsed()));
+        let limits = self.routes.job_limits(started.elapsed());
         Ok((lookup, limits))
     }
 
@@ -1507,6 +1507,45 @@ mod tests {
         ) -> Result<(String, ProfileSummary), ProfileStoreError> {
             Err(ProfileStoreError::NotFound("unused".into()))
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_server_answers_before_the_time_limit() {
+        let workers = WorkerPool::from_semaphore_with_express(Arc::new(Semaphore::new(0)), 0);
+        let repo = Arc::new(CountingProfileRepo::default());
+        let server = BrouterMcpServer::with_routes(
+            RouteService::new(
+                Arc::new(EmptySegmentSource),
+                repo as Arc<dyn ProfileRepository>,
+                workers,
+                Duration::from_secs(60),
+            ),
+            McpConfig::default(),
+        );
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(async move {
+            let running = server.serve(server_io).await.unwrap();
+            let _ = running.waiting().await;
+        });
+        let client = ().serve(client_io).await.unwrap();
+
+        let waypoints = serde_json::json!([{"lon": 8.7, "lat": 50.0}, {"lon": 8.8, "lat": 50.1}]);
+        let calls = [
+            ("plan_route", serde_json::json!({"waypoints": waypoints})),
+            ("validate_profile", serde_json::json!({"source": "---context:way"})),
+        ];
+        for (tool, arguments) in calls {
+            let started = Instant::now();
+            let call = CallToolRequestParams::new(tool)
+                .with_arguments(arguments.as_object().unwrap().clone());
+            let answer = client.call_tool(call).await.unwrap();
+            assert_eq!(answer.is_error, Some(true));
+            let text = format!("{answer:?}");
+            assert!(text.contains("no worker became available"), "{tool}: {text}");
+            assert_eq!(started.elapsed().as_secs(), 15, "{tool}");
+        }
+        client.cancel().await.unwrap();
+        server_task.await.unwrap();
     }
 
     #[tokio::test]
