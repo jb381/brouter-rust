@@ -43,6 +43,13 @@
   let hitDistance = HIT_MOUSE;
   let resizeObserver = null;
   let resizeRaf = null;
+  let resizingPrivate = false;
+  // A view set by the app, like that of a link, keeps its center when the route bar opens.
+  // From the next input on, nothing on the map moves.
+  let keepCenter = true;
+  for (const type of ["pointerdown", "keydown", "wheel"]) {
+    window.addEventListener(type, () => { keepCenter = false; }, { capture: true, passive: true });
+  }
 
   const BASE_LAYER_KEY = "brouter_base_layer";
 
@@ -137,29 +144,34 @@
     pane.style.zIndex = "625";
     pane.style.pointerEvents = "none";
     const options = { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 };
-    let fix = null;
+    // Views centered on these are private: found positions, and where a resize then put the center.
+    const privateCenters = [];
     let marker, expiry, messageTimeout, button, status;
     let generation = 0;
+    let follow = false;
 
-    function announce(message) {
+    const keepView = () => { follow = false; };
+    map.on("movestart click", keepView);
+
+    function announce(message, searching) {
       clearTimeout(messageTimeout);
       status.textContent = message;
-      messageTimeout = setTimeout(() => { status.textContent = ""; }, 5000);
+      if (!searching) messageTimeout = setTimeout(() => { status.textContent = ""; }, 5000);
     }
-    function clearFix() {
+    function hideDot() {
       clearTimeout(expiry);
       marker?.remove();
       marker = null;
-      fix = null;
     }
     function destroy() {
       generation++;
-      clearFix();
+      hideDot();
       clearTimeout(messageTimeout);
     }
     function showFix(coords, zoom) {
-      fix = L.latLng(coords.latitude, coords.longitude);
-      map.setView(fix, zoom, { animate: false });
+      const fix = L.latLng(coords.latitude, coords.longitude);
+      privateCenters.push(fix);
+      if (follow) map.setView(fix, zoom, { animate: false });
       if (marker) marker.setLatLng(fix);
       else marker = L.circleMarker(fix, {
         className: "location-fix", pane: "locationPane", interactive: false,
@@ -180,14 +192,17 @@
         if (!navigator.geolocation) return announce("Location unavailable.");
         const token = ++generation;
         button.disabled = true;
-        announce("Finding your location…");
+        follow = true;
+        announce("Finding your location…", true);
         navigator.geolocation.getCurrentPosition(({ coords }) => {
           if (token !== generation) return;
           button.disabled = false;
           showFix(coords, Math.max(map.getZoom(), 15));
           clearTimeout(expiry);
-          expiry = setTimeout(clearFix, 60000);
-          announce(`Location snapshot · ±${Math.round(coords.accuracy)} m`);
+          expiry = setTimeout(hideDot, 60000);
+          announce(map.getBounds().contains(marker.getLatLng())
+            ? `Location snapshot · ±${Math.round(coords.accuracy)} m`
+            : "Location found. Press again to go there.");
         }, ({ code }) => {
           if (token !== generation) return;
           button.disabled = false;
@@ -199,8 +214,22 @@
     control.addTo(map);
     return {
       destroy,
-      privateView: (center) => fix !== null && center.distanceTo(fix) < 1000,
+      keepView,
+      privateView(center) {
+        const near = privateCenters.some((c) => center.distanceTo(c) < 1000);
+        if (!near && resizingPrivate) privateCenters.push(center);
+        return near || resizingPrivate;
+      },
     };
+  }
+
+  // A new width keeps the center. When only the height changes, nothing on the map moves.
+  function fitContainer() {
+    if (!map) return;
+    // Asked now, not taken from the last report: the map may be in the middle of a drag.
+    resizingPrivate = Boolean(locationControl?.privateView(map.getCenter()));
+    map.invalidateSize({ pan: keepCenter || map.getContainer().clientWidth !== map.getSize().x });
+    resizingPrivate = false;
   }
 
   // XSS-safe DOM builder: strings always become Text nodes; never uses innerHTML.
@@ -1147,10 +1176,12 @@
 
     fitGeoBounds(west, south, east, north) {
       map?.fitBounds([[south, west], [north, east]], { padding: [40, 40], maxZoom: 17 });
+      keepCenter = true;
     },
 
     setView(lon, lat, zoom) {
       map?.setView([lat, lon], zoom, { animate: false });
+      keepCenter = true;
     },
 
     setSquadratsCallbacks(onVisibleChange) {
@@ -1323,7 +1354,9 @@
         layers: [Object.hasOwn(baseLayers, savedBase) ? baseLayers[savedBase] : osmDe],
         zoomControl: false,
         worldCopyJump: true,
+        trackResize: false, // the ResizeObserver below does it
       });
+      keepCenter = true;
       map.on("baselayerchange", ({ name }) => {
         try {
           localStorage.setItem(BASE_LAYER_KEY, name);
@@ -1409,16 +1442,14 @@
           if (resizeRaf !== null) return;
           resizeRaf = requestAnimationFrame(() => {
             resizeRaf = null;
-            if (map) map.invalidateSize(false);
+            fitContainer();
           });
         });
         resizeObserver.observe(container);
       }
     },
 
-    invalidateSize() {
-      if (map) map.invalidateSize(false);
-    },
+    invalidateSize: fitContainer,
 
     showSegmentsOverlay() {
       if (map && segmentLayer && !map.hasLayer(segmentLayer)) {
@@ -1524,7 +1555,10 @@
             closeStopPopup();
             openStopPopup(rec, true);
           });
-          marker.on("dragstart", closeStopPopup);
+          marker.on("dragstart", () => {
+            closeStopPopup();
+            locationControl?.keepView();
+          });
           marker.on("dragend", (ev) => {
             if (marker._wptLocked) return;
             const position = lonLat(ev.target.getLatLng());
@@ -1552,7 +1586,10 @@
           marker.getElement()?.setAttribute("aria-haspopup", "dialog");
         }
       }
-      if (changed) closeStopPopup();
+      if (changed) {
+        closeStopPopup();
+        locationControl?.keepView();
+      }
     },
 
     setNogos(jsonStr) {
