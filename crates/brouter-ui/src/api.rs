@@ -432,21 +432,6 @@ pub fn trigger_blob_download(filename: &str, mime_type: &str, content: &str) {
     );
 }
 
-pub fn parse_lat_lon_query(input: &str) -> Option<(f64, f64)> {
-    let trimmed = input.trim();
-    let parts: Vec<&str> = if trimmed.contains(',') {
-        trimmed.split(',').map(str::trim).collect()
-    } else {
-        trimmed.split_whitespace().collect()
-    };
-    if parts.len() != 2 {
-        return None;
-    }
-    let lat: f64 = parts[0].parse().ok()?;
-    let lon: f64 = parts[1].parse().ok()?;
-    is_valid_lon_lat(lon, lat).then_some((lon, lat))
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct SearchResult {
     pub title: String,
@@ -609,7 +594,7 @@ pub async fn search_places(
     if q.is_empty() {
         return Ok(Vec::new());
     }
-    if let Some((lon, lat)) = parse_lat_lon_query(q) {
+    if let Some((lon, lat)) = crate::place_query::parse_lat_lon_query(q) {
         return Ok(vec![SearchResult {
             title: format!("{lat:.5}, {lon:.5}"),
             subtitle: "Direct coordinates (lat, lon)".to_owned(),
@@ -2439,7 +2424,7 @@ pub fn format_permalink_hash(state: &PermalinkState) -> String {
     }
 }
 
-fn decode_uri_component(s: &str) -> String {
+pub(crate) fn decode_uri_component(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -2911,18 +2896,6 @@ mod tests {
         // Two invalid fields inside a polygon must reject the entire polygon instead of shifting pairs
         let parsed = parse_permalink_hash("#polygons=8.4,bad,8.45,50.0,bad,50.05,8.4,50.05");
         assert!(parsed.nogo_polygons.is_empty());
-    }
-
-    #[test]
-    fn parse_lat_lon_query_handles_valid_and_invalid_inputs() {
-        assert_eq!(parse_lat_lon_query("50.1109, 8.6821"), Some((8.6821, 50.1109)));
-        assert_eq!(parse_lat_lon_query("  -33.8688  151.2093 "), Some((151.2093, -33.8688)));
-        assert_eq!(parse_lat_lon_query("90, -180"), Some((-180.0, 90.0)));
-        assert_eq!(parse_lat_lon_query("91.0, 8.0"), None);
-        assert_eq!(parse_lat_lon_query("50.0, 181.0"), None);
-        assert_eq!(parse_lat_lon_query("Frankfurt"), None);
-        assert_eq!(parse_lat_lon_query("50.1, 8.6, 100"), None);
-        assert_eq!(parse_lat_lon_query("NaN, 8.6"), None);
     }
 
     #[test]
