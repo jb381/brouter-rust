@@ -6,7 +6,7 @@ info:
   description: |
     HTTP API served by `brouter serve` (`brouter-server`). Implements the upstream
     `abrensch/brouter` `/brouter` and `/brouter/profile` endpoints alongside JSON
-    metadata endpoints (`/api/profiles`, `/api/segments`, `/api/openapi.yaml`, `/api/docs`)
+    metadata endpoints (`/api/profiles`, `/api/segments`, `/api/version`, `/api/openapi.yaml`, `/api/docs`)
     and an embedded Streamable HTTP Model Context Protocol endpoint (`/mcp`).
 
     Standard API and static UI routes enable permissive CORS and gzip compression.
@@ -29,7 +29,7 @@ tags:
   - name: Segments
     description: Installed 5°×5° `.rd5` routing data tile metadata
   - name: Meta
-    description: API specification and crawler metadata
+    description: Server version, API specification, crawler policy, and the MCP endpoint
 
 paths:
   /brouter:
@@ -175,6 +175,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ProfileUploadResponse'
+        '408':
+          description: Upload timed out or was cancelled
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProfileUploadError'
         '413':
           $ref: '#/components/responses/PlainTextError'
         '500':
@@ -200,7 +206,7 @@ paths:
         when omitted; final prefixed ID must be `<= 128` safe ASCII characters and cannot
         be empty after prefixing or start with `.`). Matches upstream BRouter semantics by
         returning HTTP 200 with `{"profileid": "custom_..."}` or `{"error": "..."}` for
-        validation, name, size, or UTF-8 errors.
+        validation, name, or UTF-8 errors. Bodies over 512 KB are rejected with `413`.
       parameters:
         - name: id
           in: path
@@ -221,6 +227,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ProfileUploadResponse'
+        '408':
+          description: Upload timed out or was cancelled
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProfileUploadError'
         '413':
           $ref: '#/components/responses/PlainTextError'
         '500':

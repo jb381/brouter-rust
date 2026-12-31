@@ -153,7 +153,7 @@ pub enum Commands {
         /// Alternative route index (`0..=3`)
         #[arg(long, default_value_t = 0)]
         alternative_idx: u8,
-        /// Turn instruction mode (`0..=7`)
+        /// Turn instruction mode (`0..=9`)
         #[arg(long)]
         timode: Option<i32>,
         /// Profile parameter overrides (`key=value`, repeatable)

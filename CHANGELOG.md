@@ -7,7 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [1.4.0] - Fewer slips and saved clicks in the planner
+## [1.4.0] - 2026-12-31
+
+**Fewer slips and saved clicks in the planner**
 
 ### Added
 - **Search near the map**: Results close to the visible map come first. For this a rough map position (about 10 km) is sent to the public Photon and Nominatim services, never your GPS location (`brouter-ui`).
@@ -34,7 +36,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Start in Safari**: Safari downloads the app only once, which shortens the start on a slow line from 6.7 to 4.0 seconds. The map no longer stays empty when the stylesheet arrives late (`brouter-ui`).
 - **Covered controls on phones**: The zoom and location buttons no longer cover the list of map layers, and the departure time in the weather panel is shown in full, including AM/PM (`brouter-ui`).
 
-## [1.3.1] - Faster routing with the same routes
+## [1.3.1] - 2026-12-31
+
+**Faster routing with the same routes**
 
 ### How much faster
 
@@ -56,7 +60,9 @@ The server needs more memory at its peak: 159 instead of 98 MiB with one user, 2
 - **Faster search**: The search keeps its data closer together in memory, finds the next road through cost buckets, and no longer follows roads that lead nowhere. Each of the three saves about 1–2% processor time (`brouter-core`).
 - **Shared road ratings**: Requests with the same profile and settings share their road ratings, which makes short routes 6–15% faster (`brouter-expressions`).
 
-## [1.3.0] - A planner that works on phones, place names, and clearer menus
+## [1.3.0] - 2026-12-30
+
+**A planner that works on phones, place names, and clearer menus**
 
 ### Added
 - **Names for stops**: Stops show the name of the place instead of coordinates, for searched places, places from Explore and points set on the map. Points you set on the map yourself are sent to the public Photon service to find their name; opened links, GPX imports, round trips and offline mode never are (`brouter-ui`).
@@ -79,7 +85,9 @@ The server needs more memory at its peak: 159 instead of 98 MiB with one user, 2
 - **Clicks beside the route**: Clicks and taps just beside the route add a stop in between instead of moving the destination, and the new stop lands between the right stops on loops and out-and-back routes (`brouter-ui`).
 - **Error messages**: They show once, never cover the round trip form, and can be closed and retried in the planner on phones (`brouter-ui`).
 
-## [1.2.0] - No repeated route calculations, route preview, and faster start
+## [1.2.0] - 2026-12-30
+
+**No repeated route calculations, route preview, and faster start**
 
 ### How much faster
 
@@ -119,7 +127,9 @@ Calculating a new route for the first time takes about as long as before.
 - **More custom profiles**: The server now keeps up to 20,000 uploaded profiles instead of 1,024. After that, every new upload failed for everyone until old profiles expired. Uploads also no longer count all stored profiles each time (`brouter-service`).
 - **Squadrats overlay freeze when zooming out**: Dense visited grids no longer build one huge canvas path per tile; tiny cells are averaged into pixel coverage and larger cells are merged into runs or bounded rect batches, keeping zooming and panning responsive with hundreds of thousands of tiles (`brouter-ui`).
 
-## [1.1.0] - Faster routing, shared service layer, persistent profile storage, and Cloud Run sizing
+## [1.1.0] - 2026-12-29
+
+**Faster routing, shared service layer, persistent profile storage, and Cloud Run sizing**
 
 ### Added
 - **Live share links**: Pasting a link into an open planner now opens it, with undo. Links without a map view show their stops (`brouter-ui`).
@@ -142,7 +152,9 @@ Calculating a new route for the first time takes about as long as before.
 - **Departure times across clock changes**: Forecast and daylight times use the UTC offset of the chosen day (`brouter-ui`).
 - **Profile editor**: An empty or unloaded profile can no longer be applied, and keyboard focus moves into the editor and back (`brouter-ui`).
 
-## [1.0.1] - Full-stack benchmark suite upgrade, interleaved A/B runners, and opt-in Server-Timing
+## [1.0.1] - 2026-12-29
+
+**Full-stack benchmark suite upgrade, interleaved A/B runners, and opt-in Server-Timing**
 
 ### Added
 - **Opt-in `Server-Timing` response headers (`brouter-server`)**: Added `brouter serve --timing-headers` and `RouterOptions` / `build_router_with_options` to emit per-stage `parse`, `queue`, `profile`, `route`, and `total` timing metrics with zero overhead when disabled (#57).
@@ -155,7 +167,9 @@ Calculating a new route for the first time takes about as long as before.
 - **Route suite corpus (`fixtures/route-suite/routes.json`)**: Expanded from 1,305 to 1,528 calibrated European routes adding `tretvieh` and `vibepacking` profiles, full 12×15 `profile_matrix` coverage, 60 `nogo_stress` cases, 10–32 waypoint chains, additive `schema_revision: 2` metadata, and `--check` drift detection (#57).
 - **Upgraded existing benchmarks & CI**: Upgraded `nogo_bench`, `expr_bench`, `mapaccess_bench`, `routing_bench`, `bench_pipeline.rs`, `bench_vs_java.py`, `07_frontend_performance.spec.mjs` (covering offline WASM worker, `.rd5` transfer, Canvas/Squadrats, and POI projection), and `.github/workflows/route-suite-bench.yml` (#57).
 
-## [1.0.0] - Full-stack performance architecture, non-blocking offline WASM worker, and Squadrats onboarding
+## [1.0.0] - 2026-12-29
+
+**Full-stack performance architecture, non-blocking offline WASM worker, and Squadrats onboarding**
 
 ### Added
 - **Non-blocking offline WASM routing worker (`brouter-ui`)**: Moved offline routing, profile parsing, and `.rd5` segment handling into a dedicated Trunk Web Worker with zero-copy transferable `.rd5` uploads (`Arc<Vec<u8>>`), direct `OsmTrack` conversion (skipping GeoJSON round-trips), compiled profile LRU caching, per-tile memory breakdown and removal controls, and crash-recovery handling (#53).
@@ -191,7 +205,9 @@ Calculating a new route for the first time takes about as long as before.
 ### Fixed
 - **Docker dependency cache build (`Dockerfile`)**: Auto-generated stub files in Stage 0 for all workspace `[[bench]]` targets (`nogo_bench`, `expr_bench`, `mapaccess_bench`, `routing_bench`) so `docker build --target server-runtime` succeeds cleanly on release builds.
 
-## [0.12.0] - Squadrats map overlay and live tile-hunting feedback
+## [0.12.0] - 2026-12-27
+
+**Squadrats map overlay and live tile-hunting feedback**
 
 ### Added
 - Connect your Squadrats UID or map link (or import a `.geojson` / `.kml` export) in **Explore → Squadrats** or the new **Tools → Squadrats** popover to render visited Squadrats (z14) and Squadratinhos (z17) on a 60 fps high-DPI Leaflet canvas with unvisited grid lines, dissolved Yard boundaries, Übersquadrat/Übersquadratinho frames, 1-tile Yard targets, and emerald highlights on unvisited tiles crossed by your route (#38).
@@ -202,7 +218,9 @@ Calculating a new route for the first time takes about as long as before.
 - Optimized GitHub Actions CI and Docker deployments, fixed cache quota exhaustion, and expanded static checks (#35).
 - Removed dead code, unused fixtures, and superseded brand drafts (#34).
 
-## [0.11.0] - Elevation zoom, keyboard shortcuts, resizable sidebar, and routing engine fixes
+## [0.11.0] - 2026-12-20
+
+**Elevation zoom, keyboard shortcuts, resizable sidebar, and routing engine fixes**
 
 ### Added
 - Drag a range on the elevation graph or select a climb, then choose **Zoom** to fit that section while keeping the original distance labels. Choose **Full route** to restore the overview (#32).
@@ -216,7 +234,9 @@ Calculating a new route for the first time takes about as long as before.
 ### Fixed
 - Fixed core routing engine, map access, and expression parser correctness bugs: same-segment loop and oneway re-entry, inverse routing parity and forward fallback, safe cost-cutting splices, final track indices and island retries, start snapping and parallel start edge ties, nogo accuracy and exact rational polygon symmetry, curved-link `point_info` and endpoint metadata, anchor-to-anchor elevation interpolation (`incline=%` and `incline=°`), final voice-hint distance and explicit `AutoChoose` precedence, reverse-link matching and direct-only routes, and dead-branch constant folding with `incline`/`no_start_ways` lookup retention (#33).
 
-## [0.10.0] - Classified climbs in the elevation profile
+## [0.10.0] - 2026-12-20
+
+**Classified climbs in the elevation profile**
 
 ### Added
 - Open **Elevation** to see classified climbs in route order, from Cat 4 through HC. Each card shows the start distance, length, net rise and average grade. Select a card or use the arrows to highlight the climb on the graph and map. The same classification works online and offline (#27).
@@ -224,7 +244,9 @@ Calculating a new route for the first time takes about as long as before.
 ### Changed
 - Long elevation profiles retain local peaks and valleys when the chart reduces the number of points it draws. Reopening the graph reuses the climb analysis (#27).
 
-## [0.9.4] - BRouter.courses branding and Explore updates
+## [0.9.4] - 2026-12-20
+
+**BRouter.courses branding and Explore updates**
 
 ### Changed
 - The planner, API explorer and README now share the BRouter.courses Alpine logo. The README logo links to the route planner (#28).
@@ -233,7 +255,9 @@ Calculating a new route for the first time takes about as long as before.
 ### Removed
 - Removed the circle drawing tool from the map. You can still draw polygons to avoid areas (#26).
 
-## [0.9.3] - Consistent export filenames
+## [0.9.3] - 2026-12-20
+
+**Consistent export filenames**
 
 ### Changed
 - Online and offline route downloads now share a filename based on the routing profile and distance. Alternatives, turn cues, on-route pins and app-specific GPX exports have distinct suffixes. Race legs include their number and endpoints (#25).
@@ -241,12 +265,16 @@ Calculating a new route for the first time takes about as long as before.
 ### Removed
 - Removed the directions panel and ride mode from the web planner. GPX downloads still support optional turn instructions (#23).
 
-## [0.9.2] - Remove photos and street preview
+## [0.9.2] - 2026-12-20
+
+**Remove photos and street preview**
 
 ### Removed
 - Removed the Panoramax and Wikimedia Commons photos & street preview feature from **More**, the photo gallery/lightbox, map pick mode, and the **Route Photos** Leaflet overlay (#24).
 
-## [0.9.1] - Project-wide hardening, bug fixes, and UI polish
+## [0.9.1] - 2026-12-20
+
+**Project-wide hardening, bug fixes, and UI polish**
 
 ### Fixed
 - **Core routing, codec & map-creator**: Hardened `.rd5` micro-cache and tag-value decoding against corrupt bitstreams (division-by-zero, OOM, stack overflow, and depth ≥ 32 Huffman overflow), fixed multi-link reverse weaving, concave soft-nogo polygon sorting, island-check nogo cleanup, interpolated endpoint elevation, zero-length segment `NaN`s, `format_iso_time` for routes ≥ 31 days, `incline=` parsing, merged left-turn voice hints, `Expr::simplify` boolean normalization and dead-branch division-by-zero, `key=|val` lookup parsing, `wasm32` lookup decode overflow, `skating.brf` / `vm-forum-*.brf` profile controls, `ByteArrayUnifier` eviction leak, iterative Douglas-Peucker pruning, `RelationMerger`, `.bef` validation/cache capping, and PBF validation (#22).
@@ -256,7 +284,9 @@ Calculating a new route for the first time takes about as long as before.
 ### Changed
 - **Deployment, Docker & Scripts**: Cleaned unused Cargo dependencies, raised Cloud Run `brouter-sync-segments` memory to 2 GiB, added GCSFuse file-cache headroom, added `www.` and `.firebaseapp.com` to `--mcp-allowed-origin`, switched Docker healthcheck to `/api/version`, hardened Firebase Hosting headers and caching, and hardened `sync-europe-segments.sh` and `release.sh` (#22).
 
-## [0.9.0] - GPX exports and waypoint reordering
+## [0.9.0] - 2026-12-18
+
+**GPX exports and waypoint reordering**
 
 ### Added
 - Reorder waypoints in the planner and free-leg editor by dragging or using the move buttons (#19).
@@ -267,7 +297,9 @@ Calculating a new route for the first time takes about as long as before.
 - The Garmin shortcut places pinned stops on the track so off-route shops can appear as course points. GPX descriptions retain the original locations.
 - Web GPX downloads now keep pinned places and omit the generated turn waypoints that Garmin Connect showed as generic course points. Turn instructions remain available under **More → Export route** (#20).
 
-## [0.8.0] - Vibepacking and Explore improvements
+## [0.8.0] - 2026-12-17
+
+**Vibepacking and Explore improvements**
 
 ### Added
 - Add the Vibepacking profile for gravel rides and loaded bikepacking (#18).
@@ -275,19 +307,25 @@ Calculating a new route for the first time takes about as long as before.
 ### Fixed
 - Improve Explore Places searches along routes and in map areas with Postpass, regional fallback and caching (#17).
 
-## [0.7.0] - Elevation profile selection
+## [0.7.0] - 2026-12-17
+
+**Elevation profile selection**
 
 ### Added
 - Drag across the elevation graph with a mouse or finger to highlight the corresponding stretch on the map and see its length. The map brings the selection into view when you release. Choose **Clear** or press **Esc** to remove the highlight (#16).
 
-## [0.6.2] - Route planner cleanup
+## [0.6.2] - 2026-12-17
+
+**Route planner cleanup**
 
 ### Changed
 - The planner groups start and destination fields at the top. Reverse and route alternatives appear when applicable, and the round-trip action fits on small screens without scrolling.
 - Explore marks selected place categories with checkmarks and offers an area search before a route is set.
 - Undo and redo sit beside the map tools. Road and surface summaries use readable labels and show small shares as less than 1% (#15).
 
-## [0.6.1] - Codebase Deduplication & Micro-Performance Cleanup
+## [0.6.1] - 2026-12-17
+
+**Codebase Deduplication & Micro-Performance Cleanup**
 
 ### Changed
 - **Codebase Cleanup & Deduplication** (`brouter-util`, `brouter-codec`, `brouter-expressions`, `brouter-mapaccess`, `brouter-core`, `brouter-map-creator`, `brouter-mcp`, `brouter-server`, `brouter-ui`, `docs/openapi.yaml`, `scripts/`): removed 3,743 net lines of dead code and structural duplication across 68 files with zero loss of functionality or test coverage — including unified monomorphized `MicroCacheVisitor` decoding, shared `SegmentGeo::project_point` and `FastBuildHasher`, grouped `Expr::Binary` AST ops, shared server/MCP types and CLI flags, deduplicated Leptos UI/SVG/Leaflet/CSS helpers, and path-level `/brouter` OpenAPI parameters (#14).
@@ -297,7 +335,9 @@ Calculating a new route for the first time takes about as long as before.
   - Removed discarded `RawRestriction::check_geometry()` computation during PBF segment builds.
   - Eliminated double GeoJSON parsing in Web UI roundtrip responses.
 
-## [0.6.0] - Ride Guidance & Mobile Route Planning
+## [0.6.0] - 2026-12-17
+
+**Ride Guidance & Mobile Route Planning**
 
 ### Added
 - **Ride mode** provides turn guidance and the elevation profile for the active route, with controls to follow your location on the map.
@@ -307,7 +347,9 @@ Calculating a new route for the first time takes about as long as before.
 - **POI search** offers a 100 m route corridor and puts the distance choices in one row on mobile.
 - **CI** runs builds in parallel, improves Web UI caching, and hardens the GitHub Actions workflows.
 
-## [0.5.0] - Explore Data Enrichment, 50% Lower Routing Peak RAM & Cloud Run GCSFuse Cache
+## [0.5.0] - 2026-12-17
+
+**Explore Data Enrichment, 50% Lower Routing Peak RAM & Cloud Run GCSFuse Cache**
 
 ### Added
 - **Explore Sidebar Tab & Data Enrichment** (`brouter-ui`):
@@ -321,7 +363,9 @@ Calculating a new route for the first time takes about as long as before.
 - **Halved Routing Peak RAM & Faster Profile Evaluation** (`brouter-core`, `brouter-mapaccess`, `brouter-expressions`): reduced server peak RSS by ~50.8% under 4-worker load with byte-for-byte route parity across the 1,305-route DACH suite via recycled A\* open-frontier slots, compact 12-byte closed `TraceNode` backtracking, packed 4-byte `BlobRef` / smaller `OsmNode` (`20 B`) and `OsmLink` (`24 B`) arena layouts, global way-description interning with `O(1)` flat-array `WayEvaluator::evaluate_by_id`, and arena buffer release after large routes.
 - **Cloud Run Capacity & GCSFuse In-Memory Cache** (`.github/workflows/deploy.yml`): upgraded Cloud Run `brouter-api` to `4Gi` RAM (`--concurrency=4`, `--threads=2`) with a `1536Mi` mounted `gcs-cache` in-memory volume for GCSFuse parallel range-read caching.
 
-## [0.4.0] - Ultra-Cycling Planner, Tretvieh Profile, Full-Screen Map & Tag-Driven Deploys
+## [0.4.0] - 2026-12-17
+
+**Ultra-Cycling Planner, Tretvieh Profile, Full-Screen Map & Tag-Driven Deploys**
 
 ### Added
 - **Calibrated `tretvieh` Three Peaks Ultra-Cycling Profile** (`fixtures/profiles2/tretvieh.brf`, `brouter-expressions`, `brouter-ui`): added the calibrated ultra-cycling routing profile with required expression evaluator support and embedded it in the offline WASM engine.
@@ -337,7 +381,9 @@ Calculating a new route for the first time takes about as long as before.
 - **Full-Screen Map & Mobile UX** (`brouter-ui`): redesigned the planner and API explorer (cycling Ferris branding), opened directly onto a full-screen map, tucked mobile tools behind a single toggle button, and streamlined the Web UI profile picker to `tretvieh`, `fastbike`, and `gravel`.
 - **Routing Core Performance & Java Parity** (`brouter-core`): improved Java parity and compacted `GraphArena` layout.
 
-## [0.3.0] - Offline WASM Routing, Streamable HTTP MCP, Tile Downloader & Performance
+## [0.3.0] - 2026-12-03
+
+**Offline WASM Routing, Streamable HTTP MCP, Tile Downloader & Performance**
 
 ### Added
 - **64 MiB Verified Micro-Tile LRU Cache** (`brouter-mapaccess`): caches CRC32-verified 1/32° micro-tile payloads across routing requests (configurable via `with_tile_cache_bytes(0)` to disable), with Unix `(dev, ino)` file identity checks and owner-checked insertion to prevent stale reads on same-size/same-mtime atomic swaps.
@@ -363,7 +409,9 @@ Calculating a new route for the first time takes about as long as before.
 - **Order-independent overlapping soft no-go penalties** (`brouter-core`): combine overlapping soft no-go weights additively instead of letting later zero-weight shapes overwrite earlier penalties.
 - **Route reversal with direct legs** (`brouter-ui`): preserve outgoing `direct` flags on their corresponding reversed legs.
 
-## [0.2.0] - OpenAPI 3.1 & MCP Server
+## [0.2.0] - 2026-12-02
+
+**OpenAPI 3.1 & MCP Server**
 
 ### Added
 - **OpenAPI 3.1 Specification** (`docs/openapi.yaml`, also served live at `GET /api/openapi.yaml`): full contract for `/brouter` (`GET`/`POST`/`PUT`), `/brouter/profile{,/{id}}`, `/api/profiles{,/{name}}`, `/api/segments`, `/api/openapi.yaml`, and `/robots.txt`, including separate `RouteFeature` / `PointFeature` GeoJSON schemas.
@@ -384,7 +432,9 @@ Calculating a new route for the first time takes about as long as before.
 ### Changed
 - Bumped workspace MSRV to **Rust 1.89** to match the locked `rmcp 3.12` / `uuid 1.29` dependency tree.
 
-## [0.1.0] - Initial Release
+## [0.1.0] - 2026-12-02
+
+**Initial release**
 
 ### Added
 - **Zero-`unsafe` 8-crate Rust port** of `abrensch/brouter` (`brouter-util`, `brouter-codec`, `brouter-expressions`, `brouter-mapaccess`, `brouter-core`, `brouter-map-creator`, `brouter-server`, `brouter-ui`).
@@ -403,3 +453,30 @@ Calculating a new route for the first time takes about as long as before.
   - Address & coordinate search (OSM Photon with Nominatim fallback + offline `lat, lon`).
   - Shareable URL hash permalinks, `AbortController` request cancellation, 50-step Undo/Redo, click-on-route via-point insertion, and drag-and-drop GPX reference overlay.
   - Self-hosted Leaflet 1.9.4 assets and pure inline SVG icons with zero external icon fonts or CDNs.
+
+[Unreleased]: https://github.com/jb381/brouter-rust/compare/v1.4.0...HEAD
+[1.4.0]: https://github.com/jb381/brouter-rust/compare/v1.3.1...v1.4.0
+[1.3.1]: https://github.com/jb381/brouter-rust/compare/v1.3.0...v1.3.1
+[1.3.0]: https://github.com/jb381/brouter-rust/compare/v1.2.0...v1.3.0
+[1.2.0]: https://github.com/jb381/brouter-rust/compare/v1.1.0...v1.2.0
+[1.1.0]: https://github.com/jb381/brouter-rust/compare/v1.0.1...v1.1.0
+[1.0.1]: https://github.com/jb381/brouter-rust/compare/v1.0.0...v1.0.1
+[1.0.0]: https://github.com/jb381/brouter-rust/compare/v0.12.0...v1.0.0
+[0.12.0]: https://github.com/jb381/brouter-rust/compare/v0.11.0...v0.12.0
+[0.11.0]: https://github.com/jb381/brouter-rust/compare/v0.10.0...v0.11.0
+[0.10.0]: https://github.com/jb381/brouter-rust/compare/v0.9.4...v0.10.0
+[0.9.4]: https://github.com/jb381/brouter-rust/compare/v0.9.3...v0.9.4
+[0.9.3]: https://github.com/jb381/brouter-rust/compare/v0.9.2...v0.9.3
+[0.9.2]: https://github.com/jb381/brouter-rust/compare/v0.9.1...v0.9.2
+[0.9.1]: https://github.com/jb381/brouter-rust/compare/v0.9.0...v0.9.1
+[0.9.0]: https://github.com/jb381/brouter-rust/compare/v0.8.0...v0.9.0
+[0.8.0]: https://github.com/jb381/brouter-rust/compare/v0.7.0...v0.8.0
+[0.7.0]: https://github.com/jb381/brouter-rust/compare/v0.6.2...v0.7.0
+[0.6.2]: https://github.com/jb381/brouter-rust/compare/v0.6.1...v0.6.2
+[0.6.1]: https://github.com/jb381/brouter-rust/compare/v0.6.0...v0.6.1
+[0.6.0]: https://github.com/jb381/brouter-rust/compare/v0.5.0...v0.6.0
+[0.5.0]: https://github.com/jb381/brouter-rust/compare/v0.4.0...v0.5.0
+[0.4.0]: https://github.com/jb381/brouter-rust/compare/v0.3.0...v0.4.0
+[0.3.0]: https://github.com/jb381/brouter-rust/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/jb381/brouter-rust/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/jb381/brouter-rust/releases/tag/v0.1.0

@@ -1,19 +1,24 @@
-# Deploying BRouter Rust on Google Cloud (`brouter.courses`)
+# Deploying on Google Cloud
 
-Low-cost, serverless production setup using:
+This is how [brouter.courses](https://brouter.courses/) runs. To run BRouter on your own machine, use the [quick start](../README.md#quick-start) instead.
 
-- **Firebase Hosting** — Global CDN + automatic HTTPS for `brouter.courses`, serving the Leptos WASM Web UI (`crates/brouter-ui/dist`) with zero cold start and proxying `/brouter`, `/brouter/**`, `/api/**`, and `/mcp` to Cloud Run.
-- **Cloud Run** (`brouter-api`, `europe-west1`) — Scales to zero when idle; serves the routing HTTP API and stateless Streamable HTTP MCP (`--mcp-stateless`) protected by a Bearer token from **GCP Secret Manager**. (`--export-dir` is omitted on Cloud Run so `export_route_gpx` refuses writes to ephemeral container disk.)
-- **Cloud Storage (GCS)** — Holds the ~3 GB of European 5°×5° `.rd5` tiles, mounted read-only into Cloud Run via GCS FUSE (`~$0.05/mo`).
-- **Cloud Storage (GCS), second bucket** — Holds uploaded custom profiles, mounted read-write and shared by all Cloud Run instances. Profiles are deleted 180 days after their last upload.
-- **Cloud Run Job** (`brouter-sync-segments`) — Downloads & CRC32-verifies `.rd5` tiles from `brouter.de` straight into the GCS bucket (on demand or weekly via Cloud Scheduler).
-- **GitHub Actions** ([`.github/workflows/deploy.yml`](../.github/workflows/deploy.yml)) — Keyless auto-deployment via Workload Identity Federation on `v*` release tags (plus manual `workflow_dispatch`).
+| Part | Job |
+|---|---|
+| Firebase Hosting | Serves the web planner and forwards `/brouter`, `/api`, `/mcp` and `/robots.txt` to Cloud Run |
+| Cloud Run service `brouter-api` | Calculates routes. It stops when idle and has up to 4 instances. |
+| Cloud Run job `brouter-sync-segments` | Downloads the map tiles from `brouter.de`, by hand or weekly |
+| Storage bucket for map tiles | About 3 GB for Europe, read-only for the service |
+| Storage bucket for custom profiles | Shared by all instances. Profiles are deleted 180 days after their last upload. |
+| Secret Manager | Holds the token for `/mcp` |
+| GitHub Actions ([`deploy.yml`](../.github/workflows/deploy.yml)) | Deploys when a `v*` tag is pushed or when started by hand. It signs in without stored keys (Workload Identity Federation). |
 
-Expected monthly cost at low-to-moderate traffic: **~$0.50 – $2/mo** (most usage stays inside the Cloud Run + Firebase Hosting free tiers; Secret Manager is ~$0.06/mo for 1 active secret version).
+With low to moderate traffic this costs about $0.50 to $2 per month.
 
----
+The MCP tool `export_route_gpx` is not available here, because the service has no permanent disk.
 
-## 1. One-Time GCP Bootstrap
+## 1. Set up the Google Cloud project
+
+The commands use the names of brouter.courses. For your own installation, change `PROJECT_ID` and set `GITHUB_REPO` to your fork. The project needs a billing account before the APIs can be enabled, so run part 1 first, link the account with the commented command, and then continue with part 2.
 
 Run these commands once in a terminal with `gcloud` authenticated (`gcloud auth login`), or directly in **Google Cloud Shell**.
 
@@ -175,34 +180,18 @@ echo "=== Save your MCP Bearer token (for https://brouter.courses/mcp) ==="
 echo "BROUTER_MCP_TOKEN    = ${MCP_TOKEN}"
 ```
 
-> **Upgrading from an older `main`-only WIF condition:** If you bootstrapped GCP before tag-based deployments were enabled, run this once so GitHub Actions can authenticate when deploying `v*` release tags:
->
-> ```bash
-> gcloud iam workload-identity-pools providers update-oidc github-provider \
->   --project="$PROJECT_ID" \
->   --location="global" \
->   --workload-identity-pool="github-pool" \
->   --attribute-condition="assertion.repository=='jb381/brouter-rust' && (assertion.ref=='refs/heads/main' || assertion.ref.startsWith('refs/tags/v'))"
-> ```
+## 2. Add Firebase Hosting
 
-> **Upgrading from a setup without a profiles bucket:** Uploaded profiles used to live on a single Cloud Run instance. To keep them, set `PROJECT_ID`, `REGION`, `PROFILES_BUCKET` and `RUNTIME_SA` as above, then create the bucket, its lifecycle rule and its IAM binding with the commands from steps 4 and 5. Add the bucket name as the GitHub variable `GCS_PROFILES_BUCKET`; the next deploy mounts it. Without the variable, deploys keep working as before.
-
----
-
-## 2. Enable Firebase Hosting on the Project
-
-Either via CLI:
+On the command line:
 
 ```bash
 npx --yes firebase-tools@13 login
 npx --yes firebase-tools@13 projects:addfirebase "$PROJECT_ID"
 ```
 
-Or in the browser: open [Firebase Console](https://console.firebase.google.com/) → **Add project** → select your existing `$PROJECT_ID` GCP project (takes ~20 seconds, stays on the exact same GCP billing account/credits).
+Or open the [Firebase Console](https://console.firebase.google.com/), choose **Add project** and select your existing Google Cloud project.
 
----
-
-## 3. Add GitHub Repository Variables
+## 3. Set the GitHub variables
 
 In GitHub, open **Settings → Secrets and variables → Actions → Variables** and add the 7 values printed at the end of Step 1:
 
@@ -216,21 +205,32 @@ In GitHub, open **Settings → Secrets and variables → Actions → Variables**
 | `GCS_SEGMENTS_BUCKET` | `brouter-courses-segments` |
 | `GCS_PROFILES_BUCKET` | `brouter-courses-custom-profiles` |
 
-*(No GitHub secrets are needed — Workload Identity Federation uses short-lived OIDC tokens, and the MCP Bearer token lives directly in GCP Secret Manager.)*
+You do not need GitHub secrets.
 
----
+For your own installation, also set `PUBLIC_DOMAIN` to your domain. The others are only needed if you chose different names:
 
-## 4. First Deploy, Releasing New Versions & Populate Europe `.rd5` Tiles
+| Variable | Default |
+|---|---|
+| `PUBLIC_DOMAIN` | `brouter.courses` |
+| `GCP_ARTIFACT_REPO` | `brouter` |
+| `CLOUD_RUN_SERVICE` | `brouter-api` |
+| `SYNC_JOB_NAME` | `brouter-sync-segments` |
+| `GCP_MCP_TOKEN_SECRET` | `brouter-mcp-token` |
 
-1. Cut and push a version tag (e.g. `./scripts/release.sh 0.9.0 && git push origin main --follow-tags`), or manually run **Actions → Deploy (GCP Cloud Run + Firebase Hosting) → Run workflow** for the initial bootstrap.
-   - Pushing a `v*` tag triggers both [`.github/workflows/release.yml`](../.github/workflows/release.yml) (GitHub Release + binaries) and [`.github/workflows/deploy.yml`](../.github/workflows/deploy.yml) (production deploy).
-   - `deploy-backend` deploys `brouter-api` first (with `BROUTER_MCP_TOKEN` wired from Secret Manager, `--mcp-stateless` enabled, and release version metadata baked in), then `deploy-frontend` publishes the WASM UI & `/brouter`, `/api/**`, `/mcp` rewrites to Firebase Hosting.
-   - Verify the deployed version at `https://brouter.courses/api/version` and in the Web UI sidebar footer.
-2. In the **Run workflow** dialog, check **`trigger_segment_sync = true`** and pick:
-   - `dach` (4 tiles, ~730 MB, ~30 s) for a quick smoke test, or
-   - `europe` (~60 land tiles, ~3 GB, a few minutes inside Cloud Run Job).
+`firebase.json` contains the service name `brouter-api` and the region `europe-west1`. If you change either, change it there too.
 
-Or run the sync job directly from your terminal:
+## 4. Deploy and load the map tiles
+
+1. For the first deployment, open **Actions → Deploy (GCP Cloud Run + Firebase Hosting) → Run workflow** in GitHub.
+2. Check **Kick off the Cloud Run segment sync job after deploy** and choose the area:
+   - `dach`: 4 tiles, about 730 MB, for a quick test
+   - `central-europe`: 14 tiles
+   - `europe`: 60 tiles, about 3 GB
+3. The workflow starts the job but does not wait for it. Follow it with `gcloud run jobs executions list --job=brouter-sync-segments --region="$REGION"`, then check that `https://<PROJECT_ID>.web.app/api/segments` lists the tiles.
+
+Later versions are deployed by a release, see [Releasing](releasing.md).
+
+To load map tiles without deploying, start the job directly:
 
 ```bash
 gcloud run jobs execute brouter-sync-segments \
@@ -238,11 +238,9 @@ gcloud run jobs execute brouter-sync-segments \
   --update-env-vars="REGION_PRESET=europe"
 ```
 
-Verify the live tiles at `https://<PROJECT_ID>.web.app/api/segments`.
+### Refresh the map tiles every week
 
-### Optional: Weekly Automatic Segment Refresh
-
-Keep your European `.rd5` maps up to date automatically every Sunday at 03:00 UTC:
+This starts the job every Sunday at 03:00 UTC. It downloads missing tiles and those older than 6 days, always for all of Europe.
 
 ```bash
 gcloud scheduler jobs create http brouter-weekly-segment-sync \
@@ -253,24 +251,20 @@ gcloud scheduler jobs create http brouter-weekly-segment-sync \
   --oauth-service-account-email="$DEPLOY_SA"
 ```
 
----
+## 5. Connect the domain
 
-## 5. Connect `brouter.courses` at INWX
+These steps use `brouter.courses` and the registrar INWX as the example.
 
-1. Open [Firebase Console](https://console.firebase.google.com/) → **Hosting** → **Add custom domain**.
-2. Enter `brouter.courses` (and optionally check **Redirect `www.brouter.courses` to `brouter.courses`**).
+1. Open the [Firebase Console](https://console.firebase.google.com/) → **Hosting** → **Add custom domain**.
+2. Enter `brouter.courses`. You can also redirect `www.brouter.courses` to it.
 3. In your **INWX Dashboard** → **Nameserver** → `brouter.courses`:
    - Add the `TXT` verification record Firebase shows you (Name: `@` or blank, Type: `TXT`).
    - Once verified, add the `A` record(s) (and optional `AAAA` / `www` records) Firebase gives you, and remove any default INWX parking `A`/`AAAA` records for `@`.
-4. Firebase automatically provisions a free Let's Encrypt TLS certificate (typically 15–60 minutes after DNS propagates).
+4. Firebase then creates the HTTPS certificate, usually within an hour after the DNS change is visible.
 
----
+## 6. Connect an MCP client
 
-## 6. Connect an MCP Client to `https://brouter.courses/mcp`
-
-Your Cloud Run deployment runs `/mcp` in **stateless Streamable HTTP JSON mode** (`--mcp-stateless`), so tool calls work reliably across scale-to-zero and multiple Cloud Run instances without sticky sessions or long-lived SSE streams.
-
-### MCP Client Configuration (Claude Desktop / Cursor / VS Code / Codex)
+Add this to your client, with the token from step 1:
 
 ```json
 {
@@ -285,7 +279,7 @@ Your Cloud Run deployment runs `/mcp` in **stateless Streamable HTTP JSON mode**
 }
 ```
 
-### Quick `curl` Smoke Test
+To test it from the command line:
 
 ```bash
 MCP_TOKEN="$(gcloud secrets versions access latest --secret=brouter-mcp-token)"
@@ -297,17 +291,29 @@ curl -sS -X POST https://brouter.courses/mcp \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' | jq '.result.tools[].name'
 ```
 
-To rotate the token later, add a new version to Secret Manager and restart or redeploy Cloud Run:
+To change the token, add a new version of the secret and then deploy again:
 
 ```bash
 openssl rand -hex 32 | tr -d '\n' | gcloud secrets versions add brouter-mcp-token --data-file=-
 ```
 
----
-
-## 7. Protect Your Credits (Recommended)
+## 7. Limit the costs
 
 `--max-instances=4` in [`.github/workflows/deploy.yml`](../.github/workflows/deploy.yml) limits scaling, but four instances running all month would still cost about $650, and ordinary budget alerts only send emails. Set up both of these in **GCP Console → Billing → Budgets & alerts**:
 
 1. A [**spend cap budget**](https://docs.cloud.google.com/billing/docs/how-to/budgets-spend-caps) for this project and the **Cloud Run** service, monthly, e.g. **$20**. When usage passes the amount, Cloud Run pauses until the next month or until you lift the cap. It counts list prices before the free tier, so keep it well above $5, and it can overshoot slightly.
 2. An alerts-only budget for the whole project (e.g. **$10/month**) with alerts at **50% / 90% / 100%**, which also covers storage, images and egress.
+
+## Upgrading an older setup
+
+**Without a bucket for custom profiles** (set up before 1.1.0): Uploaded profiles are lost when an instance stops. Set `PROJECT_ID`, `REGION`, `PROFILES_BUCKET` and `RUNTIME_SA` as in step 1. Then run the commands there that create the profiles bucket, its lifecycle rule and its access rule. Add the GitHub variable `GCS_PROFILES_BUCKET` and deploy again.
+
+**Without deployments from tags** (set up before 0.4.0): Allow GitHub Actions to sign in from tags:
+
+```bash
+gcloud iam workload-identity-pools providers update-oidc github-provider \
+  --project="$PROJECT_ID" \
+  --location="global" \
+  --workload-identity-pool="github-pool" \
+  --attribute-condition="assertion.repository=='jb381/brouter-rust' && (assertion.ref=='refs/heads/main' || assertion.ref.startsWith('refs/tags/v'))"
+```
