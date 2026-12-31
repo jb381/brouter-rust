@@ -1031,10 +1031,59 @@ pub fn App() -> impl IntoView {
         drop_handle.remove();
     });
 
-    let generate_roundtrip = move |_| {
+    let length_input = NodeRef::<leptos::html::Input>::new();
+    Effect::new(move |_| {
+        if let Some(input) = length_input.get()
+            && !touch_device()
+        {
+            let _ = input.focus();
+        }
+    });
+    // Typing replaces the number in a field, until it was edited.
+    let edited = StoredValue::new(false);
+    let number_field = |ev: web_sys::Event| {
+        ev.target()?.dyn_into::<web_sys::HtmlInputElement>().ok()
+    };
+    let select_on_focus = move |ev: web_sys::FocusEvent| {
+        edited.set_value(false);
+        if let Some(input) = number_field(ev.into()) {
+            input.select();
+        }
+    };
+    let select_on_mouseup = move |ev: web_sys::MouseEvent| {
+        let Some(input) = number_field(ev.into()) else {
+            return;
+        };
+        // A click places the cursor, in Chromium only after this event.
+        request_animation_frame(move || {
+            if !edited.get_value() && document().active_element().as_ref() == Some(input.as_ref()) {
+                input.select();
+            }
+        });
+    };
+    let generate_roundtrip = move |ev: web_sys::SubmitEvent| {
+        ev.prevent_default();
         if state.active_leg.get_untracked().is_some() {
             return;
         }
+        let Some(input) = length_input.get_untracked() else {
+            return;
+        };
+        edited.set_value(false);
+        let Some(wanted_km) = round_trip::parse_km(&input.value()) else {
+            // A loop that is still being searched must not close the form.
+            if state.roundtrip_pending() {
+                let seq = state.cancel_active_route();
+                wasm_client.with_value(|c| c.cancel_queued_route());
+                state.roundtrip_request.update_value(|request| request.0 = seq);
+                state.loading.set(false);
+            }
+            state.error.set(Some(round_trip::length_error()));
+            let _ = input.focus();
+            input.select();
+            return;
+        };
+        state.roundtrip_length_km.set(wanted_km);
         let mut start = state
             .waypoints
             .get_untracked()
@@ -1048,7 +1097,6 @@ pub fn App() -> impl IntoView {
             })
             .unwrap_or_else(|| WaypointPt::new(DEFAULT_VIEW.2, DEFAULT_VIEW.1));
         start.direct = false;
-        let wanted_km = state.roundtrip_length_km.get_untracked();
         let dir_deg = state.roundtrip_dir_deg.get_untracked();
         let loop_pts = state.roundtrip_points.get_untracked();
         let nogos = state.nogos.get_untracked();
@@ -1216,6 +1264,32 @@ pub fn App() -> impl IntoView {
                 && let Some(btn) = tools_toggle_ref.get_untracked()
             {
                 let _ = btn.focus();
+            }
+        },
+        false,
+    );
+    // The round trip form takes the focus and its own message with it when it closes.
+    Effect::watch(
+        move || state.roundtrip_open.get(),
+        move |open, prev, _| {
+            if !*open && prev == Some(&true) {
+                if state.error.get_untracked() == Some(round_trip::length_error()) {
+                    state.error.set(None);
+                }
+                request_animation_frame(move || {
+                    if document().active_element().is_some_and(|el| el.tag_name() != "BODY") {
+                        return;
+                    }
+                    if let Some(btn) = tools_toggle_ref.get_untracked() {
+                        let _ = btn.focus();
+                    }
+                    // Takes over from Tools only where it is visible.
+                    if let Ok(Some(link)) = document().query_selector(".roundtrip-link")
+                        && let Ok(link) = link.dyn_into::<web_sys::HtmlElement>()
+                    {
+                        let _ = link.focus();
+                    }
+                });
             }
         },
         false,
@@ -1444,10 +1518,15 @@ pub fn App() -> impl IntoView {
                         <div class="map-notices">
                         // Floating Round trip Generator popover
                         {move || state.roundtrip_open.get().then(|| view! {
-                            <div class="roundtrip-popover">
+                            <form class="roundtrip-popover" novalidate on:submit=generate_roundtrip
+                                on:focusin=select_on_focus
+                                // Not `click`: closing the form removes it during that event.
+                                on:mouseup=select_on_mouseup
+                                on:input=move |_| edited.set_value(true)
+                            >
                                 <div class="roundtrip-head">
                                     <strong>"Round trip"</strong>
-                                    <button class="gpx-ref-close" aria-label="Close round trip" on:click=move |_| state.roundtrip_open.set(false)>"×"</button>
+                                    <button type="button" class="gpx-ref-close" aria-label="Close round trip" on:click=move |_| state.roundtrip_open.set(false)>"×"</button>
                                 </div>
                                 <p class="hint-sub">{move || match state.waypoints.read().len() {
                                     0 => "Starts at the center of the map.",
@@ -1458,18 +1537,10 @@ pub fn App() -> impl IntoView {
                                     <label>
                                         <span>"Length (km)"</span>
                                         <input
-                                            type="number"
+                                            node_ref=length_input
+                                            type="text"
                                             inputmode="decimal"
-                                            min=round_trip::LENGTH_KM.0
-                                            max=round_trip::LENGTH_KM.1
-                                            step="any"
                                             prop:value=move || state.roundtrip_length_km.get().to_string()
-                                            on:change=move |ev| {
-                                                // Setting the old value again also clears unusable input.
-                                                let typed = event_target_value(&ev).parse::<f64>().ok().filter(|v| v.is_finite());
-                                                let km = typed.unwrap_or_else(|| state.roundtrip_length_km.get_untracked());
-                                                state.roundtrip_length_km.set(km.clamp(round_trip::LENGTH_KM.0, round_trip::LENGTH_KM.1));
-                                            }
                                         />
                                     </label>
                                     <label>
@@ -1503,10 +1574,8 @@ pub fn App() -> impl IntoView {
                                         />
                                     </label>
                                 </details>
-                                <button class="primary" on:click=generate_roundtrip>
-                                    "Generate route"
-                                </button>
-                            </div>
+                                <button class="primary">"Generate route"</button>
+                            </form>
                         })}
                         <ErrorMessage state=state class="map-error-toast" />
                         </div>
