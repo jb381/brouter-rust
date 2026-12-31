@@ -5,7 +5,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::KeyboardEvent;
 
-use crate::api::{SearchResult, search_places};
+use crate::api::{SearchResult, compute_geo_bounds, search_places};
 use crate::components::icons::{IconArrow, IconClose, IconMapPin, IconPlus, IconSearch};
 use crate::map_bridge;
 use crate::state::UiState;
@@ -126,6 +126,12 @@ pub fn SearchBox(
             state.name_stop(place.lon, place.lat, name.clone());
         }
         state.add_waypoint_point(place.lon, place.lat);
+        let stops = state.waypoints.read_untracked();
+        match compute_geo_bounds(stops.iter().map(|p| (p.lon, p.lat))) {
+            Some((w, s, e, n)) if w < e || s < n => map_bridge::show_stops(w, s, e, n),
+            // The only stop, or the same place twice.
+            _ => map_bridge::pan_to_zoom(place.lon, place.lat, 13),
+        }
     };
 
     view! {
@@ -220,13 +226,14 @@ pub fn SearchBox(
                                                     let _ = field.focus();
                                                 }
                                             }
-                                            map_bridge::pan_to_zoom(lon, lat, 13);
                                             if stop == Some("B") {
                                                 state.reveal_map();
                                             }
                                             if stop.is_some() {
                                                 add_stop(&item);
                                                 focus_next_field(&ev);
+                                            } else {
+                                                map_bridge::pan_to_zoom(lon, lat, 13);
                                             }
                                         }
                                     >
@@ -244,7 +251,6 @@ pub fn SearchBox(
                                         title="Add as stop"
                                         on:click=move |_| {
                                             add_stop(&place);
-                                            map_bridge::pan_to_zoom(lon, lat, 13);
                                             query.set(String::new());
                                             open.set(false);
                                         }

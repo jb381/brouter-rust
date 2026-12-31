@@ -520,6 +520,12 @@ pub fn fit_geo_bounds(west: f64, south: f64, east: f64, north: f64) {
     call_bridge("fitGeoBounds", &args);
 }
 
+/// Moves the map to a box around all stops, unless they are all in plain view already.
+pub fn show_stops(west: f64, south: f64, east: f64, north: f64) {
+    let args = [west, south, east, north].map(JsValue::from_f64);
+    call_bridge("showStops", &args.iter().collect());
+}
+
 /// Registers a callback invoked when the user toggles the "Squadrats" overlay in Leaflet's layer control.
 pub fn register_squadrats_callbacks<F>(on_visible_change: F)
 where
