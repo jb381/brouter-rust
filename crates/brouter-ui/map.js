@@ -1206,7 +1206,15 @@
     destroy() {
       for (const k of Object.keys(callbacks)) callbacks[k] = null;
       onSquadratsVisible = null;
+      this.watchClose();
       teardownMap();
+    },
+
+    // Android's back button or gesture, and Esc. Browsers without it keep Back as it is.
+    watchClose(onClose) {
+      this.closeWatcher?.destroy();
+      this.closeWatcher = onClose && window.CloseWatcher ? new CloseWatcher() : null;
+      if (this.closeWatcher) this.closeWatcher.onclose = onClose;
     },
 
     fitGeoBounds(west, south, east, north) {

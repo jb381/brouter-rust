@@ -394,6 +394,26 @@ pub fn App() -> impl IntoView {
     });
     on_cleanup(move || popstate_handle.remove());
 
+    // On a small screen, Back on Android closes what covers the map, the editor first.
+    let resized = RwSignal::new(());
+    let resize_handle = window_event_listener(ev::resize, move |_| resized.notify());
+    on_cleanup(move || resize_handle.remove());
+    let on_top = Memo::new(move |_| {
+        resized.track();
+        let window = web_sys::window()?;
+        let narrow = window.inner_width().ok()?.as_f64()? <= 768.0;
+        let low = window.inner_height().ok()?.as_f64()? <= 560.0;
+        if state.editor_open.get() {
+            (narrow || low).then_some(state.editor_open)
+        } else {
+            let covered = narrow || low && state.ride_tab.get().is_some();
+            (state.sidebar_open.get() && covered).then_some(state.sidebar_open)
+        }
+    });
+    Effect::new(move |_| {
+        map_bridge::watch_close(on_top.get().map(|open| move || open.set(false)));
+    });
+
     // Let focused controls handle their own keys before applying planner shortcuts.
     let keydown_handle = window_event_listener(ev::keydown, move |ev: web_sys::KeyboardEvent| {
         if ev.default_prevented() || ev.is_composing() || ev.alt_key() {

@@ -52,6 +52,7 @@ struct RegisteredCallbacks {
     init: Vec<Box<dyn Any>>,
     enrichment: Vec<Box<dyn Any>>,
     squadrats: Vec<Box<dyn Any>>,
+    close: Vec<Box<dyn Any>>,
 }
 
 thread_local! {
@@ -71,6 +72,19 @@ macro_rules! push_cb {
         $args.push(closure.as_ref());
         $store.push(Box::new(closure));
     }};
+}
+
+/// Calls `on_close` if the user asks to close something, e.g. with Back on Android.
+/// Replaces the previous callback, `None` ends it.
+pub fn watch_close(on_close: Option<impl Fn() + 'static>) {
+    let args = Array::new();
+    let mut stored: Vec<Box<dyn Any>> = Vec::new();
+    if let Some(on_close) = on_close {
+        push_cb!(args, stored, dyn Fn(), on_close);
+    }
+    call_bridge("watchClose", &args);
+    let old = MAP_CALLBACKS.with(|slot| std::mem::replace(&mut slot.borrow_mut().close, stored));
+    drop(old);
 }
 
 /// Initializes the Leaflet map and registers Rust callbacks for map clicks, waypoint drags,
