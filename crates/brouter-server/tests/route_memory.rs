@@ -31,9 +31,9 @@ use stats_alloc::{INSTRUMENTED_SYSTEM, StatsAlloc};
 #[global_allocator]
 static PEAK: PeakMemAlloc<&StatsAlloc<System>> = PeakMemAlloc::new(&INSTRUMENTED_SYSTEM);
 
-/// Growth that passes without updating the file. Leaves room for new Rust versions, which
-/// change how collections grow.
-const TOLERANCE_PERCENT: u64 = 10;
+/// Growth that passes without updating the file. The numbers repeat exactly, but a new Rust
+/// version may change how collections grow.
+const TOLERANCE_PERCENT: u64 = 3;
 
 const ROUTES: [&str; 10] = [
     "profile/trekking/5",
@@ -56,24 +56,28 @@ struct Usage {
     allocated_bytes: u64,
     allocations: u64,
     tiles_read: u64,
+    /// Size of these tiles in the map files, which is what a cold start reads from disk.
+    bytes_read: u64,
 }
 
 impl Usage {
-    fn numbers(self) -> [(&'static str, u64); 4] {
+    fn numbers(self) -> [(&'static str, u64); 5] {
         [
             ("peak_bytes", self.peak_bytes),
             ("allocated_bytes", self.allocated_bytes),
             ("allocations", self.allocations),
             ("tiles_read", self.tiles_read),
+            ("bytes_read", self.bytes_read),
         ]
     }
 }
 
-/// Counts how often the engine asks for a map tile.
+/// Counts the map tiles the engine asks for.
 #[derive(Debug)]
 struct CountingSource {
     inner: MemorySegmentSource,
     tiles: AtomicU64,
+    bytes: AtomicU64,
 }
 
 impl SegmentSource for CountingSource {
@@ -86,7 +90,10 @@ impl SegmentSource for CountingSource {
     }
 
     fn read_tile(&self, file: &Arc<OsmFile>, sub_idx: usize) -> MapResult<Option<Arc<DecodedTile>>> {
-        self.tiles.fetch_add(1, Ordering::Relaxed);
+        if let Some((_, size)) = file.sub_tile_range(sub_idx)? {
+            self.tiles.fetch_add(1, Ordering::Relaxed);
+            self.bytes.fetch_add(size as u64, Ordering::Relaxed);
+        }
         self.inner.read_tile(file, sub_idx)
     }
 }
@@ -98,6 +105,7 @@ fn measure() -> BTreeMap<String, Usage> {
     let source = Arc::new(CountingSource {
         inner: world::memory_source(&region.encode(&lookups)),
         tiles: AtomicU64::new(0),
+        bytes: AtomicU64::new(0),
     });
     let profiles = common::new_profile_store(None);
     ROUTES
@@ -114,6 +122,7 @@ fn measure() -> BTreeMap<String, Usage> {
             engine.route(&request.request).expect(id);
 
             source.tiles.store(0, Ordering::Relaxed);
+            source.bytes.store(0, Ordering::Relaxed);
             PEAK.reset_peak_memory();
             let before = INSTRUMENTED_SYSTEM.stats();
             let route = engine.route(&request.request).expect(id);
@@ -125,6 +134,7 @@ fn measure() -> BTreeMap<String, Usage> {
                     - before.allocations
                     - before.reallocations) as u64,
                 tiles_read: source.tiles.load(Ordering::Relaxed),
+                bytes_read: source.bytes.load(Ordering::Relaxed),
             };
             drop(route);
             (id.to_owned(), usage)

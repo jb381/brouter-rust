@@ -1,12 +1,13 @@
 //! Protects the routes themselves: speed and memory work must not change a single answer.
 //!
-//! See `docs/benchmarking.md`, section "Do the routes stay the same?".
+//! See `docs/benchmarking.md`, section "Did my change break, slow down, or bloat anything?".
 
 #[path = "../common/mod.rs"]
 mod common;
 
 mod cases;
 mod expected;
+mod java;
 mod reference;
 mod world;
 
@@ -39,6 +40,8 @@ struct Setup {
     cases: Vec<Case>,
     region: Files,
     dreieich: Files,
+    fine_heights: Files,
+    motorway: Files,
     lookups: Arc<LookupMetadata>,
     profiles: Arc<ProfileStore>,
 }
@@ -67,6 +70,8 @@ fn setup() -> &'static Setup {
         Setup {
             cases: cases::all(&world),
             region: world.encode(&lookups),
+            motorway: World::motorway().encode(&lookups),
+            fine_heights: world.encode_with_heights(&lookups, 1),
             dreieich,
             world,
             lookups,
@@ -75,39 +80,41 @@ fn setup() -> &'static Setup {
     })
 }
 
-/// One map source per map.
-struct Sources {
-    region: Arc<dyn SegmentSource>,
-    dreieich: Arc<dyn SegmentSource>,
+impl Setup {
+    fn files(&self, map: Map) -> &Files {
+        match map {
+            Map::Region => &self.region,
+            Map::Dreieich => &self.dreieich,
+            Map::FineHeights => &self.fine_heights,
+            Map::Motorway => &self.motorway,
+        }
+    }
 }
 
+/// One map source per map.
+struct Sources(HashMap<Map, Arc<dyn SegmentSource>>);
+
 impl Sources {
+    fn new(open: impl Fn(&str, &Files) -> Arc<dyn SegmentSource>) -> Self {
+        Self(Map::ALL.map(|(name, map)| (map, open(name, setup().files(map)))).into())
+    }
+
     fn in_memory() -> Self {
-        Self {
-            region: Arc::new(world::memory_source(&setup().region)),
-            dreieich: Arc::new(world::memory_source(&setup().dreieich)),
-        }
+        Self::new(|_, files| Arc::new(world::memory_source(files)))
     }
 
     fn on_disk(cache_bytes: usize) -> (Self, common::TempDirGuard) {
         let tmp = common::temp_dir("routing_harness");
-        let open = |name: &str, files: &Files| {
+        let sources = Self::new(|name, files| {
             let dir = tmp.path().join(name);
             world::write_files(files, &dir);
             Arc::new(FileSegmentSource::new(dir).with_tile_cache_bytes(cache_bytes))
-        };
-        let sources = Self {
-            region: open("region", &setup().region),
-            dreieich: open("dreieich", &setup().dreieich),
-        };
+        });
         (sources, tmp)
     }
 
     fn get(&self, map: Map) -> &Arc<dyn SegmentSource> {
-        match map {
-            Map::Region => &self.region,
-            Map::Dreieich => &self.dreieich,
-        }
+        &self.0[&map]
     }
 }
 
@@ -136,10 +143,10 @@ fn answers<'a>(cases: impl Iterator<Item = &'a Case>, sources: &Sources) -> Vec<
 }
 
 fn map_hashes() -> std::collections::BTreeMap<String, String> {
-    [("region", &setup().region), ("dreieich", &setup().dreieich)]
+    Map::ALL
         .into_iter()
-        .map(|(name, files)| {
-            let all: Vec<u8> = files.iter().flat_map(|(_, data)| data.clone()).collect();
+        .map(|(name, map)| {
+            let all: Vec<u8> = setup().files(map).iter().flat_map(|(_, data)| data.clone()).collect();
             (name.to_owned(), hash(&all))
         })
         .collect()
@@ -154,6 +161,21 @@ fn accept_current_routes() {
         routes: routes.into_iter().collect(),
     }
     .save();
+}
+
+/// Writes the maps and requests for `scripts/record_java_answers.py`.
+#[test]
+#[ignore = "used by scripts/record_java_answers.py"]
+fn write_requests_for_java() {
+    let dir = common::workspace_root().join("target/java-answers");
+    let mut requests = String::new();
+    for (name, map) in Map::ALL {
+        world::write_files(setup().files(map), &dir.join(name));
+        for case in setup().cases.iter().filter(|c| c.map == map) {
+            requests.push_str(&format!("{name}\t{}\t{}\n", case.id, query(case)));
+        }
+    }
+    std::fs::write(dir.join("requests.tsv"), requests).expect("write requests");
 }
 
 #[test]
@@ -241,7 +263,7 @@ fn a_helper_thread_changes_nothing() {
     let sources = Sources::in_memory();
     let granted = Arc::new(AtomicUsize::new(0));
     let some = setup().cases.iter().filter(|c| {
-        ["tour/", "round_trip/", "place/", "avoid/tour"].iter().any(|p| c.id.starts_with(p))
+        ["tour/", "round_trip/", "place/", "avoid/tour", "fine_heights/"].iter().any(|p| c.id.starts_with(p))
     });
     let answers: Vec<_> = some
         .map(|case| {
@@ -313,7 +335,7 @@ async fn the_server_names_a_missing_map() {
 async fn the_server_and_its_route_cache_change_nothing() {
     let expected = Expected::load();
     let (sources, _tmp) = Sources::on_disk(16 << 20);
-    let servers = [Map::Region, Map::Dreieich].map(|map| (map, server(&sources, map)));
+    let servers = Map::ALL.map(|(_, map)| (map, server(&sources, map)));
     let cached = ["tour/", "alternative/", "avoid/polygon", "output/", "place/"];
     let some: Vec<&Case> = setup()
         .cases
@@ -400,6 +422,18 @@ fn random_position(world: &World, rng: &mut Rng) -> Position {
 /// were already there when the expected routes were recorded.
 fn check_against_reference(seed: u64, trips: usize, overrides: &[(&str, &str)], areas: usize) {
     let s = setup();
+    let source = Arc::clone(Sources::in_memory().get(Map::Region));
+    check_region(&s.world, source, seed, trips, overrides, areas);
+}
+
+fn check_region(
+    world: &World,
+    source: Arc<dyn SegmentSource>,
+    seed: u64,
+    trips: usize,
+    overrides: &[(&str, &str)],
+    areas: usize,
+) {
     let track_turn_cost = overrides
         .iter()
         .find(|(k, _)| *k == "track_turncost")
@@ -408,23 +442,23 @@ fn check_against_reference(seed: u64, trips: usize, overrides: &[(&str, &str)], 
     let profile = CompiledProfile::compile(
         "reference",
         reference::PROFILE,
-        Arc::clone(&s.lookups),
+        Arc::clone(&setup().lookups),
         &overrides,
         false,
     )
     .expect("compile reference profile");
-    let engine = RoutingEngine::new(Sources::in_memory().region, Arc::new(profile));
+    let engine = RoutingEngine::new(source, Arc::new(profile));
     let mut rng = Rng::new(seed);
     let mut found = 0;
     for trip in 0..trips {
-        let stops = [random_position(&s.world, &mut rng), random_position(&s.world, &mut rng)];
+        let stops = [random_position(world, &mut rng), random_position(world, &mut rng)];
         if stops[0].edge == stops[1].edge {
             continue;
         }
         let mut avoid = Vec::new();
         while avoid.len() < areas {
             let circle = Circle {
-                center: random_position(&s.world, &mut rng).coord,
+                center: random_position(world, &mut rng).coord,
                 radius: f64::from(rng.range(100, 1_200)),
             };
             // The engine ignores areas around a stop, which is not what this test is about.
@@ -455,7 +489,7 @@ fn check_against_reference(seed: u64, trips: usize, overrides: &[(&str, &str)], 
                 continue;
             }
         }
-        let best = Search::new(&s.world, avoid, track_turn_cost).cheapest(placed[0], placed[1]);
+        let best = Search::new(world, avoid, track_turn_cost).cheapest(placed[0], placed[1]);
         assert_eq!(
             route.as_ref().map(|t| i64::from(t.cost)),
             best,
@@ -488,4 +522,54 @@ fn routes_are_the_cheapest_possible_when_searching_backwards() {
 fn routes_are_the_cheapest_possible_around_avoided_areas() {
     check_against_reference(4, 100, &[], 5);
     check_against_reference(5, 100, &[], 25);
+}
+
+/// The other tests know a single region. A mistake may need an arrangement of roads it lacks.
+#[test]
+fn routes_are_the_cheapest_possible_in_other_regions() {
+    std::thread::scope(|scope| {
+        for seed in 100..104 {
+            scope.spawn(move || {
+                let world = World::build(seed);
+                let source = Arc::new(world::memory_source(&world.encode(&setup().lookups)));
+                check_region(&world, source, seed, 60, &[], (seed % 2) as usize * 5);
+            });
+        }
+    });
+}
+
+/// Changes to a request that must not change the route, although each takes a different way
+/// through the code.
+#[test]
+fn unrelated_settings_change_nothing() {
+    let far_away = |count: i32| {
+        let areas = (0..count).map(|i| {
+            let center = world::offset(world::CENTER, 1_000_000 + 9_000 * i, 1_000_000);
+            format!("{},300", cases::lonlat(center))
+        });
+        areas.collect::<Vec<_>>().join("|")
+    };
+    let sources = Sources::in_memory();
+    let some = setup().cases.iter().filter(|c| {
+        ["profile/", "tour/", "speed_profile/"].iter().any(|p| c.id.starts_with(p))
+    });
+    for case in some.step_by(5) {
+        let expected = Answer::new(&run(case, &sources));
+        // More than eight areas switch to another way of finding them.
+        for (key, value, same_text) in [
+            ("nogos", far_away(1), true),
+            ("nogos", far_away(20), true),
+            ("timode", "5".to_owned(), false),
+            ("format", "gpx".to_owned(), false),
+            ("profile:showSpeedProfile", "1".to_owned(), false),
+        ] {
+            let mut changed = case.clone();
+            changed.params.insert(key.to_owned(), value);
+            let mut answer = Answer::new(&run(&changed, &sources));
+            if !same_text {
+                answer.output.clone_from(&expected.output);
+            }
+            assert_eq!(answer, expected, "{} with another {key}", case.id);
+        }
+    }
 }

@@ -9,12 +9,25 @@ use brouter_util::RawCoord;
 
 use crate::world::{CENTER, MAIN_NETWORK, Rng, World, offset};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Map {
     /// The made-up region from `world.rs`.
     Region,
     /// Real OpenStreetMap data, compiled from `fixtures/map-creator/dreieich.pbf`.
     Dreieich,
+    /// The made-up region, marked as having finer heights.
+    FineHeights,
+    /// A piece of motorway with two exits.
+    Motorway,
+}
+
+impl Map {
+    pub const ALL: [(&'static str, Self); 4] = [
+        ("region", Self::Region),
+        ("dreieich", Self::Dreieich),
+        ("fine_heights", Self::FineHeights),
+        ("motorway", Self::Motorway),
+    ];
 }
 
 #[derive(Debug, Clone)]
@@ -36,7 +49,9 @@ impl Case {
 
     /// Plain A-to-B routing along roads, without free legs or point queries.
     pub fn follows_roads(&self) -> bool {
-        self.param("straight").is_none() && matches!(self.param("engineMode"), None | Some("4"))
+        self.param("straight").is_none()
+            && self.param("lonlats").is_none_or(|stops| !stops.contains(",d"))
+            && matches!(self.param("engineMode"), None | Some("4"))
     }
 }
 
@@ -388,6 +403,96 @@ impl Builder<'_> {
         }
     }
 
+    fn motorway_exits(&mut self) {
+        let start = offset(CENTER, 2_000, 0);
+        let ends = [("stay", 28_000, 0), ("right", 9_000, -4_000), ("left", 21_000, 4_000)];
+        for (name, x, y) in ends {
+            for timode in ["2", "3"] {
+                let id = format!("motorway/{name}/{timode}");
+                let mut case = self
+                    .region(id, "car-vario", &[start, offset(CENTER, x, y)])
+                    .with("timode", timode);
+                case.map = Map::Motorway;
+                self.cases.push(case);
+            }
+        }
+    }
+
+    /// Settings that only matter together.
+    fn combinations(&mut self) {
+        for trip in 0..3 {
+            let stops = self.points(3);
+            for profile in ["car-vario", "trekking", "hiking-mountain"] {
+                let case = self
+                    .region(format!("speed_profile/{profile}/{trip}"), profile, &stops)
+                    .with("profile:showSpeedProfile", "1");
+                self.cases.push(case);
+                let heading = (60 + 100 * trip).to_string();
+                let case = self
+                    .region(format!("heading/backwards/{profile}/{trip}"), profile, &stops)
+                    .with("heading", heading)
+                    .with("profile:inverseRouting", "1");
+                self.cases.push(case.clone());
+                let mut alternative = case.with("alternativeidx", "1");
+                alternative.id.push_str("/alternative");
+                self.cases.push(alternative);
+                let [a, b, c] = [stops[0], stops[1], stops[2]].map(lonlat);
+                for flag in ["m", "d"] {
+                    let case = self
+                        .region(format!("stop_type/{flag}/{profile}/{trip}"), profile, &stops)
+                        .with("lonlats", format!("{a}|{b},{flag}|{c}"));
+                    self.cases.push(case);
+                }
+            }
+        }
+    }
+
+    /// Stops next to the region, further and further away from the last road.
+    fn far_from_roads(&mut self) {
+        for (i, far) in [122_000, 128_000, 150_000, 250_000].into_iter().enumerate() {
+            let y = 20_000 * i as i32 - 50_000;
+            let (west, east) = (offset(CENTER, -far, y), offset(CENTER, far, -y));
+            for (name, stops) in
+                [("one", vec![west, self.point()]), ("all", vec![west, self.point(), east])]
+            {
+                for range in ["0", "1"] {
+                    let case = self
+                        .region(format!("far_away/{name}/{far}/{range}"), "trekking", &stops)
+                        .with("profile:use_dynamic_range", range);
+                    self.cases.push(case);
+                }
+                let case = self
+                    .region(format!("far_away/{name}/{far}/within_4_km"), "trekking", &stops)
+                    .with("profile:use_dynamic_range", "0")
+                    .with("profile:waypointCatchingRange", "4000");
+                self.cases.push(case);
+            }
+        }
+    }
+
+    fn fine_heights(&mut self) {
+        for (name, count) in [("trip", 2), ("tour", 5)] {
+            let stops = self.points(count);
+            for profile in ["trekking", "mtb", "hiking-mountain", "car-vario"] {
+                let mut case =
+                    self.region(format!("fine_heights/{name}/{profile}"), profile, &stops);
+                case.map = Map::FineHeights;
+                self.cases.push(case);
+            }
+        }
+        // The middle leg leads through a square degree without a stop in or near it, so only the
+        // thread that searches this leg knows how fine the heights are there.
+        let stops = [(-100_000, 68_000), (-70_000, 66_000), (70_000, -66_000), (100_000, -68_000)]
+            .map(|(x, y)| offset(CENTER, x, y));
+        for profile in ["trekking", "mtb"] {
+            let mut case = self
+                .region(format!("fine_heights/corner/{profile}"), profile, &stops)
+                .with("nogos", format!("{},700", lonlat(CENTER)));
+            case.map = Map::FineHeights;
+            self.cases.push(case);
+        }
+    }
+
     fn dreieich(&mut self) {
         let ends = "8.720897,50.002515|8.723658,49.997510";
         let real = |id: String, profile: &str, lonlats: &str| Case {
@@ -430,5 +535,9 @@ pub fn all(world: &World) -> Vec<Case> {
     b.dreieich();
     b.behind_a_fence();
     b.only_straight();
+    b.motorway_exits();
+    b.combinations();
+    b.far_from_roads();
+    b.fine_heights();
     b.cases
 }
