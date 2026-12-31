@@ -1189,6 +1189,19 @@
     }
   }
 
+  // The first route opens a summary below the map. Returns the height it will take, 0 if it is
+  // open. Its rows are stacked on a narrow map and on phones, unless these are held sideways.
+  function comingSummary() {
+    const summary = document.querySelector(".elevation-drawer");
+    if (!summary.hidden) return 0;
+    const stacked = map.getSize().x < 550 || (innerWidth <= 768 && innerHeight > 560);
+    const [closed, open] = stacked ? [118, 343] : [55, 264];
+    return summary.matches(".elevation-collapsed") ? closed : open;
+  }
+
+  // Leaflet ignores a new view while a zoom animation runs.
+  const endZoom = () => map?._onZoomTransitionEnd();
+
   window.__brouterMap = {
     destroy() {
       for (const k of Object.keys(callbacks)) callbacks[k] = null;
@@ -1201,15 +1214,11 @@
       keepCenter = true;
     },
 
-    // The search bar covers the top of the map. The first route opens a summary below it, which
-    // then takes 55 px, on phones 115, and with the elevation profile 264 or 343.
+    // The search bar covers the top of the map, and the summary may take its bottom.
     showStops(west, south, east, north) {
       if (!map) return;
       const { x, y } = map.getSize();
-      const summary = document.querySelector(".elevation-drawer");
-      const [closed, open] = x < 550 ? [115, 343] : [55, 264];
-      const below = !summary.hidden ? 0 : summary.matches(".elevation-collapsed") ? closed : open;
-      const safe = L.bounds([40, 84], [x - 40, Math.max(y - below - 30, 124)]);
+      const safe = L.bounds([40, 84], [x - 40, Math.max(y - comingSummary() - 30, 124)]);
       const [topLeft, bottomRight] = [[north, west], [south, east]];
       if ([topLeft, bottomRight].every((p) => safe.contains(map.latLngToContainerPoint(p)))) return;
       map.fitBounds([topLeft, bottomRight], {
@@ -1218,8 +1227,27 @@
     },
 
     setView(lon, lat, zoom) {
+      endZoom();
       map?.setView([lat, lon], zoom, { animate: false });
       keepCenter = true;
+    },
+
+    // Fits the stops of an opened link that has no view, or was made on a bigger screen:
+    // a 1920 x 1080 one shows all stops in its view. With stops further out it was made
+    // for a detail and keeps its view.
+    fitLinkedStops(west, south, east, north, hasView) {
+      if (!map) return;
+      const { x, y } = map.getSize();
+      // The map keeps its center when the summary opens, so that takes half from each side.
+      const height = y - Math.min(comingSummary(), y / 2);
+      const pad = Math.min(40, x / 4, height / 4);
+      const corners = [[south, west], [north, east]];
+      const stops = L.bounds(corners.map((c) => map.latLngToContainerPoint(c).subtract([x / 2, y / 2])));
+      const shows = (w, h) => L.bounds([-w / 2, -h / 2], [w / 2, h / 2]).contains(stops);
+      if (hasView && (shows(x, height) || !shows(1920, 1080))) return;
+      const zoom = map.getBoundsZoom(corners, false, L.point(2 * pad, 2 * pad + y - height));
+      const { lat, lng } = map.containerPointToLatLng(stops.getCenter().add([x / 2, y / 2]));
+      this.setView(lng, lat, Math.min(zoom, hasView ? map.getZoom() : 17));
     },
 
     setSquadratsCallbacks(onVisibleChange) {

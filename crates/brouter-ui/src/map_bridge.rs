@@ -514,6 +514,13 @@ pub fn set_view(lon: f64, lat: f64, zoom: u8) {
     call_bridge("setView", &args);
 }
 
+/// Fits a link's stops if it has no view, or its view showed them only on a bigger screen.
+pub fn fit_linked_stops((west, south, east, north): (f64, f64, f64, f64), has_view: bool) {
+    let args: Array = [west, south, east, north].map(JsValue::from_f64).iter().collect();
+    args.push(&has_view.into());
+    call_bridge("fitLinkedStops", &args);
+}
+
 /// Fits the map smoothly to a geographic bounding box `(west, south, east, north)`.
 pub fn fit_geo_bounds(west: f64, south: f64, east: f64, north: f64) {
     let args = Array::new();
