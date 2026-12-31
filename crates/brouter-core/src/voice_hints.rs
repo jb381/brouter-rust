@@ -592,7 +592,8 @@ fn needs_hint(junctions: &mut [Junction<'_>], at: usize, foot: bool) -> bool {
     let has_something_straighter = turn_angle.abs() > 35.0 && has_bad_ways;
     let bad_way_is_bigger = max_prio_all > min_prio && !is_link_to_highway;
     let candidate_is_bigger = max_prio_candidates > current_prio;
-    let is_uturn = is_180_deg(turn_angle);
+    // The end repeats the last angle, but nobody turns there.
+    let is_uturn = is_180_deg(turn_angle) && !junction.is(VoiceCmd::End);
     let passes_link = !is_highway_to_link && is_bad_link && turn_angle.abs() > 5.0;
     let goes_straight_onto_link = is_highway_to_link && !is_bad_link && turn_angle.abs() < 5.0;
     let same_prio_small_bad_angle = current_prio == old_prio
@@ -993,5 +994,20 @@ mod tests {
             "final segment length (358 m) must be included in distance_to_next, got {}",
             turn.distance_to_next
         );
+    }
+
+    #[test]
+    fn a_route_that_ends_right_after_a_u_turn_has_only_one() {
+        let way = || MessageData { priorityclassifier: 20, costfactor: 1.0, ..Default::default() };
+        let mut track = OsmTrack::new("u_turn");
+        track.nodes = [(0, None), (3_000, Some(way())), (1_000, Some(way()))]
+            .map(|(north, way)| {
+                PathElement::new(RawCoord::new(188_000_000, 140_000_000 + north), 400, 0, way)
+            })
+            .into();
+        track.detours = vec![Detour { node: 1, way: way() }];
+        process_voice_hints(&mut track, TurnInstructionMode::OsmAndStyle, true, 40.0, false, true);
+        let hints = &track.voice_hints.as_ref().unwrap().list;
+        assert_eq!(hints.iter().map(|h| h.index_in_track).collect::<Vec<_>>(), [1]);
     }
 }

@@ -31,7 +31,7 @@ use crate::error::{Result, RoutingError};
 use crate::format::{
     export_filename, format_track, format_waypoints_geojson, format_waypoints_gpx,
 };
-use crate::misplaced::{self, Shortcut};
+use crate::misplaced::{self, Cut, Shortcut};
 use crate::model::{
     DetailCollector, KinematicModelState, KinematicSearchModel, NO_HOLDER, NO_PARENT, PathModel,
     PathState, PrePath, PreparedLink, SearchModel, SearchModelState, SectionGeoEval,
@@ -1397,14 +1397,16 @@ impl RoutingEngine {
                                     .push(seg.nodes.iter().map(|n| n.coord.pack_id()).collect());
                             }
                             let tt = total_track.as_mut().unwrap();
+                            let range = ctx.config.waypoint_catching_range;
                             if cfg.correct_misplaced_via_points
                                 && leg > 0
+                                && matched[leg - 1].wpt_type != WaypointType::Direct
                                 && !req.allow_same_way_back
+                                && !is_wanted_stop(&matched[leg], &req.pois, range)
                                 && self.leave_out_stop(
-                                    &matched[leg],
                                     tt,
                                     &mut seg,
-                                    &req.pois,
+                                    last_wanted_point(&matched[..leg], &req.pois, range),
                                     &model,
                                     &mut ctx,
                                     &mut cache,
@@ -1557,15 +1559,14 @@ impl RoutingEngine {
     }
 
     /// If the route turns back at a via point that is only a little beside it, cuts off the way
-    /// there (`tt`) and back (`seg`). Returns whether it did. Points with a name of their own
-    /// are there for a reason, and so are those with a point of interest nearby.
+    /// there (`tt`) and back (`seg`). Returns whether it did. The route up to the point
+    /// `keep` of `tt` stays as it is.
     #[allow(clippy::too_many_arguments)]
     fn leave_out_stop(
         &self,
-        stop: &MatchedWaypoint,
         tt: &mut OsmTrack,
         seg: &mut OsmTrack,
-        pois: &[Poi],
+        keep: usize,
         model: &PathModel,
         ctx: &mut SearchContext,
         cache: &mut NodesCache,
@@ -1574,24 +1575,16 @@ impl RoutingEngine {
         island_pairs: &mut NodePairSet,
         scratch: &mut EngineScratch,
     ) -> Result<bool> {
-        let at = stop.crosspoint.unwrap_or(stop.waypoint);
         let range = ctx.config.waypoint_catching_range;
-        let is_wanted = stop.wpt_type == WaypointType::Meeting
-            || !(stop.name.starts_with("via") || stop.name.starts_with("rt"))
-            || pois.iter().any(|poi| {
-                distance(poi.coord.ilon, poi.coord.ilat, at.ilon, at.ilat).round() < range
-            });
-        if is_wanted {
-            return Ok(false);
-        }
         let max_distance = ctx.config.correct_misplaced_via_points_distance;
-        let cut = match misplaced::find_shortcut(&tt.nodes, &seg.nodes, max_distance) {
+        let after_keep = |cut: Cut| Cut { to: cut.to + keep, ..cut };
+        let cut = match misplaced::find_shortcut(&tt.nodes[keep..], &seg.nodes, max_distance) {
             None => return Ok(false),
             Some(Shortcut::Joined(cut)) => {
-                misplaced::join(tt, seg, cut);
+                misplaced::join(tt, seg, after_keep(cut));
                 return Ok(true);
             }
-            Some(Shortcut::AlongRoundabout(cut)) => cut,
+            Some(Shortcut::AlongRoundabout(cut)) => after_keep(cut),
         };
 
         // Search from the piece of the roundabout before the exit to the one after the entry.
@@ -3026,6 +3019,29 @@ enum AstarOutcome {
     Island,
     NodeLimitReached,
     NotFound,
+}
+
+/// Whether the route has to go to this stop. Points with a name of their own are there for a
+/// reason, and so are those with a point of interest nearby.
+fn is_wanted_stop(stop: &MatchedWaypoint, pois: &[Poi], range: f64) -> bool {
+    let at = stop.crosspoint.unwrap_or(stop.waypoint);
+    stop.wpt_type == WaypointType::Meeting
+        || !(stop.name.starts_with("via") || stop.name.starts_with("rt"))
+        || pois.iter().any(|poi| {
+            distance(poi.coord.ilon, poi.coord.ilat, at.ilon, at.ilat).round() < range
+        })
+}
+
+/// Index of the last point of the track that has to stay when a later stop is left out: a stop
+/// the route has to go to, or the end of a section that was asked for as a straight line.
+fn last_wanted_point(stops: &[MatchedWaypoint], pois: &[Poi], range: f64) -> usize {
+    (0..stops.len())
+        .rev()
+        .find(|&i| {
+            is_wanted_stop(&stops[i], pois, range)
+                || i > 0 && stops[i - 1].wpt_type == WaypointType::Direct
+        })
+        .map_or(0, |i| stops[i].index_in_track)
 }
 
 fn try_freeze_island(island_pairs: &mut NodePairSet, s_wp: &MatchedWaypoint) -> bool {

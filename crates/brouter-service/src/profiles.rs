@@ -29,8 +29,8 @@ pub const SHARED_PREFIX: &str = "shared_";
 const MAX_PROFILE_BYTES: usize = 512 * 1024;
 const MAX_BASE_CACHE_ENTRIES: usize = 256;
 const MAX_OVERRIDE_CACHE_ENTRIES: usize = 128;
-/// Limit for each of the two caches of compiled profiles. All bundled ones together take 2 MiB,
-/// but a single upload can take 8 MiB.
+/// Limit for each of the two caches of compiled profiles. All bundled ones together count as
+/// 3 MiB, but a single upload can count as 30 MiB.
 const MAX_COMPILED_BYTES: usize = 64 << 20;
 const MAX_MEMORY_CUSTOM_PROFILES: usize = 256;
 const MAX_DISK_CUSTOM_PROFILES: usize = 20_000;
@@ -212,16 +212,23 @@ struct BaseCacheEntry {
     version: SourceVersion,
     profile: Arc<CompiledProfile>,
     known_override_keys: Arc<HashSet<String>>,
+    /// Roughly how much memory `profile` and `known_override_keys` take.
+    bytes: usize,
     last_used: AtomicU64,
 }
 
 impl BaseCacheEntry {
     fn new(version: SourceVersion, profile: Arc<CompiledProfile>, tick: u64) -> Self {
         let known_override_keys = Arc::new(collect_known_override_keys(&profile));
+        // An eighth of the places in the set stays free, and strings are rounded up.
+        let bytes = profile.memory_bytes()
+            + known_override_keys.capacity() * (size_of::<String>() + 1) * 8 / 7
+            + known_override_keys.iter().map(|key| key.len() + 32).sum::<usize>();
         Self {
             version,
             profile,
             known_override_keys,
+            bytes,
             last_used: AtomicU64::new(tick),
         }
     }
@@ -742,11 +749,11 @@ impl ProfileStore {
         };
         guard.remove(clean);
         let bytes = |cache: &HashMap<String, BaseCacheEntry>| -> usize {
-            cache.values().map(|e| e.profile.memory_bytes()).sum()
+            cache.values().map(|e| e.bytes).sum()
         };
         while guard.len() >= MAX_BASE_CACHE_ENTRIES
             || (!guard.is_empty()
-                && bytes(&guard) + entry.profile.memory_bytes() > MAX_COMPILED_BYTES)
+                && bytes(&guard) + entry.bytes > MAX_COMPILED_BYTES)
         {
             // Prefer evicting custom/shared profiles so built-in profiles stay hot.
             let victim = guard
@@ -1576,7 +1583,7 @@ mod tests {
             let base = store.base_cache.read().unwrap();
             let overrides = store.override_cache.lock().unwrap();
             [
-                (base.len(), base.values().map(|e| e.profile.memory_bytes()).sum()),
+                (base.len(), base.values().map(|e| e.bytes).sum()),
                 (overrides.len(), overrides.values().map(|e| e.profile.memory_bytes()).sum()),
             ]
         };

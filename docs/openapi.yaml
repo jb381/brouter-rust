@@ -600,7 +600,7 @@ components:
 
         The original BRouter's older spelling `nogoLons`, `nogoLats` and `nogoRadi` also works:
         one value per circle in each, separated by commas. All three need the same number of
-        values.
+        values. The limit of 256 circles counts both spellings together.
       schema:
         type: string
       example: '8.722,50.000,150'

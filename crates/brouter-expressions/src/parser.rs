@@ -92,7 +92,33 @@ pub struct CompiledContext {
     pub(crate) reads_previous_vars: bool,
 }
 
+/// Roughly what the allocator needs on top of a short string's text.
+const STRING_OVERHEAD: usize = 32;
+
+fn params_memory_bytes(params: &Vec<ProfileParamMeta>) -> usize {
+    let options = |param: &ProfileParamMeta| match &param.param_type {
+        ParamType::Choice { options } => {
+            options.capacity() * size_of::<(String, String)>() + options.len() * 2 * STRING_OVERHEAD
+        }
+        _ => 0,
+    };
+    params.capacity() * size_of::<ProfileParamMeta>()
+        + params.iter().map(|p| 2 * STRING_OVERHEAD + options(p)).sum::<usize>()
+}
+
 impl CompiledContext {
+    /// Roughly how much memory it takes, without the text of names.
+    fn memory_bytes(&self) -> usize {
+        // Measured: 50 to 115 bytes per part of an expression.
+        const BYTES_PER_NODE: usize = 128;
+        // A map keeps at least an eighth of its places free.
+        const BYTES_PER_PLACE: usize = (size_of::<(String, usize)>() + 1) * 8 / 7 + 1;
+        self.expression_node_count * BYTES_PER_NODE
+            + self.var_names.capacity() * BYTES_PER_PLACE
+            + self.var_names.len() * STRING_OVERHEAD
+            + self.initial_global_vars.capacity() * size_of::<f32>()
+    }
+
     pub fn global_var(&self, name: &str, default: f32) -> f32 {
         match self.var_names.get(name).copied() {
             Some(idx) if idx < self.initial_global_vars.len() => self.initial_global_vars[idx],
@@ -142,6 +168,7 @@ pub struct CompiledProfile {
     pub declared_params: Vec<ProfileParamMeta>,
     /// Pre-resolved `estimated_crossing_class` lookup table for zero-alloc A* crossing checks.
     pub crossing_class_lookup: Option<CrossingClassLookup>,
+    memory_bytes: usize,
     pub(crate) way_eval_cache: Arc<std::sync::Mutex<crate::eval::SharedWayCache>>,
 }
 
@@ -156,6 +183,7 @@ impl Clone for CompiledProfile {
             node_uses_way_outputs: self.node_uses_way_outputs,
             declared_params: self.declared_params.clone(),
             crossing_class_lookup: self.crossing_class_lookup.clone(),
+            memory_bytes: self.memory_bytes,
             way_eval_cache: Arc::new(std::sync::Mutex::new(
                 crate::eval::SharedWayCache::default(),
             )),
@@ -172,9 +200,7 @@ impl CompiledProfile {
 
     /// Roughly how much memory the compiled profile takes, without the shared ratings of ways.
     pub fn memory_bytes(&self) -> usize {
-        // Measured: 50 to 115 bytes per part of an expression, including variable names.
-        const BYTES_PER_NODE: usize = 128;
-        (self.way.expression_node_count + self.node.expression_node_count) * BYTES_PER_NODE
+        self.memory_bytes
     }
 
     pub fn from_file(
@@ -244,6 +270,10 @@ impl CompiledProfile {
         let node_uses_way_outputs = node_ctx.program.uses_foreign_vars;
         let declared_params = extract_profile_params(source, &way_ctx);
         let crossing_class_lookup = lookups.node.resolve_crossing_class_lookup();
+        // Names, descriptions and lists of tag values are copied up to four times.
+        let memory_bytes = 4 * source.len()
+            + [&way_ctx, &node_ctx].map(CompiledContext::memory_bytes).iter().sum::<usize>()
+            + params_memory_bytes(&declared_params);
 
         Ok(Self {
             name: name.to_owned(),
@@ -254,6 +284,7 @@ impl CompiledProfile {
             node_uses_way_outputs,
             declared_params,
             crossing_class_lookup,
+            memory_bytes,
             way_eval_cache: Arc::new(std::sync::Mutex::new(
                 crate::eval::SharedWayCache::default(),
             )),

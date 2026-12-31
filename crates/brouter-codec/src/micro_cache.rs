@@ -56,6 +56,12 @@ pub fn shrink_morton(lon_base: i32, lat_base: i32, id64: u64) -> u32 {
     shrink_morton_delta(dlon, dlat)
 }
 
+/// Most nodes a tile may have, each of which takes up to 30 bytes to decode. In Central Europe,
+/// the largest tile has 22,000.
+const MAX_NODES: usize = 1 << 20;
+/// Every node takes at least this many bits: features, height and number of links.
+const MIN_NODE_BITS: usize = 4;
+
 /// Zero-overhead visitor callbacks for [`decode_micro_cache`].
 pub trait MicroCacheVisitor {
     fn on_header(&mut self, faid: &[u32], coords: &[RawCoord], net_data_size: usize);
@@ -156,7 +162,7 @@ fn decode_micro_cache_inner<V: MicroCacheVisitor>(
     let trans_ele_diff = NoisyDiffDecoder::from_reader(&mut bc)?;
 
     let size = bc.decode_noisy_number(5) as usize;
-    if bc.bit_position() > max_bits || size > max_bits {
+    if bc.bit_position() > max_bits || size > MAX_NODES.min(max_bits / MIN_NODE_BITS) {
         return Err(CodecError::CorruptData(format!(
             "truncated micro-cache header (size={size}, max_bits={max_bits})"
         )));
@@ -1106,6 +1112,26 @@ mod tests {
         // 16 KiB of 0xFF must return Err instead of stack overflow
         let ff_16k = vec![0xFFu8; 16 * 1024];
         assert!(MicroCache::decode(&ff_16k, 0, 0, 32, None, None).is_err());
+
+        // The number of nodes comes from the file, and equal ones take no space in it.
+        let nodes = |count: usize, bytes: usize| {
+            let mut w = StatBitWriter::new();
+            for _ in 0..2 {
+                w.inner_mut().encode_bit(false); // empty tag tree
+                w.inner_mut().encode_var_bits(0);
+            }
+            for _ in 0..5 {
+                w.encode_var_bits(0);
+            }
+            w.encode_noisy_number(count as u32, 5);
+            let mut encoded = w.finish();
+            encoded.resize(bytes, 0);
+            MicroCache::decode(&encoded, 0, 0, 32, None, None).unwrap_err().to_string()
+        };
+        for (count, bytes) in [(MAX_NODES + 1, 1 << 20), (100_000_000, 16 << 20), (2_001, 1_000)] {
+            let err = nodes(count, bytes);
+            assert!(err.contains(&format!("size={count}")), "{count} nodes: {err}");
+        }
 
         // Craft a stream with trans_count = u32::MAX (must return Err, not div-by-zero panic)
         let mut w = StatBitWriter::new();

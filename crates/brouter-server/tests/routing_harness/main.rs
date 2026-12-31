@@ -612,3 +612,38 @@ fn a_misplaced_stop_only_shortens_the_route() {
     }
     assert!(left_out >= 30, "only {left_out} stops were left out");
 }
+
+#[test]
+fn leaving_out_a_stop_keeps_the_ones_before_it() {
+    let sources = Sources::in_memory();
+    let mut cut_off = 0;
+    let trips = |c: &&Case| c.id.starts_with("misplaced/") && c.map == Map::Region;
+    for case in setup().cases.iter().filter(trips) {
+        let [start, end, beside, _] =
+            case.param("lonlats").unwrap().split('|').collect::<Vec<_>>()[..] else { panic!() };
+        let route = |params: &[(&str, &str)]| {
+            let mut case = case.clone();
+            case.params.insert("profile:correctMisplacedViaPointsDistance".into(), "0".into());
+            case.params.extend(params.iter().map(|&(key, value)| (key.to_owned(), value.to_owned())));
+            run(&case, &sources).unwrap().track.unwrap()
+        };
+        // The stop to keep is the last corner on the way to the one that may be left out.
+        let way = route(&[("lonlats", &format!("{start}|{beside}"))]).nodes;
+        let Some(corner) = way.len().checked_sub(2).filter(|&i| i > 0) else { continue };
+        let keep = cases::lonlat(way[corner].coord);
+        let stops = ("lonlats", &*format!("{start}|{keep}|{beside}|{end}"));
+        let meeting = ("lonlats", &*format!("{start}|{keep},m|{beside}|{end}"));
+        let place = ("pois", &*format!("{keep},Shop"));
+
+        cut_off += usize::from(route(&[stops]).matched_waypoints[1].corrected_point.is_some());
+        for wanted in [vec![meeting], vec![stops, place], vec![stops, ("straight", "0")]] {
+            let track = route(&wanted);
+            let stop = &track.matched_waypoints[1];
+            assert_eq!(stop.corrected_point, None, "{} leaves out the stop {wanted:?}", case.id);
+            let (at, passed) = (stop.crosspoint.unwrap(), track.nodes[stop.index_in_track].coord);
+            let apart = (at.ilon - passed.ilon).abs().max((at.ilat - passed.ilat).abs());
+            assert!(apart <= 25, "{} misses the stop {wanted:?}", case.id);
+        }
+    }
+    assert!(cut_off >= 10, "without a reason to keep it, only {cut_off} stops were cut off");
+}

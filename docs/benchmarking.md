@@ -28,7 +28,7 @@ ends with a clear answer. Pull requests run both. What is protected, and by what
 | Road ratings from profiles | `reference_evaluator` test, second evaluator | any value differs |
 | Damaged map files | `damaged_maps` test | a crash, an endless search, huge allocations, or wrong data without an error |
 | Server under load: queue, time limits, cancelling, caches | `service_limits` test | a worker is lost, a cache stops working, a limit is ignored |
-| Memory leaks | `soak_memory` test | memory grows from round to round |
+| Memory leaks and limits | `soak_memory` test | memory grows from round to round, or uploaded profiles take more than their limit |
 | Download size of the web app | CI, web UI job | above the limits in `ci.yml` |
 
 Times are not on this list on purpose. On a shared machine they vary by 10 % and more between two

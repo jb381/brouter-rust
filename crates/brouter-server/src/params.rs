@@ -215,6 +215,12 @@ pub fn parse_lonlats(raw: &str) -> Result<Vec<WaypointInput>, ParamError> {
 /// Parses `nogos` (`lon,lat,radius[,weight]|...`).
 pub fn parse_nogos(raw: &str) -> Result<Vec<NogoArea>, ParamError> {
     let mut nogos = Vec::new();
+    add_nogos(raw, &mut nogos)?;
+    Ok(nogos)
+}
+
+/// Adds the circles in `raw` to `nogos`, which may hold [`MAX_NOGOS`] of them altogether.
+fn add_nogos(raw: &str, nogos: &mut Vec<NogoArea>) -> Result<(), ParamError> {
     for (idx, part) in raw.split('|').filter(|s| !s.trim().is_empty()).enumerate() {
         if nogos.len() >= MAX_NOGOS {
             return Err(ParamError::Invalid {
@@ -266,7 +272,7 @@ pub fn parse_nogos(raw: &str) -> Result<Vec<NogoArea>, ParamError> {
             weight,
         ));
     }
-    Ok(nogos)
+    Ok(())
 }
 
 /// Parses the older spelling of `nogos`: `nogoLons`, `nogoLats` and `nogoRadi` with one value per
@@ -434,7 +440,7 @@ pub fn parse_route_params(
 
     request.nogos = parse_nogo_lists(params)?;
     if let Some(n) = get_nonempty(params, "nogos") {
-        request.nogos.extend(parse_nogos(n)?);
+        add_nogos(n, &mut request.nogos)?;
     }
     if let Some(p) = get_nonempty(params, "polylines") {
         request.nogos.extend(parse_nogo_shapes(p, false)?);
@@ -609,6 +615,11 @@ mod tests {
         );
         // Both spellings together add up.
         assert_eq!(parse(&[&lists[..], &nogos[..]].concat()).unwrap().len(), 4);
+        let circles = |n: usize| vec!["8.5,50.1,150"; n].join("|");
+        let most = circles(MAX_NOGOS - 2);
+        assert_eq!(parse(&[&lists[..], &[("nogos", &most)]].concat()).unwrap().len(), MAX_NOGOS);
+        let too_many = circles(MAX_NOGOS - 1);
+        assert!(parse(&[&lists[..], &[("nogos", &too_many)]].concat()).is_err());
 
         for incomplete in [&lists[..1], &lists[1..], &[lists[0], lists[1], ("nogoRadi", "150")]] {
             assert!(parse(incomplete).is_err(), "{incomplete:?}");
