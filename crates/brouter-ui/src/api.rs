@@ -579,8 +579,32 @@ pub async fn reverse_place(lon: f64, lat: f64) -> Option<String> {
     photon_stop_name(found.get("features")?.get(0)?)
 }
 
+/// Photon and Nominatim addresses that prefer places near the middle of `view` (zoom, lat, lon).
+fn place_search_urls(query: &str, view: Option<(u8, f64, f64)>) -> (String, String) {
+    let q = encode_uri_component(query);
+    let mut photon = format!("https://photon.komoot.io/api/?q={q}&limit=6");
+    let mut nominatim =
+        format!("https://nominatim.openstreetmap.org/search?format=jsonv2&limit=6&q={q}");
+    if let Some((_, lat, lon)) = view {
+        // Round the map center to 0.1° (about 10 km) before sending it for ranking.
+        // Tried with real searches: at Photon's default scale of 0.4 "Wiener Straße" next door
+        // comes before Wien. From 0.7 on, or with a zoom of 10 or less, a street nearby comes
+        // after one in another country.
+        photon += &format!("&lat={lat:.1}&lon={lon:.1}&zoom=12&location_bias_scale=0.55");
+        // Kept on the globe near the date line and the poles.
+        let (w, e) = ((lon - 0.5).max(-180.0), (lon + 0.5).min(180.0));
+        let (n, s) = ((lat + 0.5).min(90.0), (lat - 0.5).max(-90.0));
+        nominatim += &format!("&viewbox={w:.1},{n:.1},{e:.1},{s:.1}");
+    }
+    (photon, nominatim)
+}
+
 /// Searches places via OSM Photon (with automatic Nominatim fallback) plus instant offline `lat, lon`.
-pub async fn search_places(query: &str) -> Result<Vec<SearchResult>, String> {
+/// `view` must be a public view, never one centered on a GPS fix.
+pub async fn search_places(
+    query: &str,
+    view: Option<(u8, f64, f64)>,
+) -> Result<Vec<SearchResult>, String> {
     let q = query.trim();
     if q.is_empty() {
         return Ok(Vec::new());
@@ -595,8 +619,7 @@ pub async fn search_places(query: &str) -> Result<Vec<SearchResult>, String> {
         }]);
     }
 
-    let encoded = encode_uri_component(q);
-    let photon_url = format!("https://photon.komoot.io/api/?q={encoded}&limit=6");
+    let (photon_url, nom_url) = place_search_urls(q, view);
     if let Ok(text) = get_text_with_timeout(&photon_url, 8_000).await
         && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
         && let Some(feats) = val.get("features").and_then(|v| v.as_array())
@@ -651,9 +674,6 @@ pub async fn search_places(query: &str) -> Result<Vec<SearchResult>, String> {
     }
 
     // Fallback to OSM Nominatim
-    let nom_url = format!(
-        "https://nominatim.openstreetmap.org/search?format=jsonv2&limit=6&q={encoded}"
-    );
     let text = get_text_with_timeout(&nom_url, 8_000)
         .await
         .map_err(|e| {
@@ -3234,6 +3254,30 @@ mod tests {
                 .unwrap_err()
                 .starts_with("JSON decode error:")
         );
+    }
+
+    #[test]
+    fn place_search_sends_only_a_coarse_position() {
+        let (photon, nominatim) = place_search_urls("Am Markt", Some((17, 50.1109, 8.6821)));
+        assert_eq!(
+            photon,
+            "https://photon.komoot.io/api/?q=Am%20Markt&limit=6\
+             &lat=50.1&lon=8.7&zoom=12&location_bias_scale=0.55"
+        );
+        assert!(nominatim.ends_with("&q=Am%20Markt&viewbox=8.2,50.6,9.2,49.6"), "{nominatim}");
+
+        for (lat, lon, viewbox) in [
+            (-16.8, 179.8, "179.3,-16.3,180.0,-17.3"),
+            (89.9, -179.9, "-180.0,90.0,-179.4,89.4"),
+            (-89.9, 0.0, "-0.5,-89.4,0.5,-90.0"),
+        ] {
+            let (_, nominatim) = place_search_urls("Suva", Some((8, lat, lon)));
+            assert!(nominatim.ends_with(&format!("&viewbox={viewbox}")), "{nominatim}");
+        }
+
+        let (photon, nominatim) = place_search_urls("Wien", None);
+        assert!(photon.ends_with("?q=Wien&limit=6"));
+        assert!(nominatim.ends_with("&q=Wien"));
     }
 
     #[test]

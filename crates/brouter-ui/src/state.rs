@@ -151,6 +151,9 @@ pub struct UiState {
     pub editor_status: RwSignal<Option<String>>,
     pub editor_seq: RwSignal<u64>,
     pub map_view: RwSignal<Option<(u8, f64, f64)>>,
+    /// The last `map_view` that was not centered on the person's GPS fix. Only this one may
+    /// leave the browser, in links and place searches.
+    pub public_view: RwSignal<Option<(u8, f64, f64)>>,
     pub undo_stack: RwSignal<Vec<HistorySnapshot>>,
     pub redo_stack: RwSignal<Vec<HistorySnapshot>>,
     pub parcours_segments: RwSignal<Vec<ParcoursSegment>>,
@@ -274,6 +277,7 @@ impl UiState {
             editor_status: RwSignal::new(None),
             editor_seq: RwSignal::new(0),
             map_view: RwSignal::new(None),
+            public_view: RwSignal::new(None),
             undo_stack: RwSignal::new(Vec::new()),
             redo_stack: RwSignal::new(Vec::new()),
             parcours_segments: RwSignal::new(Vec::new()),

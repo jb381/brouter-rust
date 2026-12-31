@@ -50,7 +50,7 @@ pub fn SearchBox(
         open.set(true);
 
         spawn_local(async move {
-            let res = search_places(&trimmed).await;
+            let res = search_places(&trimmed, state.public_view.get_untracked()).await;
             if seq.try_get_untracked() != Some(cur) {
                 return;
             }
