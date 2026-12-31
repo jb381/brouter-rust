@@ -222,12 +222,12 @@ impl AggregatedMessage<'_> {
     }
 }
 
-/// The ways that the route does not take at one of its junctions.
+/// A way that the route does not take at one of its junctions.
 #[derive(Debug, Clone)]
-pub struct Detours {
+pub struct Detour {
     /// Index of the junction in [`OsmTrack::nodes`].
     pub node: usize,
-    pub ways: Vec<MessageData>,
+    pub way: MessageData,
 }
 
 /// A single point along a computed route (port of `btools.router.OsmPathElement`).
@@ -290,7 +290,7 @@ pub struct OsmTrack {
     pub pois: Vec<Poi>,
     pub voice_hints: Option<VoiceHintList>,
     /// Ways that the route passes by, in the order of its points (for voice hint generation).
-    pub detours: Vec<Detours>,
+    pub detours: Vec<Detour>,
     /// Fast lookup of node IDs present in this track (for alternative-route penalization).
     pub node_set: HashSet<u64, FastBuildHasher>,
 }
@@ -372,7 +372,7 @@ impl OsmTrack {
         self.detours.extend(
             seg.detours
                 .into_iter()
-                .map(|d| Detours { node: d.node + first_node, ways: d.ways }),
+                .map(|d| Detour { node: d.node + first_node, way: d.way }),
         );
         self.cost = self.cost.saturating_add(seg.cost);
     }

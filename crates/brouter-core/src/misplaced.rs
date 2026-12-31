@@ -6,7 +6,7 @@
 
 use brouter_util::calc_angle;
 
-use crate::track::{Detours, MessageData, OsmTrack, PathElement};
+use crate::track::{Detour, MessageData, OsmTrack, PathElement};
 
 /// The lanes to and from a roundabout are at most this far apart, in meters.
 const MAX_LANE_GAP: i32 = 50;
@@ -123,22 +123,16 @@ fn roundabout_lanes(to_stop: &[PathElement], onward: &[PathElement], cut: Cut) -
 /// Shortens both ways so that they meet at the place where they are cut.
 pub(crate) fn join(to_stop: &mut OsmTrack, onward: &mut OsmTrack, cut: Cut) {
     // Seen from the road that leads here, the side road is now one of those the route passes by.
-    let mut ways: Vec<MessageData> =
-        to_stop.detours.iter().filter(|d| d.node == cut.to).flat_map(|d| d.ways.clone()).collect();
-    ways.extend(to_stop.nodes.get(cut.to + 1).and_then(|n| n.message.clone()));
+    let side_road = to_stop.nodes.get(cut.to + 1).and_then(|n| n.message.clone());
+    cut_end(to_stop, cut.to);
     if let Some(next) = onward.nodes.get(cut.from + 1)
         && cut.to > 0
     {
         let [a, b, c] =
             [&to_stop.nodes[cut.to - 1], &to_stop.nodes[cut.to], next].map(|node| node.coord);
         let taken = calc_angle(a.ilon, a.ilat, b.ilon, b.ilat, c.ilon, c.ilat).angle_deg as f32;
-        ways.retain(|way| (way.turnangle - taken).abs() > 1.0);
-    }
-
-    cut_end(to_stop, cut.to);
-    to_stop.detours.retain(|d| d.node < cut.to);
-    if !ways.is_empty() {
-        to_stop.detours.push(Detours { node: cut.to, ways });
+        to_stop.detours.extend(side_road.map(|way| Detour { node: cut.to, way }));
+        to_stop.detours.retain(|d| d.node < cut.to || (d.way.turnangle - taken).abs() > 1.0);
     }
     cut_start(onward, cut.from);
     onward.detours.retain(|d| d.node > 0);
@@ -176,8 +170,8 @@ pub(crate) fn cut_start(track: &mut OsmTrack, first: usize) {
         }
     }
     track.detours.retain(|d| d.node >= first);
-    for detours in &mut track.detours {
-        detours.node -= first;
+    for detour in &mut track.detours {
+        detour.node -= first;
     }
     track.cost = track.nodes.last().map_or(0, |n| n.cost);
 }

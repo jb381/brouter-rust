@@ -25,5 +25,5 @@ pub use engine::{AltRefCache, PointInfo, RouteOutput, RoutingEngine};
 pub use error::{Result, RoutingError};
 pub use format::{format_csv, format_geojson, format_gpx, format_kml, format_track};
 pub use nogo::{NogoArea, NogoPolygon};
-pub use track::{AggregatedMessage, Detours, MessageData, OsmTrack, PathElement};
+pub use track::{AggregatedMessage, Detour, MessageData, OsmTrack, PathElement};
 pub use voice_hints::{VoiceCmd, VoiceHint, VoiceHintList};

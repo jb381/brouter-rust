@@ -7,7 +7,7 @@ use brouter_mapaccess::WaypointType;
 use brouter_util::{RawCoord, calc_angle, distance, whole_meters};
 
 use crate::config::TurnInstructionMode;
-use crate::track::{Detours, MessageData, OsmTrack};
+use crate::track::{Detour, MessageData, OsmTrack};
 
 /// Turn-by-turn navigation command matching `VoiceHint` constants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,7 +161,7 @@ impl VoiceHint {
     pub fn calc_command(&mut self) {
         let (cmd, lower, higher) = calc_command_parts(
             self.good_way.turnangle,
-            &self.bad_ways,
+            self.bad_ways.iter(),
             self.angle,
             self.roundabout_exit,
             self.cmd,
@@ -194,9 +194,9 @@ impl VoiceHint {
     }
 }
 
-fn calc_command_parts(
+fn calc_command_parts<'a>(
     good_turnangle: f32,
-    bad_ways: &[MessageData],
+    bad_ways: impl Iterator<Item = &'a MessageData>,
     angle: f32,
     roundabout_exit: i32,
     current_cmd: VoiceCmd,
@@ -339,7 +339,7 @@ struct Junction<'a> {
     index_in_track: usize,
     old_way: &'a MessageData,
     good_way: &'a MessageData,
-    bad_ways: Cow<'a, [MessageData]>,
+    detours: Cow<'a, [Detour]>,
     /// Angle between the old and the good way, and length of the good way up to the next point.
     turn_angle: f32,
     link_distance: f64,
@@ -356,10 +356,14 @@ struct Junction<'a> {
 }
 
 impl Junction<'_> {
+    fn bad_ways(&self) -> impl Iterator<Item = &MessageData> + Clone {
+        self.detours.iter().map(|detour| &detour.way)
+    }
+
     fn calc_command(&mut self) {
         let (cmd, lower, higher) = calc_command_parts(
             self.turn_angle,
-            &self.bad_ways,
+            self.bad_ways(),
             self.angle,
             self.roundabout_exit,
             self.cmd.unwrap_or(VoiceCmd::Continue),
@@ -427,7 +431,7 @@ fn take_angles_within(junctions: &mut [Junction<'_>], at: usize, range: f64) -> 
 /// Lists the points of the track from its end to its start.
 fn collect_junctions<'a>(
     track: &'a OsmTrack,
-    detours: &'a [Detours],
+    mut detours: &'a [Detour],
     mode: TurnInstructionMode,
     default_msg: &'a MessageData,
 ) -> Vec<Junction<'a>> {
@@ -440,9 +444,11 @@ fn collect_junctions<'a>(
             | TurnInstructionMode::CruiserStyle
             | TurnInstructionMode::CommentStyle2
     );
-    let mut detours = detours.iter().rev().peekable();
     let mut junctions = Vec::with_capacity(nodes.len());
     for i in (0..nodes.len()).rev() {
+        // They are sorted by junction, so those of this one are at the end.
+        let (before, here) = detours.split_at(detours.partition_point(|d| d.node < i));
+        detours = before;
         // The end has no way that leaves it, so it repeats the last one.
         let is_end = i + 1 == nodes.len();
         let to = if is_end { i } else { i + 1 };
@@ -459,7 +465,7 @@ fn collect_junctions<'a>(
             index_in_track: i,
             old_way: message(i),
             good_way: message(to),
-            bad_ways: Cow::Borrowed(&[]),
+            detours: Cow::Borrowed(&[]),
             turn_angle,
             link_distance,
             turn_angle_consumed: false,
@@ -484,9 +490,7 @@ fn collect_junctions<'a>(
                 junction.angle = turn_angle;
                 junction.distance_to_next = link_distance;
             }
-            if let Some(detours) = detours.next_if(|detours| detours.node == i) {
-                junction.bad_ways = Cow::Borrowed(&detours.ways);
-            }
+            junction.detours = Cow::Borrowed(here);
         }
         junctions.push(junction);
     }
@@ -507,8 +511,8 @@ impl Roundabout {
         let is_last = *self.left_at.get_or_insert(at) == at;
         self.angle += take_angles_within(junctions, at, NEAR);
         let junction = &junctions[at];
-        let mut open_ways = junction.bad_ways.iter().filter(|bad| !bad.is_bad_oneway());
-        if is_last && !junction.bad_ways.is_empty() {
+        let mut open_ways = junction.bad_ways().filter(|bad| !bad.is_bad_oneway());
+        if is_last && !junction.detours.is_empty() {
             // Measured as if the route went on in the roundabout.
             self.angle -= junction.turn_angle;
             self.angle += open_ways.clone().map(|bad| bad.turnangle).sum::<f32>();
@@ -526,13 +530,14 @@ impl Roundabout {
         let mut exits = Vec::new();
         for passed in junctions[self.left_at.map_or(at, |i| i + 1)..at].iter().rev() {
             angle += passed.turn_angle;
-            for _ in passed.bad_ways.iter().filter(|bad| !bad.is_bad_oneway()) {
-                exits.push(MessageData {
+            for _ in passed.bad_ways().filter(|bad| !bad.is_bad_oneway()) {
+                let way = MessageData {
                     linkdist: passed.link_distance as i32,
                     priorityclassifier: passed.good_way.priorityclassifier,
                     turnangle: angle,
                     ..MessageData::default()
-                });
+                };
+                exits.push(Detour { node: junctions[at].index_in_track, way });
             }
         }
         let junction = &mut junctions[at];
@@ -540,7 +545,7 @@ impl Roundabout {
         junction.turn_angle = self.angle;
         junction.turn_angle_consumed = true;
         junction.roundabout_exit = if self.angle < 0.0 { self.exit } else { -self.exit };
-        junction.bad_ways = Cow::Owned(exits);
+        junction.detours = Cow::Owned(exits);
     }
 }
 
@@ -559,7 +564,7 @@ fn needs_hint(junctions: &mut [Junction<'_>], at: usize, foot: bool) -> bool {
     let mut min_angle = 180.0f32;
     let mut min_abs_angle = 180.0f32;
     let mut is_bad_link = false;
-    for bad in junction.bad_ways.iter() {
+    for Detour { way: bad, .. } in junction.detours.iter() {
         is_bad_link |= bad.is_link_type();
         max_prio_all = max_prio_all.max(bad.prio());
         // Ways that must not be used, and ways from behind.
@@ -582,7 +587,7 @@ fn needs_hint(junctions: &mut [Junction<'_>], at: usize, foot: bool) -> bool {
     let is_link = junction.good_way.is_link_type();
     let is_link_to_highway = old_is_link && !is_link;
     let is_highway_to_link = !old_is_link && is_link;
-    let has_bad_ways = !junction.bad_ways.is_empty();
+    let has_bad_ways = !junction.detours.is_empty();
 
     let has_something_straighter = turn_angle.abs() > 35.0 && has_bad_ways;
     let bad_way_is_bigger = max_prio_all > min_prio && !is_link_to_highway;
@@ -711,7 +716,7 @@ fn keeps_straight_hint(junction: &Junction<'_>, last_saved: Option<f64>, min_ran
     let (lower, higher) = (junction.lower_bad_way_angle, junction.higher_bad_way_angle);
     let (has_lower, has_higher) = (lower != -181.0, higher != 181.0);
     if junction.index_in_track == 0
-        || (!has_lower && !has_higher && junction.bad_ways.iter().any(MessageData::is_bad_oneway))
+        || (!has_lower && !has_higher && junction.bad_ways().any(MessageData::is_bad_oneway))
         || (has_lower && lower.abs() > 135.0 && higher.abs() > 35.0)
         || (has_higher && higher > 135.0 && lower.abs() > 35.0)
     {
@@ -904,7 +909,7 @@ fn finish_hints(
                 turnangle: junction.turn_angle,
                 ..junction.good_way.clone()
             },
-            bad_ways: std::mem::take(&mut junction.bad_ways).into_owned(),
+            bad_ways: junction.bad_ways().cloned().collect(),
             distance_to_next,
             index_in_track: junction.index_in_track,
             angle: junction.angle,
@@ -958,15 +963,15 @@ mod tests {
             PathElement::new(c2, 400, 658, Some(seg2)),
         ];
         // Add a straight-ahead side road at c1 so a TurnRight hint is emitted at c1
-        track.detours = vec![Detours {
+        track.detours = vec![Detour {
             node: 1,
-            ways: vec![MessageData {
+            way: MessageData {
                 linkdist: 200,
                 priorityclassifier: 20,
                 turnangle: 0.0,
                 costfactor: 1.0,
                 ..Default::default()
-            }],
+            },
         }];
 
         process_voice_hints(

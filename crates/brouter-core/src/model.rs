@@ -1764,7 +1764,7 @@ fn advance_link_impl<M: SearchModel, const RECORD_DETAIL: bool>(
             && let Some(d) = detail.as_deref_mut()
         {
             // The rest only shows whether the way can be used at all.
-            d.first_section_message = section_msg.replace(MessageData::default());
+            d.first_section_message = section_msg.take();
         }
 
         if stop_at_endpoint {
@@ -1773,7 +1773,9 @@ fn advance_link_impl<M: SearchModel, const RECORD_DETAIL: bool>(
             }
             path.set_snapped_endpoint(true);
             path.selev = ele2;
-            if let Some(d) = detail {
+            if collect_track
+                && let Some(d) = detail
+            {
                 if let Some(a) = accum {
                     d.accum = a;
                 }
@@ -1880,7 +1882,9 @@ fn advance_link_impl<M: SearchModel, const RECORD_DETAIL: bool>(
         path.cost += nb.initial_cost as i32;
     }
 
-    if let Some(d) = detail {
+    if collect_track
+        && let Some(d) = detail
+    {
         if let Some(a) = accum {
             d.accum = a;
         }

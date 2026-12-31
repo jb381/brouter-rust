@@ -38,7 +38,7 @@ use crate::model::{
     StdModelState, StdSearchModel, advance_link, advance_prepared_link,
 };
 use crate::open_queue::OpenQueue;
-use crate::track::{Detours, MessageData, OsmTrack, PathElement};
+use crate::track::{Detour, MessageData, OsmTrack, PathElement};
 use crate::voice_hints::process_voice_hints;
 
 const MAX_NODES_ISLAND_CHECK: usize = 500;
@@ -2290,7 +2290,7 @@ impl RoutingEngine {
         let mut cur_state =
             PathState::<M::State>::seed(first_from, cache.arena.node(first_from).selev);
         let mut collector = DetailCollector::new(model.new_detail_accum());
-        let mut detours: Vec<Detours> = Vec::new();
+        let mut detours: Vec<Detour> = Vec::new();
         let mut prev_node: Option<NodeId> = None;
 
         let n_edges = guide_edges.len();
@@ -2351,8 +2351,9 @@ impl RoutingEngine {
 
                 // Collect off-route voice-hint detours with permissive evaluation (keeping the
                 // winning route itself strictly validated below).
-                if ctx.config.turn_instruction_mode.code() > 0 {
-                    let mut ways = Vec::new();
+                if ctx.config.turn_instruction_mode.code() > 0
+                    && let Some(node) = collector.nodes.len().checked_sub(1)
+                {
                     for &(out_lid, out_nid, _) in outgoing.iter() {
                         if out_lid == lid || out_nid == src_prev {
                             continue;
@@ -2381,13 +2382,10 @@ impl RoutingEngine {
                             transfer_buf,
                         )
                         .is_some()
-                            && let Some(msg) = detour_col.first_section_message.take()
+                            && let Some(way) = detour_col.first_section_message.take()
                         {
-                            ways.push(msg);
+                            detours.push(Detour { node, way });
                         }
-                    }
-                    if !ways.is_empty() && !collector.nodes.is_empty() {
-                        detours.push(Detours { node: collector.nodes.len() - 1, ways });
                     }
                 }
             }
