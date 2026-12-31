@@ -58,8 +58,9 @@ test("touch drag reorders stops while a tap still reveals the map", async ({ pag
   await page.getByRole("button", { name: "Open planner" }).tap();
   const coords = page.locator(".stops .wpt-jump .mono");
   const original = await coords.allTextContents();
-  const first = await coords.first().boundingBox();
-  const last = await coords.last().boundingBox();
+  const circles = page.locator(".stops .wpt-jump .wpt-dot");
+  const first = await circles.first().boundingBox();
+  const last = await circles.last().boundingBox();
   const client = await page.context().newCDPSession(page);
   const touch = (type, box) => client.send("Input.dispatchTouchEvent", {
     type,

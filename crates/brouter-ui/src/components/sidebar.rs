@@ -562,7 +562,7 @@ pub fn Sidebar(
                                         match state.waypoints.read().len() {
                                             0 => "Search or tap the map to start.",
                                             1 => "Search or tap the map for your destination.",
-                                            _ => "Drag stops to reorder. Tap the route to add one.",
+                                            _ => "Drag a circle to reorder. Tap the route to add a stop.",
                                         }
                                     }
                                 }}</p>
