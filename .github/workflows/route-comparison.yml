@@ -1,0 +1,81 @@
+name: Route Comparison
+
+# Calculates real-world routes with the pull request and with its base, and compares them
+# byte for byte. On main it compares with the previous state, which also keeps the map files
+# in a cache that pull requests can use.
+on:
+  pull_request:
+    paths: &routing
+      - "crates/brouter-util/**"
+      - "crates/brouter-codec/**"
+      - "crates/brouter-expressions/**"
+      - "crates/brouter-mapaccess/**"
+      - "crates/brouter-core/**"
+      - "crates/brouter-server/examples/route_suite.rs"
+      - "crates/brouter-server/src/params.rs"
+      - "fixtures/profiles2/**"
+      - "fixtures/route-suite/**"
+      - "Cargo.lock"
+      - "scripts/compare_routes.sh"
+      - "scripts/fetch_test_segments.sh"
+      - ".github/workflows/route-comparison.yml"
+  push:
+    branches: [main]
+    paths: *routing
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  compare:
+    name: Compare Real Routes with the Base
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: route-comparison
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Cache map files
+        uses: actions/cache@v4
+        with:
+          path: segments-full
+          key: brouter-segments-full-E5_N45-E5_N50-E10_N45-E10_N50-v1
+
+      - name: Get map files
+        run: scripts/fetch_test_segments.sh
+
+      - name: Compare routes
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          # For pull requests, HEAD is the merge with the base, so only its own changes differ.
+          if scripts/compare_routes.sh "$BASE"; then
+            exit 0
+          fi
+          if ! git diff --quiet "$BASE" HEAD -- fixtures/golden/routes.json; then
+            echo "::warning::Routes changed. This change also updates fixtures/golden/routes.json, so it is taken as intended."
+            exit 0
+          fi
+          echo "::error::Routes changed, but fixtures/golden/routes.json did not. See docs/benchmarking.md."
+          exit 1
+
+      - name: Publish summary
+        if: always() && hashFiles('target/compare-routes/report.md') != ''
+        run: cat target/compare-routes/report.md >> "$GITHUB_STEP_SUMMARY"

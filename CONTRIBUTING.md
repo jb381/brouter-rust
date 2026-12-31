@@ -9,6 +9,7 @@ Bug reports, ideas and pull requests are welcome. To build and run the project, 
 - **WASM compatibility**: `brouter-util`, `brouter-codec`, `brouter-expressions`, `brouter-mapaccess` and `brouter-core` must compile for `wasm32-unknown-unknown`, because the web UI runs them in the browser.
 - **No mass formatting**: The code does not follow `rustfmt` everywhere, and CI does not check it. Do not reformat lines you did not change.
 - **Parity & tests**: Add unit or integration tests for new routing behaviors, parser edge cases, or HTTP parameters.
+- **Routes must stay the same**: `cargo test` compares routes and memory use with `fixtures/golden/`. Only accept new values if your change is meant to change routes, and say so in the PR. See [Do the routes stay the same?](docs/benchmarking.md#do-the-routes-stay-the-same).
 - **Performance-sensitive changes**: If you touch routing hot paths, profiles/expressions, codecs/map access, server cache/IO, the map creator, MCP, or the Web UI/WASM bundle, run the relevant benchmark from [`docs/benchmarking.md`](docs/benchmarking.md) and include before/after numbers or a benchmark report in your PR.
 
 ## Checks

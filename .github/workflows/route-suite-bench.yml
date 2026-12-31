@@ -117,39 +117,13 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Cache segments-full tiles
-        id: segments-cache
         uses: actions/cache@v4
         with:
           path: segments-full
           key: brouter-segments-full-E5_N45-E5_N50-E10_N45-E10_N50-v1
 
       - name: Ensure Central Europe .rd5 tiles are present and valid
-        run: |
-          set -euo pipefail
-          if [[ "${{ steps.segments-cache.outputs.cache-hit }}" == "true" ]] \
-            && ./target/release/brouter check segments-full; then
-            echo "Cached segments-full tiles verified."
-            exit 0
-          fi
-          rm -rf segments-full
-          downloaded=false
-          for attempt in 1 2 3 4; do
-            echo "Downloading .rd5 tiles (attempt ${attempt}/4)..."
-            if ./target/release/brouter download --output segments-full \
-              E5_N45 E5_N50 E10_N45 E10_N50; then
-              downloaded=true
-              break
-            fi
-            if [[ "$attempt" -eq 4 ]]; then
-              break
-            fi
-            sleep $((attempt * 5))
-          done
-          if [[ "$downloaded" != "true" ]]; then
-            echo "Failed to download required .rd5 tiles after 4 attempts." >&2
-            exit 1
-          fi
-          ./target/release/brouter check segments-full
+        run: scripts/fetch_test_segments.sh
 
       - name: Run native route suite benchmark
         env:
@@ -337,7 +311,8 @@ jobs:
             "brouter-expressions expr_bench" \
             "brouter-mapaccess mapaccess_bench" \
             "brouter-mcp mcp_bench" \
-            "brouter-server routing_bench"; do
+            "brouter-server routing_bench" \
+            "brouter-server region_bench"; do
             read -r crate bench <<< "${target}"
             echo "### cargo bench -p ${crate} --bench ${bench}" | tee -a criterion-bench.log
             cargo bench --locked -p "${crate}" --bench "${bench}" 2>&1 | tee -a criterion-bench.log

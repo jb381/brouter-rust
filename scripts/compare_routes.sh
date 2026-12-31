@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'TXT'
+Usage: scripts/compare_routes.sh [options] [<git ref>]
+
+Calculates the same real-world routes with <git ref> and with the working tree,
+and fails if any answer differs in a single byte. Without a ref it compares with
+the commit where this branch left origin/main.
+
+Both versions use the same map files, but each uses its own profiles, so a
+changed profile shows up as changed routes.
+
+Options:
+  --preset <name>     smoke, quick (default), medium, or full
+  --segments <dir>    map files (default: segments-full)
+  --threads <n>       routes calculated at the same time (default: 4)
+  --out <dir>         reports (default: target/compare-routes)
+
+Get the map files with: scripts/fetch_test_segments.sh
+TXT
+}
+
+preset=quick
+segments="segments-full"
+threads=4
+out="target/compare-routes"
+ref=
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --preset | --segments | --threads | --out)
+      [[ $# -ge 2 ]] || { usage >&2; exit 2; }
+      declare "${1#--}=$2"
+      shift 2
+      ;;
+    -h | --help) usage; exit 0 ;;
+    -*) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
+    *) ref="$1"; shift ;;
+  esac
+done
+
+cd "$(git rev-parse --show-toplevel)"
+ref="${ref:-$(git merge-base origin/main HEAD)}"
+base="$(git rev-parse --verify --quiet "${ref}^{commit}")" || {
+  echo "Unknown git ref: ${ref}" >&2
+  exit 2
+}
+if ! compgen -G "${segments}/*.rd5" >/dev/null; then
+  echo "No .rd5 files in ${segments}. Run scripts/fetch_test_segments.sh first." >&2
+  exit 2
+fi
+
+mkdir -p "$out"
+out="$(realpath "$out")"
+segments="$(realpath "$segments")"
+target="$(realpath -m "${CARGO_TARGET_DIR:-target}")"
+source_dir="${out}/source-${base:0:12}"
+remove_source() {
+  git worktree remove --force "$source_dir" 2>/dev/null || true
+}
+trap remove_source EXIT
+remove_source
+git worktree add --quiet --detach "$source_dir" "$base"
+
+# Each version needs its own target directory. In a shared one, cargo takes the older files of
+# one version for already built by the other, and the script compares a program with itself.
+build() {
+  (cd "$1" && CARGO_TARGET_DIR="$2" cargo build --release --locked \
+    -p brouter-server --example route_suite)
+  cp "$2/release/examples/route_suite" "$3"
+}
+echo "Building ${base:0:12} ..."
+build "$source_dir" "${out}/build" "${out}/route_suite-before"
+echo "Building the working tree ..."
+build . "$target" "${out}/route_suite-after"
+
+if cmp --silent "${out}/route_suite-before" "${out}/route_suite-after"; then
+  echo "Both versions compile to the same program, so their routes cannot differ."
+fi
+
+common=(--suite "${PWD}/fixtures/route-suite/routes.json" --segments "$segments"
+  --preset "$preset" --threads "$threads" --quiet)
+echo "Calculating routes with ${base:0:12} ..."
+"${out}/route_suite-before" "${common[@]}" --profiles "${source_dir}/fixtures/profiles2" \
+  --json-out "${out}/before.json" >"${out}/before.log"
+echo "Calculating routes with the working tree ..."
+"${out}/route_suite-after" "${common[@]}" --profiles fixtures/profiles2 \
+  --compare-baseline "${out}/before.json" --strict-parity \
+  --json-out "${out}/after.json" --markdown-out "${out}/report.md" >"${out}/after.log" 2>&1 || {
+  cat "${out}/after.log"
+  echo "Routes differ from ${base:0:12}. Details: ${out}/report.md" >&2
+  exit 1
+}
+grep "Functional parity" "${out}/after.log" || true
+echo "All routes of the preset '${preset}' are identical to ${base:0:12}."
