@@ -342,16 +342,17 @@ pub fn format_gpx_with_waypoints(track: &OsmTrack, pois: &[Poi], include_turns: 
         && vhl.turn_instruction_mode.writes_gpx_waypoints()
     {
         for hint in &vhl.list {
+            let cmd = hint.cmd.written_for(vhl.turn_instruction_mode);
             s.push_str(" <wpt lon=\"");
             let _ = hint.coord.write_lon(&mut s);
             s.push_str("\" lat=\"");
             let _ = hint.coord.write_lat(&mut s);
             s.push_str("\">\n  <name>");
-            let _ = hint.cmd.write_human_label(hint.roundabout_exit, &mut s);
+            let _ = cmd.write_human_label(hint.roundabout_exit, &mut s);
             s.push_str("</name>\n");
             match vhl.turn_instruction_mode {
                 TurnInstructionMode::OsmAndStyle => {
-                    let cmd = hint.cmd.osmand_command();
+                    let cmd = cmd.osmand_command();
                     s.push_str("  <desc>");
                     s.push_str(cmd);
                     s.push_str("</desc>\n  <type>");
@@ -360,17 +361,17 @@ pub fn format_gpx_with_waypoints(track: &OsmTrack, pois: &[Poi], include_turns: 
                 }
                 TurnInstructionMode::LocusStyle => {
                     s.push_str("  <sym>");
-                    push_i32(&mut s, hint.cmd.locus_action(hint.roundabout_exit));
+                    push_i32(&mut s, cmd.locus_action(hint.roundabout_exit));
                     s.push_str("</sym>\n");
                 }
                 TurnInstructionMode::OruxStyle => {
                     s.push_str("  <sym>");
-                    push_i32(&mut s, hint.cmd.orux_action(hint.roundabout_exit));
+                    push_i32(&mut s, cmd.orux_action(hint.roundabout_exit));
                     s.push_str("</sym>\n");
                 }
                 _ => {
                     s.push_str("  <sym>");
-                    s.push_str(hint.cmd.symbol());
+                    s.push_str(cmd.symbol());
                     s.push_str("</sym>\n");
                 }
             }
@@ -458,7 +459,7 @@ pub fn format_geojson(track: &OsmTrack) -> String {
                 s,
                 "          [{},{},{},{:.1},{}",
                 hint.index_in_track,
-                hint.cmd.json_index(),
+                hint.cmd.written_for(ti_mode).json_index(),
                 hint.roundabout_exit,
                 hint.distance_to_next,
                 hint.angle as i32

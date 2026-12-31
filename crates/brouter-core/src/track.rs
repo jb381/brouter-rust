@@ -1,7 +1,7 @@
 //! Route track representation, message aggregation, and elevation ascent filtering
 //! matching `MessageData`, `OsmPathElement`, and `OsmTrack`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use brouter_mapaccess::MatchedWaypoint;
@@ -222,6 +222,14 @@ impl AggregatedMessage<'_> {
     }
 }
 
+/// The ways that the route does not take at one of its junctions.
+#[derive(Debug, Clone)]
+pub struct Detours {
+    /// Index of the junction in [`OsmTrack::nodes`].
+    pub node: usize,
+    pub ways: Vec<MessageData>,
+}
+
 /// A single point along a computed route (port of `btools.router.OsmPathElement`).
 #[derive(Debug, Clone)]
 pub struct PathElement {
@@ -281,8 +289,8 @@ pub struct OsmTrack {
     pub matched_waypoints: Vec<MatchedWaypoint>,
     pub pois: Vec<Poi>,
     pub voice_hints: Option<VoiceHintList>,
-    /// Detour branches indexed by junction packed node ID (for voice hint generation).
-    pub detour_map: HashMap<u64, Vec<MessageData>, FastBuildHasher>,
+    /// Ways that the route passes by, in the order of its points (for voice hint generation).
+    pub detours: Vec<Detours>,
     /// Fast lookup of node IDs present in this track (for alternative-route penalization).
     pub node_set: HashSet<u64, FastBuildHasher>,
 }
@@ -315,14 +323,7 @@ impl OsmTrack {
         }
         if self.nodes.is_empty() {
             self.nodes = seg.nodes;
-            if self.detour_map.is_empty() {
-                self.detour_map = seg.detour_map;
-            } else if !seg.detour_map.is_empty() {
-                self.detour_map.reserve(seg.detour_map.len());
-                for (k, v) in seg.detour_map {
-                    self.detour_map.entry(k).or_default().extend(v);
-                }
-            }
+            self.detours = seg.detours;
             self.cost = self.cost.saturating_add(seg.cost);
             return;
         }
@@ -367,16 +368,12 @@ impl OsmTrack {
             }
             self.nodes.push(elem);
         }
-        if !seg.detour_map.is_empty() {
-            if self.detour_map.is_empty() {
-                self.detour_map = seg.detour_map;
-            } else {
-                self.detour_map.reserve(seg.detour_map.len());
-                for (k, v) in seg.detour_map {
-                    self.detour_map.entry(k).or_default().extend(v);
-                }
-            }
-        }
+        let first_node = if merge_junction { our_size - 1 } else { our_size };
+        self.detours.extend(
+            seg.detours
+                .into_iter()
+                .map(|d| Detours { node: d.node + first_node, ways: d.ways }),
+        );
         self.cost = self.cost.saturating_add(seg.cost);
     }
 

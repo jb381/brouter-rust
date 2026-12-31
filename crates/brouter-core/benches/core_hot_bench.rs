@@ -12,8 +12,8 @@ use brouter_core::climbs::detect_climbs;
 use brouter_core::config::SearchContext;
 use brouter_core::voice_hints::process_voice_hints;
 use brouter_core::{
-    MessageData, NogoArea, OsmTrack, OutputFormat, PathElement, RoutingConfig, RoutingRequest,
-    TurnInstructionMode, WaypointInput, format_track,
+    Detours, MessageData, NogoArea, OsmTrack, OutputFormat, PathElement, RoutingConfig,
+    RoutingRequest, TurnInstructionMode, WaypointInput, format_track,
 };
 use brouter_expressions::{CompiledProfile, LookupMetadata};
 use brouter_util::RawCoord;
@@ -70,17 +70,16 @@ fn make_track(points: usize, with_detours: bool) -> OsmTrack {
 
     if with_detours {
         for i in (40..points).step_by(40) {
-            let key = nodes[i - 1].coord.pack_id();
-            track.detour_map.insert(
-                key,
-                vec![MessageData {
+            track.detours.push(Detours {
+                node: i - 1,
+                ways: vec![MessageData {
                     linkdist: 100,
                     priorityclassifier: 5,
                     turnangle: 0.0,
                     costfactor: 1.0,
                     ..Default::default()
                 }],
-            );
+            });
         }
     }
 

@@ -385,6 +385,11 @@ pub trait SearchModel {
 
     fn link_precomp(&self, wb: WayBuiltins) -> Option<ModelLinkPrecomp>;
 
+    /// Whether turn instructions also mention ways that this vehicle must not use.
+    fn mentions_forbidden_ways(&self) -> bool {
+        true
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn process_section(
         &self,
@@ -542,6 +547,10 @@ impl SearchModel for KinematicSearchModel<'_> {
         KinematicLinkParams::from_way(self.params, wb).map(ModelLinkPrecomp::Kinematic)
     }
 
+    fn mentions_forbidden_ways(&self) -> bool {
+        !self.no_cost
+    }
+
     #[inline]
     #[allow(clippy::too_many_arguments)]
     fn process_section(
@@ -650,7 +659,7 @@ pub struct DetailCollector {
     /// Track elements accumulated in forward travel order across the replayed leg.
     pub nodes: Vec<PathElement>,
     /// When true, relaxes turn-restriction and `cost_factor > 9998` checks to capture off-route
-    /// voice-hint detour branches (returning immediately after section 0 without pushing track nodes).
+    /// voice-hint detour branches. Their nodes are of no use.
     pub permissive_detour: bool,
     /// First-section message captured for voice-hint detour branches.
     pub first_section_message: Option<MessageData>,
@@ -1391,7 +1400,7 @@ fn advance_link_impl<M: SearchModel, const RECORD_DETAIL: bool>(
     node_eval: &mut NodeEvaluator,
     ref_track: Option<&OsmTrack>,
     pre_paths: &[PrePath],
-    detail: Option<&mut DetailCollector>,
+    mut detail: Option<&mut DetailCollector>,
     transfer_buf: &mut Vec<TransferNode>,
 ) -> Option<PathState<M::State>> {
     let source_id = origin.target_node;
@@ -1493,7 +1502,10 @@ fn advance_link_impl<M: SearchModel, const RECORD_DETAIL: bool>(
     }
     path.set_bit(IS_ON_DESTINATION_BIT, new_dest);
 
-    let model_precomp = model.link_precomp(wb)?;
+    let model_precomp = model.link_precomp(wb);
+    if model_precomp.is_none() && !(permissive_detour && model.mentions_forbidden_ways()) {
+        return None;
+    }
 
     // Decode intermediate shape points
     transfer_buf.clear();
@@ -1689,33 +1701,37 @@ fn advance_link_impl<M: SearchModel, const RECORD_DETAIL: bool>(
             f64::from(ele2) / 4.0
         };
 
-        let mut section_cost = model.process_section(
-            &mut path.model_state,
-            accum.as_mut(),
-            &ctx.config,
-            &ctx.profile,
-            ctx.inverse_direction,
-            if nsection == 0 && ctx.config.bike_mode && ctx.config.consider_crossing {
-                source_node_desc
-            } else {
-                None
-            },
-            wb,
-            model_precomp,
-            dist,
-            delta_h,
-            elevation,
-            angle,
-            cosangle,
-            is_startpoint,
-            nsection,
-            last_prio,
-            path.priority_classifier,
-            classifier_mask,
-            pre_paths,
-            collect_track,
-            section_msg.as_mut(),
-        );
+        let mut section_cost = if let Some(model_precomp) = model_precomp {
+            model.process_section(
+                &mut path.model_state,
+                accum.as_mut(),
+                &ctx.config,
+                &ctx.profile,
+                ctx.inverse_direction,
+                if nsection == 0 && ctx.config.bike_mode && ctx.config.consider_crossing {
+                    source_node_desc
+                } else {
+                    None
+                },
+                wb,
+                model_precomp,
+                dist,
+                delta_h,
+                elevation,
+                angle,
+                cosangle,
+                is_startpoint,
+                nsection,
+                last_prio,
+                path.priority_classifier,
+                classifier_mask,
+                pre_paths,
+                collect_track,
+                section_msg.as_mut(),
+            )
+        } else {
+            0.0
+        };
 
         if section_cost < 0.0 || section_cost + f64::from(path.cost) >= 2_000_000_000.0 {
             return None;
@@ -1743,14 +1759,12 @@ fn advance_link_impl<M: SearchModel, const RECORD_DETAIL: bool>(
             m.way_key_values = way_desc_str.clone();
         }
 
-        if permissive_detour {
-            if let Some(d) = detail {
-                if let Some(a) = accum {
-                    d.accum = a;
-                }
-                d.first_section_message = section_msg;
-            }
-            return Some(path);
+        if permissive_detour
+            && nsection == 0
+            && let Some(d) = detail.as_deref_mut()
+        {
+            // The rest only shows whether the way can be used at all.
+            d.first_section_message = section_msg.replace(MessageData::default());
         }
 
         if stop_at_endpoint {

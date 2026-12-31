@@ -25,6 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Damaged map files**: Comparing or updating a damaged map file no longer reserves up to 4 GB of memory, and impossible coordinates in it no longer cause wrong results (`brouter-codec`, `brouter-mapaccess`).
 - **Memory for uploaded profiles**: A single uploaded profile made for it could take many gigabytes of memory while routing. Now the memory for profiles and their road ratings is limited (`brouter-expressions`, `brouter-service`).
 - **Busy MCP server**: If all workers stay busy, MCP tools answer after 15 seconds, like the HTTP API, instead of waiting for the whole time limit (`brouter-mcp`).
+- **Turn instructions as in the original BRouter**: About one in ten differed. Among others, there were unneeded ones at junctions where the other road is blocked, and a route that passes a junction twice mixed up its roads (`brouter-core`).
+- **Turn instructions for OruxMaps**: Most turns had the wrong symbol, for example "left" for a right turn (`brouter-core`).
 
 ## [1.4.0] - 2026-12-31
 

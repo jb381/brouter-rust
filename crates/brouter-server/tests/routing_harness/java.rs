@@ -12,12 +12,13 @@
 //! * At the end of a route, Java takes the height of the next junction. The same happens at the
 //!   start if the search runs backwards or the stop is exactly at a corner. That changes time
 //!   and energy.
-//! * Java leaves out more turn instructions, such as "continue" at unimportant junctions.
+//! * Where a route comes past the same junction twice, Java mixes up the roads of both visits. So
+//!   its turn instructions there can be wrong. It gives none at all for inverse routing.
 //!
 //! So this checks what must hold anyway: our route is never worse, and where both take the same
-//! path, the numbers agree.
+//! path, the numbers and the turn instructions agree.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use brouter_util::RawCoord;
 use serde::Deserialize;
@@ -49,6 +50,9 @@ struct Route {
     hints: String,
 }
 
+/// Case and point where Java lists the same side road twice, with two different angles.
+const JAVA_COUNTS_A_ROAD_TWICE: [(&str, usize); 1] = [("profile/vibepacking/2", 92)];
+
 fn meters(a: RawCoord, b: RawCoord) -> f64 {
     let scale = (f64::from(a.ilat - 90_000_000) / 1e6).to_radians().cos();
     0.1113 * (f64::from(a.ilon - b.ilon) * scale).hypot(f64::from(a.ilat - b.ilat))
@@ -74,7 +78,7 @@ fn the_original_brouter_is_never_better() {
     let java: BTreeMap<String, Answer> = serde_json::from_str(&text).expect("parse java.json");
     let sources = Sources::in_memory();
     let mut wrong = Vec::new();
-    let (mut compared, mut same_path, mut hints, mut same_hints) = (0, 0, 0, 0);
+    let (mut compared, mut same_path, mut same_hints) = (0, 0, 0);
     for case in &setup().cases {
         let Some(Answer::Route(java)) = java.get(&case.id) else {
             continue;
@@ -139,20 +143,40 @@ fn the_original_brouter_is_never_better() {
         ] {
             check((ours - theirs).abs() <= allowed, format!("{name} {ours}, in Java {theirs}"));
         }
-        let ours: Vec<String> = track
+        if case.param("profile:inverseRouting").is_some() {
+            continue; // Java gives no turn instructions then.
+        }
+        // At a point where the route turns around, it comes to both neighbors twice.
+        let twice = |index: usize| {
+            let at = |i: usize| track.nodes.get(i).map(|n| n.coord);
+            let turns_around = index > 0 && at(index - 1) == at(index + 1);
+            turns_around || track.nodes.iter().filter(|n| Some(n.coord) == at(index)).count() > 1
+        };
+        let java_hints: BTreeSet<(usize, u8, i32)> = java
+            .hints
+            .split_whitespace()
+            .map(|hint| {
+                let mut parts = hint.split(':');
+                let index = parts.next().unwrap().parse().unwrap();
+                let cmd = parts.next().unwrap().parse().unwrap();
+                (index, cmd, parts.next().unwrap().parse().unwrap())
+            })
+            .collect();
+        let our_hints: BTreeSet<(usize, u8, i32)> = track
             .voice_hints
             .iter()
-            .flat_map(|v| &v.list)
-            .map(|h| format!("{}:{}:{}", h.index_in_track, h.cmd.json_index(), h.roundabout_exit))
+            .flat_map(|v| v.list.iter().map(|h| (h, h.cmd.written_for(v.turn_instruction_mode))))
+            .map(|(h, cmd)| (h.index_in_track, cmd.json_index(), h.roundabout_exit))
             .collect();
-        hints += java.hints.split_whitespace().count();
-        same_hints += java.hints.split_whitespace().filter(|h| ours.iter().any(|o| o == h)).count();
+        same_hints += java_hints.intersection(&our_hints).count();
+        for hint in java_hints.symmetric_difference(&our_hints) {
+            let known = JAVA_COUNTS_A_ROAD_TWICE.contains(&(case.id.as_str(), hint.0));
+            let whose = if java_hints.contains(hint) { "Java" } else { "our answer" };
+            check(known || twice(hint.0), format!("turn instruction {hint:?} is only in {whose}"));
+        }
     }
     assert!(wrong.is_empty(), "{} differences:\n  {}", wrong.len(), wrong.join("\n  "));
     // Raise these if we get closer to the original.
     assert!(same_path >= 315, "only {same_path} of {compared} routes take the same path as in Java");
-    assert!(
-        same_hints * 100 >= hints * 90,
-        "only {same_hints} of {hints} turn instructions are the same as in Java"
-    );
+    assert!(same_hints >= 12_300, "only {same_hints} turn instructions are the same as in Java");
 }

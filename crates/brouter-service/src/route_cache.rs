@@ -4,8 +4,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use brouter_core::{
-    AltRefCache, EngineMode, LegCacheKey, MessageData, OsmTrack, PathElement, RoutingCache,
-    RoutingRequest, TurnInstructionMode,
+    AltRefCache, Detours, EngineMode, LegCacheKey, MessageData, OsmTrack, PathElement,
+    RoutingCache, RoutingRequest, TurnInstructionMode,
 };
 use brouter_mapaccess::WaypointCandidate;
 
@@ -412,11 +412,10 @@ fn osm_track_heap_bytes(track: &OsmTrack) -> usize {
             }
         }
     }
-    total += track.detour_map.capacity()
-        * (std::mem::size_of::<u64>() + std::mem::size_of::<Vec<MessageData>>() + 1);
-    for branch in track.detour_map.values() {
-        total += branch.capacity() * std::mem::size_of::<MessageData>();
-        for msg in branch {
+    total += track.detours.capacity() * std::mem::size_of::<Detours>();
+    for detours in &track.detours {
+        total += detours.ways.capacity() * std::mem::size_of::<MessageData>();
+        for msg in &detours.ways {
             message_heap_bytes(msg, &mut seen, &mut total);
         }
     }

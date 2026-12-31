@@ -37,7 +37,7 @@ use crate::model::{
     StdModelState, StdSearchModel, advance_link, advance_prepared_link,
 };
 use crate::open_queue::OpenQueue;
-use crate::track::{MessageData, OsmTrack, PathElement};
+use crate::track::{Detours, MessageData, OsmTrack, PathElement};
 use crate::voice_hints::process_voice_hints;
 
 const MAX_NODES_ISLAND_CHECK: usize = 500;
@@ -2192,7 +2192,7 @@ impl RoutingEngine {
         let mut cur_state =
             PathState::<M::State>::seed(first_from, cache.arena.node(first_from).selev);
         let mut collector = DetailCollector::new(model.new_detail_accum());
-        let mut detours: HashMap<u64, Vec<MessageData>, FastBuildHasher> = HashMap::default();
+        let mut detours: Vec<Detours> = Vec::new();
         let mut prev_node: Option<NodeId> = None;
 
         let n_edges = guide_edges.len();
@@ -2254,7 +2254,7 @@ impl RoutingEngine {
                 // Collect off-route voice-hint detours with permissive evaluation (keeping the
                 // winning route itself strictly validated below).
                 if ctx.config.turn_instruction_mode.code() > 0 {
-                    let cur_id64 = cache.arena.node(cur_node).coord.pack_id();
+                    let mut ways = Vec::new();
                     for &(out_lid, out_nid, _) in outgoing.iter() {
                         if out_lid == lid || out_nid == src_prev {
                             continue;
@@ -2264,7 +2264,8 @@ impl RoutingEngine {
                             continue;
                         }
                         let out_id64 = out_node.coord.pack_id();
-                        if out_id64 == start_id1 || out_id64 == start_id2 {
+                        // A parallel road that ends at the next junction as well is no detour.
+                        if [start_id1, start_id2, edge.to.pack_id()].contains(&out_id64) {
                             continue;
                         }
                         let mut detour_col = collector.detour_from();
@@ -2284,8 +2285,11 @@ impl RoutingEngine {
                         .is_some()
                             && let Some(msg) = detour_col.first_section_message.take()
                         {
-                            detours.entry(cur_id64).or_default().push(msg);
+                            ways.push(msg);
                         }
+                    }
+                    if !ways.is_empty() && !collector.nodes.is_empty() {
+                        detours.push(Detours { node: collector.nodes.len() - 1, ways });
                     }
                 }
             }
@@ -2347,7 +2351,7 @@ impl RoutingEngine {
         let mut track = OsmTrack::new("brouter");
         track.cost = cur_state.cost;
         track.nodes = collector.nodes;
-        track.detour_map = detours;
+        track.detours = detours;
         Ok(Some(track))
     }
 
