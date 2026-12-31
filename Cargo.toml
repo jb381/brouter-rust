@@ -70,3 +70,16 @@ opt-level = 1
 lto = false
 codegen-units = 256
 strip = "none"
+
+# Tests calculate thousands of routes. Optimizing the crates that do the work makes them several
+# times faster. Overflow checks and debug assertions stay on.
+[profile.dev.package.brouter-util]
+opt-level = 2
+[profile.dev.package.brouter-codec]
+opt-level = 2
+[profile.dev.package.brouter-expressions]
+opt-level = 2
+[profile.dev.package.brouter-mapaccess]
+opt-level = 2
+[profile.dev.package.brouter-core]
+opt-level = 2

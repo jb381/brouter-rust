@@ -15,6 +15,12 @@ use brouter_server::http::{AppState, McpHttpConfig, build_router};
 use brouter_util::RawCoord;
 use tokio::sync::Semaphore;
 
+/// Linux moves the time of changed files on every few milliseconds only. The server notices a
+/// second swap at the same time up to a second later, because it looks at the folder's time.
+async fn next_file_time() {
+    tokio::time::sleep(Duration::from_millis(30)).await;
+}
+
 #[tokio::test]
 async fn concurrency_cancellation_storm_and_atomic_tile_hotswap() {
     let tmp = common::temp_dir("brouter_stress");
@@ -145,6 +151,7 @@ async fn concurrency_cancellation_storm_and_atomic_tile_hotswap() {
     // 4. Corrupted tile replacement (bit flip in top index header -> CRC mismatch) is rejected cleanly
     let mut corrupt = valid_bytes.clone();
     corrupt[0] ^= 0xFF;
+    next_file_time().await;
     fs::write(&swap_tmp, &corrupt).unwrap();
     fs::rename(&swap_tmp, &tile_path).unwrap();
 
@@ -156,6 +163,7 @@ async fn concurrency_cancellation_storm_and_atomic_tile_hotswap() {
     );
 
     // Restoring valid tile recovers cleanly
+    next_file_time().await;
     fs::write(&swap_tmp, &valid_bytes).unwrap();
     fs::rename(&swap_tmp, &tile_path).unwrap();
     let ok_again = client.get(&route_url).send().await.unwrap();
