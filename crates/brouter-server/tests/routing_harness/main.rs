@@ -279,25 +279,41 @@ fn query(case: &Case) -> String {
     format!("/brouter?{}", pairs.join("&"))
 }
 
+fn server(sources: &Sources, map: Map) -> axum::Router {
+    build_router(AppState {
+        segments: Arc::clone(sources.get(map)),
+        profiles: Arc::clone(&setup().profiles),
+        concurrency: Arc::new(Semaphore::new(2)),
+        max_running_time: Duration::from_secs(60),
+        route_cache_bytes: 64 << 20,
+        use_rfc_mime_type: false,
+        ui_dist_dir: None,
+        mcp: None,
+    })
+}
+
+/// The web page looks for the name of the missing file to explain what to do.
+#[tokio::test]
+async fn the_server_names_a_missing_map() {
+    let app = server(&Sources::in_memory(), Map::Region);
+    let case = setup().cases.iter().find(|c| c.id == "place/no_map/trekking").unwrap();
+    let response = app
+        .oneshot(Request::get(query(case)).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 400);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let body = String::from_utf8(body.to_vec()).unwrap();
+    assert!(body.starts_with("datafile ") && body.contains(".rd5 not found"), "{body}");
+}
+
 /// Over HTTP, requests share finished routes, single legs, and alternatives. The tours in the
 /// list differ in one stop, and alternatives build on each other, so all three caches are used.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_server_and_its_route_cache_change_nothing() {
     let expected = Expected::load();
     let (sources, _tmp) = Sources::on_disk(16 << 20);
-    let server = |map| {
-        build_router(AppState {
-            segments: Arc::clone(sources.get(map)),
-            profiles: Arc::clone(&setup().profiles),
-            concurrency: Arc::new(Semaphore::new(2)),
-            max_running_time: Duration::from_secs(60),
-            route_cache_bytes: 64 << 20,
-            use_rfc_mime_type: false,
-            ui_dist_dir: None,
-            mcp: None,
-        })
-    };
-    let servers = [(Map::Region, server(Map::Region)), (Map::Dreieich, server(Map::Dreieich))];
+    let servers = [Map::Region, Map::Dreieich].map(|map| (map, server(&sources, map)));
     let cached = ["tour/", "alternative/", "avoid/polygon", "output/", "place/"];
     let some: Vec<&Case> = setup()
         .cases

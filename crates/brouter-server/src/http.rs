@@ -19,7 +19,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use brouter_core::RoutingError;
-use brouter_mapaccess::{SegmentBounds, SegmentSource};
+use brouter_mapaccess::{MapAccessError, SegmentBounds, SegmentSource};
 use brouter_mcp::{
     BrouterMcpServer, McpConfig, StreamableHttpServerConfig, streamable_http_service,
 };
@@ -799,6 +799,10 @@ fn route_error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal storage error\n".to_owned(),
         ),
+        // The area is not covered by the installed maps, which is no fault of the server.
+        RouteError::Routing(RoutingError::MapAccess(e @ MapAccessError::DatafileNotFound(_))) => {
+            (StatusCode::BAD_REQUEST, format!("{e}\n"))
+        }
         RouteError::Routing(RoutingError::MapAccess(_)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal map access error\n".to_owned(),
