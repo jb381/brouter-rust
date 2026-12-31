@@ -74,9 +74,10 @@ macro_rules! push_cb {
 }
 
 /// Initializes the Leaflet map and registers Rust callbacks for map clicks, waypoint drags,
-/// right-clicks, route line clicks (via-point insertion), saved free-leg clicks, and viewport changes.
+/// right-clicks, route line clicks (via-point insertion), saved free-leg clicks, viewport changes,
+/// and double clicks. Map and route clicks return whether they added a stop.
 #[allow(clippy::too_many_arguments)]
-pub fn init_map<F1, F2, F3, F4, F5, F6, F7, F8>(
+pub fn init_map<F1, F2, F3, F4, F5, F6, F7, F8, F9>(
     container_id: &str,
     on_click: F1,
     on_drag: F2,
@@ -86,26 +87,28 @@ pub fn init_map<F1, F2, F3, F4, F5, F6, F7, F8>(
     on_route_click: F6,
     on_saved_leg_click: F7,
     on_view_change: F8,
+    on_double_click: F9,
     initial_view: (f64, f64, u8),
 ) where
-    F1: Fn(f64, f64) + 'static,
+    F1: Fn(f64, f64) -> bool + 'static,
     F2: Fn(usize, f64, f64) + 'static,
     F3: Fn(usize) + 'static,
     F4: Fn(usize) + 'static,
     F5: Fn(usize) + 'static,
-    F6: Fn(f64, f64) + 'static,
+    F6: Fn(f64, f64) -> bool + 'static,
     F7: Fn(u64, u64) + 'static,
     F8: Fn(u8, f64, f64, bool) + 'static,
+    F9: Fn(usize) + 'static,
 {
     let args = Array::new();
     let mut stored: Vec<Box<dyn Any>> = Vec::with_capacity(8);
     args.push(&JsValue::from_str(container_id));
-    push_cb!(args, stored, dyn Fn(f64, f64), on_click);
+    push_cb!(args, stored, dyn Fn(f64, f64) -> bool, on_click);
     push_cb!(args, stored, dyn Fn(u32, f64, f64), move |idx, lon, lat| on_drag(idx as usize, lon, lat));
     push_cb!(args, stored, dyn Fn(u32), move |idx| on_right_click(idx as usize));
     push_cb!(args, stored, dyn Fn(u32), move |idx| on_nogo_right_click(idx as usize));
     push_cb!(args, stored, dyn Fn(u32), move |idx| on_nogo_polygon_right_click(idx as usize));
-    push_cb!(args, stored, dyn Fn(f64, f64), on_route_click);
+    push_cb!(args, stored, dyn Fn(f64, f64) -> bool, on_route_click);
     push_cb!(args, stored, dyn Fn(f64, f64), move |from_id, to_id| {
         if from_id >= 0.0 && to_id >= 0.0 {
             on_saved_leg_click(from_id as u64, to_id as u64);
@@ -114,6 +117,7 @@ pub fn init_map<F1, F2, F3, F4, F5, F6, F7, F8>(
     push_cb!(args, stored, dyn Fn(f64, f64, f64, bool), move |zoom: f64, lat: f64, lon: f64, private: bool| {
         on_view_change(zoom.round().clamp(1.0, 20.0) as u8, lat, lon, private);
     });
+    push_cb!(args, stored, dyn Fn(u32), move |added| on_double_click(added as usize));
     let (lat, lon, zoom) = initial_view;
     args.push(&JsValue::from_f64(lat));
     args.push(&JsValue::from_f64(lon));

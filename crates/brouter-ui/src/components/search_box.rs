@@ -75,6 +75,12 @@ pub fn SearchBox(
         });
     };
 
+    let close_results = move || {
+        seq.update(|s| *s += 1);
+        searching.set(false);
+        open.set(false);
+    };
+
     let on_keydown = move |ev: KeyboardEvent| {
         // Enter also confirms a word typed with an input method. Safari then only sets the code.
         if ev.is_composing() || ev.key_code() == 229 {
@@ -100,9 +106,7 @@ pub fn SearchBox(
                 ev.prevent_default();
                 ev.stop_propagation();
                 let _ = field.focus();
-                seq.update(|s| *s += 1);
-                searching.set(false);
-                open.set(false);
+                close_results();
             }
             key @ ("ArrowDown" | "ArrowUp") => {
                 if let Some(next) = next_result(&field, &from, key == "ArrowDown") {
@@ -114,13 +118,15 @@ pub fn SearchBox(
         }
     };
 
+    // The map sends this when a click only closes what is open.
+    let closer = window_event_listener_untyped("mapcloses", move |_| close_results());
+    on_cleanup(move || closer.remove());
+
     let clear_search = move |_| {
-        seq.update(|s| *s += 1);
         query.set(String::new());
         results.set(Vec::new());
         search_err.set(None);
-        searching.set(false);
-        open.set(false);
+        close_results();
     };
 
     let add_stop = move |place: &SearchResult| {
@@ -159,9 +165,7 @@ pub fn SearchBox(
                     prop:value=move || query.get()
                     on:input=move |ev| {
                         let v = event_target_value(&ev);
-                        seq.update(|s| *s += 1);
-                        searching.set(false);
-                        open.set(false);
+                        close_results();
                         query.set(v);
                     }
                 />

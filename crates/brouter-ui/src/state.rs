@@ -156,6 +156,8 @@ pub struct UiState {
     pub public_view: RwSignal<Option<(u8, f64, f64)>>,
     pub undo_stack: RwSignal<Vec<HistorySnapshot>>,
     pub redo_stack: RwSignal<Vec<HistorySnapshot>>,
+    /// The plans that the last two clicks on the map left, latest first.
+    pub clicked_plans: StoredValue<Vec<Vec<WaypointPt>>>,
     pub parcours_segments: RwSignal<Vec<ParcoursSegment>>,
     pub next_parcours_id: RwSignal<u64>,
     pub free_legs: RwSignal<HashMap<FreeLegKey, SavedFreeLeg>>,
@@ -280,6 +282,7 @@ impl UiState {
             public_view: RwSignal::new(None),
             undo_stack: RwSignal::new(Vec::new()),
             redo_stack: RwSignal::new(Vec::new()),
+            clicked_plans: StoredValue::new(Vec::new()),
             parcours_segments: RwSignal::new(Vec::new()),
             next_parcours_id: RwSignal::new(1),
             free_legs: RwSignal::new(HashMap::new()),
@@ -403,6 +406,16 @@ impl UiState {
 
     pub fn redo(&self) {
         self.apply_history(self.redo_stack, self.undo_stack);
+    }
+
+    /// A double click only zooms, so the stops its clicks added go again, unless the plan changed.
+    pub fn take_back_clicks(&self, count: usize) {
+        for plan in self.clicked_plans.get_value().iter().take(count) {
+            if *plan == self.waypoints.get_untracked() {
+                self.undo();
+                self.redo_stack.update(|steps| drop(steps.pop()));
+            }
+        }
     }
 
     pub fn cached_route(&self, url: &str, now_ms: u64) -> Option<Arc<ComputedRoute>> {
