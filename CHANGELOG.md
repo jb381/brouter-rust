@@ -10,6 +10,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **Safety net for routing changes**: Tests now compare more than 400 routes with stored answers, check the cheapest route with a second search algorithm, and limit memory use. `scripts/compare_routes.sh` and a new workflow compare real routes between two versions (`brouter-server`).
 
+### Changed
+- **Time for straight sections**: A section drawn as a straight line now counts with the profile's normal speed on flat ground. Before, 23 km took one second, so time and energy of such routes were too low (`brouter-core`).
+
+### Fixed
+- **Stops that no road leads to**: If a stop is cut off and the nearby roads are as well, the server says so within a fraction of a second. Before, it searched the whole map until the time limit, 60 seconds by default, and kept a worker busy (`brouter-core`).
+- **Places without a map**: The server names the missing map file instead of answering "internal map access error", so the web page can offer to show the installed maps (`brouter-server`).
+- **Round trips from other BRouter clients**: `roundTripDistance`, `roundTripPoints`, `direction` and `allowSamewayback`, as the original BRouter spells them, are no longer ignored (`brouter-server`).
+
 ## [1.4.0] - 2026-12-31
 
 **Fewer slips and saved clicks in the planner**

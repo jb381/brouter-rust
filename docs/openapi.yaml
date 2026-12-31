@@ -697,7 +697,7 @@ components:
       name: roundtripDistance
       in: query
       required: false
-      description: Roundtrip loop radius / excursion distance in meters (`> 0` and `<= 100000`, default `1500`; used when `engineMode=4`)
+      description: Roundtrip loop radius / excursion distance in meters (`> 0` and `<= 100000`, default `1500`; used when `engineMode=4`). Upstream's spelling `roundTripDistance` works as well.
       schema:
         type: number
         format: double
@@ -708,7 +708,7 @@ components:
       name: roundtripDirection
       in: query
       required: false
-      description: Initial compass bearing in degrees (`-360..=360`; falls back to `heading` if omitted, then default `45`; used when `engineMode=4`)
+      description: Initial compass bearing in degrees (`-360..=360`; falls back to `heading` if omitted, then default `45`; used when `engineMode=4`). Upstream's `direction` works as well.
       schema:
         type: number
         format: double
@@ -719,7 +719,7 @@ components:
       name: roundtripPoints
       in: query
       required: false
-      description: Number of loop shaping vertices (`3..=12`, default `5`; used when `engineMode=4`)
+      description: Number of loop shaping vertices (`3..=12`, default `5`; used when `engineMode=4`). Upstream's spelling `roundTripPoints` works as well.
       schema:
         type: integer
         minimum: 3
@@ -729,7 +729,7 @@ components:
       name: allowSameway
       in: query
       required: false
-      description: Non-zero integer allows out-and-back along the same roads when `engineMode=4`
+      description: Non-zero integer allows out-and-back along the same roads when `engineMode=4`. Upstream's `allowSamewayback` works as well.
       schema:
         type: integer
 

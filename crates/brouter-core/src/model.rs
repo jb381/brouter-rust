@@ -48,6 +48,42 @@ impl PathModel {
     pub fn is_kinematic(&self) -> bool {
         matches!(self, Self::Kinematic(_) | Self::KinematicNoCost(_))
     }
+
+    /// Seconds and joules for `dist` meters without turns, slopes, or speed limits.
+    ///
+    /// Used for straight legs, which follow no road that could tell the speed. (Upstream takes
+    /// the lowest speed anywhere on the route instead, so one flight of stairs decides it.)
+    pub fn time_and_energy_on_flat_ground(&self, cfg: &crate::config::RoutingConfig, dist: f64) -> (f32, f32) {
+        let (speed, power_loss, force) = match self {
+            Self::Std => {
+                let f_roll = cfg.total_mass * GRAVITY * cfg.default_c_r;
+                let speed = std_speed(cfg, 0.0, f_roll, cfg.max_speed);
+                (speed, 0.0, cfg.s_c_x * speed * speed + f_roll)
+            }
+            Self::Kinematic(km) | Self::KinematicNoCost(km) => {
+                let force = km.f_air * km.vmax * km.vmax + km.f_roll;
+                // Half of the standby power, as in `process_kinematic_section`.
+                (km.vmax, 0.5 * km.p_standby, force)
+            }
+        };
+        if speed > 0.0 {
+            let time = dist / speed;
+            (time as f32, (dist * force + time * power_loss) as f32)
+        } else {
+            (0.0, 0.0)
+        }
+    }
+}
+
+/// Travel speed in m/s of `StdModel` on a slope, `f_roll` being the force to overcome there.
+fn std_speed(cfg: &crate::config::RoutingConfig, incline: f64, f_roll: f64, max_speed: f64) -> f64 {
+    if cfg.foot_mode {
+        cfg.max_speed * (-3.5 * (incline + 0.05).abs()).exp()
+    } else if cfg.bike_mode {
+        solve_cubic(cfg.s_c_x, f_roll, cfg.biker_power).min(max_speed)
+    } else {
+        max_speed
+    }
 }
 
 const BREAKING_SPEED_CACHE_SLOTS: usize = 16;
@@ -2017,13 +2053,7 @@ fn process_std_section<const DETAIL_MODE: bool>(
                 }
 
                 let f_roll = cfg.total_mass * GRAVITY * (cfg.default_c_r + incline);
-                let speed = if cfg.foot_mode {
-                    cfg.max_speed * (-3.5 * (incline + 0.05).abs()).exp()
-                } else if cfg.bike_mode {
-                    solve_cubic(cfg.s_c_x, f_roll, cfg.biker_power).min(max_speed)
-                } else {
-                    max_speed
-                };
+                let speed = std_speed(cfg, incline, f_roll, max_speed);
 
                 if speed > 0.0 {
                     *total_time += (dist_f / speed) as f32;

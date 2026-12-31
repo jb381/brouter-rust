@@ -360,6 +360,34 @@ impl Builder<'_> {
         }
     }
 
+    /// A closed fence around one end. The engine moves a cut-off stop to the next road up to
+    /// five times. If that is not enough, it must say so instead of searching the whole map.
+    fn behind_a_fence(&mut self) {
+        let inside = self.world.nodes[self.world.nodes.len() / 4].coord;
+        let far = self.world.nodes[self.world.nodes.len() / 2].coord;
+        let fence = [(-1, -1), (1, -1), (1, 1), (-1, 1), (-1, -1)]
+            .map(|(x, y)| lonlat(offset(inside, x * 5_000, y * 5_000)))
+            .join(",");
+        for (end, stops) in [("start", [inside, far]), ("end", [far, inside])] {
+            for profile in ["trekking", "car-vario", "hiking-mountain"] {
+                let id = format!("place/behind_a_fence/{end}/{profile}");
+                let case = self.region(id, profile, &stops).with("polylines", fence.as_str());
+                self.cases.push(case);
+            }
+        }
+    }
+
+    /// Nothing but straight lines, so only the profile decides time and energy.
+    fn only_straight(&mut self) {
+        let ends = [offset(CENTER, -30_000, 5_000), offset(CENTER, 40_000, -8_000)];
+        for profile in ["trekking", "car-vario", "hiking-mountain", "shortest"] {
+            let case = self
+                .region(format!("place/only_straight/{profile}"), profile, &ends)
+                .with("straight", "0");
+            self.cases.push(case);
+        }
+    }
+
     fn dreieich(&mut self) {
         let ends = "8.720897,50.002515|8.723658,49.997510";
         let real = |id: String, profile: &str, lonlats: &str| Case {
@@ -400,5 +428,7 @@ pub fn all(world: &World) -> Vec<Case> {
     b.settings();
     b.special_places();
     b.dreieich();
+    b.behind_a_fence();
+    b.only_straight();
     b.cases
 }

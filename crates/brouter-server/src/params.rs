@@ -269,6 +269,15 @@ pub fn parse_nogos(raw: &str) -> Result<Vec<NogoArea>, ParamError> {
     Ok(nogos)
 }
 
+/// Upstream's spelling of a parameter, accepted if ours is missing.
+fn or_upstream(params: &HashMap<String, String>, ours: &'static str, upstream: &'static str) -> &'static str {
+    if get_nonempty(params, ours).is_none() && get_nonempty(params, upstream).is_some() {
+        upstream
+    } else {
+        ours
+    }
+}
+
 /// Parses `polylines` or `polygons` (`lon,lat,lon,lat,...[,weight]|...`).
 pub fn parse_nogo_shapes(raw: &str, closed: bool) -> Result<Vec<NogoArea>, ParamError> {
     let name_key = if closed { "polygons" } else { "polylines" };
@@ -438,37 +447,41 @@ pub fn parse_route_params(
         request.engine_mode = EngineMode::from_code(code);
     }
 
-    if let Some(dist_m) = parse_opt_param::<f64>(params, "roundtripDistance", "float")? {
+    let name = or_upstream(params, "roundtripDistance", "roundTripDistance");
+    if let Some(dist_m) = parse_opt_param::<f64>(params, name, "float")? {
         if !dist_m.is_finite() || dist_m <= 0.0 || dist_m > 100_000.0 {
             return Err(ParamError::Invalid {
-                name: "roundtripDistance",
+                name,
                 message: format!("must be finite and in (0, 100000] meters, got `{dist_m}`"),
             });
         }
         request.roundtrip_distance_m = Some(dist_m);
     }
 
-    if let Some(deg) = parse_opt_param::<f64>(params, "roundtripDirection", "float")? {
+    let name = or_upstream(params, "roundtripDirection", "direction");
+    if let Some(deg) = parse_opt_param::<f64>(params, name, "float")? {
         if !deg.is_finite() || !(-360.0..=360.0).contains(&deg) {
             return Err(ParamError::Invalid {
-                name: "roundtripDirection",
+                name,
                 message: format!("must be finite and in [-360, 360], got `{deg}`"),
             });
         }
         request.roundtrip_direction_deg = Some(deg);
     }
 
-    if let Some(pts) = parse_opt_param::<usize>(params, "roundtripPoints", "integer")? {
+    let name = or_upstream(params, "roundtripPoints", "roundTripPoints");
+    if let Some(pts) = parse_opt_param::<usize>(params, name, "integer")? {
         if !(3..=12).contains(&pts) {
             return Err(ParamError::Invalid {
-                name: "roundtripPoints",
+                name,
                 message: format!("must be between 3 and 12, got `{pts}`"),
             });
         }
         request.roundtrip_points = Some(pts);
     }
 
-    request.allow_same_way_back = parse_bool_flag(params, "allowSameway");
+    let name = or_upstream(params, "allowSameway", "allowSamewayback");
+    request.allow_same_way_back = parse_bool_flag(params, name);
 
     // Collect `profile:<key>=<val>` dynamic overrides
     let mut profile_overrides = HashMap::new();
@@ -617,6 +630,33 @@ mod tests {
             ("roundtripPoints", "99"),
         ]);
         assert!(parse_route_params(&bad).is_err());
+    }
+
+    #[test]
+    fn accepts_upstream_names_of_roundtrip_parameters() {
+        let mut map = params_from(&[
+            ("lonlats", "8.682100,50.110900"),
+            ("profile", "trekking"),
+            ("engineMode", "4"),
+            ("roundTripDistance", "6000"),
+            ("direction", "90"),
+            ("roundTripPoints", "4"),
+            ("allowSamewayback", "1"),
+        ]);
+        let request = parse_route_params(&map).expect("upstream names").request;
+        assert_eq!(request.roundtrip_distance_m, Some(6000.0));
+        assert_eq!(request.roundtrip_direction_deg, Some(90.0));
+        assert_eq!(request.roundtrip_points, Some(4));
+        assert!(request.allow_same_way_back);
+
+        map.insert("roundtripDistance".into(), "2000".into());
+        let request = parse_route_params(&map).expect("both names").request;
+        assert_eq!(request.roundtrip_distance_m, Some(2000.0), "our name comes first");
+
+        map.remove("roundtripDistance");
+        map.insert("roundTripDistance".into(), "-1".into());
+        let error = parse_route_params(&map).unwrap_err().to_string();
+        assert!(error.contains("roundTripDistance"), "{error}");
     }
 
     #[test]

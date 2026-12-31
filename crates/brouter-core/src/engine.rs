@@ -1170,11 +1170,20 @@ impl RoutingEngine {
                     &mut scratch,
                 );
                 ctx.restore_nogo_list();
-                if matches!(check_res?, AstarOutcome::Island)
-                    && try_freeze_island(&mut island_pairs, s_wp)
-                {
-                    island_hit = true;
-                    break;
+                match check_res? {
+                    AstarOutcome::Island if try_freeze_island(&mut island_pairs, s_wp) => {
+                        island_hit = true;
+                        break;
+                    }
+                    // Every road around this point is cut off. The full search would visit all
+                    // roads that can be reached from the other end before it fails as well.
+                    AstarOutcome::Island | AstarOutcome::NotFound => {
+                        let end = if cfg.inverse_routing { "start" } else { "target" };
+                        return Err(RoutingError::NoTrackFound(format!(
+                            "{end} island detected for section {leg}"
+                        )));
+                    }
+                    AstarOutcome::Found(_) | AstarOutcome::NodeLimitReached => {}
                 }
             }
             ctx.inverse_direction = false;
@@ -1296,7 +1305,7 @@ impl RoutingEngine {
                     if is_direct {
                         alt_leg_ids.push(Vec::new());
                         if is_final_alt {
-                            let seg = build_beeline_segment(start_wp, end_wp, leg + 1);
+                            let seg = build_beeline_segment(start_wp, end_wp, leg + 1, &model, &cfg);
                             let tt = total_track.as_mut().unwrap();
                             if leg > 0 {
                                 matched[leg].index_in_track = tt.nodes.len().saturating_sub(1);
@@ -3282,10 +3291,17 @@ fn collect_guide_ref_nodes(
     Ok(out)
 }
 
-fn build_beeline_segment(start_wp: &MatchedWaypoint, end_wp: &MatchedWaypoint, seg_num: usize) -> OsmTrack {
+fn build_beeline_segment(
+    start_wp: &MatchedWaypoint,
+    end_wp: &MatchedWaypoint,
+    seg_num: usize,
+    model: &PathModel,
+    cfg: &RoutingConfig,
+) -> OsmTrack {
     let c1 = start_wp.crosspoint.unwrap_or(start_wp.waypoint);
     let c2 = end_wp.crosspoint.unwrap_or(end_wp.waypoint);
     let dist = distance(c1.ilon, c1.ilat, c2.ilon, c2.ilat).round().max(1.0) as i32;
+    let (time, energy) = model.time_and_energy_on_flat_ground(cfg, f64::from(dist));
 
     let msg = MessageData {
         linkdist: dist,
@@ -3293,7 +3309,8 @@ fn build_beeline_segment(start_wp: &MatchedWaypoint, end_wp: &MatchedWaypoint, s
         lon: c2.ilon,
         lat: c2.ilat,
         ele: i16::MIN,
-        time: 1.0,
+        time,
+        energy,
         ..Default::default()
     };
 
