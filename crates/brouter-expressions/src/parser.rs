@@ -271,7 +271,8 @@ impl CompiledProfile {
         let declared_params = extract_profile_params(source, &way_ctx);
         let crossing_class_lookup = lookups.node.resolve_crossing_class_lookup();
         // Names, descriptions and lists of tag values are copied up to four times.
-        let memory_bytes = 4 * source.len()
+        let memory_bytes = 1_024
+            + 4 * source.len()
             + [&way_ctx, &node_ctx].map(CompiledContext::memory_bytes).iter().sum::<usize>()
             + params_memory_bytes(&declared_params);
 

@@ -1398,12 +1398,13 @@ impl RoutingEngine {
                             }
                             let tt = total_track.as_mut().unwrap();
                             let range = ctx.config.waypoint_catching_range;
-                            if cfg.correct_misplaced_via_points
+                            let may_leave_out = cfg.correct_misplaced_via_points
                                 && leg > 0
                                 && matched[leg - 1].wpt_type != WaypointType::Direct
                                 && !req.allow_same_way_back
-                                && !is_wanted_stop(&matched[leg], &req.pois, range)
-                                && self.leave_out_stop(
+                                && !is_wanted_stop(&matched[leg], &req.pois, range);
+                            if may_leave_out
+                                && let Some(cut) = self.leave_out_stop(
                                     tt,
                                     &mut seg,
                                     last_wanted_point(&matched[..leg], &req.pois, range),
@@ -1416,12 +1417,11 @@ impl RoutingEngine {
                                     &mut scratch,
                                 )?
                             {
-                                let end = tt.nodes.len() - 1;
-                                matched[leg].corrected_point = Some(tt.nodes[end].coord);
+                                matched[leg].corrected_point = tt.nodes.last().map(|n| n.coord);
                                 for earlier in &mut matched[1..leg] {
-                                    if earlier.index_in_track > end {
-                                        earlier.index_in_track = end;
-                                        earlier.corrected_point = Some(tt.nodes[end].coord);
+                                    if earlier.index_in_track > cut {
+                                        earlier.index_in_track = cut;
+                                        earlier.corrected_point = Some(tt.nodes[cut].coord);
                                     }
                                 }
                             }
@@ -1559,8 +1559,8 @@ impl RoutingEngine {
     }
 
     /// If the route turns back at a via point that is only a little beside it, cuts off the way
-    /// there (`tt`) and back (`seg`). Returns whether it did. The route up to the point
-    /// `keep` of `tt` stays as it is.
+    /// there (`tt`) and back (`seg`). If so, returns the index of the last point of `tt` that is
+    /// left; new ones may follow in a roundabout. Never cuts before the point `keep` of `tt`.
     #[allow(clippy::too_many_arguments)]
     fn leave_out_stop(
         &self,
@@ -1574,15 +1574,16 @@ impl RoutingEngine {
         node_eval: &mut NodeEvaluator,
         island_pairs: &mut NodePairSet,
         scratch: &mut EngineScratch,
-    ) -> Result<bool> {
+    ) -> Result<Option<usize>> {
         let range = ctx.config.waypoint_catching_range;
         let max_distance = ctx.config.correct_misplaced_via_points_distance;
         let after_keep = |cut: Cut| Cut { to: cut.to + keep, ..cut };
         let cut = match misplaced::find_shortcut(&tt.nodes[keep..], &seg.nodes, max_distance) {
-            None => return Ok(false),
+            None => return Ok(None),
             Some(Shortcut::Joined(cut)) => {
-                misplaced::join(tt, seg, after_keep(cut));
-                return Ok(true);
+                let cut = after_keep(cut);
+                misplaced::join(tt, seg, cut);
+                return Ok(Some(cut.to));
             }
             Some(Shortcut::AlongRoundabout(cut)) => after_keep(cut),
         };
@@ -1599,25 +1600,25 @@ impl RoutingEngine {
         cache.reset_graph();
         cache.detailed = false;
         if !cache.match_waypoints_to_nodes(&mut ends, range, island_pairs, way_eval)? {
-            return Ok(false);
+            return Ok(None);
         }
         let way = self.search_routed_leg(
             &ends[0], &ends[1], false, false, None, model, ctx, cache, way_eval, node_eval,
             island_pairs, scratch,
         );
         let way = match way {
-            Err(RoutingError::NoTrackFound(_)) => return Ok(false),
+            Err(RoutingError::NoTrackFound(_)) => return Ok(None),
             way => way?,
         };
         let Some(piece) = misplaced::roundabout_piece(way, [exit, entry]) else {
-            return Ok(false);
+            return Ok(None);
         };
         misplaced::cut_end(tt, cut.to);
         tt.detours.retain(|d| d.node < cut.to);
         tt.append_track(piece);
         misplaced::cut_start(seg, cut.from);
         seg.detours.retain(|d| d.node > 0);
-        Ok(true)
+        Ok(Some(cut.to))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3022,11 +3023,12 @@ enum AstarOutcome {
 }
 
 /// Whether the route has to go to this stop. Points with a name of their own are there for a
-/// reason, and so are those with a point of interest nearby.
+/// reason, and so are those with a point of interest nearby. Others are called `via1` or `rt1`.
 fn is_wanted_stop(stop: &MatchedWaypoint, pois: &[Poi], range: f64) -> bool {
     let at = stop.crosspoint.unwrap_or(stop.waypoint);
+    let number = stop.name.strip_prefix("via").or_else(|| stop.name.strip_prefix("rt"));
     stop.wpt_type == WaypointType::Meeting
-        || !(stop.name.starts_with("via") || stop.name.starts_with("rt"))
+        || !number.is_some_and(|number| number.bytes().all(|b| b.is_ascii_digit()))
         || pois.iter().any(|poi| {
             distance(poi.coord.ilon, poi.coord.ilat, at.ilon, at.ilat).round() < range
         })
@@ -3441,6 +3443,14 @@ fn build_beeline_segment(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_numbered_stops_may_be_left_out() {
+        let at = RawCoord::new(188_000_000, 140_000_000);
+        let is_wanted = |name: &str| is_wanted_stop(&MatchedWaypoint::new(name, at), &[], 40.0);
+        assert!(!["via", "via1", "via12", "rt3"].into_iter().any(is_wanted));
+        assert!(["via Roma", "viaduct", "rt_end", "Rome", "from", "to", ""].into_iter().all(is_wanted));
+    }
 
     #[test]
     fn sparse_link_states_reset_cleanly_across_searches() {

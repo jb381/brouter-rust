@@ -249,6 +249,7 @@ fn profiles_take_no_more_memory_than_counted() {
     let all_global = |line: &dyn Fn(usize) -> String| largest_profile(line, "");
     let all_way = |line: &str| largest_profile(|_| String::new(), line);
     let shapes = [
+        ("tiny", "---context:way\nassign costfactor 1\n---context:node\nassign initialcost 0\n".to_owned()),
         ("trekking", std::fs::read_to_string(common::profiles_dir().join("trekking.brf")).unwrap()),
         ("variables", all_global(&|i| format!("assign v{i:x} = 1\n"))),
         ("short names", all_global(&|i| format!("assign {i:x} 1\n"))),

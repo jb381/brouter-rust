@@ -647,3 +647,20 @@ fn leaving_out_a_stop_keeps_the_ones_before_it() {
     }
     assert!(cut_off >= 10, "without a reason to keep it, only {cut_off} stops were cut off");
 }
+
+#[test]
+fn stops_on_a_road_that_is_cut_off_move_to_where_the_route_leaves_it() {
+    let sources = Sources::in_memory();
+    let id = "misplaced/lanes/north/car-vario";
+    let mut case = setup().cases.iter().find(|c| c.id == id).unwrap().clone();
+    // The first via is where the lanes of the road to the south join, the second is further on.
+    let stops = [(-3_000, 0), (20, -600), (0, -1_400), (0, 2_500)]
+        .map(|(x, y)| cases::lonlat(world::offset(world::CENTER, x, y)));
+    case.params.insert("lonlats".to_owned(), stops.join("|"));
+    let track = run(&case, &sources).unwrap().track.unwrap();
+    let [_, first, second, _] = &track.matched_waypoints[..] else { panic!() };
+    assert!(first.index_in_track < second.index_in_track, "the route goes on in the roundabout");
+    for stop in [first, second] {
+        assert_eq!(stop.corrected_point, Some(track.nodes[stop.index_in_track].coord), "{}", stop.name);
+    }
+}
