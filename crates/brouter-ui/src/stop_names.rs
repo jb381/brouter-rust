@@ -18,10 +18,10 @@ const SETTLE_MS: i32 = 400;
 /// With the settle time, requests to the public server stay at least a second apart.
 const PAUSE_MS: i32 = 600;
 
-type StopKey = (i64, i64);
+pub type StopKey = (i64, i64);
 
 /// Links carry six decimals, so a stop keeps its name when it comes back from one.
-fn stop_key(lon: f64, lat: f64) -> StopKey {
+pub fn stop_key(lon: f64, lat: f64) -> StopKey {
     ((lon * 1e6).round() as i64, (lat * 1e6).round() as i64)
 }
 

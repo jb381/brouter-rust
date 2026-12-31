@@ -36,7 +36,7 @@ use crate::squadrats::{
     sync_squadrats_uid,
 };
 use crate::state::{DrawMode, EngineBackend, RouteColorMode, SidebarTab, UiState};
-use crate::stop_names::look_up_stop;
+use crate::stop_names::{look_up_stop, stop_key};
 use crate::wasm_client::{
     LocalExportHandle, LocalRouteArgs, RouteCallOutcome, WasmRouterClient, file_list_to_vec,
     load_rd5_files_into_wasm, sleep_ms,
@@ -211,6 +211,25 @@ enum ParcoursPillState {
         pt_count: usize,
     },
     Multi(RaceTotals),
+}
+
+/// Where a route ends, or nothing for a loop. Its length says more than the place.
+fn destination(stops: &[WaypointPt]) -> Option<(f64, f64)> {
+    let (start, end) = (stops.first()?, stops.last()?);
+    (stop_key(start.lon, start.lat) != stop_key(end.lon, end.lat)).then_some((end.lon, end.lat))
+}
+
+/// The destination comes first, because a narrow tab shows only about 20 characters.
+fn page_title(destination: Option<&str>, distance_m: i32) -> String {
+    let length = if distance_m < 1000 {
+        format_distance(distance_m)
+    } else {
+        format!("{:.0} km", f64::from(distance_m) / 1000.0)
+    };
+    match destination {
+        Some(place) => format!("{place}, {length} · BRouter.courses"),
+        None => format!("{length} · BRouter.courses"),
+    }
 }
 
 fn commit_route_arc_result(
@@ -816,6 +835,33 @@ pub fn App() -> impl IntoView {
         {
             let target = if hash.is_empty() { "#" } else { &hash };
             let _ = history.replace_state_with_url(&wasm_bindgen::JsValue::TRUE, "", Some(target));
+        }
+    });
+
+    // Name the tab, bookmark and history entry after the route. Destination and length are taken
+    // together when a route arrives, and stay until there is a new one or none.
+    let titled_route = Memo::new(move |last: Option<&Option<_>>| {
+        let route = state.route.read();
+        let last = last.copied().flatten();
+        if state.loading.get_untracked() {
+            return last;
+        }
+        state.waypoints.with_untracked(|stops| match route.as_ref() {
+            Some(route) => Some((destination(stops), route.distance_m)),
+            None if stops.len() < 2 || state.error.read_untracked().is_some() => None,
+            None => last,
+        })
+    });
+    Effect::new(move |_| {
+        let names = state.stop_names.read();
+        let title = titled_route.get().map_or_else(
+            || "BRouter.courses · Route planner".to_owned(),
+            |(end, distance_m)| {
+                page_title(end.and_then(|(lon, lat)| names.get(lon, lat)), distance_m)
+            },
+        );
+        if title != document().title() {
+            document().set_title(&title);
         }
     });
 
@@ -1817,5 +1863,18 @@ mod tests {
             .map(|p| p.name)
             .collect();
         assert_eq!(filtered, vec!["tretvieh", "fastbike", "gravel", "vibepacking"]);
+    }
+
+    #[test]
+    fn the_title_starts_with_the_destination() {
+        assert_eq!(
+            page_title(Some("Marktplatz 5, Gießen"), 63_240),
+            "Marktplatz 5, Gießen, 63 km · BRouter.courses"
+        );
+        assert_eq!(page_title(None, 850), "850 m · BRouter.courses");
+
+        let [start, end] = [(8.68, 50.11), (8.67, 50.58)].map(|(lon, lat)| WaypointPt::new(lon, lat));
+        assert_eq!(destination(&[start.clone(), end.clone()]), Some((8.67, 50.58)));
+        assert_eq!(destination(&[start.clone(), end, start]), None);
     }
 }
