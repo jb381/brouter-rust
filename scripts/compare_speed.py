@@ -17,7 +17,6 @@ import os
 import pathlib
 import re
 import shutil
-import statistics
 import subprocess
 import sys
 
@@ -52,9 +51,10 @@ short_0140_berlin_kreuzberg_prenzlauer_berg_mtb
 ultra_0002_hamburg_berlin_car_vario
 """.split()
 
-# Growth in percent that fails the comparison.
-MAX_INSTRUCTIONS = 2.0
-MAX_INSTRUCTIONS_OF_ONE_KIND = 5.0
+# Growth in percent that fails the comparison. The same program varies by about 0.02 % in total,
+# 0.1 % for one kind of route, and a few percent of memory.
+MAX_INSTRUCTIONS = 0.5
+MAX_INSTRUCTIONS_OF_ONE_KIND = 2.0
 MAX_MEMORY = 10.0
 SIDES = ("before", "after")
 
@@ -103,7 +103,8 @@ def compare_times(commands, rounds, out):
     # The fastest run is the one that was disturbed least.
     best = [{route: min(runs) for route, runs in times[side].items()} for side in SIDES]
     result = compare_latencies([(best[0][route], best[1][route]) for route in best[0]])
-    return result, [statistics.median(memory[side]) for side in SIDES]
+    # The same program needs up to 15 % more in some runs, depending on how its threads meet.
+    return result, [min(memory[side]) for side in SIDES]
 
 
 def main():

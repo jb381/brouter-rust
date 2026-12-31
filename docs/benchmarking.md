@@ -22,7 +22,7 @@ ends with a clear answer. Pull requests run both. What is protected, and by what
 | Cheapest route | `routing_harness` test, second search algorithm on five regions | the cost is not the lowest possible |
 | Agreement with the original BRouter | `routing_harness` test, stored answers of Java BRouter 1.7.10 | the original finds a better route, or other numbers on the same path |
 | Routes on real roads | `scripts/compare_routes.sh`, Route Comparison workflow | anything changes, without the label `routes-change` |
-| CPU work | `--speed`, Route Comparison workflow | 2 % more instructions in total or 5 % for one kind of route, without the label `slower-ok` |
+| CPU work | `--speed`, Route Comparison workflow | 0.5 % more instructions in total or 2 % for one kind of route, without the label `slower-ok` |
 | Memory | `route_memory` test; `--speed` with real maps | 3 % more memory or allocations on the made-up map; 10 % more peak memory on real ones |
 | Map reading | `route_memory` test | 3 % more tiles or bytes read |
 | Road ratings from profiles | `reference_evaluator` test, second evaluator | any value differs |
@@ -32,7 +32,7 @@ ends with a clear answer. Pull requests run both. What is protected, and by what
 | Download size of the web app | CI, web UI job | above the limits in `ci.yml` |
 
 Times are not on this list on purpose. On a shared machine they vary by 10 % and more between two
-runs of the same program. The number of executed instructions varies by about 0.01 %.
+runs of the same program. The number of executed instructions varies by about 0.02 %.
 
 ### Expected routes
 
