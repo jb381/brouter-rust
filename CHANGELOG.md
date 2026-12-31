@@ -26,6 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Memory for uploaded profiles**: A single uploaded profile made for it could take many gigabytes of memory while routing. Now the memory for profiles and their road ratings is limited (`brouter-expressions`, `brouter-service`).
 - **Busy MCP server**: If all workers stay busy, MCP tools answer after 15 seconds, like the HTTP API, instead of waiting for the whole time limit (`brouter-mcp`).
 - **Turn instructions as in the original BRouter**: About one in ten differed. Among others, there were unneeded ones at junctions where the other road is blocked, and a route that passes a junction twice mixed up its roads (`brouter-core`).
+- **Via points beside the route**: The profile setting `correctMisplacedViaPoints` had no effect. Now the route no longer turns back at a via point that is a little beside it, up to `correctMisplacedViaPointsDistance` (`brouter-core`).
+- **Settings for every profile**: Requests can set everything the engine knows, such as `profile:totalMass`, also for profiles that do not mention it. Before, such settings were ignored (`brouter-service`).
 - **Turn instructions for OruxMaps**: Most turns had the wrong symbol, for example "left" for a right turn (`brouter-core`).
 
 ## [1.4.0] - 2026-12-31

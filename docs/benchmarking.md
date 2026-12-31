@@ -40,10 +40,10 @@ runs of the same program. The number of executed instructions varies by about 0.
 number of points and turns, and hashes of the path and of the whole response. The requests in
 `crates/brouter-server/tests/routing_harness/cases.rs` cover 15 profiles, alternatives, avoided
 areas, all output formats and turn instruction modes, tours, round trips, profile settings,
-motorway exits, finer height data, and stops in odd places. They run with the map in memory, with
-a large and a tiny tile cache, from four threads at once, with a second thread that helps with
-later parts of a route, and through the HTTP server with its route cache. All of them must give
-exactly the stored answers.
+motorway exits, a roundabout with separate lanes, finer height data, and stops in odd places or a
+little beside the route. They run with the map in memory, with a large and a tiny tile cache, from
+four threads at once, with a second thread that helps with later parts of a route, and through the
+HTTP server with its route cache. All of them must give exactly the stored answers.
 
 If a test fails, it says how many routes changed and in what way: a different path, the same
 path with different numbers, or only a different text. If you want that change, accept it:
@@ -78,8 +78,8 @@ mistakes that need an arrangement of roads the main region lacks.
 `fixtures/golden/java.json` has the answers of the original BRouter 1.7.10 to the same requests, so
 the comparison runs without Java. Both programs differ in known ways, listed at the top of
 `java.rs`. The test therefore checks what must hold anyway: every stop is placed at least as close,
-no route costs more than 1 % more (3 % for alternatives), and on the same path the distance and
-number of points are equal and time and energy agree. After adding requests, ask Java again:
+no route costs more than 1 % more (3 % for alternatives), and on the same path the distance, the
+number of points and the turn instructions are equal and time and energy agree. After adding requests, ask Java again:
 
 ```bash
 scripts/record_java_answers.py            # needs Docker, takes about a minute

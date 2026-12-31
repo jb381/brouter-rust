@@ -27,7 +27,13 @@ JAR = f"brouter-{VERSION}-all.jar"
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 WORK = ROOT / "target/java-answers"
 OUT = ROOT / "fixtures/golden/java.json"
-PORTS = {"region": 17786, "dreieich": 17787, "fine_heights": 17788, "motorway": 17789}
+PORTS = {
+    "region": 17786,
+    "dreieich": 17787,
+    "fine_heights": 17788,
+    "motorway": 17789,
+    "roundabout": 17790,
+}
 
 
 def get_jar():
@@ -119,6 +125,8 @@ def main():
     containers = [start(name) for name in PORTS]
     try:
         lines = (WORK / "requests.tsv").read_text(encoding="utf-8").splitlines()
+        # Java rolls dice for round trips, so its answers change every time.
+        lines = [line for line in lines if "\tround_trip/" not in line]
         with concurrent.futures.ThreadPoolExecutor(4) as pool:
             answers = dict(pool.map(ask, lines))
     finally:

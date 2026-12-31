@@ -25,12 +25,13 @@ use brouter_util::{
 
 use crate::cache::{LegCacheKey, RoutingCache};
 use crate::config::{
-    EngineMode, RoutingConfig, RoutingRequest, SearchContext, SegmentTarget,
+    EngineMode, Poi, RoutingConfig, RoutingRequest, SearchContext, SegmentTarget,
 };
 use crate::error::{Result, RoutingError};
 use crate::format::{
     export_filename, format_track, format_waypoints_geojson, format_waypoints_gpx,
 };
+use crate::misplaced::{self, Shortcut};
 use crate::model::{
     DetailCollector, KinematicModelState, KinematicSearchModel, NO_HOLDER, NO_PARENT, PathModel,
     PathState, PrePath, PreparedLink, SearchModel, SearchModelState, SectionGeoEval,
@@ -1390,12 +1391,38 @@ impl RoutingEngine {
                     };
 
                     match leg_res {
-                        Ok(Some(seg)) => {
+                        Ok(Some(mut seg)) => {
                             if is_final_alt {
                                 alt_leg_ids
                                     .push(seg.nodes.iter().map(|n| n.coord.pack_id()).collect());
                             }
                             let tt = total_track.as_mut().unwrap();
+                            if cfg.correct_misplaced_via_points
+                                && leg > 0
+                                && !req.allow_same_way_back
+                                && self.leave_out_stop(
+                                    &matched[leg],
+                                    tt,
+                                    &mut seg,
+                                    &req.pois,
+                                    &model,
+                                    &mut ctx,
+                                    &mut cache,
+                                    &mut way_eval,
+                                    &mut node_eval,
+                                    &mut island_pairs,
+                                    &mut scratch,
+                                )?
+                            {
+                                let end = tt.nodes.len() - 1;
+                                matched[leg].corrected_point = Some(tt.nodes[end].coord);
+                                for earlier in &mut matched[1..leg] {
+                                    if earlier.index_in_track > end {
+                                        earlier.index_in_track = end;
+                                        earlier.corrected_point = Some(tt.nodes[end].coord);
+                                    }
+                                }
+                            }
                             if leg > 0 {
                                 matched[leg].index_in_track = tt.nodes.len().saturating_sub(1);
                             }
@@ -1527,6 +1554,77 @@ impl RoutingEngine {
             return Err(RoutingError::WaypointNotMapped(missing.name.clone()));
         }
         Ok(matched)
+    }
+
+    /// If the route turns back at a via point that is only a little beside it, cuts off the way
+    /// there (`tt`) and back (`seg`). Returns whether it did. Points with a name of their own
+    /// are there for a reason, and so are those with a point of interest nearby.
+    #[allow(clippy::too_many_arguments)]
+    fn leave_out_stop(
+        &self,
+        stop: &MatchedWaypoint,
+        tt: &mut OsmTrack,
+        seg: &mut OsmTrack,
+        pois: &[Poi],
+        model: &PathModel,
+        ctx: &mut SearchContext,
+        cache: &mut NodesCache,
+        way_eval: &mut WayEvaluator,
+        node_eval: &mut NodeEvaluator,
+        island_pairs: &mut NodePairSet,
+        scratch: &mut EngineScratch,
+    ) -> Result<bool> {
+        let at = stop.crosspoint.unwrap_or(stop.waypoint);
+        let range = ctx.config.waypoint_catching_range;
+        let is_wanted = stop.wpt_type == WaypointType::Meeting
+            || !(stop.name.starts_with("via") || stop.name.starts_with("rt"))
+            || pois.iter().any(|poi| {
+                distance(poi.coord.ilon, poi.coord.ilat, at.ilon, at.ilat).round() < range
+            });
+        if is_wanted {
+            return Ok(false);
+        }
+        let max_distance = ctx.config.correct_misplaced_via_points_distance;
+        let cut = match misplaced::find_shortcut(&tt.nodes, &seg.nodes, max_distance) {
+            None => return Ok(false),
+            Some(Shortcut::Joined(cut)) => {
+                misplaced::join(tt, seg, cut);
+                return Ok(true);
+            }
+            Some(Shortcut::AlongRoundabout(cut)) => cut,
+        };
+
+        // Search from the piece of the roundabout before the exit to the one after the entry.
+        let middle = |a: &PathElement, b: &PathElement| {
+            RawCoord::new(midpoint(a.coord.ilon, b.coord.ilon), midpoint(a.coord.ilat, b.coord.ilat))
+        };
+        let (exit, entry) = (&tt.nodes[cut.to], &seg.nodes[cut.from]);
+        let mut ends = [
+            MatchedWaypoint::new("exit", middle(&tt.nodes[cut.to - 1], exit)),
+            MatchedWaypoint::new("entry", middle(entry, &seg.nodes[cut.from + 1])),
+        ];
+        cache.reset_graph();
+        cache.detailed = false;
+        if !cache.match_waypoints_to_nodes(&mut ends, range, island_pairs, way_eval)? {
+            return Ok(false);
+        }
+        let way = self.search_routed_leg(
+            &ends[0], &ends[1], false, false, None, model, ctx, cache, way_eval, node_eval,
+            island_pairs, scratch,
+        );
+        let way = match way {
+            Err(RoutingError::NoTrackFound(_)) => return Ok(false),
+            way => way?,
+        };
+        let Some(piece) = misplaced::roundabout_piece(way, [exit, entry]) else {
+            return Ok(false);
+        };
+        misplaced::cut_end(tt, cut.to);
+        tt.detours.retain(|d| d.node < cut.to);
+        tt.append_track(piece);
+        misplaced::cut_start(seg, cut.from);
+        seg.detours.retain(|d| d.node > 0);
+        Ok(true)
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -75,6 +75,8 @@ impl LegConfigKey {
             elevation_max_buffer,
             elevation_buffer_reduce,
             waypoint_catching_range,
+            correct_misplaced_via_points,
+            correct_misplaced_via_points_distance,
             use_dynamic_distance,
             show_speed_profile,
             inverse_routing,
@@ -97,6 +99,8 @@ impl LegConfigKey {
         // `timeout_ms` is a per-request deadline, not a search input: caching it would
         // make every request miss because the remaining budget differs.
         let _deadline = timeout_ms;
+        // Finished legs are kept as they are, before such points are corrected.
+        let _used_later = (correct_misplaced_via_points, correct_misplaced_via_points_distance);
         Self {
             car_mode: *car_mode,
             bike_mode: *bike_mode,
@@ -296,6 +300,8 @@ mod tests {
             elevation_max_buffer: 10_000_000,
             elevation_buffer_reduce: 0,
             waypoint_catching_range: 250.0,
+            correct_misplaced_via_points: false,
+            correct_misplaced_via_points_distance: 400.0,
             use_dynamic_distance: true,
             show_speed_profile: false,
             inverse_routing: false,

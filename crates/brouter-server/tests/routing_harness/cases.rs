@@ -19,14 +19,17 @@ pub enum Map {
     FineHeights,
     /// A piece of motorway with two exits.
     Motorway,
+    /// A roundabout with four roads.
+    Roundabout,
 }
 
 impl Map {
-    pub const ALL: [(&'static str, Self); 4] = [
+    pub const ALL: [(&'static str, Self); 5] = [
         ("region", Self::Region),
         ("dreieich", Self::Dreieich),
         ("fine_heights", Self::FineHeights),
         ("motorway", Self::Motorway),
+        ("roundabout", Self::Roundabout),
     ];
 }
 
@@ -516,6 +519,60 @@ impl Builder<'_> {
                 .with("engineMode", "3"),
         );
     }
+
+    /// Stops a little beside the route, with the setting that leaves out the way there and back.
+    fn misplaced_stops(&mut self) {
+        let mut cases = Vec::new();
+        for trip in 0..10 {
+            let start = self.point();
+            let mut near = || offset(start, self.rng.range(-12_000, 12_000), self.rng.range(-8_000, 8_000));
+            let stops = [start, near(), near(), near()];
+            for profile in ["trekking", "car-vario", "hiking-mountain"] {
+                cases.push(self.region(format!("{profile}/{trip}"), profile, &stops));
+            }
+            cases.push(
+                self.region(format!("any_distance/{trip}"), "gravel", &stops)
+                    .with("profile:correctMisplacedViaPointsDistance", "0"),
+            );
+            cases.push(
+                self.region(format!("inverse/{trip}"), "trekking", &stops)
+                    .with("profile:inverseRouting", "1"),
+            );
+        }
+        // The first two are from the tests of the original BRouter.
+        for (name, profile, lonlats) in [
+            ("side_road", "trekking", "8.708678,49.999188|8.71145,49.999761|8.715801,50.00065"),
+            ("roundabout", "trekking", "8.699487,50.001257|8.701569,50.000092|8.704873,49.998898"),
+            ("two_roundabouts", "car-vario", "8.717782,50.006730|8.717419,50.002785|8.722601,50.002156"),
+            ("back_past_the_start", "trekking", "8.729005,50.013012|8.731561,50.016848|8.727215,50.019061"),
+            ("behind_the_end", "car-vario", "8.724896,49.998389|8.729467,50.001709|8.727222,50.001898"),
+        ] {
+            let mut case = self.region(format!("dreieich/{name}"), profile, &[]).with("lonlats", lonlats);
+            case.map = Map::Dreieich;
+            cases.push(case.clone());
+            if name == "side_road" {
+                let mut wanted = case.clone().with("pois", "8.71145,49.999761,Shop");
+                wanted.id.push_str("/with_poi");
+                cases.push(wanted);
+                let mut far = case.with("profile:correctMisplacedViaPointsDistance", "15");
+                far.id.push_str("/too_far");
+                cases.push(far);
+            }
+        }
+        let [west, stop] = [(-3_000, 0), (0, -1_400)].map(|(x, y)| offset(CENTER, x, y));
+        for (name, x, y) in [("east", 4_000, 0), ("north", 0, 2_500), ("west", -5_000, 0), ("south", 0, -3_000)] {
+            for profile in ["trekking", "car-vario"] {
+                let stops = [west, stop, offset(CENTER, x, y)];
+                let mut case = self.region(format!("lanes/{name}/{profile}"), profile, &stops);
+                case.map = Map::Roundabout;
+                cases.push(case);
+            }
+        }
+        self.cases.extend(cases.into_iter().map(|mut case| {
+            case.id.insert_str(0, "misplaced/");
+            case.with("profile:correctMisplacedViaPoints", "1").with("exportCorrectedWaypoints", "1")
+        }));
+    }
 }
 
 pub fn all(world: &World) -> Vec<Case> {
@@ -539,5 +596,6 @@ pub fn all(world: &World) -> Vec<Case> {
     b.combinations();
     b.far_from_roads();
     b.fine_heights();
+    b.misplaced_stops();
     b.cases
 }

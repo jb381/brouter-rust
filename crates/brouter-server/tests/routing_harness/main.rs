@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use axum::body::{Body, to_bytes};
 use axum::http::Request;
-use brouter_core::{NogoArea, RouteOutput, RoutingEngine, RoutingRequest, WaypointInput};
+use brouter_core::{NogoArea, OsmTrack, RouteOutput, RoutingEngine, RoutingRequest, WaypointInput};
 use brouter_expressions::{CompiledProfile, LookupMetadata};
 use brouter_mapaccess::{FileSegmentSource, SegmentSource};
 use brouter_server::ProfileStore;
@@ -42,6 +42,7 @@ struct Setup {
     dreieich: Files,
     fine_heights: Files,
     motorway: Files,
+    roundabout: Files,
     lookups: Arc<LookupMetadata>,
     profiles: Arc<ProfileStore>,
 }
@@ -71,6 +72,7 @@ fn setup() -> &'static Setup {
             cases: cases::all(&world),
             region: world.encode(&lookups),
             motorway: World::motorway().encode(&lookups),
+            roundabout: World::roundabout().encode(&lookups),
             fine_heights: world.encode_with_heights(&lookups, 1),
             dreieich,
             world,
@@ -87,6 +89,7 @@ impl Setup {
             Map::Dreieich => &self.dreieich,
             Map::FineHeights => &self.fine_heights,
             Map::Motorway => &self.motorway,
+            Map::Roundabout => &self.roundabout,
         }
     }
 }
@@ -572,4 +575,40 @@ fn unrelated_settings_change_nothing() {
             assert_eq!(answer, expected, "{} with another {key}", case.id);
         }
     }
+}
+
+#[test]
+fn a_misplaced_stop_only_shortens_the_route() {
+    let coords = |track: &OsmTrack| track.nodes.iter().map(|n| n.coord).collect::<Vec<_>>();
+    let sources = Sources::in_memory();
+    let mut left_out = 0;
+    for case in setup().cases.iter().filter(|c| c.id.starts_with("misplaced/")) {
+        let mut plain = case.clone();
+        plain.params.remove("profile:correctMisplacedViaPoints");
+        let [ours, plain] = [case, &plain].map(|c| run(c, &sources).unwrap().track.unwrap());
+        let id = &case.id;
+        let stops: Vec<_> =
+            ours.matched_waypoints.iter().filter(|w| w.corrected_point.is_some()).collect();
+        if stops.is_empty() {
+            assert_eq!(coords(&ours), coords(&plain), "{id}");
+            continue;
+        }
+        left_out += 1;
+        assert!(ours.distance < plain.distance && ours.cost <= plain.cost, "{id} is not shorter");
+        assert!(ours.total_seconds() <= plain.total_seconds(), "{id} is slower");
+        let ends = |track: &OsmTrack| [track.nodes[0].coord, track.nodes.last().unwrap().coord];
+        for (a, b) in ends(&ours).into_iter().zip(ends(&plain)) {
+            let apart = (a.ilon - b.ilon).abs().max((a.ilat - b.ilat).abs());
+            assert!(apart <= 25, "{id} starts or ends somewhere else");
+        }
+        for stop in stops {
+            assert_eq!(stop.corrected_point, Some(ours.nodes[stop.index_in_track].coord), "{id}");
+        }
+        // Only a roundabout may add points, where it leads past the road to the stop.
+        let known: HashSet<_> = coords(&plain).into_iter().collect();
+        let added = coords(&ours).iter().filter(|&c| !known.contains(c)).count();
+        assert!(added <= usize::from(case.map == Map::Roundabout), "{id} adds {added} points");
+        assert!(ours.nodes.windows(2).all(|w| w[0].cost <= w[1].cost), "{id}: the cost drops");
+    }
+    assert!(left_out >= 30, "only {left_out} stops were left out");
 }

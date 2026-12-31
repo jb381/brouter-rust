@@ -14,6 +14,8 @@
 //!   and energy.
 //! * Where a route comes past the same junction twice, Java mixes up the roads of both visits. So
 //!   its turn instructions there can be wrong. It gives none at all for inverse routing.
+//! * Where a misplaced stop is left out, Java gets cost, time and the turn wrong. Sometimes it
+//!   leaves a rest of the way there, or ends before the destination.
 //!
 //! So this checks what must hold anyway: our route is never worse, and where both take the same
 //! path, the numbers and the turn instructions agree.
@@ -50,8 +52,10 @@ struct Route {
     hints: String,
 }
 
-/// Case and point where Java lists the same side road twice, with two different angles.
-const JAVA_COUNTS_A_ROAD_TWICE: [(&str, usize); 1] = [("profile/vibepacking/2", 92)];
+/// Cases and points where Java lists a side road twice, with two different angles, or a road of
+/// the way to a stop that it left out.
+const JAVA_COUNTS_ROADS_WRONG: [(&str, usize); 2] =
+    [("profile/vibepacking/2", 92), ("misplaced/car-vario/5", 64)];
 
 fn meters(a: RawCoord, b: RawCoord) -> f64 {
     let scale = (f64::from(a.ilat - 90_000_000) / 1e6).to_radians().cos();
@@ -102,17 +106,25 @@ fn the_original_brouter_is_never_better() {
             continue;
         }
         compared += 1;
+        let leaves_out_stops = case.id.starts_with("misplaced/");
         let soft_areas = ["costly", "many", "large_and_small"].iter().any(|k| case.id.contains(k));
         let mut same_stops = true;
         for (stop, &(ilon, ilat)) in stops(case).into_iter().zip(&java.stops) {
             let ours = track.nodes.iter().map(|n| meters(stop, n.coord)).fold(f64::MAX, f64::min);
             let theirs = meters(stop, RawCoord::new(ilon, ilat));
             check(
-                soft_areas || ours <= theirs + 1.0,
+                soft_areas || leaves_out_stops || ours <= theirs + 1.0,
                 format!("a stop is {ours:.0} m away from the route, in Java {theirs:.0} m"),
             );
             same_stops &= (ours - theirs).abs() <= 1.0;
         }
+        let left_out: Vec<usize> = track
+            .matched_waypoints
+            .iter()
+            .filter(|stop| stop.corrected_point.is_some())
+            .map(|stop| stop.index_in_track)
+            .collect();
+        same_stops &= left_out.is_empty();
         let cost = i64::from(track.cost);
         if same_stops && !soft_areas {
             // Alternatives avoid the route before them, so they inherit its small differences.
@@ -141,7 +153,8 @@ fn the_original_brouter_is_never_better() {
             ("seconds", seconds, java.seconds, 3 + java.seconds * inexact(1) / 100),
             ("energy", energy, java.energy, java.energy * inexact(2) / 100 + if short { 30_000 } else { 500 }),
         ] {
-            check((ours - theirs).abs() <= allowed, format!("{name} {ours}, in Java {theirs}"));
+            let comparable = left_out.is_empty() || allowed == 0;
+            check(!comparable || (ours - theirs).abs() <= allowed, format!("{name} {ours}, in Java {theirs}"));
         }
         if case.param("profile:inverseRouting").is_some() {
             continue; // Java gives no turn instructions then.
@@ -170,9 +183,10 @@ fn the_original_brouter_is_never_better() {
             .collect();
         same_hints += java_hints.intersection(&our_hints).count();
         for hint in java_hints.symmetric_difference(&our_hints) {
-            let known = JAVA_COUNTS_A_ROAD_TWICE.contains(&(case.id.as_str(), hint.0));
+            let known = JAVA_COUNTS_ROADS_WRONG.contains(&(case.id.as_str(), hint.0));
             let whose = if java_hints.contains(hint) { "Java" } else { "our answer" };
-            check(known || twice(hint.0), format!("turn instruction {hint:?} is only in {whose}"));
+            let excused = known || twice(hint.0) || left_out.contains(&hint.0);
+            check(excused, format!("turn instruction {hint:?} is only in {whose}"));
         }
     }
     assert!(wrong.is_empty(), "{} differences:\n  {}", wrong.len(), wrong.join("\n  "));

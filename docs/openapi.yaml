@@ -61,7 +61,9 @@ paths:
         Computes a route or point query using the specified `.brf` profile and installed `.rd5`
         segment tiles. Dynamic `.brf` profile variables may be overridden with additional
         query parameters of the form `profile:<var>=<value>` (max 64 overrides; keys and values
-        max 128 bytes each).
+        max 128 bytes each). Variables that the engine reads itself, such as `totalMass`,
+        `inverseRouting` or `correctMisplacedViaPoints`, work with every profile. Other variables
+        that the profile does not mention are ignored.
 
         Minimum waypoint count depends on `engineMode`:
         - `0` (Routing) / `1` (Seed): at least 2 waypoints

@@ -7,6 +7,7 @@ pub mod config;
 pub mod engine;
 pub mod error;
 pub mod format;
+mod misplaced;
 pub mod model;
 pub mod nogo;
 mod open_queue;

@@ -14,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 
+use brouter_core::config::is_engine_variable;
 use brouter_expressions::{CompiledProfile, ExprError, LookupMetadata, ProfileParamMeta};
 use bytes::Bytes;
 use serde::Serialize;
@@ -969,7 +970,7 @@ impl ProfileStore {
                 // arbitrary query params cannot thrash the override LRU or trigger compiles.
                 let mut filtered_sorted: Vec<(String, String)> = overrides
                     .iter()
-                    .filter(|(k, _)| known_keys.contains(k.as_str()))
+                    .filter(|(k, _)| known_keys.contains(k.as_str()) || is_engine_variable(k))
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect();
                 if filtered_sorted.is_empty() {
@@ -1534,6 +1535,12 @@ mod tests {
             );
         }
         assert_eq!(store.override_cache.lock().unwrap().len(), 0);
+
+        // The engine knows some variables that the profile does not mention.
+        let setting = "correctMisplacedViaPoints";
+        let ov = HashMap::from([(setting.to_owned(), "1".to_owned())]);
+        let car = store.get_compiled("car-vario", &ov).unwrap();
+        assert!(car.global_bool(setting, false));
 
         // Known override thrashing beyond MAX_OVERRIDE_CACHE_ENTRIES never evicts base profiles
         for i in 0..(MAX_OVERRIDE_CACHE_ENTRIES + 32) {
