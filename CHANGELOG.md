@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0] - Fewer slips and saved clicks in the planner
+
+### Added
+- **Search near the map**: Results close to the visible map come first. For this a rough map position (about 10 km) is sent to the public Photon and Nominatim services, never your GPS location (`brouter-ui`).
+- **Search with the keyboard**: Enter takes the first result, the arrow keys move through the list, and an empty planner starts in the first field (`brouter-ui`).
+- **Paste a position or map link**: The search and stop fields accept coordinates in all common notations, `geo:` links, and links from Google Maps, OpenStreetMap and Apple Maps. Short links do not work (`brouter-ui`).
+- **Last map area**: The planner opens at the last map area with the last chosen profile when the address contains neither (`brouter-ui`).
+- **Android Back button**: Back closes the planner panel instead of leaving the planner (`brouter-ui`).
+- **Tab names**: Tabs, bookmarks and history entries show the destination and length of the route (`brouter-ui`).
+
+### Changed
+- **All stops in view**: After choosing start and destination by search, the map shows all stops instead of only the last one (`brouter-ui`).
+- **Round trip length**: Typing replaces the old length, Enter generates, and comma and point both work. A length outside 2 to 300 km is explained instead of being changed silently (`brouter-ui`).
+- **Old numbers are dimmed**: While a new route is calculated, the numbers of the old one are dimmed (`brouter-ui`).
+
+### Fixed
+- **Accidental stops**: Clicking the map to close the layers menu, a popup or the search results no longer adds a stop, and a double-click only zooms (`brouter-ui`).
+- **Map holds still**: The map no longer moves when a route or the elevation profile opens, and no longer jumps to a late location. A view around your own position stays out of links after the dot is gone (`brouter-ui`).
+- **Half-typed stops**: Text typed for the next stop, and its results, stay when the plan changes (`brouter-ui`).
+- **Scrolling the stop list**: Swiping over the stop list on a phone scrolls it. Drag a stop by its circle to reorder (`brouter-ui`).
+- **Reloading**: Names of stops and pinned places stay after a reload. With imported GPX tracks, the browser asks before you leave the page; iPhones and iPads do not support this question (`brouter-ui`).
+- **Undo**: Ctrl+Z and Ctrl+Y work right after adding a place by search, and while a menu, checkbox or slider is focused (`brouter-ui`).
+- **Opened links**: Links pasted into the planner are no longer lost while the map zooms, and a link made on a big screen shows the whole route on a phone (`brouter-ui`).
+- **Lost connection**: A route that got lost with the connection is calculated again when the connection returns (`brouter-ui`).
+- **Start in Safari**: Safari downloads the app only once, which shortens the start on a slow line from 6.7 to 4.0 seconds. The map no longer stays empty when the stylesheet arrives late (`brouter-ui`).
+- **Covered controls on phones**: The zoom and location buttons no longer cover the list of map layers, and the departure time in the weather panel is shown in full, including AM/PM (`brouter-ui`).
+
 ## [1.3.1] - Faster routing with the same routes
 
 ### How much faster
