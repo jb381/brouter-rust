@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.0] - 2027-01-01
+
+**Dark mode, and routes closer to the original BRouter**
+
 ### Added
 - **Safety net for routing changes**: Tests now compare more than 400 routes with stored answers, check the cheapest route with a second search algorithm, and limit memory use. `scripts/compare_routes.sh` and a new workflow compare real routes between two versions (`brouter-server`).
 - **Tests for everything a change can break**: Stored answers of the original BRouter 1.7.10, a second evaluator for profiles, damaged map files, a full or slow server, and memory leaks (`brouter-server`).
@@ -479,7 +483,8 @@ Calculating a new route for the first time takes about as long as before.
   - Shareable URL hash permalinks, `AbortController` request cancellation, 50-step Undo/Redo, click-on-route via-point insertion, and drag-and-drop GPX reference overlay.
   - Self-hosted Leaflet 1.9.4 assets and pure inline SVG icons with zero external icon fonts or CDNs.
 
-[Unreleased]: https://github.com/jb381/brouter-rust/compare/v1.4.0...HEAD
+[Unreleased]: https://github.com/jb381/brouter-rust/compare/v1.5.0...HEAD
+[1.5.0]: https://github.com/jb381/brouter-rust/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/jb381/brouter-rust/compare/v1.3.1...v1.4.0
 [1.3.1]: https://github.com/jb381/brouter-rust/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/jb381/brouter-rust/compare/v1.2.0...v1.3.0
