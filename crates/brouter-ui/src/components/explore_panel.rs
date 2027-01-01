@@ -84,7 +84,7 @@ fn StopIcon(category: PoiCategory) -> impl IntoView {
         PoiCategory::Transport => IconTrain().into_any(),
         PoiCategory::Shelter => IconShelter().into_any(),
     };
-    view! { <span class="stop-icon" style:color=category.color()>{icon}</span> }
+    view! { <span class="stop-icon tint" style=format!("--tint:{};", category.color())>{icon}</span> }
 }
 
 #[component]
@@ -606,7 +606,7 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
                     // Green and red wind only while it is true for the route on the map.
                     let current = weather_current.get();
                     let wind_color = |kind: WindKind| {
-                        if current { format!("color:{};", kind.color()) } else { String::new() }
+                        if current { format!("--tint:{};", kind.color()) } else { String::new() }
                     };
                     let tz = state.tz_offset_east_min.get();
                     state.weather_report.with(|report_opt| {
@@ -646,7 +646,7 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
                                     <span class="weather-cp-eta">{eta}</span>
                                     <span class="weather-cp-cond">{cond_str}</span>
                                     <span class="weather-cp-rain">{cp_rain}</span>
-                                    <span class="weather-cp-wind" style=wcol>
+                                    <span class="weather-cp-wind tint" style=wcol>
                                         {cp_wind}
                                     </span>
                                 </button>
@@ -666,7 +666,7 @@ pub fn ExplorePanel(state: UiState) -> impl IntoView {
                                     </div>
                                     <div class="stat-box weather-wind-box">
                                         <div class="label">"Avg wind effect"</div>
-                                        <div class="val" style=wind_style>{wind_summary}</div>
+                                        <div class="val tint" style=wind_style>{wind_summary}</div>
                                     </div>
                                 </div>
                                 <div class="weather-checkpoints">

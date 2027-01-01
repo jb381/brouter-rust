@@ -521,7 +521,7 @@ pub fn ElevationChart(
                     })}
                     {move || state.weather_report.with(|rep_opt| rep_opt.as_ref().filter(|_| state.weather_is_current()).map(|rep| {
                         let kind = rep.overall_wind_kind();
-                        let style = format!("color:{}; border-color:{}33;", kind.color(), kind.color());
+                        let style = format!("--tint:{};", kind.color());
                         let text = format!(
                             "{:.0}–{:.0}°C · {}% rain · {}",
                             rep.min_temp_c,
@@ -530,7 +530,7 @@ pub fn ElevationChart(
                             kind.label(),
                         );
                         view! {
-                            <span class="ele-weather-badge" style=style title="Route weather & average wind effect">
+                            <span class="ele-weather-badge tint" style=style title="Route weather & average wind effect">
                                 {text}
                             </span>
                         }
@@ -928,9 +928,9 @@ pub fn ElevationChart(
                                                 <stop offset="100%" stop-color="#315bee" stop-opacity="0.03" />
                                             </linearGradient>
                                         </defs>
-                                        <line x1="0" y1=PAD_T x2=W y2=PAD_T stroke="#e2e8f0" stroke-width="1" vector-effect="non-scaling-stroke" />
-                                        <line x1="0" y1={PAD_T + plot_h * 0.5} x2=W y2={PAD_T + plot_h * 0.5} stroke="#e2e8f0" stroke-width="1" stroke-dasharray="4 4" vector-effect="non-scaling-stroke" />
-                                        <line x1="0" y1=bottom_y x2=W y2=bottom_y stroke="#cbd5e1" stroke-width="1" vector-effect="non-scaling-stroke" />
+                                        <line x1="0" y1=PAD_T x2=W y2=PAD_T stroke-width="1" vector-effect="non-scaling-stroke" />
+                                        <line x1="0" y1={PAD_T + plot_h * 0.5} x2=W y2={PAD_T + plot_h * 0.5} stroke-width="1" stroke-dasharray="4 4" vector-effect="non-scaling-stroke" />
+                                        <line x1="0" y1=bottom_y x2=W y2=bottom_y stroke-width="1" vector-effect="non-scaling-stroke" />
                                         <polygon points=area_pts fill="url(#eleFill)" />
                                         {colored_runs.into_iter().map(|(col, d)| view! {
                                             <path

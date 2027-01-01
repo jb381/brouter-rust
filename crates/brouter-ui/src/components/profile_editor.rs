@@ -108,7 +108,7 @@ pub fn ProfileEditorModal(
                         }
                     />
                     {move || state.editor_status.get().map(|st| view! {
-                        <div style="font-size:12px; font-weight:600; color:#b45309;">{st}</div>
+                        <div style="font-size:12px; font-weight:600; color:var(--warn);">{st}</div>
                     })}
                     <div class="btn-row" style="justify-content:flex-end;">
                         <button on:click=move |_| close_editor()>"Cancel"</button>

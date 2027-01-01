@@ -26,6 +26,7 @@ use crate::components::profile_editor::ProfileEditorModal;
 use crate::components::search_box::{SearchBox, focus_stop_field, touch_device};
 use crate::components::sidebar::{Sidebar, format_distance};
 use crate::components::squadrats_panel::SquadratsPopover;
+use crate::components::theme_toggle::ThemeToggle;
 use crate::last_used;
 use crate::map_bridge;
 use crate::parcours::{FreeLegKey, RaceTotals, SavedFreeLeg, compute_race_totals};
@@ -1456,6 +1457,7 @@ pub fn App() -> impl IntoView {
             // Main workspace: full-bleed map + bottom elevation drawer + collapsible planner
             <div class="workspace" inert=move || state.editor_open.get()>
                 <Sidebar state=state wasm_client=wasm_client close_ref=planner_close>
+                    <ThemeToggle />
                     <button class="nav-import" aria-label="Import" title="Import GPX parcours files, .rd5 routing tiles, or Squadrats .geojson / .kml"
                         on:click=move |_| {
                             if let Some(input) = gpx_input_ref.get() {
