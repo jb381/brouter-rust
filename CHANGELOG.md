@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Safety net for routing changes**: Tests now compare more than 400 routes with stored answers, check the cheapest route with a second search algorithm, and limit memory use. `scripts/compare_routes.sh` and a new workflow compare real routes between two versions (`brouter-server`).
 - **Tests for everything a change can break**: Stored answers of the original BRouter 1.7.10, a second evaluator for profiles, damaged map files, a full or slow server, and memory leaks (`brouter-server`).
 - **Speed check for pull requests**: `scripts/compare_routes.sh --speed` counts the instructions and memory that real routes need, and pull requests fail if they grow. The web app has a limit for its download size.
+- **Dark mode**: A button at the top of the planner switches between light and dark, including the map. The planner follows the system until you choose (`brouter-ui`).
 
 ### Changed
 - **Benchmarks measure routing**: The route benchmarks no longer measure cached answers, need a baseline to pass, and judge a change by its total time.
@@ -29,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Via points beside the route**: The profile setting `correctMisplacedViaPoints` had no effect. Now the route no longer turns back at a via point that is a little beside it, up to `correctMisplacedViaPointsDistance` (`brouter-core`).
 - **Settings for every profile**: Requests can set everything the engine knows, such as `profile:totalMass`, also for profiles that do not mention it. Before, such settings were ignored (`brouter-service`).
 - **Turn instructions for OruxMaps**: Most turns had the wrong symbol, for example "left" for a right turn (`brouter-core`).
+- **White text on a light button**: **+ Via-point** in the map popup, **Add** in the search results and the buttons for imported tracks became unreadable under the mouse (`brouter-ui`).
 
 ## [1.4.0] - 2026-12-31
 

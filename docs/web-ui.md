@@ -22,6 +22,10 @@ Open **Elevation** below the map. Drag across the graph to highlight a section o
 
 Climbs are listed above the graph and rated like [on Strava](https://support.strava.com/en-us/articles/15402015-how-does-strava-categorize-climbs): length in metres × average grade in percent must be above 8,000 for category 4, 16,000 for 3, 32,000 for 2, 64,000 for 1, and 80,000 for HC. A climb is a sustained rise of more than 2%. It ends at its best point once the route falls 15 m behind that grade. The start and end can therefore differ from named climbs elsewhere.
 
+### Dark mode
+
+The moon or sun button at the top of the planner switches between light and dark mode, including the map. Satellite pictures stay as they are. The planner follows your system until you choose the other mode. Switch back to the system's mode, and it follows the system again.
+
 ### Keyboard
 
 | Key | Action |

@@ -58,6 +58,9 @@
 
   const BASE_LAYER_KEY = "brouter_base_layer";
 
+  // style.css darkens these in dark mode. Satellite pictures stay as they are.
+  const MAP_TILES = "map-tiles";
+
   const LINE_CAPS = { lineJoin: "round", lineCap: "round", interactive: false };
   // The SVG layer extends 10% past the window, which shows while the map is being moved.
   const SELECTION_PADDING = 0.1;
@@ -577,15 +580,25 @@
   // Same visual language as Squadrats itself: one orange that gets stronger
   // inside the Yard, flat green for new route tiles, and thin lines only
   // around areas. Cells never get their own border, so the map stays readable.
-  const SQ_COLORS = {
-    visited: [255, 115, 0],
-    route: [0, 224, 112],
-    outline: "rgba(74, 58, 46, 0.62)",
-    grid: "rgba(54, 60, 92, 0.15)",
-    gridMajor: "rgba(54, 60, 92, 0.42)",
-    uber: "#8a5a00",
-    target: "#663399",
+  const SQ_FILLS = { visited: [255, 115, 0], route: [0, 224, 112] };
+  const SQ_LINES = {
+    light: {
+      outline: "rgba(74, 58, 46, 0.62)",
+      grid: "rgba(54, 60, 92, 0.15)",
+      gridMajor: "rgba(54, 60, 92, 0.42)",
+      uber: "#8a5a00",
+      target: "#663399",
+    },
+    dark: {
+      outline: "rgba(255, 226, 200, 0.62)",
+      grid: "rgba(214, 222, 255, 0.15)",
+      gridMajor: "rgba(214, 222, 255, 0.42)",
+      uber: "#e5b04a",
+      target: "#b794f0",
+    },
   };
+  const sqLines = () => SQ_LINES[document.documentElement.dataset.theme] || SQ_LINES.light;
+  window.addEventListener("themechange", () => repaintSquadrats());
 
   // Fills the cells of each layer ({ alpha, keep(key) }) in one color.
   // Returns whether the canvas contains any cell.
@@ -645,7 +658,7 @@
       if (!keys.has(tileKey((x + maxTile - 1) % maxTile, y))) rects.push(px, py + north, w, vh);
       if (!keys.has(tileKey((x + 1) % maxTile, y))) rects.push(px + size - w, py + north, w, vh);
     });
-    drawRectBatches(ctx, rects, SQ_COLORS.outline, false);
+    drawRectBatches(ctx, rects, sqLines().outline, false);
   }
 
   // `backdrop` marks Squadrats drawn underneath Squadratinhos: a pale area
@@ -664,11 +677,11 @@
     if (routeOnly) {
       if (!show_route_new || !route?.keys.size) return;
       const alpha = Math.min(.85, opacity * 1.9);
-      if (fillTiles(ctx, route, view, SQ_COLORS.route, [{ alpha }])) paintedRoutes.add(ctx.canvas);
+      if (fillTiles(ctx, route, view, SQ_FILLS.route, [{ alpha }])) paintedRoutes.add(ctx.canvas);
       return;
     }
     ctx.save();
-    fillTiles(ctx, visited, view, SQ_COLORS.visited, show_yard && !backdrop ? [
+    fillTiles(ctx, visited, view, SQ_FILLS.visited, show_yard && !backdrop ? [
       { alpha: opacity, keep: key => !yard.has(key) },
       // Like stacking two layers: clearly stronger at any opacity setting.
       { alpha: 1 - (1 - opacity) ** 2, keep: key => yard.has(key) },
@@ -682,7 +695,7 @@
       // Every eighth Squadratinho line is also a Squadrat boundary.
       for (const major of zoom === 17 ? [false, true] : [false]) {
         const wanted = index => zoom !== 17 || (index % 8 === 0) === major;
-        ctx.fillStyle = major ? SQ_COLORS.gridMajor : SQ_COLORS.grid;
+        ctx.fillStyle = major ? sqLines().gridMajor : sqLines().grid;
         ctx.beginPath();
         for (let i = 0; i < cols; i++) if (wanted(x0 + i)) ctx.rect(i * size, 0, 1, 256);
         for (let i = 0; i < rows; i++) if (wanted(y0 + i)) ctx.rect(0, i * size, 256, 1);
@@ -698,7 +711,7 @@
         frames.push(x * size - left + 1.5, y * size - top + 1.5, size - 3, size - 3);
       });
       ctx.setLineDash([4, 3]);
-      drawRectBatches(ctx, frames, SQ_COLORS.target, true, 1.5);
+      drawRectBatches(ctx, frames, sqLines().target, true, 1.5);
       ctx.setLineDash([]);
     }
     if (show_uber && uber && uber.size > 0) {
@@ -707,7 +720,7 @@
       const px = uber.x * size - left, py = uber.y * size - top;
       if (px + span >= 0 && px <= 256 && py + span >= 0 && py <= 256) {
         ctx.lineWidth = w;
-        ctx.strokeStyle = SQ_COLORS.uber;
+        ctx.strokeStyle = sqLines().uber;
         ctx.strokeRect(px + w / 2, py + w / 2, span - w, span - w);
       }
     }
@@ -1365,13 +1378,14 @@
       if (typeof L === "undefined") {
         container.textContent = "Map failed to load: Leaflet library unavailable.";
         container.style.padding = "24px";
-        container.style.color = "#b91c1c";
+        container.style.color = "var(--danger)";
         return;
       }
       teardownMap();
 
       const osmDe = attachTileErrorHandler(
         L.tileLayer("https://tile.openstreetmap.de/{z}/{x}/{y}.png", {
+          className: MAP_TILES,
           maxNativeZoom: 18,
           maxZoom: 19,
           attribution:
@@ -1381,6 +1395,7 @@
       );
       const osm = attachTileErrorHandler(
         L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+          className: MAP_TILES,
           maxZoom: 19,
           attribution: "&copy; OpenStreetMap contributors",
         }),
@@ -1390,6 +1405,7 @@
         L.tileLayer(
           "https://{s}.tile-cyclosm.openstreetmap.fr/cyclosm/{z}/{x}/{y}.png",
           {
+            className: MAP_TILES,
             maxZoom: 20,
             attribution: "&copy; CyclOSM &amp; OpenStreetMap contributors",
           }
@@ -1398,6 +1414,7 @@
       );
       const topo = attachTileErrorHandler(
         L.tileLayer("https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png", {
+          className: MAP_TILES,
           maxNativeZoom: 17,
           maxZoom: 19,
           attribution: "&copy; OpenTopoMap &amp; OpenStreetMap contributors",
@@ -1681,10 +1698,10 @@
       nogos.forEach((n, idx) => {
         const circle = L.circle([n.lat, n.lon], {
           radius: n.radius,
-          color: "#dc2626",
+          color: "#ef4444",
           fillColor: "#ef4444",
-          fillOpacity: 0.24,
-          weight: 2,
+          fillOpacity: 0.3,
+          weight: 3,
           dashArray: "6 4",
           renderer: vectorRenderer,
         }).addTo(nogoLayer);
@@ -1703,10 +1720,10 @@
       polys.forEach((p, idx) => {
         if (!p.points || p.points.length < 3) return;
         const poly = L.polygon(toLatLngs(p.points), {
-          color: "#b91c1c",
+          color: "#ef4444",
           fillColor: "#ef4444",
-          fillOpacity: 0.24,
-          weight: 2,
+          fillOpacity: 0.3,
+          weight: 3,
           dashArray: "6 4",
           renderer: vectorRenderer,
         }).addTo(nogoPolygonLayer);
@@ -1995,14 +2012,12 @@
           tip = `<strong>Leg ${legNum}: ${legTitle}</strong><br/>${formatDistJs(leg.distance_m)} · +${leg.ascent_m} m · ${escapeHtml(leg.profile)} (click to edit)`;
         } else {
           // Subtle dotted connector showing unplanned gap between consecutive mandatory segments
-          L.polyline(latlngs, {
-            color: "#64748b",
-            weight: 2.5,
-            opacity: 0.65,
-            dashArray: "5 8",
-            interactive: false,
-            renderer: vectorRenderer,
-          }).addTo(savedLegsLayer);
+          addCasedLine(
+            savedLegsLayer,
+            latlngs,
+            { weight: 5, opacity: 0.7, dashArray: "5 8" },
+            { color: "#64748b", weight: 2.5, opacity: 0.9, dashArray: "5 8" }
+          );
           tip = `<strong>Unplanned Leg ${legNum}: ${legTitle}</strong><br/>Click to plan this free leg`;
         }
 
@@ -2140,9 +2155,9 @@
         // Rotate arrow toward direction wind blows TO (wind_from + 180 deg)
         const blowTo = ((wp.wind_from_deg || 0) + 180) % 360;
         const col = wp.wind_color || "#475569";
-        const html = `<div class="weather-pin-inner" style="border-color:${escapeHtml(col)}">
+        const html = `<div class="weather-pin-inner tint" style="--tint:${escapeHtml(col)}">
           <span class="weather-pin-temp">${Math.round(wp.temp_c)}°</span>
-          <span class="weather-pin-arrow" style="color:${escapeHtml(col)};transform:rotate(${Math.round(blowTo)}deg)">↑</span>
+          <span class="weather-pin-arrow" style="transform:rotate(${Math.round(blowTo)}deg)">↑</span>
         </div>`;
         const icon = L.divIcon({
           className: "brouter-weather-icon",

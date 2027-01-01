@@ -91,7 +91,7 @@ fn BreakdownBar(title: &'static str, items: Vec<TagShare>) -> impl IntoView {
             <div class="breakdown-bar" role="img" aria-label=title>
                 {items.iter().map(|it| {
                     let w = format!("{:.2}%", it.percent.max(0.5));
-                    let style = format!("width:{w}; background:{};", it.color);
+                    let style = format!("width:{w}; --tint:{};", it.color);
                     let tip = format!("{}: {:.1}% ({})", tag_name(&it.label), it.percent, short_distance(it.distance_m));
                     view! { <div class="breakdown-seg" style=style title=tip></div> }
                 }).collect_view()}
@@ -99,7 +99,7 @@ fn BreakdownBar(title: &'static str, items: Vec<TagShare>) -> impl IntoView {
             // Safari hides a list without bullets from VoiceOver unless the role says so.
             <ul class="breakdown-legend" role="list">
                 {items.into_iter().map(|it| {
-                    let dot_style = format!("background:{};", it.color);
+                    let dot_style = format!("--tint:{};", it.color);
                     let distance = short_distance(it.distance_m);
                     let share = if it.percent < 1.0 {
                         "<1%".to_owned()

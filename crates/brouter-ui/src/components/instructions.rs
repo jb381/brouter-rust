@@ -226,7 +226,7 @@ pub fn DataTab(
                     let limit_mb = MAX_WASM_TILES_BYTES as f64 / 1_048_576.0;
                     let warn = total_bytes > WARN_WASM_TILES_BYTES;
                     Some(view! {
-                        <p class="hint-sub" style=if warn { "margin-top:4px; color:#b45309; font-weight:600;" } else { "margin-top:4px;" }>
+                        <p class="hint-sub" style=if warn { "margin-top:4px; color:var(--warn); font-weight:600;" } else { "margin-top:4px;" }>
                             {format!("{used_mb:.1} of {limit_mb:.0} MB used")}
                         </p>
                     })

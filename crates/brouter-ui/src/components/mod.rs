@@ -10,5 +10,6 @@ pub mod profile_settings;
 pub mod search_box;
 pub mod sidebar;
 pub mod squadrats_panel;
+pub mod theme_toggle;
 pub mod version_footer;
 pub mod waypoint_list;

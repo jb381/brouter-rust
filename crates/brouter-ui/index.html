@@ -6,6 +6,41 @@
   <title>BRouter.courses · Route planner</title>
   <meta name="theme-color" content="#ffffff" />
   <script>
+    // Runs before the first paint, so the page never flashes in the wrong colors.
+    (function () {
+      var KEY = "brouter_theme";
+      var root = document.documentElement;
+      var system = matchMedia("(prefers-color-scheme: dark)");
+      var choice;
+      function load() {
+        try { choice = localStorage.getItem(KEY); } catch (err) { choice = null; }
+      }
+      function apply() {
+        var dark = choice === "dark" || (choice !== "light" && system.matches);
+        root.dataset.theme = dark ? "dark" : "light";
+        document.querySelector('meta[name="theme-color"]').content = dark ? "#1b222b" : "#ffffff";
+        dispatchEvent(new Event("themechange"));
+      }
+      window.__brouterToggleTheme = function () {
+        var dark = root.dataset.theme !== "dark";
+        // Back at the system's theme, the page follows the system again.
+        choice = dark === system.matches ? null : dark ? "dark" : "light";
+        try {
+          if (choice) localStorage.setItem(KEY, choice);
+          else localStorage.removeItem(KEY);
+        } catch (err) { /* Blocked or full storage only means the choice is not remembered. */ }
+        apply();
+      };
+      system.addEventListener("change", apply);
+      // Another tab has changed it.
+      addEventListener("storage", function (ev) {
+        if (ev.key === KEY || ev.key === null) { load(); apply(); }
+      });
+      load();
+      apply();
+    })();
+  </script>
+  <script>
     (function () {
       function early(path) {
         try {
@@ -49,6 +84,11 @@
       font: 600 13px/1.4 Inter, system-ui, sans-serif; cursor: pointer;
     }
     #boot-shell #boot-retry:hover { background: #f4f6f7; }
+    [data-theme="dark"] #boot-shell { background: #22282d; color: #e4e9ee; }
+    [data-theme="dark"] #boot-shell .boot-status { color: #a3b0bd; }
+    [data-theme="dark"] #boot-shell.boot-error .boot-status { border-color: #8a434c; background: #42232a; color: #ffb3b3; }
+    [data-theme="dark"] #boot-shell #boot-retry { border-color: #4a5664; background: #1b222b; color: #e4e9ee; }
+    [data-theme="dark"] #boot-shell #boot-retry:hover { background: #262f3a; }
     #boot-shell #boot-retry:focus-visible { outline: 3px solid #6b90ff; outline-offset: 2px; }
     /* Leaflet measures the map when it starts, and Safari may still be loading style.css then. */
     #brouter-map { position: absolute; inset: 0; }
