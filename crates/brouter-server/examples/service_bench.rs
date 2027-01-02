@@ -1012,7 +1012,7 @@ fn run_duplicate_burst_cold(
     let delta = StatsDelta::between(before, service.cache_stats());
     let execs = profiles.executions().saturating_sub(exec_before);
     let ok_requests = latencies.len();
-    let coalescing_ratio = (execs > 0 && ok_requests > 0).then(|| ok_requests as f64 / execs as f64);
+    let coalescing_ratio = (execs > 0 && ok_requests > 0).then_some(ok_requests as f64 / execs as f64);
     summarize_scenario(ScenarioRun {
         scenario: "duplicate_burst_cold",
         threads,
