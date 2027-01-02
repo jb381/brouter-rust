@@ -2110,6 +2110,8 @@ button.tools-toggle[aria-expanded="true"] { color: white; background: var(--acce
 /* Route totals stay in view. Put the most frequent ride actions within thumb reach. */
 @media (max-width: 768px), (max-height: 560px) {
   .elevation-drawer { height: auto; padding-bottom: env(safe-area-inset-bottom); box-shadow: 0 -3px 14px #16213a12; }
+  #brouter-map .leaflet-control-layers { line-height: 1.6; }
+  #brouter-map .leaflet-control-layers-expanded { padding: 10px 14px; }
   .elevation-header { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0; padding: 0; border: 0; }
   .route-actions { grid-row: 1; padding: 6px 10px; gap: 6px; border-bottom: 1px solid var(--border); }
   .nav-stats { flex: 1; gap: 4px; }
