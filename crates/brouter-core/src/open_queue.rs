@@ -9,15 +9,34 @@ use std::collections::BinaryHeap;
 const WINDOW: usize = 1 << 14;
 const WINDOW_MASK: usize = WINDOW - 1;
 const BIT_WORDS: usize = WINDOW / 64;
+const SUMMARY_WORDS: usize = BIT_WORDS / 64;
+const LAZY_BUCKET_THRESHOLD: usize = 512;
+const LAZY_PROMOTE_COUNT: usize = 256;
 const EMPTY: u32 = u32::MAX;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Bucket {
+    head: u32,
+    tail: u32,
+}
+
+impl Bucket {
+    const EMPTY: Self = Self {
+        head: EMPTY,
+        tail: EMPTY,
+    };
+}
+
+const _: () = assert!(std::mem::size_of::<Bucket>() == 8);
 
 #[derive(Debug, Clone, Copy, Default)]
 struct Entry {
-    f_cost: i32,
     seq: u32,
-    payload: u64,
     next: u32,
+    payload: u64,
 }
+
+const _: () = assert!(std::mem::size_of::<Entry>() == 16);
 
 #[inline]
 fn encode_key(f_cost: i32, seq: u32) -> u64 {
@@ -49,9 +68,9 @@ fn residue(f: i64) -> usize {
 /// arbitrary `i32` costs remain supported.
 #[derive(Debug)]
 pub(crate) struct OpenQueue {
-    head: Vec<u32>,
-    tail: Vec<u32>,
+    buckets: Vec<Bucket>,
     bits: Vec<u64>,
+    summary: [u64; SUMMARY_WORDS],
     entries: Vec<Entry>,
     free: u32,
     overflow: BinaryHeap<Reverse<(u64, u64)>>,
@@ -62,9 +81,9 @@ pub(crate) struct OpenQueue {
 impl Default for OpenQueue {
     fn default() -> Self {
         Self {
-            head: Vec::new(),
-            tail: Vec::new(),
+            buckets: Vec::new(),
             bits: Vec::new(),
+            summary: [0; SUMMARY_WORDS],
             entries: Vec::new(),
             free: EMPTY,
             overflow: BinaryHeap::new(),
@@ -77,18 +96,30 @@ impl Default for OpenQueue {
 impl OpenQueue {
     #[inline]
     fn init_buckets(&mut self) {
-        if self.head.is_empty() {
-            self.head = vec![EMPTY; WINDOW];
-            self.tail = vec![EMPTY; WINDOW];
+        if self.buckets.is_empty() {
+            self.buckets = vec![Bucket::EMPTY; WINDOW];
             self.bits = vec![0; BIT_WORDS];
+            self.summary = [0; SUMMARY_WORDS];
         }
     }
 
     pub(crate) fn clear(&mut self) {
-        if !self.head.is_empty() {
-            self.head.fill(EMPTY);
-            self.tail.fill(EMPTY);
-            self.bits.fill(0);
+        if !self.buckets.is_empty() {
+            for si in 0..SUMMARY_WORDS {
+                let mut s = self.summary[si];
+                while s != 0 {
+                    let word = si * 64 + s.trailing_zeros() as usize;
+                    let mut hits = self.bits[word];
+                    while hits != 0 {
+                        let b = word * 64 + hits.trailing_zeros() as usize;
+                        self.buckets[b] = Bucket::EMPTY;
+                        hits &= hits - 1;
+                    }
+                    self.bits[word] = 0;
+                    s &= s - 1;
+                }
+                self.summary[si] = 0;
+            }
         }
         self.entries.clear();
         self.free = EMPTY;
@@ -99,12 +130,22 @@ impl OpenQueue {
 
     /// Grows the backing storage to hold at least `total` entries.
     pub(crate) fn ensure_capacity(&mut self, total: usize) {
-        self.init_buckets();
-        self.entries.reserve(total.saturating_sub(self.entries.len()));
+        if total > LAZY_BUCKET_THRESHOLD {
+            self.init_buckets();
+        }
+        if !self.buckets.is_empty() {
+            self.entries.reserve(total.saturating_sub(self.entries.len()));
+        }
     }
 
     #[inline]
-    fn alloc_entry(&mut self, f_cost: i32, seq: u32, payload: u64) -> u32 {
+    fn bucket_f_cost(&self, bucket: usize) -> i32 {
+        let delta = bucket.wrapping_sub(residue(self.cursor)) & WINDOW_MASK;
+        (self.cursor + delta as i64) as i32
+    }
+
+    #[inline]
+    fn alloc_entry(&mut self, seq: u32, payload: u64) -> u32 {
         let idx = if self.free != EMPTY {
             let idx = self.free;
             self.free = self.entries[idx as usize].next;
@@ -115,10 +156,9 @@ impl OpenQueue {
             idx
         };
         self.entries[idx as usize] = Entry {
-            f_cost,
             seq,
-            payload,
             next: EMPTY,
+            payload,
         };
         idx
     }
@@ -131,27 +171,37 @@ impl OpenQueue {
 
     #[inline]
     fn set_bit(&mut self, bucket: usize) {
-        self.bits[bucket >> 6] |= 1u64 << (bucket & 63);
+        let word = bucket >> 6;
+        let prev = self.bits[word];
+        self.bits[word] = prev | (1u64 << (bucket & 63));
+        if prev == 0 {
+            self.summary[word >> 6] |= 1u64 << (word & 63);
+        }
     }
 
     #[inline]
     fn clear_bit(&mut self, bucket: usize) {
-        self.bits[bucket >> 6] &= !(1u64 << (bucket & 63));
+        let word = bucket >> 6;
+        let next = self.bits[word] & !(1u64 << (bucket & 63));
+        self.bits[word] = next;
+        if next == 0 {
+            self.summary[word >> 6] &= !(1u64 << (word & 63));
+        }
     }
 
     #[inline]
     fn evacuate_bucket(&mut self, bucket: usize) {
-        let mut idx = self.head[bucket];
+        let mut idx = self.buckets[bucket].head;
         if idx == EMPTY {
             return;
         }
-        self.head[bucket] = EMPTY;
-        self.tail[bucket] = EMPTY;
+        let f_cost = self.bucket_f_cost(bucket);
+        self.buckets[bucket] = Bucket::EMPTY;
         self.clear_bit(bucket);
         while idx != EMPTY {
             let entry = self.entries[idx as usize];
             self.overflow
-                .push(Reverse((encode_key(entry.f_cost, entry.seq), entry.payload)));
+                .push(Reverse((encode_key(f_cost, entry.seq), entry.payload)));
             let next = entry.next;
             self.free_entry(idx);
             idx = next;
@@ -163,9 +213,21 @@ impl OpenQueue {
         let mut remaining = len;
         let mut pos = start & WINDOW_MASK;
         while remaining > 0 {
+            let sum_idx = pos >> 12;
+            if self.summary[sum_idx] == 0 {
+                let skip = (4096 - (pos & 4095)).min(remaining);
+                pos = (pos + skip) & WINDOW_MASK;
+                remaining -= skip;
+                continue;
+            }
             let word = pos >> 6;
             let bit = pos & 63;
             let take = (64 - bit).min(remaining);
+            if (self.summary[sum_idx] & (1u64 << (word & 63))) == 0 {
+                pos = (pos + take) & WINDOW_MASK;
+                remaining -= take;
+                continue;
+            }
             let mask = if take == 64 {
                 u64::MAX
             } else {
@@ -184,18 +246,26 @@ impl OpenQueue {
 
     #[inline]
     fn evacuate_all(&mut self) {
-        for word in 0..BIT_WORDS {
-            let mut hits = self.bits[word];
-            while hits != 0 {
-                let b = word * 64 + hits.trailing_zeros() as usize;
-                self.evacuate_bucket(b);
-                hits &= hits - 1;
+        for si in 0..SUMMARY_WORDS {
+            let mut s = self.summary[si];
+            while s != 0 {
+                let word = si * 64 + s.trailing_zeros() as usize;
+                let mut hits = self.bits[word];
+                while hits != 0 {
+                    let b = word * 64 + hits.trailing_zeros() as usize;
+                    self.evacuate_bucket(b);
+                    hits &= hits - 1;
+                }
+                s &= s - 1;
             }
         }
     }
 
     #[inline]
     fn find_next_bucket(&self) -> Option<usize> {
+        if self.buckets.is_empty() {
+            return None;
+        }
         let start = residue(self.cursor);
         let start_word = start >> 6;
         let start_bit = start & 63;
@@ -203,10 +273,28 @@ impl OpenQueue {
         if first != 0 {
             return Some(start_word * 64 + first.trailing_zeros() as usize);
         }
-        for word in (start_word + 1..BIT_WORDS).chain(0..start_word) {
-            let bits = self.bits[word];
-            if bits != 0 {
-                return Some(word * 64 + bits.trailing_zeros() as usize);
+        let start_sum = start_word >> 6;
+        let start_sum_bit = start_word & 63;
+        if start_sum_bit < 63 {
+            let s = self.summary[start_sum] & (!0u64 << (start_sum_bit + 1));
+            if s != 0 {
+                let w = start_sum * 64 + s.trailing_zeros() as usize;
+                return Some(w * 64 + self.bits[w].trailing_zeros() as usize);
+            }
+        }
+        for off in 1..SUMMARY_WORDS {
+            let si = (start_sum + off) & (SUMMARY_WORDS - 1);
+            let s = self.summary[si];
+            if s != 0 {
+                let w = si * 64 + s.trailing_zeros() as usize;
+                return Some(w * 64 + self.bits[w].trailing_zeros() as usize);
+            }
+        }
+        if start_sum_bit > 0 {
+            let s = self.summary[start_sum] & ((1u64 << start_sum_bit) - 1);
+            if s != 0 {
+                let w = start_sum * 64 + s.trailing_zeros() as usize;
+                return Some(w * 64 + self.bits[w].trailing_zeros() as usize);
             }
         }
         if start_bit > 0 {
@@ -220,8 +308,21 @@ impl OpenQueue {
 
     #[inline]
     pub(crate) fn push(&mut self, f_cost: i32, seq: u32, payload: u64) {
-        if self.head.is_empty() {
-            self.init_buckets();
+        if self.buckets.is_empty() {
+            if self.count >= LAZY_PROMOTE_COUNT {
+                self.init_buckets();
+            } else {
+                let f = i64::from(f_cost);
+                self.cursor = if self.count == 0 {
+                    f
+                } else {
+                    self.cursor.min(f)
+                };
+                self.overflow
+                    .push(Reverse((encode_key(f_cost, seq), payload)));
+                self.count += 1;
+                return;
+            }
         }
         if self.count == 0 {
             self.cursor = i64::from(f_cost);
@@ -238,16 +339,18 @@ impl OpenQueue {
         let f = i64::from(f_cost);
         if f - self.cursor < WINDOW as i64 {
             let bucket = residue(f);
-            let eidx = self.alloc_entry(f_cost, seq, payload);
-            let tail = self.tail[bucket];
+            let eidx = self.alloc_entry(seq, payload);
+            let tail = self.buckets[bucket].tail;
             if tail == EMPTY {
-                self.head[bucket] = eidx;
-                self.tail[bucket] = eidx;
+                self.buckets[bucket] = Bucket {
+                    head: eidx,
+                    tail: eidx,
+                };
                 self.set_bit(bucket);
             } else {
                 debug_assert!(self.entries[tail as usize].seq < seq, "seq must increase");
                 self.entries[tail as usize].next = eidx;
-                self.tail[bucket] = eidx;
+                self.buckets[bucket].tail = eidx;
             }
         } else {
             self.overflow
@@ -263,29 +366,31 @@ impl OpenQueue {
             return None;
         }
         if let Some(bucket) = self.find_next_bucket() {
-            let eidx = self.head[bucket];
+            let f_cost = self.bucket_f_cost(bucket);
+            let eidx = self.buckets[bucket].head;
             let entry = self.entries[eidx as usize];
-            let bucket_key = encode_key(entry.f_cost, entry.seq);
+            let bucket_key = encode_key(f_cost, entry.seq);
             let take_bucket = match self.overflow.peek() {
                 Some(Reverse((overflow_key, _))) => bucket_key <= *overflow_key,
                 None => true,
             };
             if take_bucket {
                 let next = entry.next;
-                self.head[bucket] = next;
                 if next == EMPTY {
-                    self.tail[bucket] = EMPTY;
+                    self.buckets[bucket] = Bucket::EMPTY;
                     self.clear_bit(bucket);
+                } else {
+                    self.buckets[bucket].head = next;
                 }
                 self.free_entry(eidx);
-                self.cursor = i64::from(entry.f_cost);
+                self.cursor = i64::from(f_cost);
                 self.count -= 1;
                 return Some(entry.payload);
             }
         }
         let Reverse((key, payload)) = self.overflow.pop()?;
         let f = i64::from(decode_f_cost(key));
-        if f < self.cursor {
+        if f < self.cursor && !self.buckets.is_empty() {
             let d = self.cursor - f;
             let old_upper = self.cursor + WINDOW as i64;
             if d >= WINDOW as i64 {
@@ -317,6 +422,7 @@ mod tests {
             (i32::MAX, 9),
         ];
         let mut queue = OpenQueue::default();
+        queue.ensure_capacity(1024);
         let mut push_order: Vec<usize> = (0..cases.len()).collect();
         push_order.sort_by_key(|&i| (Reverse(cases[i].0), cases[i].1));
         for i in push_order {
@@ -383,6 +489,7 @@ mod tests {
     #[test]
     fn window_wrap_and_cursor_regression() {
         let mut queue = OpenQueue::default();
+        queue.ensure_capacity(1024);
         let mut reference = std::collections::BTreeMap::new();
         let mut seq = 0u32;
         for base in [100_000i32, -100_000, 0, 1 << 23] {
@@ -404,5 +511,109 @@ mod tests {
             assert_eq!(queue.pop(), Some(v));
         }
         assert_eq!(queue.pop(), None);
+    }
+
+    #[test]
+    fn reconstructs_negative_zero_and_extreme_bucket_costs() {
+        let mut queue = OpenQueue::default();
+        queue.ensure_capacity(1024);
+        let mut reference = std::collections::BTreeMap::new();
+        let mut seq = 0u32;
+
+        // Exercise bucket reconstruction near i32::MIN, across 0, and near i32::MAX,
+        // including cursor regression that triggers evacuate_bucket on bucketed entries.
+        let bases = [
+            i32::MIN,
+            i32::MIN + 100,
+            -(WINDOW as i32 / 2),
+            -100,
+            0,
+            i32::MAX - (WINDOW as i32 - 1),
+            i32::MAX - 100,
+        ];
+        for base in bases {
+            queue.clear();
+            reference.clear();
+            for offset in [0i32, 1, 63, 64, 4095, 4096, WINDOW as i32 / 2, WINDOW as i32 - 1] {
+                if let Some(cost) = base.checked_add(offset) {
+                    queue.push(cost, seq, u64::from(seq));
+                    reference.insert((cost, seq), u64::from(seq));
+                    seq += 1;
+                }
+            }
+            if let Some(back) = base.checked_sub(73) {
+                // Moves cursor backwards so top buckets must evacuate with reconstructed costs.
+                queue.push(back, seq, u64::from(seq));
+                reference.insert((back, seq), u64::from(seq));
+                seq += 1;
+            }
+            while let Some((_, v)) = reference.pop_first() {
+                assert_eq!(queue.pop(), Some(v));
+            }
+            assert_eq!(queue.pop(), None);
+        }
+    }
+
+    #[test]
+    fn lazy_allocation_skips_buckets_for_small_searches() {
+        let mut queue = OpenQueue::default();
+        queue.ensure_capacity(500);
+        assert!(queue.buckets.is_empty());
+        assert!(queue.bits.is_empty());
+
+        let mut reference = std::collections::BTreeMap::new();
+        for seq in 0..LAZY_PROMOTE_COUNT as u32 {
+            let cost = (seq as i32 * 37) % 1000 - 500;
+            queue.push(cost, seq, u64::from(seq));
+            reference.insert((cost, seq), u64::from(seq));
+        }
+        assert!(queue.buckets.is_empty());
+        assert!(queue.bits.is_empty());
+
+        for _ in 0..64 {
+            assert_eq!(queue.pop(), reference.pop_first().map(|(_, v)| v));
+        }
+        queue.clear();
+        assert!(queue.buckets.is_empty());
+        assert_eq!(queue.summary, [0; SUMMARY_WORDS]);
+        assert_eq!(queue.pop(), None);
+
+        // Exceeding LAZY_PROMOTE_COUNT lazily allocates buckets and preserves ordering.
+        reference.clear();
+        for seq in 0..(LAZY_PROMOTE_COUNT as u32 + 50) {
+            let cost = (seq as i32 * 53) % 2000 - 1000;
+            queue.push(cost, seq, u64::from(seq));
+            reference.insert((cost, seq), u64::from(seq));
+        }
+        assert!(!queue.buckets.is_empty());
+        while let Some((_, v)) = reference.pop_first() {
+            assert_eq!(queue.pop(), Some(v));
+        }
+        assert_eq!(queue.pop(), None);
+    }
+
+    #[test]
+    fn clear_resets_summary_bits_and_buckets() {
+        let mut queue = OpenQueue::default();
+        queue.ensure_capacity(1024);
+        for (i, cost) in [0i32, 1, 63, 64, 4095, 4096, 8192, 16383].into_iter().enumerate() {
+            queue.push(cost, i as u32, i as u64);
+        }
+        assert!(queue.summary.iter().any(|&w| w != 0));
+        queue.clear();
+        assert_eq!(queue.summary, [0; SUMMARY_WORDS]);
+        assert!(queue.bits.iter().all(|&w| w == 0));
+        assert!(queue.buckets.iter().all(|&b| b == Bucket::EMPTY));
+        assert_eq!(queue.pop(), None);
+    }
+
+    #[test]
+    fn unaligned_regression_evacuates_next_summary_block() {
+        let mut q = OpenQueue::default();
+        q.ensure_capacity(1024);
+        q.push(8000, 0, 0);
+        q.push(WINDOW as i32 + 4100, 1, 1);
+        q.push(100, 2, 2); // evacuates residues [100, 8000); summary block 0 is empty
+        assert_eq!([q.pop(), q.pop(), q.pop(), q.pop()], [Some(2), Some(0), Some(1), None]);
     }
 }
