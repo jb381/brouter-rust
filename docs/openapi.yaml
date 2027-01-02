@@ -86,7 +86,7 @@ paths:
         '500':
           $ref: '#/components/responses/PlainTextError'
         '503':
-          $ref: '#/components/responses/PlainTextError'
+          $ref: '#/components/responses/ServiceUnavailableError'
 
     post:
       tags: [Routing]
@@ -94,7 +94,8 @@ paths:
       summary: Compute a route with merged query and form-urlencoded parameters (POST)
       description: |
         Accepts every `GET /brouter` parameter in the query string, an optional
-        `application/x-www-form-urlencoded` body (up to 1 MB), or any mix of both.
+        `application/x-www-form-urlencoded` body (up to 1 MB, max 256 parameters, max
+        256-byte decoded keys), or any mix of both.
         When a parameter appears in both places, the body value wins. After merging,
         `lonlats` and `profile` are required.
       parameters:
@@ -118,7 +119,7 @@ paths:
         '500':
           $ref: '#/components/responses/PlainTextError'
         '503':
-          $ref: '#/components/responses/PlainTextError'
+          $ref: '#/components/responses/ServiceUnavailableError'
 
     put:
       tags: [Routing]
@@ -146,7 +147,7 @@ paths:
         '500':
           $ref: '#/components/responses/PlainTextError'
         '503':
-          $ref: '#/components/responses/PlainTextError'
+          $ref: '#/components/responses/ServiceUnavailableError'
 
   /brouter/profile:
     post:
@@ -193,6 +194,12 @@ paths:
                 $ref: '#/components/schemas/ProfileUploadError'
         '503':
           description: Server busy or shutting down
+          headers:
+            Retry-After:
+              description: Suggested delay in seconds before retrying (`2` when busy, `5` when shutting down)
+              schema:
+                type: integer
+                minimum: 1
           content:
             application/json:
               schema:
@@ -245,6 +252,12 @@ paths:
                 $ref: '#/components/schemas/ProfileUploadError'
         '503':
           description: Server busy or shutting down
+          headers:
+            Retry-After:
+              description: Suggested delay in seconds before retrying (`2` when busy, `5` when shutting down)
+              schema:
+                type: integer
+                minimum: 1
           content:
             application/json:
               schema:
@@ -431,7 +444,7 @@ paths:
         '413':
           $ref: '#/components/responses/PlainTextError'
         '503':
-          $ref: '#/components/responses/PlainTextError'
+          $ref: '#/components/responses/ServiceUnavailableError'
     get:
       tags: [Meta]
       operationId: mcpStreamableHttpGet
@@ -472,7 +485,7 @@ paths:
         '405':
           $ref: '#/components/responses/PlainTextError'
         '503':
-          $ref: '#/components/responses/PlainTextError'
+          $ref: '#/components/responses/ServiceUnavailableError'
     delete:
       tags: [Meta]
       operationId: mcpStreamableHttpDelete
@@ -500,7 +513,7 @@ paths:
         '405':
           $ref: '#/components/responses/PlainTextError'
         '503':
-          $ref: '#/components/responses/PlainTextError'
+          $ref: '#/components/responses/ServiceUnavailableError'
 
   /robots.txt:
     get:
@@ -786,6 +799,20 @@ components:
           schema:
             type: string
           example: "operation killed by thread-priority-watchdog after timeout\n"
+
+    ServiceUnavailableError:
+      description: Server busy or shutting down
+      headers:
+        Retry-After:
+          description: Suggested delay in seconds before retrying (`2` when busy, `5` when shutting down)
+          schema:
+            type: integer
+            minimum: 1
+      content:
+        text/plain:
+          schema:
+            type: string
+          example: "server busy, try again shortly\n"
 
   securitySchemes:
     McpBearerAuth:

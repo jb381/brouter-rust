@@ -20,6 +20,8 @@ brouter-service.workspace = true
 brouter-map-creator.workspace = true
 brouter-mcp.workspace = true
 axum.workspace = true
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["http1", "server", "server-graceful", "service", "tokio"] }
 reqwest.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true

@@ -12,7 +12,8 @@ use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::header::{
     ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_ENCODING,
-    CONTENT_LENGTH, CONTENT_TYPE, REFERRER_POLICY, VARY, WWW_AUTHENTICATE, X_CONTENT_TYPE_OPTIONS,
+    CONTENT_LENGTH, CONTENT_TYPE, REFERRER_POLICY, RETRY_AFTER, VARY, WWW_AUTHENTICATE,
+    X_CONTENT_TYPE_OPTIONS,
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
@@ -40,7 +41,7 @@ use tower_http::services::ServeDir;
 use tower_http::trace::TraceLayer;
 
 use crate::docs::API_DOCS_HTML;
-use crate::params::{parse_form_urlencoded_into, parse_route_params};
+use crate::params::{parse_route_params, try_parse_form_urlencoded_into};
 
 /// Embedded OpenAPI 3.1 YAML specification served at `GET /api/openapi.yaml`.
 pub const OPENAPI_YAML: &str = include_str!("../../../docs/openapi.yaml");
@@ -276,7 +277,12 @@ async fn mcp_guard_middleware(
     next: Next,
 ) -> Response {
     if guard.shutdown_ct.is_cancelled() {
-        return (StatusCode::SERVICE_UNAVAILABLE, "server shutting down\n").into_response();
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(RETRY_AFTER, "5")],
+            "server shutting down\n",
+        )
+            .into_response();
     }
     // Allow CORS preflight OPTIONS without auth; enforce Bearer auth on actual MCP calls
     if req.method() != Method::OPTIONS
@@ -317,7 +323,12 @@ async fn mcp_guard_middleware(
         let bytes = tokio::select! {
             biased;
             () = guard.shutdown_ct.cancelled() => {
-                return (StatusCode::SERVICE_UNAVAILABLE, "server shutting down\n").into_response();
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    [(RETRY_AFTER, "5")],
+                    "server shutting down\n",
+                )
+                    .into_response();
             }
             res = axum::body::to_bytes(body, MAX_MCP_BODY_BYTES) => match res {
                 Ok(bytes) => bytes,
@@ -339,7 +350,12 @@ async fn mcp_guard_middleware(
     tokio::select! {
         biased;
         () = guard.shutdown_ct.cancelled() => {
-            (StatusCode::SERVICE_UNAVAILABLE, "server shutting down\n").into_response()
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(RETRY_AFTER, "5")],
+                "server shutting down\n",
+            )
+                .into_response()
         }
         resp = next.run(req) => resp,
     }
@@ -659,7 +675,10 @@ async fn handle_route_body(
     body: Bytes,
 ) -> Response {
     let text = String::from_utf8_lossy(&body);
-    parse_form_urlencoded_into(&text, &mut query);
+    if let Err(e) = try_parse_form_urlencoded_into(&text, &mut query) {
+        tracing::warn!(error = %e, "invalid /brouter form body");
+        return (StatusCode::BAD_REQUEST, format!("{e}\n")).into_response();
+    }
     execute_route(state, query).await
 }
 
@@ -819,7 +838,20 @@ fn job_error_response(err: &JobError, profile: &str, elapsed_ms: u64) -> Respons
     } else {
         tracing::warn!(%profile, error = %err, elapsed_ms, "routing job did not complete");
     }
-    (status, format!("{body}\n")).into_response()
+    let mut resp = (status, format!("{body}\n")).into_response();
+    if let Some(retry_after) = retry_after_secs(err) {
+        resp.headers_mut()
+            .insert(RETRY_AFTER, HeaderValue::from_static(retry_after));
+    }
+    resp
+}
+
+fn retry_after_secs(err: &JobError) -> Option<&'static str> {
+    match err {
+        JobError::QueueTimeout(_) => Some("2"),
+        JobError::ShuttingDown => Some("5"),
+        JobError::Cancelled | JobError::DeadlineExceeded(_) | JobError::WorkerFailed(_) => None,
+    }
 }
 
 fn job_error_parts(err: &JobError) -> (StatusCode, &'static str) {
@@ -903,7 +935,12 @@ async fn upload_profile_inner(state: RouterState, id: Option<String>, body: Byte
         }
         Err(e) => {
             let (status, message) = job_error_parts(&e);
-            error_json(status, message)
+            let mut resp = error_json(status, message);
+            if let Some(retry_after) = retry_after_secs(&e) {
+                resp.headers_mut()
+                    .insert(RETRY_AFTER, HeaderValue::from_static(retry_after));
+            }
+            resp
         }
     }
 }
@@ -1355,11 +1392,109 @@ mod tests {
         ] {
             let resp = app.clone().oneshot(request.unwrap()).await.unwrap();
             assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                resp.headers()
+                    .get(RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok()),
+                Some("2")
+            );
             let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
                 .await
                 .unwrap();
             assert!(String::from_utf8_lossy(&body).contains("server busy, try again shortly"));
         }
+    }
+
+    #[tokio::test]
+    async fn shutdown_closed_pool_returns_503_with_retry_after_5() {
+        use tower::ServiceExt;
+
+        let profiles_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/profiles2");
+        let concurrency = Arc::new(Semaphore::new(2));
+        let app = build_router(AppState {
+            segments: Arc::new(brouter_mapaccess::MemorySegmentSource::new()),
+            profiles: Arc::new(
+                ProfileStore::new(&profiles_dir.join("lookups.dat"), &profiles_dir, None, None)
+                    .unwrap(),
+            ),
+            concurrency: Arc::clone(&concurrency),
+            max_running_time: Duration::from_secs(10),
+            route_cache_bytes: 0,
+            use_rfc_mime_type: false,
+            ui_dist_dir: None,
+            mcp: None,
+        });
+        concurrency.close();
+
+        let route = "/brouter?lonlats=8.72,50.00|8.73,50.01&profile=trekking";
+        for request in [
+            axum::http::Request::get(route).body(Body::empty()),
+            axum::http::Request::post("/brouter").body(Body::from(
+                "lonlats=8.72,50.00|8.73,50.01&profile=trekking",
+            )),
+            axum::http::Request::post("/brouter/profile").body(Body::from("---context:way\n")),
+        ] {
+            let resp = app.clone().oneshot(request.unwrap()).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                resp.headers()
+                    .get(RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok()),
+                Some("5")
+            );
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert!(String::from_utf8_lossy(&body).contains("server shutting down"));
+        }
+    }
+
+    #[tokio::test]
+    async fn post_brouter_rejects_too_many_or_oversized_form_keys() {
+        use tower::ServiceExt;
+
+        let profiles_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/profiles2");
+        let app = build_router(AppState {
+            segments: Arc::new(brouter_mapaccess::MemorySegmentSource::new()),
+            profiles: Arc::new(
+                ProfileStore::new(&profiles_dir.join("lookups.dat"), &profiles_dir, None, None)
+                    .unwrap(),
+            ),
+            concurrency: Arc::new(Semaphore::new(2)),
+            max_running_time: Duration::from_secs(10),
+            route_cache_bytes: 0,
+            use_rfc_mime_type: false,
+            ui_dist_dir: None,
+            mcp: None,
+        });
+
+        let too_many = (0..257)
+            .map(|i| format!("k{i}=1"))
+            .collect::<Vec<_>>()
+            .join("&");
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::post("/brouter")
+                    .body(Body::from(too_many))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        let long_key = format!("{}=1", "a".repeat(257));
+        let resp = app
+            .oneshot(
+                axum::http::Request::post("/brouter")
+                    .body(Body::from(long_key))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

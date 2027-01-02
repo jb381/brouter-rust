@@ -42,6 +42,9 @@ const AUTO_DOWNLOAD_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 const AUTO_DOWNLOAD_POLL_SLICE: Duration = Duration::from_millis(25);
 const IO_BUF_SIZE: usize = 256 * 1024;
 const MAX_REDIRECT_HOPS: usize = 5;
+const MAX_DOWNLOAD_RETRIES: u32 = 3;
+const RETRY_BASE_BACKOFF: Duration = Duration::from_millis(250);
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(15);
 
 static DOWNLOAD_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -68,6 +71,81 @@ pub enum DownloadError {
 pub enum DownloadOutcome {
     Downloaded { path: PathBuf, bytes: u64 },
     AlreadyExists(PathBuf),
+    UpToDate(PathBuf),
+}
+
+/// Options controlling conditional requests and retry backoff for [`download_tile_with_options`].
+#[derive(Debug, Clone, Copy)]
+pub struct DownloadOptions {
+    /// Re-download and atomically replace existing files unconditionally.
+    pub force: bool,
+    /// Send `If-Modified-Since` for existing files and replace atomically on `200 OK`.
+    pub update: bool,
+    /// Base delay for exponential backoff between retry attempts.
+    pub retry_base_backoff: Duration,
+}
+
+impl Default for DownloadOptions {
+    fn default() -> Self {
+        Self {
+            force: false,
+            update: false,
+            retry_base_backoff: RETRY_BASE_BACKOFF,
+        }
+    }
+}
+
+/// Formats a `SystemTime` as an RFC 9110 IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`).
+pub fn format_http_date(time: std::time::SystemTime) -> Option<String> {
+    let secs = time.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    let days = (secs / 86_400) as i64;
+    let secs_of_day = secs % 86_400;
+    let hour = secs_of_day / 3_600;
+    let min = (secs_of_day % 3_600) / 60;
+    let sec = secs_of_day % 60;
+
+    // 1970-01-01 was a Thursday (index 4 when Sunday = 0).
+    let weekday = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+        [(days + 4).rem_euclid(7) as usize];
+    let (year, month, day) = civil_from_days(days);
+    let month_name = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ][(month - 1) as usize];
+    Some(format!(
+        "{weekday}, {day:02} {month_name} {year:04} {hour:02}:{min:02}:{sec:02} GMT"
+    ))
+}
+
+/// Howard Hinnant's `civil_from_days`: converts days since 1970-01-01 to `(year, month 1..=12, day 1..=31)`.
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y, m as u32, d as u32)
+}
+
+fn is_retryable_status(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504)
+}
+
+fn parse_retry_after(header_value: &str) -> Option<Duration> {
+    let secs: u64 = header_value.trim().parse().ok()?;
+    Some(Duration::from_secs(secs).min(MAX_RETRY_AFTER))
+}
+
+fn retry_delay(attempt: u32, base_backoff: Duration, retry_after: Option<&str>) -> Duration {
+    if let Some(delay) = retry_after.and_then(parse_retry_after) {
+        return delay;
+    }
+    let factor = 1u32.checked_shl(attempt).unwrap_or(u32::MAX);
+    base_backoff.saturating_mul(factor).min(MAX_RETRY_AFTER)
 }
 
 /// Validates and canonicalizes a 5°×5° segment tile name (e.g. `"E10_N50"` or `"E10_N50.rd5"`),
@@ -160,7 +238,7 @@ pub fn tiles_for_bbox(
 pub fn build_download_client() -> Result<Client, DownloadError> {
     Client::builder()
         .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(300))
+        .read_timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() >= MAX_REDIRECT_HOPS {
                 return attempt.error("too many redirects");
@@ -194,113 +272,228 @@ pub async fn download_tile(
     tile_raw: &str,
     force: bool,
 ) -> Result<DownloadOutcome, DownloadError> {
+    download_tile_with_options(
+        client,
+        base_url,
+        output_dir,
+        tile_raw,
+        DownloadOptions {
+            force,
+            ..DownloadOptions::default()
+        },
+    )
+    .await
+}
+
+/// Downloads a single 5°×5° `.rd5` tile using explicit [`DownloadOptions`], retrying transient
+/// HTTP (`429`, `500`, `502`, `503`, `504`) and transport errors with bounded exponential backoff
+/// and `Retry-After` handling (capped at 15 s).
+pub async fn download_tile_with_options(
+    client: &Client,
+    base_url: &str,
+    output_dir: &Path,
+    tile_raw: &str,
+    options: DownloadOptions,
+) -> Result<DownloadOutcome, DownloadError> {
     let tile = validate_tile_name(tile_raw)?;
     tokio::fs::create_dir_all(output_dir).await?;
     let final_path = output_dir.join(format!("{tile}.rd5"));
-    if !force
-        && tokio::fs::metadata(&final_path)
-            .await
-            .is_ok_and(|m| m.is_file())
-    {
+    let existing_meta = tokio::fs::metadata(&final_path)
+        .await
+        .ok()
+        .filter(|m| m.is_file());
+    if !options.force && !options.update && existing_meta.is_some() {
         return Ok(DownloadOutcome::AlreadyExists(final_path));
     }
+    let if_modified_since = if !options.force && options.update {
+        existing_meta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(format_http_date)
+    } else {
+        None
+    };
+    let replace_existing = options.force || (options.update && existing_meta.is_some());
 
     let base = base_url.trim_end_matches('/');
     let url = format!("{base}/{tile}.rd5");
-    info!(tile = %tile, url = %url, "downloading .rd5 segment tile");
+    info!(
+        tile = %tile,
+        url = %url,
+        conditional = if_modified_since.is_some(),
+        "downloading .rd5 segment tile"
+    );
 
-    let mut resp = client
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| DownloadError::Http {
-            tile: tile.clone(),
-            detail: e.to_string(),
-        })?;
+    let mut attempt = 0u32;
+    loop {
+        let mut req = client.get(&url);
+        if let Some(ref ims) = if_modified_since {
+            req = req.header(reqwest::header::IF_MODIFIED_SINCE, ims);
+        }
+        let mut resp = match req.send().await {
+            Ok(resp) => resp,
+            Err(e) => {
+                if attempt < MAX_DOWNLOAD_RETRIES {
+                    let delay = retry_delay(attempt, options.retry_base_backoff, None);
+                    warn!(
+                        tile = %tile,
+                        attempt = attempt + 1,
+                        max_retries = MAX_DOWNLOAD_RETRIES,
+                        delay_ms = delay.as_millis() as u64,
+                        error = %e,
+                        "transient download request error; retrying"
+                    );
+                    tokio::time::sleep(delay).await;
+                    attempt += 1;
+                    continue;
+                }
+                return Err(DownloadError::Http {
+                    tile,
+                    detail: e.to_string(),
+                });
+            }
+        };
 
-    let status = resp.status();
-    if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::GONE {
-        return Err(DownloadError::NotFound { tile, url });
-    }
-    if !status.is_success() {
-        return Err(DownloadError::Http {
-            tile,
-            detail: format!("HTTP {}", status.as_u16()),
-        });
-    }
-    if let Some(cl) = resp.content_length()
-        && cl > MAX_RD5_BYTES
-    {
-        return Err(DownloadError::TooLarge { tile });
-    }
-
-    let seq = DOWNLOAD_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = output_dir.join(format!(".{tile}.rd5.{}.{}.tmp", std::process::id(), seq));
-    let file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp_path)
-        .await?;
-    // Arm temp cleanup only after exclusive creation succeeds
-    let mut guard = TempFileGuard::new(tmp_path.clone());
-    let mut writer = BufWriter::with_capacity(IO_BUF_SIZE, file);
-
-    let mut total_bytes: u64 = 0;
-    while let Some(chunk) = resp.chunk().await.map_err(|e| DownloadError::Http {
-        tile: tile.clone(),
-        detail: e.to_string(),
-    })? {
-        total_bytes = total_bytes.saturating_add(chunk.len() as u64);
-        if total_bytes > MAX_RD5_BYTES {
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_MODIFIED && if_modified_since.is_some() {
+            return Ok(DownloadOutcome::UpToDate(final_path));
+        }
+        if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::GONE {
+            return Err(DownloadError::NotFound { tile, url });
+        }
+        if is_retryable_status(status) && attempt < MAX_DOWNLOAD_RETRIES {
+            let retry_after = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            let delay = retry_delay(
+                attempt,
+                options.retry_base_backoff,
+                retry_after.as_deref(),
+            );
+            warn!(
+                tile = %tile,
+                status = status.as_u16(),
+                attempt = attempt + 1,
+                max_retries = MAX_DOWNLOAD_RETRIES,
+                delay_ms = delay.as_millis() as u64,
+                "transient HTTP status downloading tile; retrying"
+            );
+            tokio::time::sleep(delay).await;
+            attempt += 1;
+            continue;
+        }
+        if !status.is_success() {
+            return Err(DownloadError::Http {
+                tile,
+                detail: format!("HTTP {}", status.as_u16()),
+            });
+        }
+        if let Some(cl) = resp.content_length()
+            && cl > MAX_RD5_BYTES
+        {
             return Err(DownloadError::TooLarge { tile });
         }
-        writer.write_all(&chunk).await?;
-    }
-    writer.flush().await?;
-    let file = writer.into_inner();
-    file.sync_data().await?;
-    drop(file);
 
-    // Run strict streaming CRC32 verification on a dedicated OS thread so it never contends with
-    // Tokio's blocking pool used by routing workers.
-    let verify_path = tmp_path.clone();
-    let tile_for_verify = tile.clone();
-    let (tx, rx) = oneshot::channel();
-    std::thread::Builder::new()
-        .name(format!("rd5-verify-{tile}"))
-        .spawn(move || {
-            let res = verify_rd5_file_strict(&verify_path, &tile_for_verify);
-            let _ = tx.send(res);
-        })
-        .map_err(|e| DownloadError::Corrupt {
-            tile: tile.clone(),
-            detail: format!("failed spawning verifier thread: {e}"),
-        })?;
-    rx.await.map_err(|_| DownloadError::Corrupt {
-        tile: tile.clone(),
-        detail: "verifier thread terminated unexpectedly".to_owned(),
-    })??;
+        let seq = DOWNLOAD_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path =
+            output_dir.join(format!(".{tile}.rd5.{}.{}.tmp", std::process::id(), seq));
+        let file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .await?;
+        // Arm temp cleanup only after exclusive creation succeeds
+        let mut guard = TempFileGuard::new(tmp_path.clone());
+        let mut writer = BufWriter::with_capacity(IO_BUF_SIZE, file);
 
-    if force {
-        tokio::fs::rename(&tmp_path, &final_path).await?;
-        guard.disarm();
-    } else {
-        match tokio::fs::hard_link(&tmp_path, &final_path).await {
-            Ok(()) => {
-                // TempFileGuard removes the temporary link alias on drop
+        let mut total_bytes: u64 = 0;
+        let mut stream_err: Option<reqwest::Error> = None;
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    total_bytes = total_bytes.saturating_add(chunk.len() as u64);
+                    if total_bytes > MAX_RD5_BYTES {
+                        return Err(DownloadError::TooLarge { tile });
+                    }
+                    writer.write_all(&chunk).await?;
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    stream_err = Some(e);
+                    break;
+                }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                return Ok(DownloadOutcome::AlreadyExists(final_path));
-            }
-            Err(e) => return Err(DownloadError::Io(e)),
         }
-    }
+        if let Some(e) = stream_err {
+            drop(writer);
+            drop(guard);
+            if attempt < MAX_DOWNLOAD_RETRIES {
+                let delay = retry_delay(attempt, options.retry_base_backoff, None);
+                warn!(
+                    tile = %tile,
+                    attempt = attempt + 1,
+                    max_retries = MAX_DOWNLOAD_RETRIES,
+                    delay_ms = delay.as_millis() as u64,
+                    error = %e,
+                    "transient error streaming tile body; retrying"
+                );
+                tokio::time::sleep(delay).await;
+                attempt += 1;
+                continue;
+            }
+            return Err(DownloadError::Http {
+                tile,
+                detail: e.to_string(),
+            });
+        }
+        writer.flush().await?;
+        let file = writer.into_inner();
+        file.sync_data().await?;
+        drop(file);
 
-    info!(tile = %tile, bytes = total_bytes, path = %final_path.display(), "verified and installed .rd5 segment");
-    Ok(DownloadOutcome::Downloaded {
-        path: final_path,
-        bytes: total_bytes,
-    })
+        // Run strict streaming CRC32 verification on a dedicated OS thread so it never contends with
+        // Tokio's blocking pool used by routing workers.
+        let verify_path = tmp_path.clone();
+        let tile_for_verify = tile.clone();
+        let (tx, rx) = oneshot::channel();
+        std::thread::Builder::new()
+            .name(format!("rd5-verify-{tile}"))
+            .spawn(move || {
+                let res = verify_rd5_file_strict(&verify_path, &tile_for_verify);
+                let _ = tx.send(res);
+            })
+            .map_err(|e| DownloadError::Corrupt {
+                tile: tile.clone(),
+                detail: format!("failed spawning verifier thread: {e}"),
+            })?;
+        rx.await.map_err(|_| DownloadError::Corrupt {
+            tile: tile.clone(),
+            detail: "verifier thread terminated unexpectedly".to_owned(),
+        })??;
+
+        if replace_existing {
+            tokio::fs::rename(&tmp_path, &final_path).await?;
+            guard.disarm();
+        } else {
+            match tokio::fs::hard_link(&tmp_path, &final_path).await {
+                Ok(()) => {
+                    // TempFileGuard removes the temporary link alias on drop
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    return Ok(DownloadOutcome::AlreadyExists(final_path));
+                }
+                Err(e) => return Err(DownloadError::Io(e)),
+            }
+        }
+
+        info!(tile = %tile, bytes = total_bytes, path = %final_path.display(), "verified and installed .rd5 segment");
+        return Ok(DownloadOutcome::Downloaded {
+            path: final_path,
+            bytes: total_bytes,
+        });
+    }
 }
 
 /// Strictly validates a downloaded `.rd5` container in a single buffered sequential pass:
@@ -665,7 +858,7 @@ impl DownloadOnDemandSegmentSource {
                         inner_for_invalidate.invalidate_segments_list();
                         Ok(())
                     }
-                    Ok(DownloadOutcome::AlreadyExists(_)) => {
+                    Ok(DownloadOutcome::AlreadyExists(_)) | Ok(DownloadOutcome::UpToDate(_)) => {
                         inner_for_invalidate.invalidate_segments_list();
                         Ok(())
                     }
@@ -1057,6 +1250,221 @@ mod tests {
         );
 
         mirror_handle.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn format_http_date_matches_rfc9110_examples() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        assert_eq!(
+            format_http_date(UNIX_EPOCH).as_deref(),
+            Some("Thu, 01 Jan 1970 00:00:00 GMT")
+        );
+        assert_eq!(
+            format_http_date(UNIX_EPOCH + Duration::from_secs(784_111_777)).as_deref(),
+            Some("Sun, 06 Nov 1994 08:49:37 GMT")
+        );
+        assert_eq!(
+            format_http_date(UNIX_EPOCH + Duration::from_secs(951_782_400)).as_deref(),
+            Some("Tue, 29 Feb 2000 00:00:00 GMT")
+        );
+        assert_eq!(
+            format_http_date(UNIX_EPOCH + Duration::from_secs(1_709_164_800)).as_deref(),
+            Some("Thu, 29 Feb 2024 00:00:00 GMT")
+        );
+    }
+
+    #[test]
+    fn parse_retry_after_caps_at_max() {
+        assert_eq!(parse_retry_after("0"), Some(Duration::from_secs(0)));
+        assert_eq!(parse_retry_after(" 2 "), Some(Duration::from_secs(2)));
+        assert_eq!(parse_retry_after("120"), Some(MAX_RETRY_AFTER));
+        assert_eq!(parse_retry_after("abc"), None);
+        assert_eq!(parse_retry_after("-1"), None);
+    }
+
+    #[tokio::test]
+    async fn download_retries_transient_503_and_skips_non_retryable() {
+        use axum::Router;
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+        use brouter_mapaccess::rd5_diff::write_rd5_container;
+        use std::sync::atomic::AtomicUsize;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("brouter_dl_retry_{nonce}"));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let empty_tiles: [Option<Vec<Option<Vec<u8>>>>; 25] = std::array::from_fn(|_| None);
+        let rd5_bytes = Arc::new(write_rd5_container(10, 1_700_000_000, 3, &empty_tiles));
+        let hits_503 = Arc::new(AtomicUsize::new(0));
+        let hits_404 = Arc::new(AtomicUsize::new(0));
+        let hits_403 = Arc::new(AtomicUsize::new(0));
+
+        let app = Router::new().route(
+            "/{tile}",
+            get({
+                let rd5_bytes = Arc::clone(&rd5_bytes);
+                let hits_503 = Arc::clone(&hits_503);
+                let hits_404 = Arc::clone(&hits_404);
+                let hits_403 = Arc::clone(&hits_403);
+                move |axum::extract::Path(tile): axum::extract::Path<String>| {
+                    let rd5_bytes = Arc::clone(&rd5_bytes);
+                    let hits_503 = Arc::clone(&hits_503);
+                    let hits_404 = Arc::clone(&hits_404);
+                    let hits_403 = Arc::clone(&hits_403);
+                    async move {
+                        match tile.as_str() {
+                            "E5_N50.rd5" => {
+                                let n = hits_503.fetch_add(1, Ordering::SeqCst);
+                                if n < 2 {
+                                    let mut headers = HeaderMap::new();
+                                    headers.insert(
+                                        axum::http::header::RETRY_AFTER,
+                                        "0".parse().unwrap(),
+                                    );
+                                    (StatusCode::SERVICE_UNAVAILABLE, headers, Vec::<u8>::new())
+                                        .into_response()
+                                } else {
+                                    (StatusCode::OK, (*rd5_bytes).clone()).into_response()
+                                }
+                            }
+                            "E10_N50.rd5" => {
+                                hits_404.fetch_add(1, Ordering::SeqCst);
+                                StatusCode::NOT_FOUND.into_response()
+                            }
+                            _ => {
+                                hits_403.fetch_add(1, Ordering::SeqCst);
+                                StatusCode::FORBIDDEN.into_response()
+                            }
+                        }
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = build_download_client().unwrap();
+        let opts = DownloadOptions {
+            force: false,
+            update: false,
+            retry_base_backoff: Duration::from_millis(10),
+        };
+        let out = download_tile_with_options(&client, &format!("http://{addr}"), &tmp, "E5_N50", opts)
+            .await
+            .expect("transient 503 should succeed on retry");
+        assert!(matches!(out, DownloadOutcome::Downloaded { .. }));
+        assert_eq!(hits_503.load(Ordering::SeqCst), 3);
+
+        let err_404 =
+            download_tile_with_options(&client, &format!("http://{addr}"), &tmp, "E10_N50", opts)
+                .await
+                .unwrap_err();
+        assert!(matches!(err_404, DownloadError::NotFound { .. }));
+        assert_eq!(hits_404.load(Ordering::SeqCst), 1, "404 must not be retried");
+
+        let err_403 =
+            download_tile_with_options(&client, &format!("http://{addr}"), &tmp, "E15_N50", opts)
+                .await
+                .unwrap_err();
+        assert!(matches!(err_403, DownloadError::Http { .. }));
+        assert_eq!(hits_403.load(Ordering::SeqCst), 1, "403 must not be retried");
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn download_update_sends_if_modified_since_and_handles_304_and_200() {
+        use axum::Router;
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+        use brouter_mapaccess::rd5_diff::write_rd5_container;
+        use std::sync::atomic::AtomicBool;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("brouter_dl_update_{nonce}"));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let empty_tiles: [Option<Vec<Option<Vec<u8>>>>; 25] = std::array::from_fn(|_| None);
+        let old_bytes = write_rd5_container(10, 1_700_000_000, 3, &empty_tiles);
+        let new_bytes = Arc::new(write_rd5_container(10, 1_710_000_000, 3, &empty_tiles));
+        assert_ne!(old_bytes, *new_bytes);
+        let target = tmp.join("E5_N50.rd5");
+        std::fs::write(&target, &old_bytes).unwrap();
+
+        let saw_ims = Arc::new(Mutex::new(None::<String>));
+        let send_new = Arc::new(AtomicBool::new(false));
+        let app = Router::new().route(
+            "/E5_N50.rd5",
+            get({
+                let saw_ims = Arc::clone(&saw_ims);
+                let send_new = Arc::clone(&send_new);
+                let new_bytes = Arc::clone(&new_bytes);
+                move |headers: HeaderMap| {
+                    let saw_ims = Arc::clone(&saw_ims);
+                    let send_new = Arc::clone(&send_new);
+                    let new_bytes = Arc::clone(&new_bytes);
+                    async move {
+                        let ims = headers
+                            .get(axum::http::header::IF_MODIFIED_SINCE)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        *saw_ims.lock().unwrap() = ims;
+                        if send_new.load(Ordering::SeqCst) {
+                            (StatusCode::OK, (*new_bytes).clone()).into_response()
+                        } else {
+                            StatusCode::NOT_MODIFIED.into_response()
+                        }
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = build_download_client().unwrap();
+        let opts = DownloadOptions {
+            force: false,
+            update: true,
+            retry_base_backoff: Duration::from_millis(10),
+        };
+        let out_304 =
+            download_tile_with_options(&client, &format!("http://{addr}"), &tmp, "E5_N50", opts)
+                .await
+                .expect("304 should succeed");
+        assert_eq!(out_304, DownloadOutcome::UpToDate(target.clone()));
+        let ims = saw_ims.lock().unwrap().clone().expect("If-Modified-Since header must be sent");
+        assert!(ims.ends_with("GMT"), "expected IMF-fixdate ending in GMT, got {ims:?}");
+        assert_eq!(std::fs::read(&target).unwrap(), old_bytes, "304 must preserve existing file");
+
+        send_new.store(true, Ordering::SeqCst);
+        let out_200 =
+            download_tile_with_options(&client, &format!("http://{addr}"), &tmp, "E5_N50", opts)
+                .await
+                .expect("200 update should succeed");
+        assert!(matches!(out_200, DownloadOutcome::Downloaded { .. }));
+        assert_eq!(std::fs::read(&target).unwrap(), *new_bytes, "200 must replace file atomically");
+
+        srv.abort();
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
