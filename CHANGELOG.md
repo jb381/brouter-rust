@@ -9,10 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **Incremental tile updates**: `brouter download --update` sends `If-Modified-Since` for existing `.rd5` files (preserving upstream `Last-Modified` as the local mtime), skips unchanged tiles on `304 Not Modified`, and atomically replaces updated ones after CRC32 verification. `--ignore-missing` skips HTTP `404`/`410` responses for explicit tile names (`brouter-server`).
+- **Richer MCP route and point summaries**: `plan_route` and `plan_roundtrip` now report classified climbs (`climb_count`, `climbs`), optional `tracktype`, `smoothness` and `sac_scale` distance breakdowns (omitted when 100% `"unspecified"`), and `max_waypoint_snap_m`. `get_point_info` now reports `snap_distance_m` (`brouter-mcp`).
+- **MCP geocoding disambiguation and coverage hints**: `geocode` now extracts `district`, `locality`, `county` and `postcode` from Photon for clearer labels and structured fields, attaches `in_installed_segments` from the cached segment listing and `distance_from_bias_km` when location bias is provided (`brouter-mcp`).
+- **MCP error hints and profile resource template**: Actionable routing and missing-profile errors (including `get_profile_source`) now append a short self-correction hint, and the server exposes `brouter://profiles/{name}` to read raw `.brf` profile sources (`brouter-mcp`).
 
 ### Fixed
 - **Graceful server shutdown & HTTP limits**: `brouter serve` now closes the worker pool on shutdown so queued routing requests return `503` immediately (profile uploads use a separate semaphore) while already-admitted routes that yielded their permit finish draining (`brouter-service`), enforces a 65 s HTTP header read timeout and an 8 s drain timeout, includes `Retry-After` (`2` s when busy, `5` s when shutting down) on `503` responses, and caps `POST`/`PUT /brouter` form bodies at 256 parameters with 256-byte decoded keys (`brouter-server`).
 - **Resilient tile downloads**: `brouter download --bbox` now skips missing ocean/empty `404`/`410` tiles instead of aborting the batch (still failing if every tile is missing without `--ignore-missing`), replaces the 300 s total download timeout with a 30 s read timeout for large `.rd5` files on slower connections, and retries transient HTTP (`429`, `500`, `502`, `503`, `504`) and transport errors up to 3 times with exponential backoff and `Retry-After` support. On-demand `--auto-download` keeps 0 retries and a 300 s total cap so unreachable mirrors negative-cache promptly (`brouter-server`).
+- **MCP Nominatim fallback on empty Photon responses**: With `--allow-nominatim-fallback`, `geocode` now also falls back to rate-limited Nominatim when Photon returns `200 OK` with no hits (including malformed JSON bodies like `{"error":"unavailable"}`), without caching empty results (`brouter-mcp`).
 
 ## [1.5.0] - 2027-01-01
 

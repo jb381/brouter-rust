@@ -547,8 +547,8 @@ async fn run_geocode_endpoints(
         query_photon(client, photon_url, query, limit, req, ct).await
     };
 
-    match photon_result {
-        Ok(results) => {
+    let photon_err_msg = match photon_result {
+        Ok(results) if !results.is_empty() || !can_fallback => {
             let entry = CachedGeocode {
                 provider: "photon",
                 results,
@@ -556,7 +556,17 @@ async fn run_geocode_endpoints(
             if let (Some(cache), Some(key)) = (cache, cache_key) {
                 cache.insert(key, entry.clone());
             }
-            Ok(entry.into_response(query))
+            return Ok(entry.into_response(query));
+        }
+        Ok(_empty) => {
+            if ct.is_cancelled() {
+                return Err("operation cancelled".to_owned());
+            }
+            tracing::debug!(
+                query,
+                "Photon returned no results; falling back to rate-limited Nominatim"
+            );
+            None
         }
         Err(photon_err) => {
             if ct.is_cancelled() {
@@ -569,28 +579,35 @@ async fn run_geocode_endpoints(
                 error = %photon_err.message,
                 "Photon geocoding failed; falling back to rate-limited Nominatim"
             );
-            let results = query_nominatim(client, nominatim_url, query, limit, req, nominatim_gate, ct)
-                .await
-                .map_err(|nom_err| {
-                    if ct.is_cancelled() {
-                        "operation cancelled".to_owned()
-                    } else {
-                        format!(
-                            "geocoding failed (photon: {}; nominatim: {nom_err})",
-                            photon_err.message
-                        )
-                    }
-                })?;
-            let entry = CachedGeocode {
-                provider: "nominatim",
-                results,
-            };
-            if let (Some(cache), Some(key)) = (cache, cache_key) {
-                cache.insert(key, entry.clone());
-            }
-            Ok(entry.into_response(query))
+            Some(photon_err.message)
         }
+    };
+
+    let (provider, results) =
+        match query_nominatim(client, nominatim_url, query, limit, req, nominatim_gate, ct).await {
+            Ok(results) => ("nominatim", results),
+            Err(nom_err) => {
+                if ct.is_cancelled() {
+                    return Err("operation cancelled".to_owned());
+                }
+                if let Some(photon_msg) = photon_err_msg {
+                    return Err(format!(
+                        "geocoding failed (photon: {photon_msg}; nominatim: {nom_err})"
+                    ));
+                }
+                tracing::warn!(
+                    query,
+                    error = %nom_err,
+                    "Nominatim fallback after empty Photon result failed; returning empty result"
+                );
+                ("photon", Vec::new())
+            }
+        };
+    let entry = CachedGeocode { provider, results };
+    if let (Some(cache), Some(key)) = (cache, cache_key) {
+        cache.insert(key, entry.clone());
     }
+    Ok(entry.into_response(query))
 }
 
 async fn fetch_bounded_bytes(
@@ -837,7 +854,11 @@ struct PhotonProperties<'de> {
     name: Option<Cow<'de, str>>,
     street: Option<Cow<'de, str>>,
     housenumber: Option<Cow<'de, str>>,
+    locality: Option<Cow<'de, str>>,
+    district: Option<Cow<'de, str>>,
     city: Option<Cow<'de, str>>,
+    county: Option<Cow<'de, str>>,
+    postcode: Option<Cow<'de, str>>,
     state: Option<Cow<'de, str>>,
     country: Option<Cow<'de, str>>,
     osm_type: Option<Cow<'de, str>>,
@@ -866,7 +887,11 @@ impl<'de> Deserialize<'de> for PhotonProperties<'de> {
                         "housenumber" => {
                             props.housenumber = map.next_value::<LenientCow<'de>>()?.0
                         }
+                        "locality" => props.locality = map.next_value::<LenientCow<'de>>()?.0,
+                        "district" => props.district = map.next_value::<LenientCow<'de>>()?.0,
                         "city" => props.city = map.next_value::<LenientCow<'de>>()?.0,
+                        "county" => props.county = map.next_value::<LenientCow<'de>>()?.0,
+                        "postcode" => props.postcode = map.next_value::<LenientCow<'de>>()?.0,
                         "state" => props.state = map.next_value::<LenientCow<'de>>()?.0,
                         "country" => props.country = map.next_value::<LenientCow<'de>>()?.0,
                         "osm_type" => props.osm_type = map.next_value::<LenientCow<'de>>()?.0,
@@ -1349,6 +1374,8 @@ fn parse_photon_response(bytes: &[u8], limit: usize) -> Result<Vec<GeocodeHit>, 
             name,
             lon,
             lat,
+            district: p.district.map(Cow::into_owned),
+            postcode: p.postcode.map(Cow::into_owned),
             city: p.city.map(Cow::into_owned),
             state: p.state.map(Cow::into_owned),
             country: p.country.map(Cow::into_owned),
@@ -1356,6 +1383,8 @@ fn parse_photon_response(bytes: &[u8], limit: usize) -> Result<Vec<GeocodeHit>, 
             osm_key: p.osm_key.map(Cow::into_owned),
             osm_value: p.osm_value.map(Cow::into_owned),
             bbox,
+            in_installed_segments: None,
+            distance_from_bias_km: None,
         });
     }
     Ok(hits)
@@ -1386,7 +1415,7 @@ async fn query_photon(
 }
 
 fn build_photon_label(p: &PhotonProperties<'_>) -> String {
-    let mut parts: [&str; 5] = [""; 5];
+    let mut parts: [&str; 9] = [""; 9];
     let mut count = 0usize;
     let addr_buf: Option<String>;
 
@@ -1413,7 +1442,15 @@ fn build_photon_label(p: &PhotonProperties<'_>) -> String {
         }
     }
 
-    for opt in [p.city.as_deref(), p.state.as_deref(), p.country.as_deref()] {
+    for opt in [
+        p.locality.as_deref(),
+        p.district.as_deref(),
+        p.city.as_deref(),
+        p.county.as_deref(),
+        p.postcode.as_deref(),
+        p.state.as_deref(),
+        p.country.as_deref(),
+    ] {
         if let Some(s) = opt
             && !s.is_empty()
             && !parts[..count].contains(&s)
@@ -1508,6 +1545,8 @@ async fn query_nominatim(
                 .unwrap_or_else(|| "Unnamed place".to_owned()),
             lon,
             lat,
+            district: None,
+            postcode: None,
             city: None,
             state: None,
             country: None,
@@ -1515,6 +1554,8 @@ async fn query_nominatim(
             osm_key: place.category,
             osm_value: place.place_type,
             bbox,
+            in_installed_segments: None,
+            distance_from_bias_km: None,
         });
     }
     Ok(hits)
@@ -1792,6 +1833,8 @@ mod tests {
                 name: name.to_owned(),
                 lon: 8.68,
                 lat: 50.11,
+                district: None,
+                postcode: None,
                 city: None,
                 state: None,
                 country: None,
@@ -1799,6 +1842,8 @@ mod tests {
                 osm_key: None,
                 osm_value: None,
                 bbox: None,
+                in_installed_segments: None,
+                distance_from_bias_km: None,
             }],
         };
 
@@ -2088,5 +2133,298 @@ mod tests {
         assert!(!err.retryable);
         assert!(err.message.contains("1 MiB"), "got: {}", err.message);
         server.abort();
+    }
+
+    #[test]
+    fn photon_parser_extracts_disambiguation_fields_and_deduplicates_label() {
+        let payload = serde_json::json!({
+            "type": "FeatureCollection",
+            "features": [{
+                "type": "Feature",
+                "geometry": { "type": "Point", "coordinates": [8.68, 50.11] },
+                "properties": {
+                    "name": "Römer",
+                    "locality": "Altstadt",
+                    "district": "Innenstadt I",
+                    "city": "Frankfurt",
+                    "county": "Frankfurt",
+                    "postcode": "60311",
+                    "state": "Hesse",
+                    "country": "Germany"
+                }
+            }, {
+                "type": "Feature",
+                "geometry": { "type": "Point", "coordinates": [8.69, 50.12] },
+                "properties": {
+                    "name": "Bad Types",
+                    "district": 123,
+                    "postcode": ["60311"]
+                }
+            }]
+        });
+        let bytes = serde_json::to_vec(&payload).unwrap();
+        let hits = parse_photon_response(&bytes, 5).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].district.as_deref(), Some("Innenstadt I"));
+        assert_eq!(hits[0].postcode.as_deref(), Some("60311"));
+        assert_eq!(
+            hits[0].name,
+            "Römer, Altstadt, Innenstadt I, Frankfurt, 60311, Hesse, Germany"
+        );
+        assert!(hits[1].district.is_none());
+        assert!(hits[1].postcode.is_none());
+        assert_eq!(hits[1].name, "Bad Types");
+    }
+
+    #[tokio::test]
+    async fn empty_and_malformed_photon_200_falls_back_to_nominatim_without_caching_empty() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let photon_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let photon_addr = photon_listener.local_addr().unwrap();
+        let photon_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = photon_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req_str = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req_str.contains("q=malformed") {
+                        r#"{"error":"unavailable"}"#
+                    } else {
+                        r#"{"type":"FeatureCollection","features":[]}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let nom_calls = Arc::new(AtomicUsize::new(0));
+        let nom_calls_srv = Arc::clone(&nom_calls);
+        let nom_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let nom_addr = nom_listener.local_addr().unwrap();
+        let nom_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = nom_listener.accept().await else {
+                    break;
+                };
+                let calls = Arc::clone(&nom_calls_srv);
+                tokio::spawn(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req_str = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req_str.contains("q=nowhere") {
+                        r#"[]"#
+                    } else {
+                        r#"[{"display_name":"Fallback Hit","lon":"8.68","lat":"50.11"}]"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let cache = Arc::new(GeocodeCache::new());
+        let gate = Arc::new(NominatimGate::new(Duration::from_millis(1)));
+        let client = build_geocode_client().unwrap();
+        let photon_url = format!("http://{photon_addr}/api");
+        let nom_url = format!("http://{nom_addr}/search");
+
+        // 1. Empty 200 OK from Photon with can_fallback=false does NOT call Nominatim
+        let req_empty = GeocodeRequest {
+            query: "empty".to_owned(),
+            limit: 1,
+            bias_lon: None,
+            bias_lat: None,
+            lang: None,
+        };
+        let res = run_geocode_endpoints(
+            &client,
+            &req_empty,
+            "empty",
+            1,
+            &photon_url,
+            false,
+            Some(&cache),
+            None,
+            &nom_url,
+            &gate,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.provider, "photon");
+        assert!(res.results.is_empty());
+        assert_eq!(nom_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Empty 200 OK from Photon with can_fallback=true falls back to Nominatim
+        let res = run_geocode_endpoints(
+            &client,
+            &req_empty,
+            "empty",
+            1,
+            &photon_url,
+            true,
+            Some(&cache),
+            None,
+            &nom_url,
+            &gate,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.provider, "nominatim");
+        assert_eq!(res.results[0].name, "Fallback Hit");
+        assert_eq!(nom_calls.load(Ordering::SeqCst), 1);
+
+        // 3. Malformed 200 OK from Photon (`{"error":"unavailable"}`) falls back to Nominatim
+        let req_malformed = GeocodeRequest {
+            query: "malformed".to_owned(),
+            limit: 1,
+            bias_lon: None,
+            bias_lat: None,
+            lang: None,
+        };
+        let res = run_geocode_endpoints(
+            &client,
+            &req_malformed,
+            "malformed",
+            1,
+            &photon_url,
+            true,
+            Some(&cache),
+            None,
+            &nom_url,
+            &gate,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.provider, "nominatim");
+        assert_eq!(res.results[0].name, "Fallback Hit");
+        assert_eq!(nom_calls.load(Ordering::SeqCst), 2);
+
+        // 4. Empty result from BOTH providers is NEVER cached
+        let req_nowhere = GeocodeRequest {
+            query: "nowhere".to_owned(),
+            limit: 1,
+            bias_lon: None,
+            bias_lat: None,
+            lang: None,
+        };
+        let res1 = run_geocode_endpoints(
+            &client,
+            &req_nowhere,
+            "nowhere",
+            1,
+            &photon_url,
+            true,
+            Some(&cache),
+            None,
+            &nom_url,
+            &gate,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(res1.results.is_empty());
+        assert_eq!(nom_calls.load(Ordering::SeqCst), 3);
+
+        let res2 = run_geocode_endpoints(
+            &client,
+            &req_nowhere,
+            "nowhere",
+            1,
+            &photon_url,
+            true,
+            Some(&cache),
+            None,
+            &nom_url,
+            &gate,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(res2.results.is_empty());
+        assert_eq!(
+            nom_calls.load(Ordering::SeqCst),
+            4,
+            "empty Nominatim fallback result must not be cached"
+        );
+
+        photon_srv.abort();
+        nom_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn empty_photon_200_with_failing_nominatim_returns_empty_ok() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let photon_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let photon_addr = photon_listener.local_addr().unwrap();
+        let photon_srv = tokio::spawn(async move {
+            let (mut sock, _) = photon_listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"type":"FeatureCollection","features":[]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        let nom_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let nom_addr = nom_listener.local_addr().unwrap();
+        let nom_srv = tokio::spawn(async move {
+            let (mut sock, _) = nom_listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        });
+
+        let cache = Arc::new(GeocodeCache::new());
+        let gate = Arc::new(NominatimGate::new(Duration::from_millis(1)));
+        let client = build_geocode_client().unwrap();
+        let req = GeocodeRequest {
+            query: "nothinghere".to_owned(),
+            limit: 1,
+            bias_lon: None,
+            bias_lat: None,
+            lang: None,
+        };
+        let res = run_geocode_endpoints(
+            &client,
+            &req,
+            "nothinghere",
+            1,
+            &format!("http://{photon_addr}/api"),
+            true,
+            Some(&cache),
+            None,
+            &format!("http://{nom_addr}/search"),
+            &gate,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("empty Photon + failing Nominatim should return empty Ok");
+        assert_eq!(res.provider, "photon");
+        assert!(res.results.is_empty());
+
+        photon_srv.abort();
+        nom_srv.abort();
     }
 }

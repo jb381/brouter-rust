@@ -9,8 +9,8 @@ pub use server::{
     StreamableHttpService, serve_stdio, streamable_http_service,
 };
 pub use types::{
-    BoundingBox, Coordinate, ExportRouteGpxRequest, ExportRouteGpxResponse, GeocodeHit,
-    GeocodeRequest, GeocodeResponse, GetPointInfoRequest, GetPointInfoResponse,
+    BoundingBox, ClimbSummary, Coordinate, ExportRouteGpxRequest, ExportRouteGpxResponse,
+    GeocodeHit, GeocodeRequest, GeocodeResponse, GetPointInfoRequest, GetPointInfoResponse,
     GetProfileSourceRequest, GetProfileSourceResponse, ListProfilesRequest, ListProfilesResponse,
     ListSegmentsResponse, NogoCircleInput, NogoShapeInput, PlanRoundtripRequest, PlanRouteRequest,
     PointInfoItem, ProfileChoiceOption, ProfileInfo, ProfileParamInfo, RouteRequestParams,

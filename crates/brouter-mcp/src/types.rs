@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::fmt;
 
+use brouter_core::climbs::{Category as ClimbCategory, detect_climbs};
 use brouter_core::{OsmTrack, OutputFormat, RouteOutput, format_track};
 use brouter_expressions::{ParamType, ProfileParamMeta};
 use brouter_mapaccess::SegmentBounds;
@@ -412,6 +413,35 @@ pub struct TagDistanceShare {
     pub percent: f64,
 }
 
+/// A classified sustained ascent along the route, in riding order.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct ClimbSummary {
+    /// Start distance from the route beginning in kilometers.
+    pub start_km: f64,
+    /// Summit distance from the route beginning in kilometers.
+    pub end_km: f64,
+    /// Climb length in meters.
+    pub length_m: i32,
+    /// Net elevation gain in meters.
+    pub rise_m: i32,
+    /// Average grade in percent (rounded to 0.1%).
+    pub avg_grade_pct: f64,
+    /// Climb category (`"Cat 4"`, `"Cat 3"`, `"Cat 2"`, `"Cat 1"`, or `"HC"`).
+    pub category: String,
+}
+
+fn climb_category_label(category: ClimbCategory) -> &'static str {
+    match category {
+        ClimbCategory::Four => "Cat 4",
+        ClimbCategory::Three => "Cat 3",
+        ClimbCategory::Two => "Cat 2",
+        ClimbCategory::One => "Cat 1",
+        ClimbCategory::HorsCategorie => "HC",
+    }
+}
+
+const MAX_CLIMBS: usize = 20;
+
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct RouteSummaryResponse {
     pub profile: String,
@@ -431,10 +461,27 @@ pub struct RouteSummaryResponse {
     pub elevation_max_m: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bbox: Option<BoundingBox>,
+    /// Total number of classified climbs detected along the route.
+    pub climb_count: usize,
+    /// Classified climbs in riding order (capped at 20). Omitted when there are no climbs.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub climbs: Vec<ClimbSummary>,
     /// Distance breakdown by OSM `highway` tag as a percentage of `distance_m`.
     pub highway_breakdown: Vec<TagDistanceShare>,
     /// Distance breakdown by OSM `surface` tag as a percentage of `distance_m`.
     pub surface_breakdown: Vec<TagDistanceShare>,
+    /// Distance breakdown by OSM `tracktype` tag; omitted when 100% `"unspecified"`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tracktype_breakdown: Vec<TagDistanceShare>,
+    /// Distance breakdown by OSM `smoothness` tag; omitted when 100% `"unspecified"`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub smoothness_breakdown: Vec<TagDistanceShare>,
+    /// Distance breakdown by OSM `sac_scale` tag; omitted when 100% `"unspecified"`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sac_scale_breakdown: Vec<TagDistanceShare>,
+    /// Largest distance in meters between an input waypoint and its snapped graph edge.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_waypoint_snap_m: Option<f64>,
     pub total_turns: usize,
     pub turns: Vec<TurnInstruction>,
     /// Ready-to-open web UI permalink if `--ui-url` is configured and the route parameters
@@ -465,6 +512,9 @@ pub struct PointInfoItem {
     pub snapped_lon: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snapped_lat: Option<f64>,
+    /// Distance in meters from the input coordinate to the snapped graph edge (rounded to 0.1 m).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snap_distance_m: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub elevation_m: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -536,6 +586,10 @@ pub struct GeocodeHit {
     pub lon: f64,
     pub lat: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub district: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub postcode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub city: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
@@ -549,6 +603,12 @@ pub struct GeocodeHit {
     pub osm_value: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bbox: Option<BoundingBox>,
+    /// Whether this candidate falls within an installed `.rd5` segment tile (when tile listing succeeds).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub in_installed_segments: Option<bool>,
+    /// Distance in kilometers from `(bias_lon, bias_lat)` when location bias was requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub distance_from_bias_km: Option<f64>,
 }
 
 /// Structured geocoding response.
@@ -764,16 +824,34 @@ fn finish_tag_breakdown(
         .collect()
 }
 
+/// Returns `finish_tag_breakdown` unless 100% of distance is `"unspecified"`.
+fn finish_optional_tag_breakdown(
+    totals: HashMap<&str, i32>,
+    covered_dist: i32,
+    track_distance: i32,
+    limit: usize,
+) -> Vec<TagDistanceShare> {
+    if totals.keys().all(|&k| k == "unspecified") {
+        return Vec::new();
+    }
+    finish_tag_breakdown(totals, covered_dist, track_distance, limit)
+}
+
 struct TrackSummaryStats {
     bbox: Option<BoundingBox>,
     elevation_min_m: Option<f64>,
     elevation_max_m: Option<f64>,
+    climb_count: usize,
+    climbs: Vec<ClimbSummary>,
     highway_breakdown: Vec<TagDistanceShare>,
     surface_breakdown: Vec<TagDistanceShare>,
+    tracktype_breakdown: Vec<TagDistanceShare>,
+    smoothness_breakdown: Vec<TagDistanceShare>,
+    sac_scale_breakdown: Vec<TagDistanceShare>,
 }
 
-/// Computes bounding box, elevation min/max, and `highway`/`surface` breakdowns in a single
-/// pass over `track.nodes` without per-node heap allocations.
+/// Computes bounding box, elevation min/max, classified climbs, and road/surface/quality
+/// breakdowns in a single pass over `track.nodes` without per-node tag heap allocations.
 fn track_summary_stats(track: &OsmTrack, breakdown_limit: usize) -> TrackSummaryStats {
     let mut min_lon = f64::INFINITY;
     let mut min_lat = f64::INFINITY;
@@ -783,19 +861,39 @@ fn track_summary_stats(track: &OsmTrack, breakdown_limit: usize) -> TrackSummary
     let mut ele_max = f64::NEG_INFINITY;
     let mut highway_totals: HashMap<&str, i32> = HashMap::new();
     let mut surface_totals: HashMap<&str, i32> = HashMap::new();
+    let mut tracktype_totals: HashMap<&str, i32> = HashMap::new();
+    let mut smoothness_totals: HashMap<&str, i32> = HashMap::new();
+    let mut sac_scale_totals: HashMap<&str, i32> = HashMap::new();
     let mut covered_dist = 0i32;
+    let mut cum_dist_m = 0.0f64;
+    let mut prev_coord: Option<RawCoord> = None;
+    let mut elevation_profile: Vec<(f64, Option<f64>)> = Vec::with_capacity(track.nodes.len());
 
     for node in &track.nodes {
+        if let Some(prev) = prev_coord {
+            cum_dist_m += brouter_util::geo::distance(
+                prev.ilon,
+                prev.ilat,
+                node.coord.ilon,
+                node.coord.ilat,
+            );
+        }
+        prev_coord = Some(node.coord);
+
         let ll = node.coord.to_lon_lat();
         min_lon = min_lon.min(ll.lon);
         min_lat = min_lat.min(ll.lat);
         max_lon = max_lon.max(ll.lon);
         max_lat = max_lat.max(ll.lat);
-        if node.selev != i16::MIN {
+        let ele = if node.selev != i16::MIN {
             let e = f64::from(node.selev) / 4.0;
             ele_min = ele_min.min(e);
             ele_max = ele_max.max(e);
-        }
+            Some(e)
+        } else {
+            None
+        };
+        elevation_profile.push((cum_dist_m, ele));
 
         let Some(msg) = &node.message else {
             continue;
@@ -806,22 +904,39 @@ fn track_summary_stats(track: &OsmTrack, breakdown_limit: usize) -> TrackSummary
         covered_dist = covered_dist.saturating_add(msg.linkdist);
         let mut highway: Option<&str> = None;
         let mut surface: Option<&str> = None;
+        let mut tracktype: Option<&str> = None;
+        let mut smoothness: Option<&str> = None;
+        let mut sac_scale: Option<&str> = None;
         if let Some(tags) = msg.way_key_values.as_deref() {
             for tok in tags.split_whitespace() {
                 if highway.is_none()
                     && let Some(val) = tok.strip_prefix("highway=")
                 {
                     highway = Some(val);
-                    if surface.is_some() {
-                        break;
-                    }
                 } else if surface.is_none()
                     && let Some(val) = tok.strip_prefix("surface=")
                 {
                     surface = Some(val);
-                    if highway.is_some() {
-                        break;
-                    }
+                } else if tracktype.is_none()
+                    && let Some(val) = tok.strip_prefix("tracktype=")
+                {
+                    tracktype = Some(val);
+                } else if smoothness.is_none()
+                    && let Some(val) = tok.strip_prefix("smoothness=")
+                {
+                    smoothness = Some(val);
+                } else if sac_scale.is_none()
+                    && let Some(val) = tok.strip_prefix("sac_scale=")
+                {
+                    sac_scale = Some(val);
+                }
+                if highway.is_some()
+                    && surface.is_some()
+                    && tracktype.is_some()
+                    && smoothness.is_some()
+                    && sac_scale.is_some()
+                {
+                    break;
                 }
             }
         }
@@ -833,6 +948,18 @@ fn track_summary_stats(track: &OsmTrack, breakdown_limit: usize) -> TrackSummary
             .entry(surface.unwrap_or("unspecified"))
             .or_insert(0);
         *surf_entry = surf_entry.saturating_add(msg.linkdist);
+        let tt_entry = tracktype_totals
+            .entry(tracktype.unwrap_or("unspecified"))
+            .or_insert(0);
+        *tt_entry = tt_entry.saturating_add(msg.linkdist);
+        let sm_entry = smoothness_totals
+            .entry(smoothness.unwrap_or("unspecified"))
+            .or_insert(0);
+        *sm_entry = sm_entry.saturating_add(msg.linkdist);
+        let sac_entry = sac_scale_totals
+            .entry(sac_scale.unwrap_or("unspecified"))
+            .or_insert(0);
+        *sac_entry = sac_entry.saturating_add(msg.linkdist);
     }
 
     let bbox = (!track.nodes.is_empty()).then_some(BoundingBox {
@@ -843,17 +970,54 @@ fn track_summary_stats(track: &OsmTrack, breakdown_limit: usize) -> TrackSummary
     });
     let elevation_min_m = ele_min.is_finite().then_some((ele_min * 10.0).round() / 10.0);
     let elevation_max_m = ele_max.is_finite().then_some((ele_max * 10.0).round() / 10.0);
+    let detected = detect_climbs(elevation_profile);
+    let climb_count = detected.len();
+    let climbs = detected
+        .into_iter()
+        .take(MAX_CLIMBS)
+        .map(|c| ClimbSummary {
+            start_km: (c.start_m / 10.0).round() / 100.0,
+            end_km: (c.end_m / 10.0).round() / 100.0,
+            length_m: c.length_m().round() as i32,
+            rise_m: c.rise_m.round() as i32,
+            avg_grade_pct: (c.grade_pct() * 10.0).round() / 10.0,
+            category: climb_category_label(c.category).to_owned(),
+        })
+        .collect();
     let highway_breakdown =
         finish_tag_breakdown(highway_totals, covered_dist, track.distance, breakdown_limit);
     let surface_breakdown =
         finish_tag_breakdown(surface_totals, covered_dist, track.distance, breakdown_limit);
+    let tracktype_breakdown = finish_optional_tag_breakdown(
+        tracktype_totals,
+        covered_dist,
+        track.distance,
+        breakdown_limit,
+    );
+    let smoothness_breakdown = finish_optional_tag_breakdown(
+        smoothness_totals,
+        covered_dist,
+        track.distance,
+        breakdown_limit,
+    );
+    let sac_scale_breakdown = finish_optional_tag_breakdown(
+        sac_scale_totals,
+        covered_dist,
+        track.distance,
+        breakdown_limit,
+    );
 
     TrackSummaryStats {
         bbox,
         elevation_min_m,
         elevation_max_m,
+        climb_count,
+        climbs,
         highway_breakdown,
         surface_breakdown,
+        tracktype_breakdown,
+        smoothness_breakdown,
+        sac_scale_breakdown,
     }
 }
 
@@ -918,9 +1082,31 @@ pub fn summarize_route(
         bbox,
         elevation_min_m,
         elevation_max_m,
+        climb_count,
+        climbs,
         highway_breakdown,
         surface_breakdown,
+        tracktype_breakdown,
+        smoothness_breakdown,
+        sac_scale_breakdown,
     } = track_summary_stats(&track, 8);
+
+    let n = if waypoints.len() >= 2 { usize::MAX } else { 1 };
+    let max_waypoint_snap_m = track
+        .matched_waypoints
+        .iter()
+        .take(n)
+        .filter_map(|m| {
+            let s = m.crosspoint?;
+            Some(brouter_util::geo::distance(
+                m.waypoint.ilon,
+                m.waypoint.ilat,
+                s.ilon,
+                s.ilat,
+            ))
+        })
+        .reduce(f64::max)
+        .map(|d| (d * 10.0).round() / 10.0);
 
     let mut turns = Vec::new();
     let total_turns = track.voice_hints.as_ref().map_or(0, |vh| vh.list.len());
@@ -1017,8 +1203,14 @@ pub fn summarize_route(
         elevation_min_m,
         elevation_max_m,
         bbox,
+        climb_count,
+        climbs,
         highway_breakdown,
         surface_breakdown,
+        tracktype_breakdown,
+        smoothness_breakdown,
+        sac_scale_breakdown,
+        max_waypoint_snap_m,
         total_turns,
         turns,
         ui_permalink,
@@ -1393,12 +1585,22 @@ mod tests {
             bbox,
             elevation_min_m: emin,
             elevation_max_m: emax,
+            climb_count,
+            climbs,
             highway_breakdown: hw,
             surface_breakdown: surf,
+            tracktype_breakdown: tt,
+            smoothness_breakdown: sm,
+            sac_scale_breakdown: sac,
         } = track_summary_stats(&empty_track, 8);
         assert!(bbox.is_none());
         assert!(emin.is_none());
         assert!(emax.is_none());
+        assert_eq!(climb_count, 0);
+        assert!(climbs.is_empty());
+        assert!(tt.is_empty());
+        assert!(sm.is_empty());
+        assert!(sac.is_empty());
         assert_eq!(hw.len(), 1);
         assert_eq!(hw[0].value, "unspecified");
         assert_eq!(hw[0].distance_m, 250);
@@ -1453,9 +1655,19 @@ mod tests {
             bbox,
             elevation_min_m: emin,
             elevation_max_m: emax,
+            climb_count,
+            climbs,
             highway_breakdown: hw,
             surface_breakdown: surf,
+            tracktype_breakdown: tt,
+            smoothness_breakdown: sm,
+            sac_scale_breakdown: sac,
         } = track_summary_stats(&track, 8);
+        assert_eq!(climb_count, 0);
+        assert!(climbs.is_empty());
+        assert!(tt.is_empty());
+        assert!(sm.is_empty());
+        assert!(sac.is_empty());
         let bb = bbox.unwrap();
         assert!((bb.min_lon - 8.50).abs() < 1e-5);
         assert!((bb.max_lon - 8.90).abs() < 1e-5);
@@ -1504,5 +1716,198 @@ mod tests {
             .validate(true, IndexedField("nogo_polygons", 1))
             .unwrap_err();
         assert!(err.contains("nogo_polygons[1].points[1]"), "got: {err}");
+    }
+
+    #[test]
+    fn summarize_route_reports_climbs_quality_breakdowns_and_max_snap() {
+        use brouter_core::{MessageData, PathElement};
+        use brouter_mapaccess::MatchedWaypoint;
+
+        let mut track = OsmTrack::new("climby");
+        // Build a ~2.5 km steady climb rising 200 m (Cat 3: score = 200 * 100 = 20_000 > 16_000)
+        // Lat step of 0.0045 deg ≈ 500 m north per sample.
+        let steps = [
+            (0.0000, 100.0, "highway=track surface=gravel tracktype=grade2 smoothness=intermediate sac_scale=hiking"),
+            (0.0045, 140.0, "highway=track surface=gravel tracktype=grade2 smoothness=intermediate sac_scale=hiking"),
+            (0.0090, 180.0, "highway=track surface=gravel tracktype=grade3 smoothness=bad"),
+            (0.0135, 220.0, "highway=track surface=gravel tracktype=grade3"),
+            (0.0180, 260.0, "highway=track surface=gravel"),
+            (0.0225, 300.0, "highway=track surface=gravel"),
+        ];
+        for (i, (dlat, ele_m, tags)) in steps.into_iter().enumerate() {
+            let msg = (i > 0).then(|| MessageData {
+                linkdist: 500,
+                way_key_values: Some(tags.into()),
+                ..Default::default()
+            });
+            track.nodes.push(PathElement::new(
+                RawCoord::from_lon_lat(8.70, 50.00 + dlat),
+                (ele_m * 4.0) as i16,
+                i as i32 * 100,
+                msg,
+            ));
+        }
+        track.distance = 2500;
+
+        let input_start = Coordinate {
+            lon: 8.70,
+            lat: 50.00,
+            name: Some("Start".into()),
+            direct: false,
+        };
+        let input_end = Coordinate {
+            lon: 8.70,
+            lat: 50.0225,
+            name: Some("End".into()),
+            direct: false,
+        };
+        let mut mwp_start = MatchedWaypoint::new("Start", RawCoord::from_lon_lat(8.70, 50.00));
+        mwp_start.crosspoint = Some(RawCoord::from_lon_lat(8.70, 50.00));
+        let mut mwp_end = MatchedWaypoint::new("End", RawCoord::from_lon_lat(8.70, 50.0225));
+        // Shift snapped end ~111 m north (0.001 deg)
+        mwp_end.crosspoint = Some(RawCoord::from_lon_lat(8.70, 50.0235));
+        track.matched_waypoints = vec![mwp_start, mwp_end];
+
+        let summary = summarize_route(
+            RouteOutput {
+                track: Some(track),
+                formatted: String::new(),
+                mime_type: OutputFormat::Gpx.mime_type(false),
+                file_name: "climby.gpx".into(),
+            },
+            "gravel",
+            0,
+            &[input_start, input_end],
+            &[],
+            &[],
+            &HashMap::new(),
+            false,
+            false,
+            10,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(summary.climb_count, 1);
+        assert_eq!(summary.climbs.len(), 1);
+        let climb = &summary.climbs[0];
+        assert_eq!(climb.category, "Cat 3");
+        assert_eq!(climb.rise_m, 200);
+        assert!(climb.length_m > 2400 && climb.length_m < 2600);
+        assert!(climb.avg_grade_pct > 7.5 && climb.avg_grade_pct < 8.5);
+        assert_eq!(climb.start_km, 0.0);
+        assert!(climb.end_km > 2.4 && climb.end_km < 2.6);
+
+        assert!(!summary.tracktype_breakdown.is_empty());
+        assert!(!summary.smoothness_breakdown.is_empty());
+        assert!(!summary.sac_scale_breakdown.is_empty());
+        assert_eq!(summary.sac_scale_breakdown[0].value, "unspecified");
+        assert_eq!(summary.sac_scale_breakdown[1].value, "hiking");
+
+        let snap = summary.max_waypoint_snap_m.expect("max_waypoint_snap_m");
+        assert!((snap - 111.2).abs() < 2.0, "expected ~111.2 m snap, got {snap}");
+
+        // Verify optional fields serialize cleanly when populated, and are omitted when empty
+        let json = serde_json::to_value(&summary).unwrap();
+        assert!(json.get("climbs").is_some());
+        assert!(json.get("tracktype_breakdown").is_some());
+        assert!(json.get("smoothness_breakdown").is_some());
+        assert!(json.get("sac_scale_breakdown").is_some());
+        assert!(json.get("max_waypoint_snap_m").is_some());
+
+        let flat_summary = summarize_route(
+            RouteOutput {
+                track: Some(OsmTrack::new("flat")),
+                formatted: String::new(),
+                mime_type: OutputFormat::Gpx.mime_type(false),
+                file_name: "flat.gpx".into(),
+            },
+            "trekking",
+            0,
+            &[],
+            &[],
+            &[],
+            &HashMap::new(),
+            false,
+            false,
+            0,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(flat_summary.climb_count, 0);
+        let flat_json = serde_json::to_value(&flat_summary).unwrap();
+        assert_eq!(flat_json["climb_count"], 0);
+        assert!(flat_json.get("climbs").is_none());
+        assert!(flat_json.get("tracktype_breakdown").is_none());
+        assert!(flat_json.get("smoothness_breakdown").is_none());
+        assert!(flat_json.get("sac_scale_breakdown").is_none());
+        assert!(flat_json.get("max_waypoint_snap_m").is_none());
+    }
+
+    #[test]
+    fn max_waypoint_snap_m_ignores_dropped_via_waypoints() {
+        use brouter_mapaccess::MatchedWaypoint;
+
+        // 3 input waypoints where the middle via point (~300 m away) was dropped by a hard no-go,
+        // leaving only start and end in track.matched_waypoints.
+        let wp_start = Coordinate {
+            lon: 8.7200,
+            lat: 50.0000,
+            name: Some("Start".into()),
+            direct: false,
+        };
+        let wp_via_dropped = Coordinate {
+            lon: 8.7200,
+            lat: 50.0027,
+            name: Some("DroppedVia".into()),
+            direct: false,
+        };
+        let wp_end = Coordinate {
+            lon: 8.7200,
+            lat: 50.0054,
+            name: Some("End".into()),
+            direct: false,
+        };
+
+        let mut m_start = MatchedWaypoint::new("Start", RawCoord::from_lon_lat(8.7200, 50.0000));
+        m_start.crosspoint = Some(RawCoord::from_lon_lat(8.7200, 50.0000));
+        let mut m_end = MatchedWaypoint::new("End", RawCoord::from_lon_lat(8.7200, 50.0054));
+        // End snapped only ~0.9 m away (0.000008 deg lat)
+        m_end.crosspoint = Some(RawCoord::from_lon_lat(8.7200, 50.005408));
+
+        let mut track = OsmTrack::new("dropped_via");
+        track.matched_waypoints = vec![m_start, m_end];
+
+        let summary = summarize_route(
+            RouteOutput {
+                track: Some(track),
+                formatted: String::new(),
+                mime_type: OutputFormat::Gpx.mime_type(false),
+                file_name: "dropped_via.gpx".into(),
+            },
+            "trekking",
+            0,
+            &[wp_start, wp_via_dropped, wp_end],
+            &[],
+            &[],
+            &HashMap::new(),
+            false,
+            false,
+            0,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+
+        let snap = summary.max_waypoint_snap_m.expect("max_waypoint_snap_m");
+        assert!(
+            snap < 2.0,
+            "expected ~0.9 m snap distance unaffected by dropped via, got {snap}"
+        );
     }
 }
