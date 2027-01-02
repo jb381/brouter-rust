@@ -160,8 +160,8 @@ if [[ -z "$segments" ]]; then
 fi
 
 echo "Using map files from: ${segments}"
-if ! missing="$(missing_tiles "$segments")"; then
-  echo "Missing required map files in ${segments}: ${missing}" >&2
+if ! missing_list="$(missing_tiles "$segments")"; then
+  echo "Missing required map files in ${segments}: ${missing_list}" >&2
   echo "Run scripts/fetch_test_segments.sh or set BROUTER_SEGMENTS_DIR to a directory with all 4 tiles." >&2
   exit 2
 fi
