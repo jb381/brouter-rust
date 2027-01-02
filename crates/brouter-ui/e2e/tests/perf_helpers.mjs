@@ -194,39 +194,96 @@ export function resolveOfflineTileFixtures() {
   };
 }
 
+function mapCdpMetrics(metrics) {
+  const byName = new Map(metrics.map((m) => [m.name, m.value]));
+  const get = (name) => (byName.has(name) ? byName.get(name) : 0);
+  return {
+    js_heap_used_bytes: Math.round(get("JSHeapUsedSize")),
+    js_heap_total_bytes: Math.round(get("JSHeapTotalSize")),
+    dom_nodes: Math.round(get("Nodes")),
+    layout_count: Math.round(get("LayoutCount")),
+    recalc_style_count: Math.round(get("RecalcStyleCount")),
+    script_duration_ms: round2(get("ScriptDuration") * 1000),
+    layout_duration_ms: round2(get("LayoutDuration") * 1000),
+    recalc_style_duration_ms: round2(get("RecalcStyleDuration") * 1000),
+    task_duration_ms: round2(get("TaskDuration") * 1000),
+  };
+}
+
 /**
- * Collects Chromium DevTools Protocol (CDP) heap, DOM, layout, style, and script
- * performance counters. Returns `null` gracefully if CDP is unavailable.
+ * Opens a persistent Chromium DevTools Protocol (CDP) session and enables the
+ * `Performance` domain *before* workload execution so cumulative counters
+ * (`LayoutCount`, `RecalcStyleCount`, `ScriptDuration`, `LayoutDuration`,
+ * `RecalcStyleDuration`, `TaskDuration`) actually accumulate.
+ * Returns `null` gracefully if CDP is unavailable (e.g., non-Chromium).
  */
-export async function collectCdpPerfMetrics(page) {
+export async function createCdpPerfCollector(page) {
   let client = null;
   try {
     client = await page.context().newCDPSession(page);
     await client.send("Performance.enable");
-    const { metrics } = await client.send("Performance.getMetrics");
-    const byName = new Map(metrics.map((m) => [m.name, m.value]));
-    const get = (name) => (byName.has(name) ? byName.get(name) : 0);
-    return {
-      js_heap_used_bytes: Math.round(get("JSHeapUsedSize")),
-      js_heap_total_bytes: Math.round(get("JSHeapTotalSize")),
-      dom_nodes: Math.round(get("Nodes")),
-      layout_count: Math.round(get("LayoutCount")),
-      recalc_style_count: Math.round(get("RecalcStyleCount")),
-      script_duration_ms: round2(get("ScriptDuration") * 1000),
-      layout_duration_ms: round2(get("LayoutDuration") * 1000),
-      recalc_style_duration_ms: round2(get("RecalcStyleDuration") * 1000),
-      task_duration_ms: round2(get("TaskDuration") * 1000),
-    };
   } catch {
-    return null;
-  } finally {
     if (client) {
+      try {
+        await client.detach();
+      } catch {
+        // Ignore cleanup failures.
+      }
+    }
+    return null;
+  }
+
+  return {
+    async snapshot() {
+      try {
+        const { metrics } = await client.send("Performance.getMetrics");
+        return mapCdpMetrics(metrics);
+      } catch {
+        return null;
+      }
+    },
+    delta(before, after) {
+      if (!after) return null;
+      if (!before) return after;
+      // Cumulative CDP counters reset across top-level document navigations;
+      // if a counter decreased, treat `after` as the fresh post-navigation total.
+      const diffCount = (key) =>
+        after[key] >= before[key] ? after[key] - before[key] : after[key];
+      const diffMs = (key) =>
+        round2(after[key] >= before[key] ? after[key] - before[key] : after[key]);
+      return {
+        js_heap_used_bytes: after.js_heap_used_bytes,
+        js_heap_total_bytes: after.js_heap_total_bytes,
+        dom_nodes: after.dom_nodes,
+        layout_count: diffCount("layout_count"),
+        recalc_style_count: diffCount("recalc_style_count"),
+        script_duration_ms: diffMs("script_duration_ms"),
+        layout_duration_ms: diffMs("layout_duration_ms"),
+        recalc_style_duration_ms: diffMs("recalc_style_duration_ms"),
+        task_duration_ms: diffMs("task_duration_ms"),
+      };
+    },
+    async close() {
       try {
         await client.detach();
       } catch {
         // Ignore detach errors if the page or context already closed.
       }
-    }
+    },
+  };
+}
+
+/**
+ * One-shot CDP snapshot helper (note: point-in-time heap/DOM only; prefer
+ * `createCdpPerfCollector` enabled before the workload for layout/script counters).
+ */
+export async function collectCdpPerfMetrics(page) {
+  const collector = await createCdpPerfCollector(page);
+  if (!collector) return null;
+  try {
+    return await collector.snapshot();
+  } finally {
+    await collector.close();
   }
 }
 

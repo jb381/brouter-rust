@@ -481,3 +481,86 @@ test("CLI supports --bundle-before/--bundle-after and auto-detects bundle-size-v
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("excludes derived *_stats.* subkeys so they never double-gate or bypass bootstrap CIs", () => {
+  const base = {
+    schema_version: 2,
+    metrics: {
+      canvas_and_overlays: {
+        color_mode_swap_ms: 100,
+        color_mode_swap_stats: { count: 3, p50_ms: 100, total_ms: 300 },
+      },
+    },
+    samples: {
+      "canvas_and_overlays.color_mode_swap_ms": [95, 100, 105],
+    },
+  };
+  const cur = {
+    schema_version: 2,
+    metrics: {
+      canvas_and_overlays: {
+        color_mode_swap_ms: 140,
+        color_mode_swap_stats: { count: 9, p50_ms: 140, total_ms: 1260 },
+      },
+    },
+    samples: {
+      "canvas_and_overlays.color_mode_swap_ms": [100, 140, 150],
+    },
+  };
+  const res = compareMetrics(base, cur);
+  const comparedKeys = res.rows.map((r) => r.key);
+  assert.ok(comparedKeys.includes("canvas_and_overlays.color_mode_swap_ms"));
+  assert.equal(
+    comparedKeys.some((k) => k.includes("_stats.")),
+    false
+  );
+  assert.ok(res.excluded.some((e) => e.key.includes("color_mode_swap_stats.p50_ms")));
+  assert.ok(res.excluded.some((e) => e.key.includes("color_mode_swap_stats.total_ms")));
+});
+
+test("warns on completed=false partial reports and fails under --fail-on-regression", () => {
+  const base = {
+    schema_version: 2,
+    metrics: { boot: { cold_boot_ms: 400 } },
+  };
+  const partialCur = {
+    schema_version: 2,
+    completed: false,
+    failed_error: "Timeout waiting for route",
+    metrics: { boot: { cold_boot_ms: 390 } },
+  };
+  const res = compareMetrics(base, partialCur);
+  assert.equal(res.incomplete.baseline, false);
+  assert.equal(res.incomplete.current, true);
+  assert.match(res.warnings.join("\n"), /Current report is incomplete/);
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "brouter-incomplete-cli-"));
+  try {
+    const basePath = path.join(tmpRoot, "base.json");
+    const curPath = path.join(tmpRoot, "cur.json");
+    fs.writeFileSync(basePath, JSON.stringify(base));
+    fs.writeFileSync(curPath, JSON.stringify(partialCur));
+    const cli = path.join(__dirname, "perf-compare.mjs");
+    assert.throws(
+      () =>
+        execFileSync(
+          process.execPath,
+          [cli, "--baseline", basePath, "--current", curPath, "--fail-on-regression"],
+          { encoding: "utf-8", stdio: "pipe" }
+        ),
+      (err) => err.status === 1
+    );
+    // --bundle-before/--bundle-after rejects non-bundle JSON with exit code 2.
+    assert.throws(
+      () =>
+        execFileSync(
+          process.execPath,
+          [cli, "--bundle-before", basePath, "--bundle-after", curPath],
+          { encoding: "utf-8", stdio: "pipe" }
+        ),
+      (err) => err.status === 2
+    );
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

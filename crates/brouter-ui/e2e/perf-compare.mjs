@@ -418,6 +418,18 @@ export function classifyMetric(key, opts = {}) {
   const lower = key.toLowerCase();
   const leaf = lower.includes(".") ? lower.slice(lower.lastIndexOf(".") + 1) : lower;
 
+  // Derived summary-stat objects (`*_stats.p50_ms`, `*_stats.total_ms`, etc.)
+  // are informational only; the primary metric is compared directly (with samples).
+  if (/(^|\.)[^.]+_stats\./.test(lower)) {
+    return {
+      unit: "derived_stat",
+      direction: "info",
+      compare: false,
+      absThreshold: 0,
+      reason: "derived summary stat",
+    };
+  }
+
   // Absolute timestamps are wall-clock coordinates, never regressions.
   if (/_at_ms$/.test(leaf)) {
     return {
@@ -718,6 +730,18 @@ export function compareMetrics(baselineDoc, currentDoc, opts = {}) {
   const curSamplesMap = currentExtract.samples;
 
   const warnings = [];
+  const incomplete = {
+    baseline: baselineDoc?.completed === false,
+    current: currentDoc?.completed === false,
+  };
+  if (incomplete.baseline) {
+    const reason = baselineDoc?.failed_error ? ` (${baselineDoc.failed_error})` : "";
+    warnings.push(`Baseline report is incomplete (completed=false)${reason}.`);
+  }
+  if (incomplete.current) {
+    const reason = currentDoc?.failed_error ? ` (${currentDoc.failed_error})` : "";
+    warnings.push(`Current report is incomplete (completed=false)${reason}.`);
+  }
   const metadata = {
     fixture_mode: {
       baseline: baselineDoc?.fixture_mode ?? null,
@@ -910,6 +934,7 @@ export function compareMetrics(baselineDoc, currentDoc, opts = {}) {
     excluded,
     warnings,
     metadata,
+    incomplete,
     fixtures: metadata.fixture_mode,
   };
 }
@@ -1219,9 +1244,22 @@ function main() {
   const baselineDoc = readJsonOrExit(beforePath, "baseline");
   const currentDoc = readJsonOrExit(afterPath, "current");
 
-  const bundleMode =
-    Boolean(opts.bundleBefore && opts.bundleAfter) ||
-    (isBundleSizeDoc(baselineDoc) && isBundleSizeDoc(currentDoc));
+  const explicitBundle = Boolean(opts.bundleBefore && opts.bundleAfter);
+  const baseIsBundle = isBundleSizeDoc(baselineDoc);
+  const curIsBundle = isBundleSizeDoc(currentDoc);
+  if (explicitBundle && (!baseIsBundle || !curIsBundle)) {
+    console.error(
+      "Error: --bundle-before and --bundle-after require bundle-size-v1 JSON documents."
+    );
+    process.exit(2);
+  }
+  if (baseIsBundle !== curIsBundle) {
+    console.error(
+      "Error: cannot compare a bundle-size-v1 document against a frontend-perf document."
+    );
+    process.exit(2);
+  }
+  const bundleMode = explicitBundle || (baseIsBundle && curIsBundle);
 
   if (bundleMode) {
     const result = compareBundles(baselineDoc, currentDoc, opts);
@@ -1236,7 +1274,11 @@ function main() {
       fs.writeFileSync(opts.markdownOut, markdown, "utf-8");
       console.log(`Markdown report written to ${opts.markdownOut}`);
     }
-    if (opts.failOnRegression && regressions.length > 0) {
+    if (opts.failOnRegression && (result.incomplete?.baseline || result.incomplete?.current)) {
+    console.error("Failing because one or both performance reports are incomplete (completed=false).");
+    process.exit(1);
+  }
+  if (opts.failOnRegression && regressions.length > 0) {
       console.error(
         `Failing due to ${regressions.length} bundle size regression(s): ${regressions
           .map((row) => row.key)
@@ -1273,6 +1315,10 @@ function main() {
     console.log(`Markdown report written to ${opts.markdownOut}`);
   }
 
+  if (opts.failOnRegression && (result.incomplete?.baseline || result.incomplete?.current)) {
+    console.error("Failing because one or both performance reports are incomplete (completed=false).");
+    process.exit(1);
+  }
   if (opts.failOnRegression && regressions.length > 0) {
     console.error(
       `Failing due to ${regressions.length} performance regression(s): ${regressions

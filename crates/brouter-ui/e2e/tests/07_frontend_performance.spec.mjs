@@ -15,7 +15,7 @@ import {
   waitForRouteSummary,
 } from "./helpers.mjs";
 import {
-  collectCdpPerfMetrics,
+  createCdpPerfCollector,
   installPerfProbe,
   resolveOfflineTileFixtures,
   round2,
@@ -141,7 +141,11 @@ test.describe.configure({ mode: "serial" });
 function isRouteResponse(response) {
   try {
     const url = new URL(response.url());
-    return url.pathname === "/brouter" && response.request().method() === "GET";
+    return (
+      url.pathname === "/brouter" &&
+      url.searchParams.get("preview") !== "1" &&
+      response.request().method() === "GET"
+    );
   } catch {
     return false;
   }
@@ -185,7 +189,14 @@ async function getLatestRouteResource(page) {
   const entry = await page.evaluate(() => {
     const entries = window.__perf
       .getResources()
-      .filter((item) => item.pathname === "/brouter")
+      .filter((item) => {
+        if (item.pathname !== "/brouter") return false;
+        try {
+          return new URL(item.name, location.href).searchParams.get("preview") !== "1";
+        } catch {
+          return true;
+        }
+      })
       .sort((a, b) => a.start_time - b.start_time);
     return entries.length > 0 ? entries[entries.length - 1] : null;
   });
@@ -255,7 +266,6 @@ test("measures boot, online routing, elevation hover, offline WASM & canvas/over
     1,
     Number.parseInt(process.env.PERF_SAMPLES || "1", 10) || 1
   );
-  const quickSamples = Math.max(3, perfSamples);
   const metrics = {
     boot: {},
     online_routing: {},
@@ -267,6 +277,7 @@ test("measures boot, online routing, elevation hover, offline WASM & canvas/over
   const samples = {};
   let completed = false;
   let failedError = null;
+  const cdp = await createCdpPerfCollector(page);
 
   try {
     // -------------------------------------------------------------------------
@@ -287,8 +298,8 @@ test("measures boot, online routing, elevation hover, offline WASM & canvas/over
     const warmFirstMapFrameMs = await page.evaluate(() => performance.now());
     const warmBootMs = performance.now() - tWarm0;
     const warmSnapshot = await page.evaluate(() => window.__perf.getBootSnapshot());
-    const cdpAfterBoot = await collectCdpPerfMetrics(page);
-    metrics.cdp_metrics.after_boot = cdpAfterBoot || {
+    const cdpBootSnap = cdp ? await cdp.snapshot() : null;
+    metrics.cdp_metrics.after_boot = cdpBootSnap || {
       skipped: true,
       reason: "CDP unavailable",
     };
@@ -392,37 +403,34 @@ test("measures boot, online routing, elevation hover, offline WASM & canvas/over
   const rerouteResource = await getLatestRouteResource(page);
   const rerouteNetworkMs = rerouteResource ? rerouteResource.duration : 0;
 
-  // Quick multi-sample warm reroutes using remaining uncached built-in profiles,
-  // then return to `fastbike` (served from the client-side route cache) to preserve state.
-  const freshWarmProfiles = ["gravel", "vibepacking"];
+  // Repeated identical warm-server reroutes (tretvieh -> fastbike) when PERF_SAMPLES > 1.
+  // Each extra sample reloads the permalink so the client route cache starts cold and every
+  // trial measures the same profile/route pair identically.
   const warmRerouteSamples = [rerouteMs];
-  let prevRerouteText = rerouteDistText;
-  for (const profile of freshWarmProfiles.slice(0, Math.max(1, quickSamples - 1))) {
+  for (let i = 1; i < perfSamples; i += 1) {
+    await openApp(page, TEST_ROUTE.hash);
+    await openPlanner(page);
+    const baseText = await waitForRouteSummary(page);
     const warmPromise = page.waitForResponse((response) => {
       if (!isRouteResponse(response)) return false;
       try {
-        return new URL(response.url()).searchParams.get("profile") === profile;
+        return new URL(response.url()).searchParams.get("profile") === "fastbike";
       } catch {
         return false;
       }
     });
     const tWarmReroute0 = performance.now();
-    await page.locator(".nav-profile-select").selectOption(profile);
+    await page.locator(".nav-profile-select").selectOption("fastbike");
     const warmResp = await warmPromise;
     const warmJson = await warmResp.json();
-    prevRerouteText = await waitForUpdatedRouteSummary(
-      page,
-      prevRerouteText,
-      routeDistanceFromJson(warmJson)
-    );
+    await waitForUpdatedRouteSummary(page, baseText, routeDistanceFromJson(warmJson));
     await waitForRafs(page, 2);
     warmRerouteSamples.push(round2(performance.now() - tWarmReroute0));
   }
-  await page.locator(".nav-profile-select").selectOption("fastbike");
-  await waitForUpdatedRouteSummary(page, prevRerouteText, rerouteExpectedDist);
-  await waitForRafs(page, 2);
   const rerouteWarmStats = summarizeSamples(warmRerouteSamples);
-  samples["online_routing.reroute_warm_ms"] = warmRerouteSamples;
+  if (warmRerouteSamples.length >= 2) {
+    samples["online_routing.reroute_warm_ms"] = warmRerouteSamples;
+  }
 
   // Multi-waypoint route: add a 3rd waypoint via the map coordinate search box
   // (deterministic, avoids fragile map-pixel hit-testing across viewport/sidebar layouts).
@@ -549,11 +557,10 @@ test("measures boot, online routing, elevation hover, offline WASM & canvas/over
     tooltip_sample: hoverResult.final_tooltip.slice(0, 80),
   };
 
-  const cdpAfterOnline = await collectCdpPerfMetrics(page);
-  metrics.cdp_metrics.after_online_routing = cdpAfterOnline || {
-    skipped: true,
-    reason: "CDP unavailable",
-  };
+  const cdpOnlineSnap = cdp ? await cdp.snapshot() : null;
+  metrics.cdp_metrics.after_online_routing = cdp
+    ? cdp.delta(cdpBootSnap, cdpOnlineSnap) || { skipped: true, reason: "CDP unavailable" }
+    : { skipped: true, reason: "CDP unavailable" };
 
   // -------------------------------------------------------------------------
   // 2b. Optional 180 km long route (requires segments-full)
@@ -758,6 +765,7 @@ test("measures boot, online routing, elevation hover, offline WASM & canvas/over
   await openPlanner(page);
   const canvasRouteDistText = await waitForRouteSummary(page);
   await waitForRafs(page, 2);
+  const cdpCanvasStartSnap = cdp ? await cdp.snapshot() : null;
   const canvasRouteDist = parseDistanceMeters(canvasRouteDistText);
   expect(canvasRouteDist).toBeGreaterThan(0);
   await expect(page.locator(".leaflet-overlay-pane canvas").first()).toBeVisible();
@@ -772,7 +780,7 @@ test("measures boot, online routing, elevation hover, offline WASM & canvas/over
   const blueBtn = canvasDrawer.getByRole("button", { name: "Blue", exact: true });
   const slopeBtn = canvasDrawer.getByRole("button", { name: "Slope", exact: true });
   const colorSwapSamples = [];
-  for (let i = 0; i < quickSamples; i += 1) {
+  for (let i = 0; i < perfSamples; i += 1) {
     const tColor0 = performance.now();
     await blueBtn.click();
     await expect(blueBtn).toHaveClass(/active/);
@@ -784,7 +792,9 @@ test("measures boot, online routing, elevation hover, offline WASM & canvas/over
   }
   const colorModeSwapStats = summarizeSamples(colorSwapSamples);
   const colorModeSwapMs = colorModeSwapStats.p50_ms;
-  samples["canvas_and_overlays.color_mode_swap_ms"] = colorSwapSamples;
+  if (colorSwapSamples.length >= 2) {
+    samples["canvas_and_overlays.color_mode_swap_ms"] = colorSwapSamples;
+  }
 
   // Route canvas pan/zoom rAF pacing
   const panZoomStats = await runPanZoomPacing(
@@ -1011,11 +1021,17 @@ test("measures boot, online routing, elevation hover, offline WASM & canvas/over
     },
   };
 
-  const cdpAfterCanvas = await collectCdpPerfMetrics(page);
-  metrics.cdp_metrics.after_canvas_and_overlays = cdpAfterCanvas || {
-    skipped: true,
-    reason: "CDP unavailable",
-  };
+  const cdpCanvasEndSnap = cdp ? await cdp.snapshot() : null;
+  metrics.cdp_metrics.after_canvas_and_overlays = cdp
+    ? cdp.delta(cdpCanvasStartSnap, cdpCanvasEndSnap) || {
+        skipped: true,
+        reason: "CDP unavailable",
+      }
+    : { skipped: true, reason: "CDP unavailable" };
+
+  if (!metrics.cdp_metrics.after_boot.skipped) {
+    expect(metrics.cdp_metrics.after_boot.layout_count).toBeGreaterThan(0);
+  }
 
   // Generous CI-safe functional & ceiling guardrails (tight gating lives in perf-compare.mjs)
   expect(metrics.boot.cold_boot_ms).toBeLessThan(10_000);
@@ -1042,9 +1058,11 @@ test("measures boot, online routing, elevation hover, offline WASM & canvas/over
   tracker.assertNoErrors();
   completed = true;
   } catch (err) {
-    failedError = err instanceof Error ? err.message : String(err);
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    failedError = rawMsg.split("\n")[0];
     throw err;
   } finally {
+    await cdp?.close();
     const summaryFlat = buildSummaryFlat(metrics);
     const payload = {
       schema_version: 2,

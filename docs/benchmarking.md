@@ -524,9 +524,9 @@ Set up the browser tests as described in the
 [browser test guide](../crates/brouter-ui/e2e/README.md), then run in `crates/brouter-ui/e2e`:
 
 ```bash
-# With the old version, then with the new one (PERF_SAMPLES controls extra trials)
-PERF_JSON_OUT=/tmp/frontend-perf-baseline.json PERF_SAMPLES=3 npm run test:perf
-PERF_JSON_OUT=/tmp/frontend-perf.json PERF_SAMPLES=3 npm run test:perf
+# With the old version, then with the new one (PERF_SAMPLES=10 for tight bootstrap 95% CIs)
+PERF_JSON_OUT=/tmp/frontend-perf-baseline.json PERF_SAMPLES=10 npm run test:perf
+PERF_JSON_OUT=/tmp/frontend-perf.json PERF_SAMPLES=10 npm run test:perf
 
 npm run perf:compare -- \
   --baseline /tmp/frontend-perf-baseline.json \

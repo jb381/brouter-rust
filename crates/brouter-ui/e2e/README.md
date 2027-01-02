@@ -56,7 +56,7 @@ Each file in `tests/` covers one topic, and its name says which. Add to a matchi
 
 ## Performance benchmark
 
-`07_frontend_performance.spec.mjs` measures start-up, online routing, hovering over the elevation graph, offline routing, drawing on the map, and Chromium CDP heap/DOM/layout/style/script counters (`cdp_metrics`). Set `PERF_SAMPLES` (default `1`) to raise the number of repeated warm reroute and color-swap trials; reports always include multi-sample arrays for quick warm interactions and are written to `PERF_JSON_OUT` (falling back to `FRONTEND_PERF_OUT`) even when a late assertion fails. To compare two versions, build and run each, then compare the files:
+`07_frontend_performance.spec.mjs` measures start-up, online routing, hovering over the elevation graph, offline routing, drawing on the map, and Chromium CDP heap/DOM/layout/style/script counters (`cdp_metrics`). Set `PERF_SAMPLES` (default `1` in CI; use `PERF_SAMPLES=10` locally for tight bootstrap 95% CIs) to repeat identical warm reroute and color-swap trials and emit `samples` arrays. Reports are written to `PERF_JSON_OUT` (falling back to `FRONTEND_PERF_OUT`) even when a late assertion fails. To compare two versions, build and run each, then compare the files:
 
 ```bash
 # Old version
