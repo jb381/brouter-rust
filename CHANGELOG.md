@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Surface and road-type route coloring**: The elevation bar can color the route line by **Slope**, **Surface**, **Road** or **Blue**, matching the sidebar breakdown colors in light and dark mode (`brouter-ui`).
+- **Interactive breakdown highlights**: Selecting a segment or legend entry under **Road types** or **Surfaces** highlights every matching stretch on the map and along the elevation profile (`brouter-ui`).
+- **Two-way map and elevation hover sync**: Hovering the route on the map highlights the matching point on the open elevation profile, and the tooltip shows road type and surface tags when available (`brouter-ui`).
+- **Elevation and grade stats for selected sections**: Dragging a range on the elevation profile displays elevation gain, loss, average grade and max grade alongside the distance and Zoom/Clear buttons (`brouter-ui`).
 - **Incremental tile updates**: `brouter download --update` sends `If-Modified-Since` for existing `.rd5` files (preserving upstream `Last-Modified` as the local mtime), skips unchanged tiles on `304 Not Modified`, and atomically replaces updated ones after CRC32 verification. `--ignore-missing` skips HTTP `404`/`410` responses for explicit tile names (`brouter-server`).
 - **Richer MCP route and point summaries**: `plan_route` and `plan_roundtrip` now report classified climbs (`climb_count`, `climbs`), optional `tracktype`, `smoothness` and `sac_scale` distance breakdowns (omitted when 100% `"unspecified"`), and `max_waypoint_snap_m`. `get_point_info` now reports `snap_distance_m` (`brouter-mcp`).
 - **MCP geocoding disambiguation and coverage hints**: `geocode` now extracts `district`, `locality`, `county` and `postcode` from Photon for clearer labels and structured fields, attaches `in_installed_segments` from the cached segment listing and `distance_from_bias_km` when location bias is provided (`brouter-mcp`).

@@ -848,6 +848,9 @@ mod tests {
             message_rows: Vec::new(),
             highway_breakdown: Vec::new(),
             surface_breakdown: Vec::new(),
+            attribute_spans: Vec::new(),
+            surface_runs: crate::api::ColorRuns::default(),
+            highway_runs: crate::api::ColorRuns::default(),
             climbs: Vec::new(),
         }
     }

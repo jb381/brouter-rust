@@ -108,7 +108,7 @@ pub enum WorkerResponse {
     },
     Route {
         id: u64,
-        result: Result<RouteReply, String>,
+        result: Result<Box<RouteReply>, String>,
     },
     Export {
         id: u64,

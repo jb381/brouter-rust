@@ -91,7 +91,7 @@ pub fn watch_close(on_close: Option<impl Fn() + 'static>) {
 /// right-clicks, route line clicks (via-point insertion), saved free-leg clicks, viewport changes,
 /// and double clicks. Map and route clicks return whether they added a stop.
 #[allow(clippy::too_many_arguments)]
-pub fn init_map<F1, F2, F3, F4, F5, F6, F7, F8, F9>(
+pub fn init_map<F1, F2, F3, F4, F5, F6, F7, F8, F9, F10>(
     container_id: &str,
     on_click: F1,
     on_drag: F2,
@@ -102,6 +102,7 @@ pub fn init_map<F1, F2, F3, F4, F5, F6, F7, F8, F9>(
     on_saved_leg_click: F7,
     on_view_change: F8,
     on_double_click: F9,
+    on_route_hover: F10,
     initial_view: (f64, f64, u8),
 ) where
     F1: Fn(f64, f64) -> bool + 'static,
@@ -113,9 +114,10 @@ pub fn init_map<F1, F2, F3, F4, F5, F6, F7, F8, F9>(
     F7: Fn(u64, u64) + 'static,
     F8: Fn(u8, f64, f64, bool) + 'static,
     F9: Fn(usize) + 'static,
+    F10: Fn(Option<usize>) + 'static,
 {
     let args = Array::new();
-    let mut stored: Vec<Box<dyn Any>> = Vec::with_capacity(8);
+    let mut stored: Vec<Box<dyn Any>> = Vec::with_capacity(10);
     args.push(&JsValue::from_str(container_id));
     push_cb!(args, stored, dyn Fn(f64, f64) -> bool, on_click);
     push_cb!(args, stored, dyn Fn(u32, f64, f64), move |idx, lon, lat| on_drag(idx as usize, lon, lat));
@@ -132,6 +134,9 @@ pub fn init_map<F1, F2, F3, F4, F5, F6, F7, F8, F9>(
         on_view_change(zoom.round().clamp(1.0, 20.0) as u8, lat, lon, private);
     });
     push_cb!(args, stored, dyn Fn(u32), move |added| on_double_click(added as usize));
+    push_cb!(args, stored, dyn Fn(f64), move |idx: f64| {
+        on_route_hover((idx >= 0.0).then_some(idx as usize));
+    });
     let (lat, lon, zoom) = initial_view;
     args.push(&JsValue::from_f64(lat));
     args.push(&JsValue::from_f64(lon));
@@ -194,9 +199,17 @@ pub fn set_drawing(on: bool) {
     call_bridge("setDrawing", &Array::of1(&JsValue::from_bool(on)));
 }
 
-/// Transfers route polyline & slope runs to Leaflet via `Float64Array`/`Uint8Array`/`Uint32Array`
+fn palette_js_array(items: &[crate::api::TagShare]) -> Array {
+    let arr = Array::new_with_length(items.len() as u32);
+    for (i, it) in items.iter().enumerate() {
+        arr.set(i as u32, JsValue::from_str(it.color.as_ref()));
+    }
+    arr
+}
+
+/// Transfers route polyline & slope/surface/road-type runs to Leaflet via typed arrays
 /// (zero JSON serialization or parsing).
-pub fn sync_route(route: Option<&ComputedRoute>, use_slope: bool) {
+pub fn sync_route(route: Option<&ComputedRoute>, color_mode: u8) {
     let args = Array::new();
     match route {
         Some(r) if r.points.len() >= 2 => {
@@ -209,18 +222,46 @@ pub fn sync_route(route: Option<&ComputedRoute>, use_slope: bool) {
             args.push(&Float64Array::from(r.slope_lat_lon.as_slice()));
             args.push(&Uint8Array::from(r.slope_run_colors.as_slice()));
             args.push(&Uint32Array::from(r.slope_run_counts.as_slice()));
-            args.push(&JsValue::from_bool(use_slope));
+            args.push(&Float64Array::from(r.surface_runs.lat_lon.as_slice()));
+            args.push(&Uint8Array::from(r.surface_runs.colors.as_slice()));
+            args.push(&Uint32Array::from(r.surface_runs.counts.as_slice()));
+            args.push(&palette_js_array(&r.surface_breakdown));
+            args.push(&Float64Array::from(r.highway_runs.lat_lon.as_slice()));
+            args.push(&Uint8Array::from(r.highway_runs.colors.as_slice()));
+            args.push(&Uint32Array::from(r.highway_runs.counts.as_slice()));
+            args.push(&palette_js_array(&r.highway_breakdown));
+            args.push(&JsValue::from_f64(f64::from(color_mode)));
         }
         _ => {
             let empty_f64 = Float64Array::new_with_length(0);
+            let empty_u8 = Uint8Array::new_with_length(0);
+            let empty_u32 = Uint32Array::new_with_length(0);
+            let empty_arr = Array::new();
             args.push(&empty_f64);
             args.push(&empty_f64);
-            args.push(&Uint8Array::new_with_length(0));
-            args.push(&Uint32Array::new_with_length(0));
-            args.push(&JsValue::from_bool(use_slope));
+            args.push(&empty_u8);
+            args.push(&empty_u32);
+            args.push(&empty_f64);
+            args.push(&empty_u8);
+            args.push(&empty_u32);
+            args.push(&empty_arr);
+            args.push(&empty_f64);
+            args.push(&empty_u8);
+            args.push(&empty_u32);
+            args.push(&empty_arr);
+            args.push(&JsValue::from_f64(f64::from(color_mode)));
         }
     }
     call_bridge("setRouteBinary", &args);
+}
+
+/// Highlights matching OSM tag spans along the active route via fractional point index pairs.
+pub fn set_route_tag_highlights(ranges_flat: &[f64], color: &str) {
+    let args = Array::of2(
+        &Float64Array::from(ranges_flat),
+        &JsValue::from_str(color),
+    );
+    call_bridge("setRouteTagHighlights", &args);
 }
 
 /// Shows a first-pass route as a dashed line in place of the active route, or removes it.
@@ -235,9 +276,9 @@ pub fn sync_route_preview(route: Option<&ComputedRoute>) {
     );
 }
 
-/// Swaps the active route's cached Classic/Slope layers in place without transferring coordinates.
-pub fn set_route_color_mode(use_slope: bool) {
-    call_bridge("setRouteColorMode", &Array::of1(&JsValue::from_bool(use_slope)));
+/// Swaps the active route's cached Classic/Slope/Surface/RoadType layers in place.
+pub fn set_route_color_mode(color_mode: u8) {
+    call_bridge("setRouteColorMode", &Array::of1(&JsValue::from_f64(f64::from(color_mode))));
 }
 
 #[derive(Serialize)]

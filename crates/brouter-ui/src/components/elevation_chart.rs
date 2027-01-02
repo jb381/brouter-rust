@@ -11,7 +11,7 @@ use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::{Element, KeyboardEvent, PointerEvent};
 
-use crate::api::{RoutePoint, slope_color};
+use crate::api::{RoutePoint, slope_color, tag_display_name, track_index};
 use crate::components::export_panel::DownloadButton;
 use crate::components::icons::{
     IconChevronDown, IconChevronUp, IconElevation, IconGrid, IconMapPin, IconSun,
@@ -121,15 +121,93 @@ impl Index<usize> for VisibleProfile<'_> {
     }
 }
 
-/// Keep the fractional part for precise selection even on sparse, straight legs.
-/// The plot and the map use different samples, so search the original track.
-fn track_index(points: &[RoutePoint], distance: f64) -> f64 {
-    let i = points.partition_point(|p| p.cum_dist_m < distance);
-    if i == 0 || i == points.len() {
-        return i.saturating_sub(1) as f64;
+/// Elevation and grade summary for a selected distance range.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SelectionStats {
+    dist_m: f64,
+    gain_m: f64,
+    loss_m: f64,
+    avg_grade_pct: f64,
+    max_grade_pct: f64,
+    has_ele: bool,
+}
+
+fn zero_safe_grade(pct: f64) -> f64 {
+    if pct.abs() < 0.05 { 0.0 } else { pct }
+}
+
+fn format_selection_summary(stats: SelectionStats) -> String {
+    let loss_rounded = stats.loss_m.round() as i32;
+    let loss = if loss_rounded == 0 {
+        "0 m".to_owned()
+    } else {
+        format!("-{loss_rounded} m")
+    };
+    format!(
+        "+{:.0} m · {loss} · avg {:.1}% · max {:.1}%",
+        stats.gain_m,
+        zero_safe_grade(stats.avg_grade_pct),
+        zero_safe_grade(stats.max_grade_pct),
+    )
+}
+
+fn compute_selection_stats(points: &[RoutePoint], start: f64, end: f64) -> Option<SelectionStats> {
+    if points.len() < 2 || start.partial_cmp(&end) != Some(std::cmp::Ordering::Less) {
+        return None;
     }
-    let prev = points[i - 1].cum_dist_m;
-    (i - 1) as f64 + (distance - prev) / (points[i].cum_dist_m - prev)
+    let profile = visible_profile(points, start, end);
+    let len = profile.len();
+    if len < 2 {
+        return None;
+    }
+    // Match BRouter's 10 m hysteresis buffer (`recalc_stats_with_filter` in brouter-core)
+    // so full-route selection gain agrees with the header's filtered Ascent.
+    const ELE_FILTER_M: f64 = 10.0;
+    let dist_m = end - start;
+    let mut gain_m = 0.0f64;
+    let mut loss_m = 0.0f64;
+    let mut up_buf = 0.0f64;
+    let mut down_buf = 0.0f64;
+    let mut max_grade_pct = 0.0f64;
+    let mut has_ele = false;
+    for i in 0..len {
+        let g = profile[i].grade_pct;
+        if g.abs() > max_grade_pct.abs() {
+            max_grade_pct = g;
+        }
+        if i > 0
+            && let (Some(e0), Some(e1)) = (profile[i - 1].ele, profile[i].ele)
+        {
+            has_ele = true;
+            let de = e1 - e0;
+            up_buf += de;
+            if up_buf > 0.0 {
+                gain_m += up_buf;
+                up_buf = 0.0;
+            } else if up_buf < -ELE_FILTER_M {
+                up_buf = -ELE_FILTER_M;
+            }
+            down_buf -= de;
+            if down_buf > 0.0 {
+                loss_m += down_buf;
+                down_buf = 0.0;
+            } else if down_buf < -ELE_FILTER_M {
+                down_buf = -ELE_FILTER_M;
+            }
+        }
+    }
+    let avg_grade_pct = match (profile[0].ele, profile[len - 1].ele) {
+        (Some(e0), Some(e1)) if dist_m > 0.0 => zero_safe_grade((e1 - e0) / dist_m * 100.0),
+        _ => 0.0,
+    };
+    Some(SelectionStats {
+        dist_m,
+        gain_m,
+        loss_m,
+        avg_grade_pct,
+        max_grade_pct: zero_safe_grade(max_grade_pct),
+        has_ele,
+    })
 }
 
 /// Include interpolated endpoints while borrowing the interior slice so a zoomed selection
@@ -260,6 +338,7 @@ fn climb_picker<F: Fn() + Copy + 'static>(
     climbs: &[Climb],
     state: UiState,
     selection: RwSignal<Option<Selection>>,
+    selection_announcement: RwSignal<String>,
     zoom: RwSignal<Option<(f64, f64)>>,
     cancel_pointer_raf: F,
 ) -> impl IntoView + use<F> {
@@ -290,6 +369,18 @@ fn climb_picker<F: Fn() + Copy + 'static>(
             end: climb.end_m,
             climb: Some(index),
         }));
+        if let Some(stats) = compute_selection_stats(&route.points, climb.start_m, climb.end_m) {
+            let msg = if stats.has_ele {
+                format!(
+                    "Selected {}: {}",
+                    format_distance(stats.dist_m.round() as i32),
+                    format_selection_summary(stats),
+                )
+            } else {
+                format!("Selected {}", format_distance(stats.dist_m.round() as i32))
+            };
+            selection_announcement.set(msg);
+        }
         map_bridge::set_route_selection(
             track_index(&route.points, climb.start_m),
             track_index(&route.points, climb.end_m),
@@ -370,6 +461,18 @@ pub fn ElevationChart(
 
     let drag = StoredValue::new(None::<Drag>);
     let selection = RwSignal::new(None::<Selection>);
+    let selection_announcement = RwSignal::new(String::new());
+    let announce_selection = move |points: &[RoutePoint], start: f64, end: f64| {
+        if let Some(stats) = compute_selection_stats(points, start, end) {
+            let dist = format_distance(stats.dist_m.round() as i32);
+            let msg = if stats.has_ele {
+                format!("Selected {dist}: {}", format_selection_summary(stats))
+            } else {
+                format!("Selected {dist}")
+            };
+            let _ = selection_announcement.try_set(msg);
+        }
+    };
     let pending_pointer = StoredValue::new_local(None::<PendingPointerUpdate>);
     let pointer_raf = StoredValue::new_local(
         None::<leptos::leptos_dom::helpers::AnimationFrameRequestHandle>,
@@ -429,6 +532,9 @@ pub fn ElevationChart(
         if selection.try_get_untracked() != Some(None) {
             let _ = selection.try_set(None);
         }
+        if selection_announcement.try_with_untracked(String::is_empty) == Some(false) {
+            let _ = selection_announcement.try_set(String::new());
+        }
         map_bridge::set_route_selection(0.0, 0.0, false);
     };
     Effect::new(move |_| {
@@ -463,6 +569,9 @@ pub fn ElevationChart(
 
     view! {
         <section hidden=move || state.route.read().is_none() class="elevation-drawer" class:elevation-collapsed=move || !state.elevation_open.get()>
+            <span class="visually-hidden" role="status" aria-live="polite">
+                {move || selection_announcement.get()}
+            </span>
             <div class="elevation-header">
                 <div class="elevation-header-left" role="group" aria-label="Route tools">
                     <button class="ride-shortcut" aria-controls="planner"
@@ -538,7 +647,7 @@ pub fn ElevationChart(
                 </div>
 
                 <div class="elevation-header-right">
-                    <div class="slope-legend" title="Terrain gradient (%)">
+                    <div class="slope-legend" class:is-hidden=move || state.route_color_mode.get() != RouteColorMode::Slope title="Terrain gradient (%)">
                         <span class="legend-chip"><i style="background:#15803d;"></i>"-6%"</span>
                         <span class="legend-chip"><i style="background:#22c55e;"></i>"-2%"</span>
                         <span class="legend-chip"><i style="background:#2563eb;"></i>"0%"</span>
@@ -552,6 +661,16 @@ pub fn ElevationChart(
                             aria-pressed=move || (state.route_color_mode.get() == RouteColorMode::Slope).to_string()
                             on:click=move |_| state.route_color_mode.set(RouteColorMode::Slope)
                         >"Slope"</button>
+                        <button
+                            class:active=move || state.route_color_mode.get() == RouteColorMode::Surface
+                            aria-pressed=move || (state.route_color_mode.get() == RouteColorMode::Surface).to_string()
+                            on:click=move |_| state.route_color_mode.set(RouteColorMode::Surface)
+                        >"Surface"</button>
+                        <button
+                            class:active=move || state.route_color_mode.get() == RouteColorMode::RoadType
+                            aria-pressed=move || (state.route_color_mode.get() == RouteColorMode::RoadType).to_string()
+                            on:click=move |_| state.route_color_mode.set(RouteColorMode::RoadType)
+                        >"Road"</button>
                         <button
                             class:active=move || state.route_color_mode.get() == RouteColorMode::Classic
                             aria-pressed=move || (state.route_color_mode.get() == RouteColorMode::Classic).to_string()
@@ -605,7 +724,7 @@ pub fn ElevationChart(
 
                 let zoom = RwSignal::new(None::<(f64, f64)>);
                 let picker = (!route.climbs.is_empty())
-                    .then(|| climb_picker(&route.climbs, state, selection, zoom, cancel_pointer_raf));
+                    .then(|| climb_picker(&route.climbs, state, selection, selection_announcement, zoom, cancel_pointer_raf));
 
                 let chart = move || {
                     let route = state.route.read_untracked();
@@ -720,6 +839,7 @@ pub fn ElevationChart(
                                     end,
                                     climb: None,
                                 }));
+                                announce_selection(points, start, end);
                                 map_bridge::set_route_selection(start_idx, end_idx, true);
                             } else {
                                 schedule_pointer_update(PendingPointerUpdate::Selection {
@@ -798,9 +918,48 @@ pub fn ElevationChart(
                             )></div>
                         })
                     }).collect_view();
+                    let tag_spans = move || {
+                        let tag = state.highlighted_tag.get()?;
+                        let route = state.route.read_untracked();
+                        let route = route.as_ref()?;
+                        let color = route
+                            .breakdown(tag.0)
+                            .iter()
+                            .find(|b| b.label == tag.1)
+                            .map_or("#94a3b8", |b| b.color.as_ref());
+                        let items = route.highlight_distance_spans(tag.0, &tag.1);
+                        Some(
+                            items
+                                .into_iter()
+                                .filter_map(|(s, e)| {
+                                    let start = s.max(start_m);
+                                    let end = e.min(end_m);
+                                    if start >= end {
+                                        return None;
+                                    }
+                                    Some(view! {
+                                        <div class="tag-span" style=format!(
+                                            "left:{:.3}%; width:{:.3}%; --tint:{color};",
+                                            fraction(start) * 100.0,
+                                            (end - start) / width_m * 100.0,
+                                        )></div>
+                                    })
+                                })
+                                .collect_view(),
+                        )
+                    };
                     let shown_m = move || {
                         let idx = state.hovered_point_idx.get()?;
                         state.route.read_untracked().as_ref()?.points.get(idx).map(|p| p.cum_dist_m)
+                    };
+                    let span_tags = |route: &crate::api::ComputedRoute, dist_m: f64| -> Option<String> {
+                        let sp = route.span_at_distance(dist_m)?;
+                        let parts: Vec<String> = [sp.surface.as_str(), sp.highway.as_str()]
+                            .into_iter()
+                            .filter(|v| !v.is_empty() && *v != "unspecified")
+                            .map(tag_display_name)
+                            .collect();
+                        (!parts.is_empty()).then(|| parts.join(" · "))
                     };
                     let shown_text = move || {
                         let idx = state.hovered_point_idx.get();
@@ -813,7 +972,10 @@ pub fn ElevationChart(
                         let (distance, height, grade, climb) =
                             point_reading(&route.climbs, pt, pt.ele.unwrap_or(min_ele));
                         let climb = climb.map(|c| format!(", {c}")).unwrap_or_default();
-                        format!("{distance}, height {height}, grade {grade}{climb}")
+                        let tags = span_tags(route, pt.cum_dist_m)
+                            .map(|t| format!(", {t}"))
+                            .unwrap_or_default();
+                        format!("{distance}, height {height}, grade {grade}{climb}{tags}")
                     };
                     let hover_overlay = move || {
                         let idx = state.hovered_point_idx.get()?;
@@ -828,6 +990,7 @@ pub fn ElevationChart(
                         let y_pct = ((PAD_T + (1.0 - (e - min_ele) / span) * plot_h) / H * 100.0)
                             .clamp(0.0, 100.0);
                         let (dist_str, ele_str, grade_str, climb) = point_reading(&route.climbs, pt, e);
+                        let tags = span_tags(route, pt.cum_dist_m);
                         let grade_col = if pt.grade_pct <= -6.0 {
                             "#4ade80"
                         } else if pt.grade_pct <= -2.0 {
@@ -850,6 +1013,7 @@ pub fn ElevationChart(
                                 <span>{ele_str}</span>
                                 <span>" · "</span>
                                 <span style=format!("color:{grade_col}; font-weight:700;")>{grade_str}</span>
+                                {tags.map(|t| view! { <small class="ele-tag-hint">{t}</small> })}
                                 <small class="ele-drag-hint">{climb.unwrap_or_else(|| "Drag to select a section".to_owned())}</small>
                             </div>
                         })
@@ -945,6 +1109,7 @@ pub fn ElevationChart(
                                         }).collect_view()}
                                     </svg>
                                     {spans}
+                                    {tag_spans}
                                     {move || selection.get().map(|Selection { start, end, .. }| view! {
                                         <div class="ele-selection" style=format!(
                                             "left:{:.3}%; width:{:.3}%;",
@@ -957,6 +1122,18 @@ pub fn ElevationChart(
                                 <div class="ele-xaxis" class:has-actions=move || window.is_some() || selection.get().is_some()>
                                     {ticks.into_iter().map(|t| view! { <span>{t}</span> }).collect_view()}
                                     <div class="ele-axis-actions">
+                                        {move || selection.get().and_then(|Selection { start, end, .. }| {
+                                            let route = state.route.read_untracked();
+                                            let stats = compute_selection_stats(&route.as_ref()?.points, start, end)?;
+                                            if !stats.has_ele {
+                                                return None;
+                                            }
+                                            Some(view! {
+                                                <span class="ele-selection-stats">
+                                                    {format_selection_summary(stats)}
+                                                </span>
+                                            })
+                                        })}
                                         <button
                                             class="ele-zoom"
                                             hidden=move || !selection.get().is_some_and(zoomable)
@@ -1106,5 +1283,58 @@ mod tests {
         assert_eq!(track_index(&points, 10.0), 1.0);
         assert_eq!(track_index(&points, 35.0), 2.25);
         assert_eq!(track_index(&points, 110.0), 3.0);
+    }
+
+    #[test]
+    fn selection_stats_interpolate_edges_and_track_gain_loss_and_grade() {
+        let points = [
+            (0.0, 100.0, 4.0),
+            (500.0, 150.0, 10.0),
+            (1000.0, 120.0, -6.0),
+            (1500.0, 170.0, 8.0),
+        ]
+        .map(|(cum_dist_m, ele, grade_pct)| RoutePoint {
+            lon: 0.0,
+            lat: 0.0,
+            ele: Some(ele),
+            cum_dist_m,
+            grade_pct,
+        });
+        let stats = compute_selection_stats(&points, 250.0, 1250.0).unwrap();
+        assert_eq!(stats.dist_m, 1000.0);
+        assert!(stats.has_ele);
+        // Start interpolated = 125 m; 500 = 150 (+25); 1000 = 120 (-30, 10 m buffer => 20 loss);
+        // end = 145 (+25, 10 m buffer => 15 gain)
+        assert!((stats.gain_m - 40.0).abs() < 1e-6);
+        assert!((stats.loss_m - 20.0).abs() < 1e-6);
+        assert!((stats.avg_grade_pct - 2.0).abs() < 1e-6);
+        assert!((stats.max_grade_pct - 10.0).abs() < 1e-6);
+        assert!(compute_selection_stats(&points, 500.0, 500.0).is_none());
+
+        // Flat 4 m oscillation does not accumulate spurious gain or loss.
+        let flat: Vec<RoutePoint> = (0..20)
+            .map(|i| RoutePoint {
+                lon: 0.0,
+                lat: 0.0,
+                ele: Some(if i % 2 == 0 { 100.0 } else { 104.0 }),
+                cum_dist_m: i as f64 * 100.0,
+                grade_pct: if i == 0 { -0.02 } else { 0.0 },
+            })
+            .collect();
+        let flat_stats = compute_selection_stats(&flat, 0.0, 1900.0).unwrap();
+        assert!((flat_stats.gain_m - 4.0).abs() < 1e-6);
+        assert!(flat_stats.loss_m.abs() < 1e-6);
+        assert_eq!(format_selection_summary(flat_stats), "+4 m · 0 m · avg 0.2% · max 0.0%");
+
+        // Zero-safe formatting suppresses -0.0% and -0 m.
+        let tiny_down = SelectionStats {
+            dist_m: 1000.0,
+            gain_m: 0.0,
+            loss_m: 0.2,
+            avg_grade_pct: -0.02,
+            max_grade_pct: -0.04,
+            has_ele: true,
+        };
+        assert_eq!(format_selection_summary(tiny_down), "+0 m · 0 m · avg 0.0% · max 0.0%");
     }
 }

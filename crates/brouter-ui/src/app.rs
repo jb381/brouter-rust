@@ -36,7 +36,7 @@ use crate::squadrats::{
     analyze_route_impact, import_squadrats_file, is_squadrats_filename, save_prefs as save_squadrats_prefs,
     sync_squadrats_uid,
 };
-use crate::state::{DrawMode, EngineBackend, RouteColorMode, SidebarTab, UiState};
+use crate::state::{DrawMode, EngineBackend, SidebarTab, UiState};
 use crate::stop_names::{look_up_stop, stop_key};
 use crate::wasm_client::{
     LocalExportHandle, LocalRouteArgs, RouteCallOutcome, WasmRouterClient, file_list_to_vec,
@@ -622,6 +622,14 @@ pub fn App() -> impl IntoView {
                 }
             },
             move |added| state.take_back_clicks(added),
+            move |idx| {
+                if !state.elevation_open.get_untracked() {
+                    return;
+                }
+                if state.hovered_point_idx.try_get_untracked() != Some(idx) {
+                    let _ = state.hovered_point_idx.try_set(idx);
+                }
+            },
             (lat, lon, zoom),
         );
         show_link_on_map(link_view, link_stops, own_view);
@@ -866,11 +874,31 @@ pub fn App() -> impl IntoView {
         }
     });
 
-    // Sync route geometry to Leaflet via Float64Array whenever the computed route changes
+    // Sync route geometry to Leaflet via typed arrays whenever the computed route changes
     Effect::new(move |_| {
         state.route.with(|route| {
-            let use_slope = state.route_color_mode.get_untracked() == RouteColorMode::Slope;
-            map_bridge::sync_route(route.as_deref(), use_slope);
+            let mode = state.route_color_mode.get_untracked().as_js_code();
+            map_bridge::sync_route(route.as_deref(), mode);
+        });
+    });
+    // Clear any highlighted breakdown tag whenever the route changes
+    Effect::new(move |_| {
+        state.route.track();
+        if state.highlighted_tag.read_untracked().is_some() {
+            state.highlighted_tag.set(None);
+        }
+    });
+    // Sync highlighted breakdown tag overlay onto Leaflet
+    Effect::new(move |_| {
+        let tag = state.highlighted_tag.get();
+        state.route.with(|route| {
+            match (route.as_ref(), tag.as_ref()) {
+                (Some(r), Some((kind, label))) => {
+                    let (ranges, color) = r.highlight_map_ranges(*kind, label);
+                    map_bridge::set_route_tag_highlights(&ranges, color);
+                }
+                _ => map_bridge::set_route_tag_highlights(&[], ""),
+            }
         });
     });
     Effect::new(move |_| {
@@ -878,10 +906,9 @@ pub fn App() -> impl IntoView {
             .route_preview
             .with(|route| map_bridge::sync_route_preview(route.as_deref()));
     });
-    // Swap cached Classic/Slope layers in place without re-transferring coordinates
+    // Swap cached Classic/Slope/Surface/RoadType layers in place without re-transferring coordinates
     Effect::new(move |_| {
-        let use_slope = state.route_color_mode.get() == RouteColorMode::Slope;
-        map_bridge::set_route_color_mode(use_slope);
+        map_bridge::set_route_color_mode(state.route_color_mode.get().as_js_code());
     });
 
     // Sync elevation hover marker to Leaflet map
