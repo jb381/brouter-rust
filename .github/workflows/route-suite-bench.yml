@@ -95,6 +95,27 @@ jobs:
           echo "::error::strict_parity and fail_on_regression compare with a baseline: set baseline_ref or untick them."
           exit 2
 
+      - name: Validate numeric benchmark inputs
+        env:
+          BENCH_TRIALS: ${{ inputs.trials }}
+          BENCH_WARMUP: ${{ inputs.warmup }}
+          BENCH_THREADS: ${{ inputs.threads }}
+        run: |
+          set -euo pipefail
+          if ! [[ "${BENCH_TRIALS}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::trials must be a positive integer, got '${BENCH_TRIALS}'"
+            exit 2
+          fi
+          if ! [[ "${BENCH_THREADS}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::threads must be a positive integer, got '${BENCH_THREADS}'"
+            exit 2
+          fi
+          warmup_lc="${BENCH_WARMUP,,}"
+          if ! [[ "${warmup_lc}" =~ ^(all|[0-9]+)$ ]]; then
+            echo "::error::warmup must be 'all' or a non-negative integer, got '${BENCH_WARMUP}'"
+            exit 2
+          fi
+
       - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
@@ -108,7 +129,7 @@ jobs:
         run: cargo build --release --locked -p brouter-server --bin brouter --example route_suite
 
       - name: Cache segments-full tiles
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: segments-full
           key: brouter-segments-full-E5_N45-E5_N50-E10_N45-E10_N50-v1
@@ -173,6 +194,13 @@ jobs:
           BENCH_FAIL_ON_REGRESSION: ${{ inputs.fail_on_regression }}
         run: |
           set -euo pipefail
+          http_cache_mode="${BENCH_CACHE_MODE}"
+          extra_cache_args=()
+          if [[ "${BENCH_CACHE_MODE}" == "cold-source" ]]; then
+            echo "Note: mapping native cache_mode 'cold-source' (per-route fresh source) to HTTP '--cache-mode cold-process --tile-cache-mb 0' (per-trial server restart with tile cache disabled)."
+            http_cache_mode="cold-process"
+            extra_cache_args+=(--tile-cache-mb 0)
+          fi
           args=(
             --suite fixtures/route-suite/routes.json
             --segments segments-full
@@ -181,7 +209,8 @@ jobs:
             --trials "${BENCH_TRIALS}"
             --warmup "${BENCH_WARMUP}"
             --threads "${BENCH_THREADS}"
-            --cache-mode "${BENCH_CACHE_MODE/cold-source/cold-process}"
+            --cache-mode "${http_cache_mode}"
+            "${extra_cache_args[@]}"
             --timing-headers
             --baseline-bin baseline-src/target/release/brouter
             --baseline-profiles baseline-src/fixtures/profiles2
@@ -243,25 +272,25 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload primary benchmark artifacts
-        if: always()
+        if: always() && hashFiles('route-suite-report.json', 'route-suite-report.md') != ''
         uses: actions/upload-artifact@v7
         with:
           name: route-suite-benchmark-report
           path: |
             route-suite-report.json
             route-suite-report.md
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 30
 
       - name: Upload A/B benchmark artifacts
-        if: always() && inputs.baseline_ref != '' && hashFiles('ab-report.json') != ''
+        if: always() && inputs.baseline_ref != '' && hashFiles('ab-report.json', 'ab-report.md') != ''
         uses: actions/upload-artifact@v7
         with:
           name: route-suite-ab-report
           path: |
             ab-report.json
             ab-report.md
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 30
 
   criterion-bench:
@@ -314,12 +343,21 @@ jobs:
                   entry_dir = est.parent.parent
                   try:
                       data = json.loads(est.read_text(encoding="utf-8"))
-                      median_ns = data.get("median", {}).get("point_estimate")
-                  except (OSError, ValueError):
+                      med = data.get("median", {}) or {}
+                      median_ns = med.get("point_estimate")
+                      ci = med.get("confidence_interval", {}) or {}
+                      lo_ns = ci.get("lower_bound")
+                      hi_ns = ci.get("upper_bound")
+                  except (OSError, ValueError, AttributeError):
                       continue
                   if median_ns is None:
                       continue
-                  rows.append((str(entry_dir.relative_to(root)), float(median_ns) / 1e6))
+                  rows.append((
+                      str(entry_dir.relative_to(root)),
+                      float(median_ns) / 1e6,
+                      float(lo_ns) / 1e6 if lo_ns is not None else None,
+                      float(hi_ns) / 1e6 if hi_ns is not None else None,
+                  ))
 
           lines = [
               "## Criterion Microbenchmark Summary",
@@ -330,11 +368,16 @@ jobs:
               "",
           ]
           if rows:
-              lines.extend(["| Benchmark | Median (ms) |", "|---|---:|"])
-              for name, median_ms in rows[:250]:
-                  lines.append(f"| `{name}` | {median_ms:.4f} |")
+              lines.extend([
+                  "| Benchmark | Median (ms) | 95% CI low (ms) | 95% CI high (ms) |",
+                  "|---|---:|---:|---:|",
+              ])
+              for name, median_ms, lo_ms, hi_ms in rows[:250]:
+                  lo_s = f"{lo_ms:.4f}" if lo_ms is not None else "n/a"
+                  hi_s = f"{hi_ms:.4f}" if hi_ms is not None else "n/a"
+                  lines.append(f"| `{name}` | {median_ms:.4f} | {lo_s} | {hi_s} |")
               if len(rows) > 250:
-                  lines.append(f"| _… {len(rows) - 250} more in `criterion-bench.log`_ | |")
+                  lines.append(f"| _… {len(rows) - 250} more in `criterion-bench.log`_ | | | |")
           else:
               lines.append(
                   "No Criterion `new/estimates.json` files were found under "
@@ -349,14 +392,14 @@ jobs:
           PY
 
       - name: Upload Criterion benchmark artifacts
-        if: always()
+        if: always() && hashFiles('criterion-report.md', 'criterion-bench.log') != ''
         uses: actions/upload-artifact@v7
         with:
           name: criterion-benchmark-report
           path: |
             criterion-report.md
             criterion-bench.log
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 30
 
   map-creator-bench:
@@ -406,7 +449,7 @@ jobs:
           cat map-creator-report.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload map-creator benchmark artifacts
-        if: always()
+        if: always() && hashFiles('map-creator-report.json', 'map-creator-report.md', 'map-creator-bench.log') != ''
         uses: actions/upload-artifact@v7
         with:
           name: map-creator-benchmark-report
@@ -414,5 +457,5 @@ jobs:
             map-creator-report.json
             map-creator-report.md
             map-creator-bench.log
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 30

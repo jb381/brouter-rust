@@ -304,14 +304,24 @@ Key options:
 - `--server-threads` (alias `--threads`) sets worker threads; `--workers` sets
   concurrent HTTP client workers.
 - `--cache-mode warm|tile-disabled|cold-process` (`tile-disabled` sets
-  `--tile-cache-mb 0`; `cold-process` restarts local binaries per trial). Note the
-  native runner's equivalent fresh-source mode is named `cold-source`.
+  `--tile-cache-mb 0` for auto-started local servers; `cold-process` restarts local
+  binaries per trial, suppresses warmup and records `warmup: 0`, and aggregates RSS
+  samples across restarted PIDs). Note the native runner's equivalent fresh-source
+  mode is named `cold-source`.
 - `--trials` (alias `--repeat`), `--warmup all|N`, `--tile-cache-mb`,
   `--timeout-secs`, `--hash-output`/`--no-hash-output`, `--fail-fast`, `--quiet`.
 - Filters: `--preset`, `--stratified`, `--category`, `--profile`, `--tag`,
   `--offset`, `--id-prefix`, `--limit`, `--seed`, `--shuffle [seed]`.
 - `--compare <previous.json>` compares a single-target run against a saved JSON
-  report. A/B runs compare baseline vs candidate automatically.
+  report. A/B runs compare baseline vs candidate automatically. Multi-trial reports
+  with matching `(route_id, trial)` passing rows also include a two-level paired
+  bootstrap (`paired_trials`, seeded by `--seed`) that keeps AB/BA trial pairs
+  together so shared drift cancels inside each ratio. Comparison reports also compute
+  Kish's effective sample size (`ESS = (Σ bᵢ)² / Σ bᵢ²`) for the weighted total time
+  change and flag it in Markdown when `ESS < 0.5 × n`. Failed trials are excluded
+  from route latency medians when at least one trial succeeded, repeated OK trials
+  are checked for output non-determinism, and asymmetric `--no-hash-output` comparisons
+  skip hash diffs instead of emitting false mismatches.
 - `--baseline-profiles` gives the baseline its own profiles, for a change that includes profiles.
 - Gates, all of which need a baseline: `--fail-on-regression` exits nonzero if the overall verdict
   is `slower` (see section 4), `--fail-on-parity` on parity differences. `--strict-parity` requires
@@ -368,7 +378,7 @@ What it measures:
   parity differences, but not failed requests.
   `--skip-bench` skips the warm-cache latency and concurrent-throughput benchmarks
   (cold-start and parity measurements still run).
-- Options: `--threads`, `--tile-cache-mb`, `--seed`,
+- Options: `--threads`, `--tile-cache-mb`, `--bench-runs`, `--warmup-runs`, `--seed`,
   `--profiles`, `--segments`, `--out`, `--markdown-out`.
 
 ## 7. Rust Microbenchmarks (Criterion)
@@ -481,7 +491,7 @@ numbers; the checks for pull requests are in
 | `trials` | `2` | Trials per route (native + A/B runners) |
 | `warmup` | `all` | Untimed warmup (`all` or count) |
 | `threads` | `4` | Server/worker threads |
-| `cache_mode` | `warm` | `warm` / `tile-disabled` / `cold-source` (a new server per trial in the A/B run) |
+| `cache_mode` | `warm` | `warm` / `tile-disabled` / `cold-source` (in the HTTP A/B step, maps to `--cache-mode cold-process --tile-cache-mb 0`, distinct from native per-route `cold-source`) |
 | `category` | empty | Optional category filter |
 | `profile` | empty | Optional profile filter |
 | `baseline_ref` | empty | Build a baseline git ref in `baseline-src/` and run an interleaved A/B comparison |

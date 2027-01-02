@@ -177,7 +177,8 @@ def geometry_metrics(coords_a: list[list[float]], coords_b: list[list[float]]) -
         for lon1, lat1 in src:
             best = float("inf")
             for lon2, lat2 in dst:
-                dlon = (lon2 - lon1) * 71000.0
+                avg_lat = (lat1 + lat2) * 0.5
+                dlon = (lon2 - lon1) * (111320.0 * math.cos(math.radians(avg_lat)))
                 dlat = (lat2 - lat1) * 111320.0
                 approx2 = dlon * dlon + dlat * dlat
                 if approx2 < best:
@@ -195,17 +196,33 @@ def geometry_metrics(coords_a: list[list[float]], coords_b: list[list[float]]) -
     }
 
 
-def extract_props(fc: dict[str, Any]) -> dict[str, Any]:
-    feat = fc["features"][0]
-    p = feat["properties"]
-    coords = feat["geometry"]["coordinates"]
+def extract_props(fc: Any) -> dict[str, Any]:
+    if not isinstance(fc, dict):
+        raise ValueError(f"expected GeoJSON object, got {type(fc).__name__}")
+    features = fc.get("features")
+    if not isinstance(features, list) or not features:
+        raise ValueError("GeoJSON has no features")
+    feat = features[0]
+    if not isinstance(feat, dict):
+        raise ValueError("GeoJSON feature is not an object")
+    p = feat.get("properties")
+    if p is None:
+        p = {}
+    elif not isinstance(p, dict):
+        raise ValueError("GeoJSON feature properties is not an object")
+    geom = feat.get("geometry")
+    if not isinstance(geom, dict):
+        raise ValueError("GeoJSON feature missing geometry object")
+    coords = geom.get("coordinates")
+    if not isinstance(coords, list):
+        raise ValueError("GeoJSON geometry missing coordinates list")
     return {
-        "track_length": float(p.get("track-length", 0)),
-        "filtered_ascend": float(p.get("filtered ascend", 0)),
-        "plain_ascend": float(p.get("plain-ascend", 0)),
-        "total_time": float(p.get("total-time", 0)),
-        "total_energy": float(p.get("total-energy", 0)),
-        "cost": float(p.get("cost", 0)),
+        "track_length": float(p.get("track-length", 0) or 0),
+        "filtered_ascend": float(p.get("filtered ascend", 0) or 0),
+        "plain_ascend": float(p.get("plain-ascend", 0) or 0),
+        "total_time": float(p.get("total-time", 0) or 0),
+        "total_energy": float(p.get("total-energy", 0) or 0),
+        "cost": float(p.get("cost", 0) or 0),
         "voicehints": len(p.get("voicehints", []) or []),
         "coords_len": len(coords),
         "coords": coords,
@@ -574,6 +591,21 @@ def render_java_markdown(report: dict[str, Any]) -> str:
         )
     lines.append("")
 
+    cold_first_hit = report.get("cold_first_hit", [])
+    if cold_first_hit:
+        lines.append("## Cold First-Hit Latency (per route)")
+        lines.append("")
+        lines.append("| Case | Category | Rust | Java | Speedup |")
+        lines.append("|---|---|---|---|---|")
+        for r in cold_first_hit:
+            lines.append(
+                f"| `{r.get('case')}` | {r.get('category')} | "
+                f"{_fmt_opt(r.get('rust_ms'))} ms | "
+                f"{_fmt_opt(r.get('java_ms'))} ms | "
+                f"{_fmt_opt(r.get('speedup'))}x |"
+            )
+        lines.append("")
+
     warm = report.get("warm_latency", [])
     if warm:
         wov = report.get("warm_overall") or {}
@@ -635,6 +667,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--tile-cache-mb", type=int, default=128)
     ap.add_argument("--concurrency-secs", type=float, default=6.0)
     ap.add_argument("--cold-starts", type=int, default=3, help="Repeated cold-start measurements")
+    ap.add_argument("--bench-runs", type=int, default=None, help="Override warm-latency trial count per benchmarked route")
+    ap.add_argument("--warmup-runs", type=int, default=None, help="Override warmup repetitions per benchmarked route")
     ap.add_argument("--seed", type=int, default=42, help="Seed for AB/BA interleaving")
     ap.add_argument(
         "--strict-parity",
@@ -649,6 +683,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cold_starts <= 0:
         ap.error("--cold-starts must be > 0")
+    if args.bench_runs is not None and args.bench_runs <= 0:
+        ap.error("--bench-runs must be > 0")
+    if args.warmup_runs is not None and args.warmup_runs < 0:
+        ap.error("--warmup-runs must be >= 0")
     if args.tile_cache_mb < 0:
         ap.error("--tile-cache-mb must be >= 0")
 
@@ -708,21 +746,25 @@ def main(argv: list[str] | None = None) -> int:
             harness.stop_rust()
             harness.stop_java()
             sides = ["rust", "java"] if _order_hash(args.seed, "cold", i) % 2 == 0 else ["java", "rust"]
+            run_rust: float | None = None
+            run_java: float | None = None
             for side in sides:
                 try:
                     if side == "rust":
-                        rust_cold_samples.append(harness.start_rust())
+                        run_rust = harness.start_rust()
+                        rust_cold_samples.append(run_rust)
                         harness.stop_rust()
                     else:
-                        java_cold_samples.append(harness.start_java())
+                        run_java = harness.start_java()
+                        java_cold_samples.append(run_java)
                         harness.stop_java()
                 except Exception as e:
                     request_failures.append(f"cold start {side}, run {i}: {e}")
                     print(f"Cold start {side} failed on run {i}: {e}", file=sys.stderr)
             print(
                 f"  run {i + 1}/{args.cold_starts}: "
-                f"rust={rust_cold_samples[-1] if rust_cold_samples else 'ERR'} ms, "
-                f"java={java_cold_samples[-1] if java_cold_samples else 'ERR'} ms"
+                f"rust={f'{run_rust} ms' if run_rust is not None else 'ERR'}, "
+                f"java={f'{run_java} ms' if run_java is not None else 'ERR'}"
             )
         # Ensure both servers are freshly running for the parity matrix.
         harness.stop_rust()
@@ -757,10 +799,28 @@ def main(argv: list[str] | None = None) -> int:
         print(hdr)
         print("-" * len(hdr))
         for case in cases:
-            r_fc, r_ms, r_err = fetch_json_safe(build_url(harness.rust_url, case))
-            j_fc, j_ms, j_err = fetch_json_safe(build_url(harness.java_url, case))
+            rust_first = _order_hash(args.seed, "parity", case.name) % 2 == 0
+            if rust_first:
+                r_fc, r_ms, r_err = fetch_json_safe(build_url(harness.rust_url, case))
+                j_fc, j_ms, j_err = fetch_json_safe(build_url(harness.java_url, case))
+            else:
+                j_fc, j_ms, j_err = fetch_json_safe(build_url(harness.java_url, case))
+                r_fc, r_ms, r_err = fetch_json_safe(build_url(harness.rust_url, case))
 
-            if r_err or j_err:
+            rp: dict[str, Any] | None = None
+            jp: dict[str, Any] | None = None
+            if not r_err:
+                try:
+                    rp = extract_props(r_fc)
+                except ValueError as e:
+                    r_err = f"invalid Rust response: {e}"
+            if not j_err:
+                try:
+                    jp = extract_props(j_fc)
+                except ValueError as e:
+                    j_err = f"invalid Java response: {e}"
+
+            if r_err or j_err or rp is None or jp is None:
                 entry = {
                     "case": case.name,
                     "category": case.category,
@@ -773,8 +833,6 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"{case.name:32s} ERROR rust={r_err} java={j_err}")
                 continue
 
-            rp = extract_props(r_fc)  # type: ignore[arg-type]
-            jp = extract_props(j_fc)  # type: ignore[arg-type]
             geo = geometry_metrics(rp["coords"], jp["coords"])
             dd = pct_diff(rp["track_length"], jp["track_length"])
             da = pct_diff(rp["filtered_ascend"], jp["filtered_ascend"])
@@ -850,7 +908,11 @@ def main(argv: list[str] | None = None) -> int:
             bench_cases = [c for c in cases if c.bench_runs > 0 and c.name in ok_names]
             # Extra warmup pass so JVM C2 JIT and the Rust tile LRU are both fully warm.
             for c in bench_cases:
-                warm_reps = 1 if c.category in ("long", "ultra") else 3
+                warm_reps = (
+                    args.warmup_runs
+                    if args.warmup_runs is not None
+                    else (1 if c.category in ("long", "ultra") else 3)
+                )
                 for rep in range(warm_reps):
                     order = [harness.rust_url, harness.java_url]
                     if _order_hash(args.seed, "warmup", c.name, rep) % 2:
@@ -874,10 +936,11 @@ def main(argv: list[str] | None = None) -> int:
             print("-" * len(whdr))
             case_median_pairs: list[tuple[float, float]] = []
             for c in bench_cases:
+                runs = args.bench_runs if args.bench_runs is not None else c.bench_runs
                 r_times: list[float] = []
                 j_times: list[float] = []
                 errors: list[str] = []
-                for run_idx in range(c.bench_runs):
+                for run_idx in range(runs):
                     rust_first = _order_hash(args.seed, "warm", c.name, run_idx) % 2 == 0
                     r_ms: float | None = None
                     j_ms: float | None = None
@@ -900,7 +963,7 @@ def main(argv: list[str] | None = None) -> int:
                             "case": c.name,
                             "category": c.category,
                             "profile": c.profile,
-                            "runs": c.bench_runs,
+                            "runs": runs,
                             "error": "; ".join(errors)[:300] if errors else "no valid samples",
                         }
                     )
@@ -917,7 +980,7 @@ def main(argv: list[str] | None = None) -> int:
                         "case": c.name,
                         "category": c.category,
                         "profile": c.profile,
-                        "runs": c.bench_runs,
+                        "runs": runs,
                         "rust_median_ms": round(r_med, 2),
                         "java_median_ms": round(j_med, 2),
                         "rust_p95_ms": round(r_st["p95"], 2),
@@ -936,7 +999,7 @@ def main(argv: list[str] | None = None) -> int:
                     f"{r_st['p95']:7.2f} ms {j_st['p95']:7.2f} ms"
                 )
             if case_median_pairs:  # baseline Java, candidate Rust
-                warm_overall = compare_latencies(case_median_pairs)
+                warm_overall = compare_latencies(case_median_pairs, seed=args.seed)
                 print(f"Overall: {format_comparison(warm_overall)}")
 
             print(
@@ -1071,6 +1134,8 @@ def main(argv: list[str] | None = None) -> int:
                 "threads": args.threads,
                 "tile_cache_mb": args.tile_cache_mb,
                 "cold_starts": args.cold_starts,
+                "bench_runs_override": args.bench_runs,
+                "warmup_runs_override": args.warmup_runs,
                 "seed": args.seed,
                 "segments": sorted(p.name for p in args.segments.glob("*.rd5")),
                 "java_version": "BRouter 1.7.10 (OpenJDK 21 JRE, -Xmx512m)",

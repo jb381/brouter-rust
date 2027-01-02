@@ -404,15 +404,36 @@ def allocate_free_port() -> int:
         return int(s.getsockname()[1])
 
 
+_ROUTE_CACHE_OFF_CACHE: dict[tuple[str, int, int, int], list[str]] = {}
+
+
 def route_cache_off_args(bin_path: Path | str) -> list[str]:
     """``serve`` arguments that stop benchmarks from timing lookups of finished routes.
 
-    Older binaries without the flag get nothing.
+    Older binaries without the flag get nothing. Results are cached per binary path
+    and file metadata (inode, mtime_ns, size) so repeated restarts avoid spawning
+    ``--help`` while rebuilt/replaced binaries invalidate the entry automatically.
     """
-    help_text = subprocess.run(
-        [str(bin_path), "serve", "--help"], capture_output=True, text=True, timeout=30
-    ).stdout
-    return ["--route-cache-mb", "0"] if "--route-cache-mb" in help_text else []
+    path = Path(bin_path)
+    cache_key: tuple[str, int, int, int] | None = None
+    try:
+        st = path.stat()
+        cache_key = (str(path.resolve()), st.st_ino, st.st_mtime_ns, st.st_size)
+        cached = _ROUTE_CACHE_OFF_CACHE.get(cache_key)
+        if cached is not None:
+            return list(cached)
+    except OSError:
+        return []
+    try:
+        proc = subprocess.run(
+            [str(path), "serve", "--help"], capture_output=True, text=True, timeout=30
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    args = ["--route-cache-mb", "0"] if "--route-cache-mb" in (proc.stdout or "") else []
+    if cache_key is not None:
+        _ROUTE_CACHE_OFF_CACHE[cache_key] = list(args)
+    return list(args)
 
 
 # ---------------------------------------------------------------------------
@@ -542,6 +563,44 @@ class ProcessMemorySampler:
             "hwm_mb": round(max(hwm_vals), 2),
             "samples": len(samples),
         }
+
+
+def aggregate_memory_stats(snapshots: Sequence[dict[str, Any] | None]) -> dict[str, Any]:
+    """Aggregate memory stats dicts across multiple server restarts (e.g. ``cold-process``)."""
+    valid = [
+        s for s in snapshots if isinstance(s, dict) and int(s.get("samples", 0) or 0) > 0
+    ]
+    if not valid:
+        return {
+            "idle_mb": None,
+            "warm_mb": None,
+            "steady_median_mb": None,
+            "peak_mb": None,
+            "hwm_mb": None,
+            "samples": 0,
+        }
+
+    def _vals(key: str) -> list[float]:
+        out: list[float] = []
+        for s in valid:
+            v = s.get(key)
+            if isinstance(v, (int, float)) and math.isfinite(float(v)):
+                out.append(float(v))
+        return out
+
+    idles = _vals("idle_mb")
+    warms = _vals("warm_mb")
+    steadies = _vals("steady_median_mb")
+    peaks = _vals("peak_mb")
+    hwms = _vals("hwm_mb")
+    return {
+        "idle_mb": round(statistics.median(idles), 2) if idles else None,
+        "warm_mb": round(statistics.median(warms), 2) if warms else None,
+        "steady_median_mb": round(statistics.median(steadies), 2) if steadies else None,
+        "peak_mb": round(max(peaks), 2) if peaks else None,
+        "hwm_mb": round(max(hwms), 2) if hwms else None,
+        "samples": sum(int(s.get("samples", 0) or 0) for s in valid),
+    }
 
 
 def read_docker_cgroup_memory_mb(container_name: str) -> dict[str, Any]:
@@ -691,8 +750,110 @@ def summarize_by_distance_bucket(rows: Sequence[dict[str, Any]]) -> dict[str, di
     return out
 
 
+def effective_sample_size(weights: Sequence[float]) -> float:
+    """Compute Kish's effective sample size ``(sum w_i)^2 / sum(w_i^2)`` for positive weights."""
+    pos = [float(w) for w in weights if w > 0 and math.isfinite(w)]
+    if not pos:
+        return 0.0
+    total = sum(pos)
+    sq_total = sum(w * w for w in pos)
+    if sq_total <= 0.0:
+        return 0.0
+    return (total * total) / sq_total
+
+
+def compare_paired_trials(
+    route_trial_pairs: dict[str, Sequence[tuple[float, float]]],
+    threshold_pct: float = DEFAULT_THRESHOLD_PCT,
+    seed: int = 42,
+) -> dict[str, Any] | None:
+    """Two-level hierarchical bootstrap (Kalibera & Jones) over matched ``(route, trial)`` pairs.
+
+    Each route keeps its matched ``(baseline_ms, candidate_ms)`` trial pairs together during
+    resampling so shared per-trial thermal/CPU drift cancels inside every ratio.
+    Returns ``None`` when no route has at least two matched trials.
+    """
+    cleaned: list[list[tuple[float, float, float]]] = []
+    for rid in sorted(route_trial_pairs.keys()):
+        pairs = [
+            (float(b), float(c), math.log(float(c) / float(b)))
+            for b, c in route_trial_pairs[rid]
+            if b > 0 and c > 0 and math.isfinite(b + c)
+        ]
+        if pairs:
+            cleaned.append(pairs)
+    if not cleaned:
+        return None
+    trial_counts = [len(p) for p in cleaned]
+    if max(trial_counts) < 2:
+        return None
+
+    n_routes = len(cleaned)
+    n_trial_pairs = sum(trial_counts)
+
+    route_base_means = [sum(p[0] for p in r) / len(r) for r in cleaned]
+    route_cand_means = [sum(p[1] for p in r) / len(r) for r in cleaned]
+    route_log_means = [sum(p[2] for p in r) / len(r) for r in cleaned]
+
+    point_total = (sum(route_cand_means) / sum(route_base_means) - 1.0) * 100.0
+    point_geomean = (math.exp(sum(route_log_means) / n_routes) - 1.0) * 100.0
+
+    rng = _splitmix64(seed)
+    boot_total: list[float] = []
+    boot_geomean: list[float] = []
+    for _ in range(BOOTSTRAP_RESAMPLES):
+        sum_b = 0.0
+        sum_c = 0.0
+        sum_l = 0.0
+        for _ in range(n_routes):
+            r = cleaned[next(rng) % n_routes]
+            m = len(r)
+            rb = 0.0
+            rc = 0.0
+            rl = 0.0
+            for _ in range(m):
+                pb, pc, pl = r[next(rng) % m]
+                rb += pb
+                rc += pc
+                rl += pl
+            sum_b += rb / m
+            sum_c += rc / m
+            sum_l += rl / m
+        boot_total.append((sum_c / sum_b - 1.0) * 100.0)
+        boot_geomean.append((math.exp(sum_l / n_routes) - 1.0) * 100.0)
+
+    out: dict[str, Any] = {
+        "n_routes": n_routes,
+        "n_trial_pairs": n_trial_pairs,
+        "min_trials_per_route": min(trial_counts),
+        "max_trials_per_route": max(trial_counts),
+        "effective_sample_size": effective_sample_size(route_base_means),
+        "verdict": "inconclusive",
+    }
+    verdicts: list[str] = []
+    for name, change, samples in (
+        ("total", point_total, boot_total),
+        ("geomean", point_geomean, boot_geomean),
+    ):
+        ordered = sorted(samples)
+        low, high = quantile(ordered, 0.025), quantile(ordered, 0.975)
+        out[f"{name}_change_pct"] = change
+        out[f"{name}_ci_low_pct"] = low
+        out[f"{name}_ci_high_pct"] = high
+        verdicts.append(_metric_verdict(change, low, high, abs(threshold_pct)))
+    if n_routes > 1:
+        out["verdict"] = next(v for v in ("slower", "faster", "inconclusive", "same") if v in verdicts)
+    return out
+
+
 def aggregate_by_route_id(results: Sequence[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    """Aggregate multi-trial records per route ID (median latency + pass rate)."""
+    """Aggregate multi-trial records per route ID (median OK latency + pass rate).
+
+    Failed trials are excluded from ``latency_ms`` aggregation whenever at least one
+    trial succeeded, so request-error ``0.0 ms`` rows do not skew latency medians.
+    Repeated OK trials are also checked for output non-determinism across
+    ``distance_m``, ``cost``, and ``geometry_sha256``.
+    """
     grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
     order: list[str] = []
     for r in results:
@@ -705,8 +866,28 @@ def aggregate_by_route_id(results: Sequence[dict[str, Any]]) -> dict[str, dict[s
     for rid in order:
         rows = grouped[rid]
         ok_rows = [r for r in rows if r.get("ok")]
-        lats = [float(r.get("latency_ms", 0.0)) for r in rows]
+        # Exclude failed trials from latency aggregation whenever at least one OK trial exists.
+        lat_rows = ok_rows if ok_rows else rows
+        lats = [float(r.get("latency_ms", 0.0)) for r in lat_rows]
         first = ok_rows[0] if ok_rows else rows[0]
+
+        nondet_fields: list[str] = []
+        nondet_trials = 0
+        if len(ok_rows) > 1:
+            for field in ("distance_m", "cost", "geometry_sha256"):
+                vals = [r.get(field) for r in ok_rows if field in r and r.get(field) is not None]
+                if len(vals) > 1 and len(set(vals)) > 1:
+                    nondet_fields.append(field)
+            if nondet_fields:
+                ref = {f: ok_rows[0].get(f) for f in nondet_fields}
+                nondet_trials = sum(
+                    1
+                    for r in ok_rows[1:]
+                    if any(r.get(f) is not None and r.get(f) != ref[f] for f in nondet_fields)
+                )
+                if nondet_trials == 0:
+                    nondet_trials = 1
+
         rec = dict(first)
         rec["id"] = rid
         rec["latency_ms"] = statistics.median(lats)
@@ -722,8 +903,31 @@ def aggregate_by_route_id(results: Sequence[dict[str, Any]]) -> dict[str, dict[s
         rec["pass_rate"] = len(ok_rows) / len(rows) if rows else 0.0
         rec["trial_latencies_ms"] = lats
         rec["latency_stats"] = latency_stats(lats)
+        rec["nondeterministic"] = bool(nondet_fields)
+        rec["nondeterministic_fields"] = nondet_fields
+        rec["nondeterministic_trials"] = nondet_trials
         aggregated[rid] = rec
     return aggregated
+
+
+def _trial_latency_map(results: Sequence[dict[str, Any]]) -> dict[tuple[str, int], float]:
+    """Map ``(route_id, trial)`` -> median OK positive latency in ms."""
+    buckets: dict[tuple[str, int], list[float]] = defaultdict(list)
+    for r in results:
+        if not r.get("ok"):
+            continue
+        try:
+            lat = float(r.get("latency_ms", 0.0))
+        except (TypeError, ValueError):
+            continue
+        if lat <= 0 or not math.isfinite(lat):
+            continue
+        try:
+            trial = int(r.get("trial", 0) or 0)
+        except (TypeError, ValueError):
+            trial = 0
+        buckets[(str(r.get("id")), trial)].append(lat)
+    return {k: statistics.median(v) for k, v in buckets.items()}
 
 
 def compare_reports(
@@ -731,6 +935,7 @@ def compare_reports(
     candidate: dict[str, Any],
     regression_threshold_pct: float = DEFAULT_THRESHOLD_PCT,
     exact_parity: bool = False,
+    seed: int = 42,
 ) -> dict[str, Any]:
     """Compare paired routes between two route-suite reports (v1 or v2)."""
     base_results = baseline.get("results", []) or []
@@ -743,11 +948,16 @@ def compare_reports(
     extra_ids = sorted(cand_ids - base_ids)
     common_ids = sorted(base_ids & cand_ids)
 
+    base_hash_disabled = baseline.get("hash_output") is False
+    cand_hash_disabled = candidate.get("hash_output") is False
+    hash_comparison_skipped = bool((base_hash_disabled or cand_hash_disabled) and not exact_parity)
+
     status_regressions: list[dict[str, Any]] = []
     status_fixes: list[dict[str, Any]] = []
     parity_diffs: list[dict[str, Any]] = []
     route_pairs: list[dict[str, Any]] = []
     latency_pairs: list[tuple[float, float]] = []
+    nondeterministic_routes: list[str] = []
 
     int_fields = ["distance_m", "ascend_m", "plain_ascend_m", "cost", "voice_hints", "track_points"]
     float_fields = ["time_s", "energy_j"]
@@ -755,6 +965,8 @@ def compare_reports(
     for rid in common_ids:
         b = base_map[rid]
         c = cand_map[rid]
+        if b.get("nondeterministic") or c.get("nondeterministic"):
+            nondeterministic_routes.append(rid)
         b_ok = bool(b.get("ok"))
         c_ok = bool(c.get("ok"))
         meta = {
@@ -789,18 +1001,20 @@ def compare_reports(
                     parity_diffs.append(
                         {**meta, "field": field, "baseline": bv, "candidate": cv}
                     )
-            for field in ("geometry_sha256",):
-                bv = b.get(field)
-                cv = c.get(field)
-                if (bv is not None or cv is not None) and bv != cv:
-                    parity_diffs.append({**meta, "field": field, "baseline": bv, "candidate": cv})
-            if exact_parity:
-                bv = b.get("formatted_sha256")
-                cv = c.get("formatted_sha256")
-                if (bv is not None or cv is not None) and bv != cv:
-                    parity_diffs.append(
-                        {**meta, "field": "formatted_sha256", "baseline": bv, "candidate": cv}
-                    )
+            if not hash_comparison_skipped:
+                bv = b.get("geometry_sha256")
+                cv = c.get("geometry_sha256")
+                if (bv is None) != (cv is None) and not exact_parity:
+                    hash_comparison_skipped = True
+                elif (bv is not None or cv is not None) and bv != cv:
+                    parity_diffs.append({**meta, "field": "geometry_sha256", "baseline": bv, "candidate": cv})
+                if exact_parity:
+                    bv = b.get("formatted_sha256")
+                    cv = c.get("formatted_sha256")
+                    if (bv is not None or cv is not None) and bv != cv:
+                        parity_diffs.append(
+                            {**meta, "field": "formatted_sha256", "baseline": bv, "candidate": cv}
+                        )
 
             try:
                 b_lat = float(b.get("latency_ms", 0.0))
@@ -823,14 +1037,35 @@ def compare_reports(
                     }
                 )
 
-    overall = compare_latencies(latency_pairs, regression_threshold_pct)
+    overall = compare_latencies(latency_pairs, regression_threshold_pct, seed=seed)
+    overall["effective_sample_size"] = effective_sample_size([b for b, _ in latency_pairs])
+
+    # Paired per-trial AB/BA two-level bootstrap over matching (route_id, trial) OK rows.
+    base_trial_map = _trial_latency_map(base_results)
+    cand_trial_map = _trial_latency_map(cand_results)
+    route_trial_pairs: dict[str, list[tuple[float, float]]] = defaultdict(list)
+    ok_common = {rp["id"] for rp in route_pairs}
+    for (rid, trial), b_lat in sorted(base_trial_map.items()):
+        if rid not in ok_common:
+            continue
+        c_lat = cand_trial_map.get((rid, trial))
+        if c_lat is not None:
+            route_trial_pairs[rid].append((b_lat, c_lat))
+    paired_trials = compare_paired_trials(
+        route_trial_pairs, threshold_pct=regression_threshold_pct, seed=seed
+    )
+
+    def _compare_group_pairs(pairs: Sequence[tuple[float, float]]) -> dict[str, Any]:
+        stat = compare_latencies(pairs, regression_threshold_pct, seed=seed)
+        stat["effective_sample_size"] = effective_sample_size([b for b, _ in pairs])
+        return stat
 
     def grouped_comparison(key: str) -> dict[str, Any]:
         groups: dict[str, list[tuple[float, float]]] = defaultdict(list)
         for rp in route_pairs:
             groups[str(rp.get(key, ""))].append((rp["baseline_ms"], rp["candidate_ms"]))
         return {
-            name: compare_latencies(pairs, regression_threshold_pct)
+            name: _compare_group_pairs(pairs)
             for name, pairs in sorted(groups.items())
         }
 
@@ -840,7 +1075,7 @@ def compare_reports(
             (rp["baseline_ms"], rp["candidate_ms"])
         )
     by_distance_bucket = {
-        name: compare_latencies(by_distance[name], regression_threshold_pct)
+        name: _compare_group_pairs(by_distance[name])
         for name in DISTANCE_BUCKET_ORDER
         if name in by_distance
     }
@@ -861,6 +1096,10 @@ def compare_reports(
         "candidate_label": candidate.get("label") or candidate.get("target") or "candidate",
         "regression_threshold_pct": regression_threshold_pct,
         "exact_parity": exact_parity,
+        "seed": seed,
+        "hash_comparison_skipped": hash_comparison_skipped,
+        "nondeterministic_routes": nondeterministic_routes,
+        "effective_sample_size": overall["effective_sample_size"],
         "counts": {
             "baseline_routes": len(base_ids),
             "candidate_routes": len(cand_ids),
@@ -875,6 +1114,7 @@ def compare_reports(
         "parity_summary": dict(sorted(parity_summary.items())),
         "parity_total": len(parity_diffs),
         "overall": overall,
+        "paired_trials": paired_trials,
         "by_category": grouped_comparison("category"),
         "by_profile": grouped_comparison("profile"),
         "by_distance_bucket": by_distance_bucket,
@@ -988,10 +1228,6 @@ def render_markdown_report(
         val = meta_source.get(key, candidate_rep.get(key))
         if val is not None:
             lines.append(f"| {label} | {val} |")
-    if candidate_rep.get("workers") is not None and not is_ab:
-        lines.append(f"| Client workers | {candidate_rep.get('workers')} |")
-        lines.append(f"| Wall time (s) | {candidate_rep.get('wall_time_secs', 'n/a')} |")
-        lines.append(f"| Throughput (req/s) | {candidate_rep.get('routes_per_sec', 'n/a')} |")
     lines.append("")
 
     # ---- Headline summary ----
@@ -1033,10 +1269,27 @@ def render_markdown_report(
             "| Metric | Change | 95% CI |",
             "|---|---|---|",
         ]
+        n_pairs = int(ov.get("n_pairs", 0) or 0)
+        ess = ov.get("effective_sample_size", comparison.get("effective_sample_size"))
         for name, label in (("total", "Total time"), ("geomean", "Geometric mean per route")):
+            row_label = label
+            if name == "total" and ess is not None and n_pairs > 0 and float(ess) < 0.5 * n_pairs:
+                row_label = f"{label} (ESS {float(ess):.1f}/{n_pairs})"
             lines.append(
-                f"| {label} | {_fmt_pct(ov.get(f'{name}_change_pct'))} | "
+                f"| {row_label} | {_fmt_pct(ov.get(f'{name}_change_pct'))} | "
                 f"[{_fmt_pct(ov.get(f'{name}_ci_low_pct'))}, {_fmt_pct(ov.get(f'{name}_ci_high_pct'))}] |"
+            )
+        pt = comparison.get("paired_trials")
+        if isinstance(pt, dict):
+            pt_badge = VERDICT_BADGE.get(pt.get("verdict", "inconclusive"), "⚠️ inconclusive")
+            lines.append("")
+            lines.append(
+                f"Paired AB/BA trials ({pt.get('n_routes', 0)} routes, "
+                f"{pt.get('n_trial_pairs', 0)} matched trial pairs): **{pt_badge}** — "
+                f"total {_fmt_pct(pt.get('total_change_pct'))} "
+                f"[{_fmt_pct(pt.get('total_ci_low_pct'))}, {_fmt_pct(pt.get('total_ci_high_pct'))}], "
+                f"geomean {_fmt_pct(pt.get('geomean_change_pct'))} "
+                f"[{_fmt_pct(pt.get('geomean_ci_low_pct'))}, {_fmt_pct(pt.get('geomean_ci_high_pct'))}]."
             )
         lines.append("")
 
@@ -1047,7 +1300,8 @@ def render_markdown_report(
                 groups = {}
                 for name, cstat in comparison[key].items():
                     groups[name] = {
-                        "passed": 0,
+                        "passed": None,
+                        "failed": None,
                         "count": cstat.get("n_pairs", 0),
                         "p50_ms": None,
                         "p95_ms": None,
@@ -1060,17 +1314,24 @@ def render_markdown_report(
         cmp_groups = (comparison or {}).get(key, {}) if comparison else {}
         lines.append(f"## {title}")
         lines.append("")
-        lines.append(
-            f"| {group_key_name} | Pass/Fail | p50 | p95 | p99 | IQR | Mean | Total Δ% | Verdict |"
-        )
-        lines.append("|---|---|---|---|---|---|---|---|---|")
+        if comparison:
+            lines.append(
+                f"| {group_key_name} | Pass/Fail | p50 | p95 | p99 | IQR | Mean | "
+                f"Total Δ% | Total 95% CI | Geomean Δ% | Geomean 95% CI | Verdict |"
+            )
+            lines.append("|---|---|---|---|---|---|---|---|---|---|---|---|")
+        else:
+            lines.append(
+                f"| {group_key_name} | Pass/Fail | p50 | p95 | p99 | IQR | Mean |"
+            )
+            lines.append("|---|---|---|---|---|---|---|")
         for name in sorted(groups.keys()):
             s = groups[name]
             cstat = cmp_groups.get(name, {}) if isinstance(cmp_groups, dict) else {}
             passed = s.get("passed")
             count = s.get("count", 0)
             fail = s.get("failed", (count - passed) if passed is not None else None)
-            pass_fail = f"{passed}/{fail}" if passed is not None else "n/a"
+            pass_fail = f"{passed}/{fail}" if passed is not None and fail is not None else "n/a"
             if s.get("p50_ms") is None:
                 p50, p95, p99, mean = (
                     _fmt_ms(cstat.get("candidate_median_ms")),
@@ -1088,12 +1349,24 @@ def render_markdown_report(
                 if group_iqr is None and s.get("q75_ms") is not None and s.get("q25_ms") is not None:
                     group_iqr = float(s["q75_ms"]) - float(s["q25_ms"])
                 iqr_s = _fmt_ms(group_iqr)
-            delta = _fmt_pct(cstat.get("total_change_pct")) if cstat else "n/a"
-            status_cell = VERDICT_BADGE[cstat["verdict"]] if cstat else "—"
-            lines.append(
-                f"| {name} | {pass_fail} | {p50} | {p95} | {p99} | {iqr_s} | {mean} | "
-                f"{delta} | {status_cell} |"
-            )
+            if comparison:
+                if cstat:
+                    t_delta = _fmt_pct(cstat.get("total_change_pct"))
+                    t_ci = f"[{_fmt_pct(cstat.get('total_ci_low_pct'))}, {_fmt_pct(cstat.get('total_ci_high_pct'))}]"
+                    g_delta = _fmt_pct(cstat.get("geomean_change_pct"))
+                    g_ci = f"[{_fmt_pct(cstat.get('geomean_ci_low_pct'))}, {_fmt_pct(cstat.get('geomean_ci_high_pct'))}]"
+                    status_cell = VERDICT_BADGE[cstat["verdict"]]
+                else:
+                    t_delta = t_ci = g_delta = g_ci = "n/a"
+                    status_cell = "—"
+                lines.append(
+                    f"| {name} | {pass_fail} | {p50} | {p95} | {p99} | {iqr_s} | {mean} | "
+                    f"{t_delta} | {t_ci} | {g_delta} | {g_ci} | {status_cell} |"
+                )
+            else:
+                lines.append(
+                    f"| {name} | {pass_fail} | {p50} | {p95} | {p99} | {iqr_s} | {mean} |"
+                )
         lines.append("")
 
     group_table("By Category", "by_category", "Category")
@@ -1116,16 +1389,27 @@ def render_markdown_report(
     if is_ab and baseline_rep is not None:
         bmem = _extract_memory(baseline_rep)
         cmem = _extract_memory(candidate_rep)
+        mem_keys = ("idle_mb", "warm_mb", "steady_median_mb", "peak_mb", "hwm_mb")
         lines.append(
-            f"| Baseline | {_fmt_mem(bmem.get('idle_mb'))} | {_fmt_mem(bmem.get('warm_mb'))} | "
-            f"{_fmt_mem(bmem.get('steady_median_mb'))} | {_fmt_mem(bmem.get('peak_mb'))} | "
-            f"{_fmt_mem(bmem.get('hwm_mb'))} |"
+            "| Baseline | " + " | ".join(_fmt_mem(bmem.get(k)) for k in mem_keys) + " |"
         )
         lines.append(
-            f"| Candidate | {_fmt_mem(cmem.get('idle_mb'))} | {_fmt_mem(cmem.get('warm_mb'))} | "
-            f"{_fmt_mem(cmem.get('steady_median_mb'))} | {_fmt_mem(cmem.get('peak_mb'))} | "
-            f"{_fmt_mem(cmem.get('hwm_mb'))} |"
+            "| Candidate | " + " | ".join(_fmt_mem(cmem.get(k)) for k in mem_keys) + " |"
         )
+        delta_cells: list[str] = []
+        pct_cells: list[str] = []
+        for k in mem_keys:
+            bv = bmem.get(k)
+            cv = cmem.get(k)
+            if isinstance(bv, (int, float)) and isinstance(cv, (int, float)):
+                diff = float(cv) - float(bv)
+                delta_cells.append(f"{diff:+.1f} MiB")
+                pct_cells.append(_fmt_pct((diff / bv) * 100.0) if bv > 0 else "n/a")
+            else:
+                delta_cells.append("n/a")
+                pct_cells.append("n/a")
+        lines.append("| Δ | " + " | ".join(delta_cells) + " |")
+        lines.append("| Δ% | " + " | ".join(pct_cells) + " |")
     else:
         mem = _extract_memory(candidate_rep)
         lines.append(
@@ -1136,28 +1420,57 @@ def render_markdown_report(
     lines.append("")
 
     # ---- Stage timings ----
-    timings_sections: list[tuple[str, dict[str, Any]]] = []
-    if is_ab and baseline_rep is not None and baseline_rep.get("stage_timings"):
-        timings_sections.append(("Baseline", baseline_rep["stage_timings"]))
-    if candidate_rep.get("stage_timings"):
-        timings_sections.append(("Candidate" if is_ab else "Target", candidate_rep["stage_timings"]))
-    if timings_sections:
+    base_stage = baseline_rep.get("stage_timings") if is_ab and baseline_rep is not None else None
+    cand_stage = candidate_rep.get("stage_timings")
+    if isinstance(base_stage, dict) and base_stage and isinstance(cand_stage, dict) and cand_stage:
         lines.append("## Stage Timings")
         lines.append("")
-        for label, stage in timings_sections:
-            lines.append(f"### {label}")
+        lines.append("| Stage | Base p50 | Cand p50 | Δ ms | Δ% | Base p95 | Cand p95 | p95 Δ% |")
+        lines.append("|---|---|---|---|---|---|---|---|")
+        ordered_keys = list(dict.fromkeys(list(cand_stage.keys()) + list(base_stage.keys())))
+        for name in ordered_keys:
+            bs = base_stage.get(name) if isinstance(base_stage.get(name), dict) else {}
+            cs = cand_stage.get(name) if isinstance(cand_stage.get(name), dict) else {}
+            bp50, cp50 = bs.get("p50_ms"), cs.get("p50_ms")
+            bp95, cp95 = bs.get("p95_ms"), cs.get("p95_ms")
+            if isinstance(bp50, (int, float)) and isinstance(cp50, (int, float)):
+                dp50 = float(cp50) - float(bp50)
+                dp50_s = f"{dp50:+.2f}"
+                pp50_s = _fmt_pct((dp50 / bp50) * 100.0) if bp50 > 0 else "n/a"
+            else:
+                dp50_s = pp50_s = "n/a"
+            if isinstance(bp95, (int, float)) and isinstance(cp95, (int, float)) and bp95 > 0:
+                pp95_s = _fmt_pct(((float(cp95) - float(bp95)) / float(bp95)) * 100.0)
+            else:
+                pp95_s = "n/a"
+            lines.append(
+                f"| {name} | {_fmt_ms(bp50)} | {_fmt_ms(cp50)} | {dp50_s} | {pp50_s} | "
+                f"{_fmt_ms(bp95)} | {_fmt_ms(cp95)} | {pp95_s} |"
+            )
+        lines.append("")
+    else:
+        timings_sections: list[tuple[str, dict[str, Any]]] = []
+        if isinstance(base_stage, dict) and base_stage:
+            timings_sections.append(("Baseline", base_stage))
+        if isinstance(cand_stage, dict) and cand_stage:
+            timings_sections.append(("Candidate" if is_ab else "Target", cand_stage))
+        if timings_sections:
+            lines.append("## Stage Timings")
             lines.append("")
-            lines.append("| Stage | Count | Mean | p50 | p95 | p99 |")
-            lines.append("|---|---|---|---|---|---|")
-            for name, s in stage.items():
-                if not isinstance(s, dict):
-                    continue
-                lines.append(
-                    f"| {name} | {s.get('count', 'n/a')} | {_fmt_ms(s.get('mean_ms'))} | "
-                    f"{_fmt_ms(s.get('p50_ms'))} | {_fmt_ms(s.get('p95_ms'))} | "
-                    f"{_fmt_ms(s.get('p99_ms'))} |"
-                )
-            lines.append("")
+            for label, stage in timings_sections:
+                lines.append(f"### {label}")
+                lines.append("")
+                lines.append("| Stage | Count | Mean | p50 | p95 | p99 |")
+                lines.append("|---|---|---|---|---|---|")
+                for name, s in stage.items():
+                    if not isinstance(s, dict):
+                        continue
+                    lines.append(
+                        f"| {name} | {s.get('count', 'n/a')} | {_fmt_ms(s.get('mean_ms'))} | "
+                        f"{_fmt_ms(s.get('p50_ms'))} | {_fmt_ms(s.get('p95_ms'))} | "
+                        f"{_fmt_ms(s.get('p99_ms'))} |"
+                    )
+                lines.append("")
 
     # ---- Parity ----
     if comparison:
@@ -1169,8 +1482,13 @@ def render_markdown_report(
         extra = comparison.get("extra_ids", [])
         status_regs = comparison.get("status_regressions", [])
         status_fixes = comparison.get("status_fixes", [])
+        hash_skipped = bool(comparison.get("hash_comparison_skipped"))
+        nondet = comparison.get("nondeterministic_routes") or []
         if parity_total == 0 and not missing and not extra and not status_regs:
-            lines.append("✅ No parity differences detected.")
+            if hash_skipped:
+                lines.append("✅ No parity differences detected (hash comparison skipped).")
+            else:
+                lines.append("✅ No parity differences detected.")
         else:
             lines.append(f"- Parity diffs: **{parity_total}**")
             if summary:
@@ -1190,6 +1508,13 @@ def render_markdown_report(
                     f"  - `{d.get('id')}` ({d.get('field')}): "
                     f"`{d.get('baseline')}` → `{d.get('candidate')}`"
                 )
+        if hash_skipped and (parity_total > 0 or missing or extra or status_regs):
+            lines.append("- Hash comparison skipped (output hashing disabled on at least one side).")
+        if nondet:
+            lines.append(
+                f"- Cross-trial non-determinism detected on {len(nondet)} route(s): "
+                + ", ".join(f"`{x}`" for x in nondet[:20])
+            )
         lines.append("")
 
     # ---- Top regressions / improvements ----
