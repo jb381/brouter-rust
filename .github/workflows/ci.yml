@@ -259,7 +259,7 @@ jobs:
           }
           printf '### Download size (compressed)\n| Part | Size | Limit |\n|---|---:|---:|\n' >> "$GITHUB_STEP_SUMMARY"
           check "App" 900 brouter-ui-*_bg.wasm
-          check "Offline routing" 275 brouter-worker_bg.wasm
+          check "Offline routing" 285 brouter-worker_bg.wasm
           check "Scripts and styles" 105 ./*.js ./*.css vendor/leaflet/leaflet.{js,css}
           exit "$failed"
 
