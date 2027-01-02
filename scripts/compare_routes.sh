@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+required_tiles=(E5_N45.rd5 E5_N50.rd5 E10_N45.rd5 E10_N50.rd5)
+
 usage() {
   cat <<'TXT'
 Usage: scripts/compare_routes.sh [options] [<git ref>]
@@ -19,9 +21,16 @@ Options:
                       they grow (see scripts/compare_speed.py)
   --rounds <n>        timed runs per version with --speed (default: 6)
   --preset <name>     smoke, quick (default), medium, or full
-  --segments <dir>    map files (default: segments-full)
+  --segments <dir>    map files directory (overrides BROUTER_SEGMENTS_DIR and
+                      auto-discovery)
   --threads <n>       routes calculated at the same time (default: 4)
   --out <dir>         reports (default: target/compare-routes)
+
+Map file discovery (when --segments is not given):
+  1. $BROUTER_SEGMENTS_DIR
+  2. <repo-root>/segments-full
+  3. <main-worktree>/segments-full (for linked git worktrees)
+  4. ${XDG_CACHE_HOME:-$HOME/.cache}/brouter-rust/segments-full
 
 Exit status: 0 no difference, 10 routes differ, 20 more expensive, 30 both,
 anything else: the comparison did not work.
@@ -30,37 +39,144 @@ Get the map files with: scripts/fetch_test_segments.sh
 TXT
 }
 
+has_required_tiles() {
+  local dir="$1"
+  local tile
+  for tile in "${required_tiles[@]}"; do
+    [[ -f "${dir}/${tile}" ]] || return 1
+  done
+  return 0
+}
+
+missing_tiles() {
+  local dir="$1"
+  local tile
+  local missing=()
+  for tile in "${required_tiles[@]}"; do
+    [[ -f "${dir}/${tile}" ]] || missing+=("$tile")
+  done
+  if ((${#missing[@]} > 0)); then
+    echo "${missing[*]}"
+    return 1
+  fi
+  return 0
+}
+
 preset=quick
-segments="segments-full"
+segments=
+segments_explicit=
 threads=4
 out="target/compare-routes"
+out_explicit=
 speed=
 rounds=6
 ref=
+ref_set=
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --preset | --segments | --threads | --out | --rounds)
+    --preset)
       [[ $# -ge 2 ]] || { usage >&2; exit 2; }
-      declare "${1#--}=$2"
+      preset="$2"
+      shift 2
+      ;;
+    --segments)
+      [[ $# -ge 2 ]] || { usage >&2; exit 2; }
+      segments="$2"
+      segments_explicit=1
+      shift 2
+      ;;
+    --threads)
+      [[ $# -ge 2 ]] || { usage >&2; exit 2; }
+      threads="$2"
+      shift 2
+      ;;
+    --out)
+      [[ $# -ge 2 ]] || { usage >&2; exit 2; }
+      out="$2"
+      out_explicit=1
+      shift 2
+      ;;
+    --rounds)
+      [[ $# -ge 2 ]] || { usage >&2; exit 2; }
+      rounds="$2"
       shift 2
       ;;
     --speed) speed=1; shift ;;
     -h | --help) usage; exit 0 ;;
     -*) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
-    *) ref="$1"; shift ;;
+    *)
+      if [[ -n "$ref_set" ]]; then
+        echo "Unexpected extra argument: $1" >&2
+        usage >&2
+        exit 2
+      fi
+      ref="$1"
+      ref_set=1
+      shift
+      ;;
   esac
 done
 
-cd "$(git rev-parse --show-toplevel)"
-ref="${ref:-$(git merge-base origin/main HEAD)}"
+orig_pwd="$(pwd)"
+resolve_path() {
+  local p="$1"
+  if [[ "$p" = /* ]]; then
+    realpath -m "$p"
+  else
+    realpath -m "${orig_pwd}/${p}"
+  fi
+}
+
+if [[ -n "$segments_explicit" ]]; then
+  segments="$(resolve_path "$segments")"
+elif [[ -n "${BROUTER_SEGMENTS_DIR:-}" ]]; then
+  segments="$(resolve_path "$BROUTER_SEGMENTS_DIR")"
+fi
+
+if [[ -n "$out_explicit" ]]; then
+  out="$(resolve_path "$out")"
+fi
+
+repo_root="$(cd "$(git rev-parse --show-toplevel)" && pwd -P)"
+common_dir="$(cd "$(git rev-parse --git-common-dir)" && pwd -P)"
+common_root="$(dirname "$common_dir")"
+
+cd "$repo_root"
+
+if [[ -z "$segments" ]]; then
+  cache_base="${XDG_CACHE_HOME:-}"
+  if [[ -z "$cache_base" && -n "${HOME:-}" ]]; then
+    cache_base="${HOME}/.cache"
+  fi
+  if has_required_tiles "${repo_root}/segments-full"; then
+    segments="${repo_root}/segments-full"
+  elif [[ "$common_root" != "$repo_root" ]] && has_required_tiles "${common_root}/segments-full"; then
+    segments="${common_root}/segments-full"
+  elif [[ -n "$cache_base" ]] && has_required_tiles "${cache_base}/brouter-rust/segments-full"; then
+    segments="$(realpath -m "${cache_base}/brouter-rust/segments-full")"
+  else
+    segments="${repo_root}/segments-full"
+  fi
+fi
+
+echo "Using map files from: ${segments}"
+if ! missing_list="$(missing_tiles "$segments")"; then
+  echo "Missing required map files in ${segments}: ${missing_list}" >&2
+  echo "Run scripts/fetch_test_segments.sh or set BROUTER_SEGMENTS_DIR to a directory with all 4 tiles." >&2
+  exit 2
+fi
+
+if [[ -z "$ref_set" ]]; then
+  if ! ref="$(git merge-base origin/main HEAD 2>/dev/null)"; then
+    echo "Could not determine base commit from 'git merge-base origin/main HEAD'." >&2
+    echo "Fetch origin/main or pass an explicit <git ref>." >&2
+    exit 2
+  fi
+fi
 base="$(git rev-parse --verify --quiet "${ref}^{commit}")" || {
   echo "Unknown git ref: ${ref}" >&2
   exit 2
 }
-if ! compgen -G "${segments}/*.rd5" >/dev/null; then
-  echo "No .rd5 files in ${segments}. Run scripts/fetch_test_segments.sh first." >&2
-  exit 2
-fi
 
 mkdir -p "$out"
 out="$(realpath "$out")"

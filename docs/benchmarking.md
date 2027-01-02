@@ -154,6 +154,20 @@ cargo build --release -p brouter-server --bin brouter
 `brouter download` skips files that are already there without checking them. Use
 `brouter check` to verify them, and `--force` to download them again.
 
+`scripts/fetch_test_segments.sh` builds `brouter`, downloads any missing tiles
+into `<dir>` (or `$BROUTER_SEGMENTS_DIR`, defaulting to `segments-full/`), and
+verifies them. Inside a linked git worktree, if the main checkout already has
+all four intact tiles in `segments-full/`, it skips re-downloading them unless
+`CI` is set or `--force` is passed.
+
+When `--segments` is omitted, `scripts/compare_routes.sh` searches for all four
+required tiles in this order:
+
+1. `$BROUTER_SEGMENTS_DIR`
+2. `<repo-root>/segments-full`
+3. `<main-worktree>/segments-full` (linked git worktrees)
+4. `${XDG_CACHE_HOME:-$HOME/.cache}/brouter-rust/segments-full`
+
 ## 3. Route Suite Presets
 
 The route suite has 1,528 routes across the four tiles. The

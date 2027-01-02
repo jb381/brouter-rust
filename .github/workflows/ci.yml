@@ -26,7 +26,7 @@ jobs:
       - name: Check Python scripts
         run: |
           python3 -m py_compile scripts/*.py
-          python3 scripts/test_bench_common.py
+          python3 -m unittest discover -s scripts -p 'test_*.py'
 
       - name: Check shell scripts syntax & ShellCheck
         run: |
