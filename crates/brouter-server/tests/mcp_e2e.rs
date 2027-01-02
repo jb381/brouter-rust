@@ -82,6 +82,8 @@ async fn mcp_protocol_tools_and_resources_end_to_end() {
                         "geometry": { "type": "Point", "coordinates": [8.720897, 50.002515] },
                         "properties": {
                             "name": "Dreieich-Sprendlingen",
+                            "district": "Sprendlingen",
+                            "postcode": "63303",
                             "city": "Dreieich",
                             "state": "Hesse",
                             "country": "Germany",
@@ -170,6 +172,36 @@ async fn mcp_protocol_tools_and_resources_end_to_end() {
         other => panic!("expected text resource, got {other:?}"),
     }
 
+    let templates = client
+        .list_resource_templates(None)
+        .await
+        .expect("list_resource_templates");
+    assert!(
+        templates
+            .resource_templates
+            .iter()
+            .any(|t| t.uri_template == "brouter://profiles/{name}")
+    );
+    let profile_res = client
+        .read_resource(ReadResourceRequestParams::new("brouter://profiles/trekking"))
+        .await
+        .expect("read brouter://profiles/trekking");
+    match &profile_res.contents[0] {
+        ResourceContents::TextResourceContents {
+            mime_type, text, ..
+        } => {
+            assert_eq!(mime_type.as_deref(), Some("text/plain"));
+            assert!(text.contains("---context:global"));
+        }
+        other => panic!("expected text resource, got {other:?}"),
+    }
+    assert!(
+        client
+            .read_resource(ReadResourceRequestParams::new("brouter://profiles/no-such-profile"))
+            .await
+            .is_err()
+    );
+
     // 3. Call list_profiles (filtered to bikes)
     let sc = call_tool_ok(&client, "list_profiles", Some(json!({"mode": "bike"}))).await;
     assert!(sc["count"].as_u64().unwrap() >= 4);
@@ -193,6 +225,8 @@ async fn mcp_protocol_tools_and_resources_end_to_end() {
     )
     .await;
     assert!(sc["distance_m"].as_i64().unwrap() > 500);
+    assert!(sc["climb_count"].is_u64());
+    assert!(sc["max_waypoint_snap_m"].as_f64().is_some());
     assert!(sc["ui_permalink"].as_str().unwrap().starts_with("http://127.0.0.1:17777/#map="));
     assert!(sc["gpx"].as_str().unwrap().contains("<gpx"));
     assert!(sc["geojson"].is_null());
@@ -246,6 +280,7 @@ async fn mcp_protocol_tools_and_resources_end_to_end() {
     let first = &sc["results"][0];
     assert!(first["error"].is_null());
     assert!(first["elevation_m"].as_f64().is_some());
+    assert!(first["snap_distance_m"].as_f64().is_some());
 
     // 7. Call plan_roundtrip and verify its ui_permalink contains >= 2 loop waypoints
     let sc = call_tool_ok(
@@ -313,23 +348,90 @@ async fn mcp_protocol_tools_and_resources_end_to_end() {
     assert_eq!(res.is_error, Some(true));
 
     // 10. Call geocode against local mock Photon server and verify normalized TTL cache hit
-    let sc = call_tool_ok(&client, "geocode", Some(json!({ "query": "Dreieich", "limit": 3 }))).await;
+    let sc = call_tool_ok(
+        &client,
+        "geocode",
+        Some(json!({ "query": "Dreieich", "limit": 3, "bias_lon": 8.72, "bias_lat": 50.00 })),
+    )
+    .await;
     assert_eq!(sc["provider"], "photon");
     assert_eq!(sc["query"], "Dreieich");
     assert_eq!(sc["results"].as_array().unwrap().len(), 1);
+    assert_eq!(sc["results"][0]["district"], "Sprendlingen");
+    assert_eq!(sc["results"][0]["postcode"], "63303");
+    assert_eq!(sc["results"][0]["in_installed_segments"], true);
+    assert!(sc["results"][0]["distance_from_bias_km"].as_f64().unwrap() < 1.0);
     assert_eq!(sc["results"][0]["bbox"]["min_lat"], 49.99);
     assert_eq!(sc["results"][0]["bbox"]["max_lat"], 50.02);
     assert_eq!(photon_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
 
-    let sc_cached =
-        call_tool_ok(&client, "geocode", Some(json!({ "query": "  dreieich  ", "limit": 3 }))).await;
+    let sc_cached = call_tool_ok(
+        &client,
+        "geocode",
+        Some(json!({ "query": "  dreieich  ", "limit": 3, "bias_lon": 8.72, "bias_lat": 50.00 })),
+    )
+    .await;
     assert_eq!(sc_cached["provider"], "photon");
     assert_eq!(sc_cached["query"], "dreieich");
     assert_eq!(sc_cached["results"].as_array().unwrap().len(), 1);
+    assert_eq!(sc_cached["results"][0]["in_installed_segments"], true);
     assert_eq!(
         photon_hits.load(std::sync::atomic::Ordering::SeqCst),
         1,
         "second normalized geocode call should hit cache without another HTTP request"
+    );
+
+    // 10b. Unknown profile & unmapped waypoint return actionable self-correction hints
+    let bad_prof = call_tool(
+        &client,
+        "plan_route",
+        Some(json!({
+            "waypoints": [
+                {"lon": 8.720897, "lat": 50.002515},
+                {"lon": 8.723658, "lat": 49.997510}
+            ],
+            "profile": "no-such-profile"
+        })),
+    )
+    .await;
+    assert_eq!(bad_prof.is_error, Some(true));
+    assert!(format!("{bad_prof:?}").contains("list_profiles"));
+
+    let unmapped = call_tool(
+        &client,
+        "plan_route",
+        Some(json!({
+            "waypoints": [
+                {"lon": 0.0, "lat": 0.0},
+                {"lon": 0.1, "lat": 0.1}
+            ],
+            "profile": "trekking"
+        })),
+    )
+    .await;
+    assert_eq!(unmapped.is_error, Some(true));
+    assert!(
+        format!("{unmapped:?}").contains("list_segments"),
+        "expected list_segments hint, got: {unmapped:?}"
+    );
+
+    let in_nogo = call_tool(
+        &client,
+        "plan_route",
+        Some(json!({
+            "waypoints": [
+                {"lon": 8.720897, "lat": 50.002515},
+                {"lon": 8.723658, "lat": 49.997510}
+            ],
+            "nogos": [{"lon": 8.723658, "lat": 49.997510, "radius_m": 50.0}],
+            "profile": "trekking"
+        })),
+    )
+    .await;
+    assert_eq!(in_nogo.is_error, Some(true));
+    assert!(
+        format!("{in_nogo:?}").contains("nogo_polygons"),
+        "expected nogo hint, got: {in_nogo:?}"
     );
 
     // 11. Call plan_route with a nogo_polygon

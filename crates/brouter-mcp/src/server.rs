@@ -12,7 +12,7 @@ use brouter_core::{
     EngineMode, NogoArea, OutputFormat, RoutingError, RoutingRequest, TurnInstructionMode,
     format_track,
 };
-use brouter_mapaccess::SegmentSource;
+use brouter_mapaccess::{MapAccessError, SegmentSource};
 use brouter_service::{
     CommitGate, JobClass, JobContext, JobError, JobLimits, ProfileRepository, ProfileStoreError,
     RouteError, RouteService, TempFileGuard, WorkerPool, classify_point_query,
@@ -22,9 +22,9 @@ use brouter_util::RawCoord;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::model::{
-    ErrorData as McpError, Implementation, ListResourcesResult, PaginatedRequestParams,
-    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
-    ResourceContents, ServerCapabilities, ServerConfig,
+    ErrorData as McpError, Implementation, ListResourceTemplatesResult, ListResourcesResult,
+    PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult,
+    Resource, ResourceContents, ResourceTemplate, ServerCapabilities, ServerConfig,
 };
 use rmcp::service::RequestContext;
 pub use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
@@ -829,12 +829,20 @@ impl BrouterMcpServer {
                 for (pt, res) in points.iter().zip(batch) {
                     match res {
                         Ok(info) => {
+                            let input = RawCoord::from_lon_lat(pt.lon, pt.lat);
                             let snapped = info.snapped.to_lon_lat();
+                            let snap_dist_m = brouter_util::geo::distance(
+                                input.ilon,
+                                input.ilat,
+                                info.snapped.ilon,
+                                info.snapped.ilat,
+                            );
                             items.push(PointInfoItem {
                                 input_lon: pt.lon,
                                 input_lat: pt.lat,
                                 snapped_lon: Some(snapped.lon),
                                 snapped_lat: Some(snapped.lat),
+                                snap_distance_m: Some((snap_dist_m * 10.0).round() / 10.0),
                                 elevation_m: info.elevation_m(),
                                 way_tags: info.way_tags,
                                 error: None,
@@ -848,6 +856,7 @@ impl BrouterMcpServer {
                             input_lat: pt.lat,
                             snapped_lon: None,
                             snapped_lat: None,
+                            snap_distance_m: None,
                             elevation_m: None,
                             way_tags: None,
                             error: Some(e.to_string()),
@@ -943,7 +952,7 @@ impl BrouterMcpServer {
         let timeout = self.routes.timeout();
         let deadline = Instant::now() + timeout;
         let timeout_secs = timeout.as_secs();
-        let resp = tokio::time::timeout_at(
+        let mut resp = tokio::time::timeout_at(
             deadline,
             run_geocode_with_cache(
                 client,
@@ -959,6 +968,39 @@ impl BrouterMcpServer {
         )
         .await
         .map_err(|_| format!("geocoding timed out after {timeout_secs} s"))??;
+
+        let cached_segments = self
+            .routes
+            .segments()
+            .try_list_segments_cached()
+            .map(|(tiles, _rev)| tiles)
+            .filter(|tiles| !tiles.is_empty());
+        let bias = match (req.bias_lon, req.bias_lat) {
+            (Some(lon), Some(lat)) => Some(RawCoord::from_lon_lat(lon, lat)),
+            _ => None,
+        };
+        if cached_segments.is_some() || bias.is_some() {
+            for hit in &mut resp.results {
+                if let Some(tiles) = cached_segments.as_deref() {
+                    hit.in_installed_segments = Some(tiles.iter().any(|t| {
+                        hit.lon >= f64::from(t.lon_min)
+                            && hit.lon < f64::from(t.lon_max)
+                            && hit.lat >= f64::from(t.lat_min)
+                            && hit.lat < f64::from(t.lat_max)
+                    }));
+                }
+                if let Some(bias_coord) = bias {
+                    let pos = RawCoord::from_lon_lat(hit.lon, hit.lat);
+                    let km = brouter_util::geo::distance(
+                        bias_coord.ilon,
+                        bias_coord.ilat,
+                        pos.ilon,
+                        pos.ilat,
+                    ) / 1000.0;
+                    hit.distance_from_bias_km = Some((km * 10.0).round() / 10.0);
+                }
+            }
+        }
         Ok(Json(resp))
     }
 
@@ -1147,6 +1189,22 @@ impl ServerHandler for BrouterMcpServer {
         Ok(ListResourcesResult::with_all_items(resources))
     }
 
+    async fn list_resource_templates(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourceTemplatesResult, McpError> {
+        let templates = vec![
+            ResourceTemplate::new("brouter://profiles/{name}", "profile-source")
+                .with_title("Routing Profile Source (.brf)")
+                .with_description(
+                    "Raw .brf script source for a named routing profile (e.g. brouter://profiles/trekking).",
+                )
+                .with_mime_type("text/plain"),
+        ];
+        Ok(ListResourceTemplatesResult::with_all_items(templates))
+    }
+
     async fn read_resource(
         &self,
         request: ReadResourceRequestParams,
@@ -1199,10 +1257,35 @@ impl ServerHandler for BrouterMcpServer {
                 };
                 Ok(text_resource(uri, "application/yaml", yaml.clone()))
             }
-            _ => Err(McpError::resource_not_found(
-                format!("unknown resource URI: {uri}"),
-                None,
-            )),
+            _ => {
+                if let Some(raw_name) = uri.strip_prefix("brouter://profiles/") {
+                    let name = raw_name.trim();
+                    if name.is_empty() {
+                        return Err(McpError::resource_not_found(
+                            format!("profile name must not be empty in URI: {uri}"),
+                            None,
+                        ));
+                    }
+                    let profiles = Arc::clone(self.routes.profiles());
+                    let name_owned = name.to_owned();
+                    let result = self
+                        .run_metadata(&context, move |_job| Ok(profiles.read_source(&name_owned)))
+                        .await
+                        .map_err(|e| McpError::internal_error(e, None))?;
+                    let source = result.map_err(|e| match e {
+                        ProfileStoreError::NotFound(_) => {
+                            McpError::resource_not_found(e.to_string(), None)
+                        }
+                        other => McpError::internal_error(other.to_string(), None),
+                    })?;
+                    Ok(text_resource(uri, "text/plain", source))
+                } else {
+                    Err(McpError::resource_not_found(
+                        format!("unknown resource URI: {uri}"),
+                        None,
+                    ))
+                }
+            }
         }
     }
 }
@@ -1239,9 +1322,25 @@ pub fn streamable_http_service(
 }
 
 /// MCP clients see routing cancellation as a routing outcome, not a tool failure.
+/// Actionable routing and profile failures include a brief self-correction hint.
 fn route_error_message(err: RouteError) -> String {
     match err {
         RouteError::Routing(RoutingError::Cancelled) => "routing cancelled".to_owned(),
+        RouteError::Routing(RoutingError::WaypointNotMapped(_)) => format!(
+            "{err} Call list_segments to check installed tile coverage, or get_point_info to find the nearest routable road."
+        ),
+        RouteError::Routing(RoutingError::MapAccess(MapAccessError::DatafileNotFound(_))) => {
+            format!("{err} Call list_segments to check installed tile coverage.")
+        }
+        RouteError::Routing(RoutingError::WaypointInNogo(_)) => format!(
+            "{err} Remove, shrink, or add a finite penalty weight to overlapping nogos/nogo_polygons, or move the waypoint."
+        ),
+        RouteError::Routing(RoutingError::NoTrackFound(_)) => format!(
+            "{err} Start and end may be disconnected for this profile or blocked by hard nogos; try get_point_info, another profile, or soft nogo weights."
+        ),
+        RouteError::Profile(ProfileStoreError::NotFound(_)) => {
+            format!("{err} Call list_profiles to see available profile names.")
+        }
         other => other.to_string(),
     }
 }
@@ -1738,5 +1837,212 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&export_dir);
+    }
+
+    #[test]
+    fn route_error_message_includes_actionable_hints_and_keeps_cancelled_concise() {
+        assert_eq!(
+            route_error_message(RouteError::Routing(RoutingError::Cancelled)),
+            "routing cancelled"
+        );
+        let unmapped = route_error_message(RouteError::Routing(RoutingError::WaypointNotMapped(
+            "from".into(),
+        )));
+        assert!(unmapped.contains("list_segments"), "got: {unmapped}");
+        assert!(unmapped.contains("get_point_info"), "got: {unmapped}");
+
+        let missing_tile = route_error_message(RouteError::Routing(RoutingError::MapAccess(
+            MapAccessError::DatafileNotFound("E0_N0.rd5".into()),
+        )));
+        assert!(missing_tile.contains("list_segments"), "got: {missing_tile}");
+
+        let nogo = route_error_message(RouteError::Routing(RoutingError::WaypointInNogo(
+            "to".into(),
+        )));
+        assert!(nogo.contains("nogo_polygons"), "got: {nogo}");
+
+        let notrack = route_error_message(RouteError::Routing(RoutingError::NoTrackFound(
+            "disconnected".into(),
+        )));
+        assert!(notrack.contains("get_point_info"), "got: {notrack}");
+        assert!(notrack.contains("soft nogo"), "got: {notrack}");
+
+        let missing_profile = route_error_message(RouteError::Profile(ProfileStoreError::NotFound(
+            "bogus".into(),
+        )));
+        assert!(
+            missing_profile.contains("list_profiles"),
+            "got: {missing_profile}"
+        );
+    }
+
+    #[tokio::test]
+    async fn profile_resource_template_and_geocode_annotations() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        #[derive(Debug)]
+        struct CachedTileSegmentSource {
+            tiles: Arc<[SegmentBounds]>,
+        }
+
+        impl SegmentSource for CachedTileSegmentSource {
+            fn open_segment(
+                &self,
+                _base_name: &str,
+            ) -> brouter_mapaccess::Result<Option<Arc<dyn SegmentReader>>> {
+                Ok(None)
+            }
+            fn list_segments(&self) -> Vec<SegmentBounds> {
+                self.tiles.to_vec()
+            }
+            fn try_list_segments_cached(&self) -> Option<(Arc<[SegmentBounds]>, u64)> {
+                Some((Arc::clone(&self.tiles), 1))
+            }
+            fn open_physical_file(
+                &self,
+                _base_name: &str,
+                _expected_lookup_version: Option<i16>,
+            ) -> brouter_mapaccess::Result<Option<Arc<PhysicalFile>>> {
+                Ok(None)
+            }
+            fn open_osm_file(
+                &self,
+                _lon_degree: i32,
+                _lat_degree: i32,
+                _expected_lookup_version: Option<i16>,
+            ) -> brouter_mapaccess::Result<Option<Arc<OsmFile>>> {
+                Ok(None)
+            }
+        }
+
+        #[derive(Debug)]
+        struct NamedProfileRepo;
+        impl ProfileRepository for NamedProfileRepo {
+            fn list_profiles(&self) -> Result<Vec<ProfileSummary>, ProfileStoreError> {
+                Ok(Vec::new())
+            }
+            fn read_source(&self, name: &str) -> Result<String, ProfileStoreError> {
+                if name == "trekking" {
+                    Ok("---context:global\n# trekking\n".to_owned())
+                } else {
+                    Err(ProfileStoreError::NotFound(format!("unknown profile: {name}")))
+                }
+            }
+            fn get_compiled(
+                &self,
+                _name: &str,
+                _overrides: &HashMap<String, String>,
+            ) -> Result<Arc<CompiledProfile>, ProfileStoreError> {
+                Err(ProfileStoreError::NotFound("unused".into()))
+            }
+            fn validate_source(&self, _source: &str) -> Result<ProfileSummary, ProfileStoreError> {
+                Err(ProfileStoreError::NotFound("unused".into()))
+            }
+            fn save_custom(
+                &self,
+                _existing_id: Option<&str>,
+                _source: &str,
+                _before_commit: &mut dyn FnMut() -> Result<(), ProfileStoreError>,
+            ) -> Result<(String, ProfileSummary), ProfileStoreError> {
+                Err(ProfileStoreError::NotFound("unused".into()))
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let photon_srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"type":"FeatureCollection","features":[
+                {"type":"Feature","geometry":{"type":"Point","coordinates":[8.70,50.00]},"properties":{"name":"Inside","district":"Sprendlingen","postcode":"63303"}},
+                {"type":"Feature","geometry":{"type":"Point","coordinates":[10.00,50.00]},"properties":{"name":"OnUpperLonBoundary"}}
+            ]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        let tiles = Arc::from([SegmentBounds {
+            name: "E5_N50".into(),
+            lon_min: 5,
+            lat_min: 50,
+            lon_max: 10,
+            lat_max: 55,
+            size_bytes: 1024,
+        }]);
+        let server = BrouterMcpServer::new(
+            Arc::new(CachedTileSegmentSource { tiles }),
+            Arc::new(NamedProfileRepo),
+            McpConfig {
+                geocode_base_url: Some(format!("http://{addr}/api")),
+                ..McpConfig::default()
+            },
+        );
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(async move {
+            let running = server.serve(server_io).await.unwrap();
+            let _ = running.waiting().await;
+        });
+        let client = ().serve(client_io).await.unwrap();
+
+        // 1. list_resource_templates exposes brouter://profiles/{name}
+        let templates = client.list_resource_templates(None).await.unwrap();
+        let tmpl = templates
+            .resource_templates
+            .iter()
+            .find(|t| t.uri_template == "brouter://profiles/{name}")
+            .expect("missing brouter://profiles/{name} template");
+        assert_eq!(tmpl.mime_type.as_deref(), Some("text/plain"));
+
+        // 2. read_resource serves raw .brf source and rejects unknown profiles with resource_not_found
+        let res = client
+            .read_resource(ReadResourceRequestParams::new("brouter://profiles/trekking"))
+            .await
+            .unwrap();
+        match &res.contents[0] {
+            ResourceContents::TextResourceContents {
+                mime_type, text, ..
+            } => {
+                assert_eq!(mime_type.as_deref(), Some("text/plain"));
+                assert!(text.contains("# trekking"));
+            }
+            other => panic!("expected text resource, got {other:?}"),
+        }
+        let err = client
+            .read_resource(ReadResourceRequestParams::new("brouter://profiles/missing"))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:?}").contains("-32002") || format!("{err:?}").contains("unknown profile"), "got: {err:?}");
+
+        // 3. geocode attaches in_installed_segments (half-open tile bounds) and distance_from_bias_km
+        let geo = client
+            .call_tool(
+                CallToolRequestParams::new("geocode").with_arguments(
+                    serde_json::json!({
+                        "query": "Test",
+                        "bias_lon": 8.70,
+                        "bias_lat": 50.00
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                ),
+            )
+            .await
+            .unwrap();
+        let sc = geo.structured_content.unwrap();
+        assert_eq!(sc["results"][0]["district"], "Sprendlingen");
+        assert_eq!(sc["results"][0]["postcode"], "63303");
+        assert_eq!(sc["results"][0]["in_installed_segments"], true);
+        assert_eq!(sc["results"][0]["distance_from_bias_km"], 0.0);
+        assert_eq!(sc["results"][1]["in_installed_segments"], false);
+        assert!(sc["results"][1]["distance_from_bias_km"].as_f64().unwrap() > 90.0);
+
+        photon_srv.abort();
+        client.cancel().await.unwrap();
+        let _ = server_task.await;
     }
 }

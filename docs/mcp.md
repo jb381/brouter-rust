@@ -74,16 +74,18 @@ Three options are optional:
 | `list_segments` | Installed map tiles, so the assistant knows which areas it can route in |
 | `list_profiles` | Routing profiles and their settings, optionally only for `bike`, `car` or `foot` |
 | `get_profile_source` | Script of a profile |
-| `geocode` | Coordinates of a place or address |
-| `plan_route` | Route through 2 to 50 stops, with straight sections, areas to avoid and changed profile settings. Returns distance, ascent, time, road types, surfaces and turns. |
+| `geocode` | Coordinates of a place or address, with `district`/`postcode` disambiguation, distance from optional bias point, and installed-tile coverage status |
+| `plan_route` | Route through 2 to 50 stops, with straight sections, areas to avoid and changed profile settings. Returns distance, ascent, classified climbs, time, road/surface/quality breakdowns, waypoint snap distance and turns. |
 | `plan_roundtrip` | Loop from one point, by radius and direction |
-| `get_point_info` | Elevation and road tags for up to 50 points |
+| `get_point_info` | Elevation, snap distance and road tags for up to 50 points |
 | `export_route_gpx` | Calculates a route and writes it as a GPX file to `--export-dir`. Replaces files only with `overwrite`. |
 | `validate_profile` | Checks a `.brf` script; with `save` it can be used for routing afterwards |
 
 Only the last two write files. Only `geocode` contacts another service, unless you start the server with `--auto-download`, which fetches missing map tiles.
 
-The resources `brouter://profiles`, `brouter://segments` and `brouter://openapi` offer the profiles, the map tiles and the HTTP API specification.
+The resources `brouter://profiles`, `brouter://segments` and `brouter://openapi` offer the profiles, the map tiles and the HTTP API specification. The resource template `brouter://profiles/{name}` serves the raw `.brf` source of a named profile (`text/plain`).
+
+Routing errors for unmapped waypoints, waypoints inside no-go areas, disconnected routes, and unknown profiles include a short hint suggesting the next tool call.
 
 ### Keep answers short
 
@@ -93,7 +95,7 @@ GPX and GeoJSON are left out of answers by default. To get a file, use `export_r
 
 - `--threads` sets how many routes are calculated at once (default 4). One more short route can run while all are busy (`--express-permits`).
 - `--timeout-secs` limits waiting and calculating together (default 60). If no worker gets free within 15 seconds, the call fails. Cancelled requests stop early.
-- `geocode` asks [Photon](https://photon.komoot.io/), with up to 4 requests at once. With `--allow-nominatim-fallback`, it asks Nominatim if Photon is unavailable, at most once per second.
+- `geocode` asks [Photon](https://photon.komoot.io/), with up to 4 requests at once. With `--allow-nominatim-fallback`, it asks Nominatim if Photon is unavailable or returns no results (including malformed `200 OK` responses), at most once per second. Empty results are never cached.
 - `--offline` turns `geocode` off. It cannot be combined with `--auto-download`.
 - `--tile-cache-mb` (default 128) and `--route-cache-mb` or `BROUTER_ROUTE_CACHE_MB` (default 64) limit the memory for map data and finished routes. `0` turns a cache off.
 
