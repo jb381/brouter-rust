@@ -59,12 +59,11 @@ impl<'a> StatBitReader<'a> {
     /// Decodes a signed integer with `noisy_bits` least-significant noisy bits.
     #[inline]
     pub fn decode_noisy_diff(&mut self, noisy_bits: u32) -> i32 {
+        if noisy_bits <= 16 {
+            return self.inner.decode_noisy_diff_small(noisy_bits);
+        }
         let nb = noisy_bits.min(31);
-        let value = if nb > 0 {
-            (self.inner.decode_bits(nb) as i32).wrapping_sub(1i32 << (nb - 1))
-        } else {
-            0
-        };
+        let value = (self.inner.decode_bits(nb) as i32).wrapping_sub(1i32 << (nb - 1));
         let mut val2 = (self.inner.decode_var_bits().wrapping_shl(nb)) as i32;
         if val2 != 0 && self.inner.decode_bit() {
             val2 = val2.wrapping_neg();
@@ -97,6 +96,28 @@ impl<'a> StatBitReader<'a> {
                 value
             };
             slice[0] = v;
+            return;
+        }
+        if subsize == 2 && next_bit_pos >= 0 {
+            let size1 = self.inner.decode_bounded(2) as usize;
+            if size1 == 1 {
+                let bits = next_bit_pos as u32;
+                let right_base = value | (1u32 << bits);
+                if bits > 0 {
+                    slice[0] = value | self.inner.decode_bits_reverse(bits);
+                    slice[1] = right_base | self.inner.decode_bits_reverse(bits);
+                } else {
+                    slice[0] = value;
+                    slice[1] = right_base;
+                }
+                return;
+            }
+            let next_val = if size1 == 0 {
+                value | (1u32 << next_bit_pos)
+            } else {
+                value
+            };
+            self.decode_sorted_array_rec(slice, next_bit_pos - 1, next_val);
             return;
         }
         if next_bit_pos < 0 {
@@ -320,6 +341,60 @@ mod tests {
         }
         for &p in &[i32::MIN, i32::MIN + 1, -1_000_000, 1_000_000, i32::MAX - 1, i32::MAX] {
             assert_eq!(predictor_noisy_bits(p), ref_fn(p), "p={p}");
+        }
+    }
+
+    #[test]
+    fn noisy_diff_fast_path_matches_general_across_widths_and_truncation() {
+        let mut w = StatBitWriter::new();
+        let mut cases = Vec::new();
+        for nb in [0u32, 1, 2, 7, 8, 10, 15, 16, 17, 24, 31] {
+            for &v in &[0i32, 1, -1, 15, -15, 255, -256, 65_535, -65_535, 1_000_000, -1_000_000] {
+                w.encode_noisy_diff(v, nb);
+                cases.push((nb, v, w.bit_position()));
+            }
+        }
+        let data = w.finish();
+        let mut r = StatBitReader::new(&data);
+        for (nb, expected, expected_pos) in cases {
+            assert_eq!(r.decode_noisy_diff(nb), expected, "nb={nb} expected={expected}");
+            assert_eq!(r.bit_position(), expected_pos, "nb={nb} expected={expected} pos");
+        }
+
+        // Large z (z = 16, 20, 30) and truncated all-zero stream with nb = 0, 10, 16.
+        for nb in [0u32, 10, 16] {
+            let mut w = StatBitWriter::new();
+            for &v in &[-(1i32 << 20), 1i32 << 20, 1i32 << 29, -(1i32 << 29)] {
+                w.encode_noisy_diff(v, nb);
+            }
+            let buf = w.finish();
+            let mut r = StatBitReader::new(&buf);
+            for &v in &[-(1i32 << 20), 1i32 << 20, 1i32 << 29, -(1i32 << 29)] {
+                assert_eq!(r.decode_noisy_diff(nb), v, "large z nb={nb} v={v}");
+            }
+
+            let mut rt = StatBitReader::new(&[]);
+            assert_eq!(rt.decode_noisy_diff(nb), if nb > 0 { -(1i32 << (nb - 1)) } else { 0 });
+            assert_eq!(rt.bit_position(), (nb + 31) as usize);
+        }
+    }
+
+    #[test]
+    fn noisy_diff_worst_case_consumes_nb_plus_62_bits() {
+        for nb in 0..=30u32 {
+            let mut w = StatBitWriter::new();
+            w.encode_bits_lsb(nb, 0);
+            // z = 30 is the longest var-bits code (2 * 30 + 1 = 61 bits), and its odd value
+            // stays non-zero after shifting left by any nb <= 30, triggering the sign bit.
+            w.encode_var_bits((1u32 << 30) - 1);
+            w.encode_bit(true);
+            let expected_bits = w.bit_position();
+            assert_eq!(expected_bits, (nb + 62) as usize, "nb={nb}");
+            let data = w.finish();
+
+            let mut r = StatBitReader::new(&data);
+            let _ = r.decode_noisy_diff(nb);
+            assert_eq!(r.bit_position(), expected_bits, "nb={nb}");
         }
     }
 }

@@ -61,6 +61,12 @@ pub fn shrink_morton(lon_base: i32, lat_base: i32, id64: u64) -> u32 {
 const MAX_NODES: usize = 1 << 20;
 /// Every node takes at least this many bits: features, height and number of links.
 const MIN_NODE_BITS: usize = 4;
+/// Worst-case bits consumed by one transfer node: two `decode_predicted_value` calls
+/// (`nb <= 30`, since `i32::MIN.unsigned_abs() / 3 < 2^30`) plus one `trans_ele_diff`
+/// (`noisy_bits <= 24`, enforced in `NoisyDiffDecoder::from_reader`). Each `decode_var_bits`
+/// consumes at most 61 bits (capped at 31 leading zeros in `decode_var_bits_large`), plus
+/// 1 sign bit: `2 * (30 + 62) + (24 + 62) = 270`.
+const MAX_TRANSFER_NODE_BITS: usize = 2 * (30 + 61 + 1) + (24 + 61 + 1);
 
 /// Zero-overhead visitor callbacks for [`decode_micro_cache`].
 pub trait MicroCacheVisitor {
@@ -309,6 +315,9 @@ fn decode_micro_cache_inner<V: MicroCacheVisitor>(
                 let mut count = i32::try_from(trans_count_u32 + 1).map_err(|_| {
                     CodecError::CorruptData("transfer node count exceeds i32 range".into())
                 })?;
+                // Skip per-node bounds checks when enough bits remain for the worst case.
+                let fast_transfer =
+                    remaining_bits >= trans_count.saturating_mul(MAX_TRANSFER_NODE_BITS);
                 for _ in 0..trans_count {
                     let dlon = bc.decode_predicted_value(dlon_rem / count);
                     let dlat = bc.decode_predicted_value(dlat_rem / count);
@@ -316,7 +325,7 @@ fn decode_micro_cache_inner<V: MicroCacheVisitor>(
                     dlat_rem = dlat_rem.wrapping_sub(dlat);
                     count -= 1;
                     let ele_diff = trans_ele_diff.decode_signed(&mut bc);
-                    if bc.bit_position() > max_bits {
+                    if !fast_transfer && bc.bit_position() > max_bits {
                         return Err(CodecError::CorruptData(
                             "truncated micro-cache bit stream".into(),
                         ));

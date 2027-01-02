@@ -11,7 +11,7 @@ use std::sync::Arc;
 use brouter_util::{BitWriter, ByteReader, ByteWriter, RawCoord};
 
 use crate::WaypointMatcher;
-use crate::error::Result;
+use crate::error::{CodecError, Result};
 use crate::micro_cache::{MicroCacheVisitor, decode_micro_cache, expand_morton};
 use crate::tag_value::{AccessType, TagValueValidator, TagValueWrapper, UsableTags};
 
@@ -74,7 +74,10 @@ pub struct DecodedTile {
     /// Nodes with their links, as varints.
     body: Box<[u8]>,
     restrictions: Box<[TileRestriction]>,
-    node_tags: Box<[Arc<[u8]>]>,
+    /// Contiguous node tag payloads indexed by `node_tag_offsets`.
+    node_tag_bytes: Box<[u8]>,
+    /// Prefix offsets into `node_tag_bytes` (`len == node_tag_count + 1`).
+    node_tag_offsets: Box<[u32]>,
     /// Unfiltered way tag sets as varints: `{lookup index delta, value}, 0`.
     way_tags: Box<[u8]>,
     way_tag_count: u32,
@@ -95,6 +98,18 @@ impl DecodedTile {
             &mut tile,
         )?;
 
+        let total_node_tag_bytes: usize = tile.node_tags.iter().map(|t| t.len()).sum();
+        let mut node_tag_bytes = Vec::with_capacity(total_node_tag_bytes);
+        let mut node_tag_offsets = Vec::with_capacity(tile.node_tags.len() + 1);
+        node_tag_offsets.push(0);
+        for tags in &tile.node_tags {
+            node_tag_bytes.extend_from_slice(tags);
+            let end = u32::try_from(node_tag_bytes.len()).map_err(|_| {
+                CodecError::CorruptData("node tag slab exceeds u32 capacity".into())
+            })?;
+            node_tag_offsets.push(end);
+        }
+
         let cell_size = 1_000_000 / divisor;
         Ok(Self {
             lon_base: lon_idx.wrapping_mul(cell_size),
@@ -102,7 +117,8 @@ impl DecodedTile {
             node_ids: tile.node_ids.into(),
             body: tile.body.into_vec().into(),
             restrictions: tile.restrictions.into(),
-            node_tags: tile.node_tags.into(),
+            node_tag_bytes: node_tag_bytes.into(),
+            node_tag_offsets: node_tag_offsets.into(),
             way_tags: dictionary.sets.into_vec().into(),
             way_tag_count: dictionary.count,
         })
@@ -127,7 +143,7 @@ impl DecodedTile {
 
     #[inline]
     pub fn node_tag_count(&self) -> usize {
-        self.node_tags.len()
+        self.node_tag_offsets.len().saturating_sub(1)
     }
 
     #[inline]
@@ -137,17 +153,12 @@ impl DecodedTile {
 
     /// Approximate memory held by this tile.
     pub fn memory_bytes(&self) -> usize {
-        const ARC_HEADER: usize = 16;
-        let node_tags: usize = self
-            .node_tags
-            .iter()
-            .map(|tags| size_of_val(tags) + ARC_HEADER + tags.len())
-            .sum();
         size_of::<Self>()
             + size_of_val(&*self.node_ids)
             + self.body.len()
             + size_of_val(&*self.restrictions)
-            + node_tags
+            + self.node_tag_bytes.len()
+            + size_of_val(&*self.node_tag_offsets)
             + self.way_tags.len()
     }
 
@@ -205,7 +216,9 @@ impl DecodedTile {
             }
             let node_tags = (node_code >= NODE_TAGS).then(|| {
                 let tag_idx = (node_code - NODE_TAGS) as usize;
-                (tag_idx, &*self.node_tags[tag_idx])
+                let start = self.node_tag_offsets[tag_idx] as usize;
+                let end = self.node_tag_offsets[tag_idx + 1] as usize;
+                (tag_idx, &self.node_tag_bytes[start..end])
             });
             visitor.on_node(node_idx, selev, node_tags);
 

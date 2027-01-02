@@ -34,24 +34,36 @@ impl<'a> BitReader<'a> {
         (self.idx << 3).saturating_sub(self.bits as usize)
     }
 
+    /// Refills `self.b` to `56..=63` valid bits using Fabian Giesen's Variant-4 8-byte load.
+    #[inline]
+    fn refill_to_56(&mut self) {
+        if let Some(chunk) = self.data.get(self.idx..).and_then(|s| s.first_chunk::<8>()) {
+            self.b |= u64::from_le_bytes(*chunk) << self.bits;
+            self.idx += ((63 - self.bits) >> 3) as usize;
+            self.bits |= 56;
+            return;
+        }
+        self.fill_buffer_tail();
+    }
+
     #[inline]
     fn fill_buffer(&mut self) {
         if self.bits < 32 {
-            if let Some(chunk) = self.data.get(self.idx..).and_then(|s| s.first_chunk::<4>()) {
-                let word = u32::from_le_bytes(*chunk);
-                self.b |= u64::from(word) << self.bits;
-                self.idx += 4;
-                self.bits += 32;
-                return;
-            }
-            self.fill_buffer_tail();
+            self.refill_to_56();
+        }
+    }
+
+    #[inline]
+    fn fill_buffer_48(&mut self) {
+        if self.bits < 48 {
+            self.refill_to_56();
         }
     }
 
     #[cold]
     #[inline(never)]
     fn fill_buffer_tail(&mut self) {
-        while self.bits < 32 {
+        while self.bits < 56 {
             if let Some(&byte) = self.data.get(self.idx) {
                 self.b |= u64::from(byte) << self.bits;
             }
@@ -133,6 +145,61 @@ impl<'a> BitReader<'a> {
             return range + value;
         }
         self.decode_var_bits_large(z)
+    }
+
+    /// Decodes a signed noisy diff using a single refill on the common `z <= 15` path
+    /// (`nb + 2*z + 2 <= 48`).
+    ///
+    /// Precondition: callers must pass `nb <= 16` (checked by `debug_assert!`).
+    #[inline]
+    pub fn decode_noisy_diff_small(&mut self, nb: u32) -> i32 {
+        debug_assert!(nb <= 16);
+        self.fill_buffer_48();
+        let low = (self.b as u32) & ((1u32 << nb) - 1);
+        let rest = self.b >> nb;
+        let z = rest.trailing_zeros();
+        if z <= 15 {
+            let base = if nb > 0 {
+                (low as i32).wrapping_sub(1i32 << (nb - 1))
+            } else {
+                0
+            };
+            if z == 0 {
+                let consumed = nb + 1;
+                self.b >>= consumed;
+                self.bits -= consumed;
+                return base;
+            }
+            let range = (1u32 << z) - 1;
+            let raw = ((rest >> (z + 1)) as u32) & range;
+            let mut val2 = (range + raw).wrapping_shl(nb) as i32;
+            let sign_pos = 2 * z + 1;
+            if ((rest >> sign_pos) & 1) != 0 {
+                val2 = val2.wrapping_neg();
+            }
+            let consumed = nb + sign_pos + 1;
+            self.b >>= consumed;
+            self.bits -= consumed;
+            return base.wrapping_add(val2);
+        }
+        self.decode_noisy_diff_fallback(nb, low, z)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn decode_noisy_diff_fallback(&mut self, nb: u32, low: u32, z: u32) -> i32 {
+        self.b >>= nb;
+        self.bits -= nb;
+        let base = if nb > 0 {
+            (low as i32).wrapping_sub(1i32 << (nb - 1))
+        } else {
+            0
+        };
+        let mut val2 = self.decode_var_bits_large(z).wrapping_shl(nb) as i32;
+        if val2 != 0 && self.decode_bit() {
+            val2 = val2.wrapping_neg();
+        }
+        base.wrapping_add(val2)
     }
 
     #[cold]
@@ -677,5 +744,119 @@ mod tests {
         assert_eq!(r.bit_position(), 8);
         assert_eq!(r.peek_bits(8), 0);
         assert_eq!(r.bit_position(), 8);
+    }
+
+    #[test]
+    fn variant4_refill_matches_bit_by_bit_reference() {
+        fn ref_bit(data: &[u8], pos: &mut usize) -> u32 {
+            let byte = data.get(*pos >> 3).copied().unwrap_or(0);
+            let bit = (byte >> (*pos & 7)) & 1;
+            *pos += 1;
+            u32::from(bit)
+        }
+        fn ref_bits(data: &[u8], pos: &mut usize, count: u32) -> u32 {
+            let mut val = 0u32;
+            for i in 0..count.min(32) {
+                val |= ref_bit(data, pos) << i;
+            }
+            val
+        }
+        fn ref_var_bits(data: &[u8], pos: &mut usize) -> u32 {
+            let mut range = 0u32;
+            for _ in 0..31 {
+                if ref_bit(data, pos) != 0 {
+                    let mut v = 0u32;
+                    let mut im = 1u32;
+                    let mut max = range;
+                    while im <= max {
+                        if ref_bit(data, pos) != 0 {
+                            v |= im;
+                            max -= im;
+                        }
+                        match im.checked_shl(1) {
+                            Some(next) if next != 0 => im = next,
+                            _ => break,
+                        }
+                    }
+                    return range.wrapping_add(v);
+                }
+                range = range.wrapping_mul(2).wrapping_add(1);
+            }
+            0
+        }
+        fn ref_noisy_diff(data: &[u8], pos: &mut usize, nb: u32) -> i32 {
+            let base = if nb > 0 {
+                (ref_bits(data, pos, nb) as i32).wrapping_sub(1i32 << (nb - 1))
+            } else {
+                0
+            };
+            let mut val2 = ref_var_bits(data, pos).wrapping_shl(nb) as i32;
+            if val2 != 0 && ref_bit(data, pos) != 0 {
+                val2 = val2.wrapping_neg();
+            }
+            base.wrapping_add(val2)
+        }
+
+        // Cover empty, sub-word, exact word, and multi-word buffers with alternating 0x00/0xFF
+        // bytes so stale bits above `self.bits` would immediately corrupt subsequent `|=` refills.
+        let mut seed = 0x1234_5678_9abc_def0_u64;
+        let mut next = || -> u64 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed
+        };
+        for len in 0..=40usize {
+            let data: Vec<u8> = (0..len)
+                .map(|i| match i % 5 {
+                    0 => 0xff,
+                    1 => 0x00,
+                    2 => 0xaa,
+                    3 => 0x55,
+                    _ => (next() >> 32) as u8,
+                })
+                .collect();
+            let mut r = BitReader::new(&data);
+            let mut pos = 0usize;
+            for step in 0..64usize {
+                match (next() >> 56) % 6 {
+                    0 => {
+                        assert_eq!(r.decode_bit(), ref_bit(&data, &mut pos) != 0, "len={len} step={step}");
+                    }
+                    1 => {
+                        let c = ((next() >> 48) % 33) as u32;
+                        assert_eq!(r.decode_bits(c), ref_bits(&data, &mut pos, c), "len={len} step={step} c={c}");
+                    }
+                    2 => {
+                        let c = ((next() >> 48) % 25) as u32;
+                        let mut p = pos;
+                        assert_eq!(r.peek_bits(c), ref_bits(&data, &mut p, c), "len={len} step={step} peek c={c}");
+                        assert_eq!(r.bit_position(), pos);
+                        let consume = ((next() >> 40) % 12) as u32;
+                        r.consume_bits(consume);
+                        pos += consume as usize;
+                    }
+                    3 => {
+                        assert_eq!(r.decode_var_bits(), ref_var_bits(&data, &mut pos), "len={len} step={step} var");
+                    }
+                    4 => {
+                        let nb = [0u32, 1, 5, 8, 10, 15, 16][(next() >> 40) as usize % 7];
+                        assert_eq!(
+                            r.decode_noisy_diff_small(nb),
+                            ref_noisy_diff(&data, &mut pos, nb),
+                            "len={len} step={step} nb={nb}"
+                        );
+                    }
+                    _ => {
+                        let max = (next() >> 32) as u32 % 1000;
+                        let mut tmp = BitReader::new(&data);
+                        tmp.consume_bits(pos as u32);
+                        let expected_val = tmp.decode_bounded(max);
+                        let expected_pos = tmp.bit_position();
+                        assert_eq!(r.decode_bounded(max), expected_val, "len={len} step={step} bounded max={max}");
+                        pos = expected_pos;
+                    }
+                }
+                assert_eq!(r.bit_position(), pos, "len={len} step={step} pos");
+            }
+        }
     }
 }
