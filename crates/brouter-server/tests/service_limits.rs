@@ -195,10 +195,14 @@ impl Server {
         }
     }
 
-    /// Status and body of the answer to a route through `stops`.
-    fn get(&self, stops: &[(i32, i32)]) -> impl Future<Output = (StatusCode, String)> + use<> {
+    /// Status and body of the answer to a route through `stops` in the requested format.
+    fn get_format(
+        &self,
+        stops: &[(i32, i32)],
+        format: &str,
+    ) -> impl Future<Output = (StatusCode, String)> + use<> {
         let app = self.app.clone();
-        let uri = uri(stops);
+        let uri = uri_with_format(stops, format);
         async move {
             let request = Request::get(uri).body(Body::empty()).unwrap();
             let response = app.oneshot(request).await.unwrap();
@@ -208,6 +212,11 @@ impl Server {
                 .unwrap();
             (status, String::from_utf8_lossy(&body).into_owned())
         }
+    }
+
+    /// Status and body of the answer to a route through `stops`.
+    fn get(&self, stops: &[(i32, i32)]) -> impl Future<Output = (StatusCode, String)> + use<> {
+        self.get_format(stops, "geojson")
     }
 
     async fn ok(&self, stops: &[(i32, i32)]) -> String {
@@ -245,19 +254,36 @@ fn params(stops: &[(i32, i32)]) -> [(&'static str, String); 3] {
     ]
 }
 
-fn uri(stops: &[(i32, i32)]) -> String {
+fn uri_with_format(stops: &[(i32, i32)], format: &str) -> String {
     let query: Vec<String> = params(stops)
         .iter()
-        .map(|(key, value)| format!("{key}={}", value.replace('|', "%7C")))
+        .map(|(key, value)| {
+            let value = if *key == "format" {
+                format
+            } else {
+                value.as_str()
+            };
+            format!("{key}={}", value.replace('|', "%7C"))
+        })
         .collect();
     format!("/brouter?{}", query.join("&"))
 }
 
+/// The answer of an idle server without route cache in `format`, and how many tiles it read.
+async fn fresh_format(stops: &[(i32, i32)], format: &str) -> (String, u64) {
+    let map = Map::new();
+    let (status, body) = within(
+        "a fresh route",
+        Server::new(&map, 1, 0, PATIENCE).get_format(stops, format),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    (body, map.count())
+}
+
 /// The answer of an idle server without route cache, and how many tiles it read for it.
 async fn fresh(stops: &[(i32, i32)]) -> (String, u64) {
-    let map = Map::new();
-    let body = Server::new(&map, 1, 0, PATIENCE).ok(stops).await;
-    (body, map.count())
+    fresh_format(stops, "geojson").await
 }
 
 #[tokio::test]
@@ -361,6 +387,46 @@ async fn caches_save_map_reading() {
         read * 2 < moved_whole,
         "moving the last stop read {read} tiles, calculating anew reads {moved_whole}"
     );
+}
+
+#[tokio::test]
+async fn concurrent_identical_http_misses_coalesce_onto_one_worker() {
+    let (geojson_answer, whole) = fresh_format(&LONG, "geojson").await;
+    let (gpx_answer, _) = fresh_format(&LONG, "gpx").await;
+    let map = Map::new();
+    let server = Server::new(&map, 1, 16 << 20, Duration::from_secs(60));
+    map.hold_from(1);
+
+    // Start the leader and hold it inside the single worker's first tile read.
+    let leader = tokio::spawn(server.get_format(&LONG, "geojson"));
+    map.a_read_is_held().await;
+
+    // Launch followers in both formats while the sole worker permit is held.
+    let followers = [
+        tokio::spawn(server.get_format(&LONG, "gpx")),
+        tokio::spawn(server.get_format(&LONG, "geojson")),
+        tokio::spawn(server.get_format(&LONG, "gpx")),
+    ];
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    map.open();
+
+    let (status, body) = within("leader route", leader).await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, geojson_answer);
+
+    let expected = [gpx_answer.as_str(), geojson_answer.as_str(), gpx_answer.as_str()];
+    for (handle, want) in followers.into_iter().zip(expected) {
+        let (status, body) = within("coalesced follower route", handle).await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, want);
+    }
+
+    assert_eq!(
+        map.count(),
+        whole,
+        "expected all 4 concurrent HTTP requests to share one search"
+    );
+    server.all_workers_return().await;
 }
 
 #[tokio::test]

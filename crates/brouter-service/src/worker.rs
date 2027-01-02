@@ -303,6 +303,9 @@ impl WorkerPool {
             if let Some(lane) = self.try_acquire_lane(class) {
                 return Ok(lane);
             }
+            if queue_wait.is_zero() {
+                return Err(JobError::QueueTimeout(queue_wait));
+            }
             let lane = self.acquire_lane(class).await?;
             if self.semaphore.is_closed() {
                 return Err(JobError::ShuttingDown);
@@ -530,6 +533,26 @@ mod tests {
             queued + remaining <= Duration::from_millis(5_000),
             "queue {queued:?} + remaining {remaining:?} must fit the total budget"
         );
+    }
+
+    #[tokio::test]
+    async fn zero_queue_wait_fast_fails_without_waiting() {
+        let pool = WorkerPool::new(1);
+        let _normal = Arc::clone(&pool.semaphore).try_acquire_owned().unwrap();
+        let started = Instant::now();
+        let res = pool
+            .run(
+                JobClass::Normal,
+                limits(10_000).with_max_queue_wait(Duration::ZERO),
+                std::future::pending(),
+                |_| "never",
+            )
+            .await;
+        assert!(
+            matches!(res, Err(JobError::QueueTimeout(d)) if d.is_zero()),
+            "got {res:?}"
+        );
+        assert!(started.elapsed() < Duration::from_millis(50));
     }
 
     #[tokio::test]
