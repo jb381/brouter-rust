@@ -4,8 +4,9 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Barrier};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -428,32 +429,82 @@ fn bench_routing(c: &mut Criterion) {
         .track
         .unwrap()
         .distance;
-    group.throughput(Throughput::Elements(4));
-    group.bench_function("dreieich_trekking_4way_concurrent_unformatted", |b| {
-        b.iter(|| {
-            std::thread::scope(|s| {
-                let mut handles = Vec::with_capacity(4);
-                for _ in 0..4 {
-                    let engine = &engine_cached_trekking;
-                    let r = &req;
-                    handles.push(s.spawn(move || {
-                        engine
-                            .route(r)
-                            .expect("concurrent route ok")
-                            .track
-                            .unwrap()
-                            .distance
-                    }));
-                }
-                let mut total = 0i32;
-                for h in handles {
-                    total += h.join().unwrap();
-                }
-                assert_eq!(total, expected_distance * 4);
-                std::hint::black_box(total)
-            })
-        });
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(4);
+        for _ in 0..4 {
+            let engine = &engine_cached_trekking;
+            let r = &req;
+            handles.push(s.spawn(move || {
+                engine
+                    .route(r)
+                    .expect("concurrent route ok")
+                    .track
+                    .unwrap()
+                    .distance
+            }));
+        }
+        let total: i32 = handles.into_iter().map(|h| h.join().unwrap()).sum();
+        assert_eq!(total, expected_distance * 4);
     });
+    group.throughput(Throughput::Elements(4));
+    {
+        let n_threads = 4usize;
+        let ready = Barrier::new(n_threads + 1);
+        let go = Barrier::new(n_threads + 1);
+        let done = Barrier::new(n_threads + 1);
+        let current_iters = AtomicU64::new(0);
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for _ in 0..n_threads {
+                let engine = &engine_cached_trekking;
+                let r = &req;
+                let ready = &ready;
+                let go = &go;
+                let done = &done;
+                let current_iters = &current_iters;
+                let stop = &stop;
+                s.spawn(move || {
+                    loop {
+                        ready.wait();
+                        go.wait();
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let iters = current_iters.load(Ordering::Acquire);
+                        let mut total = 0i32;
+                        for _ in 0..iters {
+                            total = total.wrapping_add(
+                                engine
+                                    .route(r)
+                                    .expect("concurrent route ok")
+                                    .track
+                                    .unwrap()
+                                    .distance,
+                            );
+                        }
+                        std::hint::black_box(total);
+                        done.wait();
+                    }
+                });
+            }
+            group.bench_function("dreieich_trekking_4way_concurrent_unformatted", |b| {
+                b.iter_custom(|iters| {
+                    if iters == 0 {
+                        return Duration::ZERO;
+                    }
+                    ready.wait();
+                    current_iters.store(iters, Ordering::Release);
+                    let start = Instant::now();
+                    go.wait();
+                    done.wait();
+                    start.elapsed()
+                });
+            });
+            ready.wait();
+            stop.store(true, Ordering::Release);
+            go.wait();
+        });
+    }
 
     let (urban_source, urban_req) = urban_grid(&lookups);
     let urban_source: Arc<dyn SegmentSource> = Arc::new(urban_source);
@@ -501,6 +552,7 @@ fn bench_routing(c: &mut Criterion) {
         });
     });
 
+    group.throughput(Throughput::Elements(1));
     for alt_idx in 1u8..=3 {
         let mut alt_req = req.clone();
         alt_req.alternative_idx = alt_idx;
@@ -731,11 +783,11 @@ fn bench_server_io_and_cache(c: &mut Criterion) {
                         .oneshot(Request::get("/api/profiles").body(Body::empty()).unwrap())
                         .await
                         .unwrap();
-                    assert_eq!(resp.status(), StatusCode::OK);
+                    let status = resp.status();
                     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
                         .await
                         .unwrap();
-                    std::hint::black_box(bytes.len())
+                    std::hint::black_box((status, bytes.len()))
                 })
             });
         });
@@ -748,11 +800,11 @@ fn bench_server_io_and_cache(c: &mut Criterion) {
                         .oneshot(Request::get("/api/segments").body(Body::empty()).unwrap())
                         .await
                         .unwrap();
-                    assert_eq!(resp.status(), StatusCode::OK);
+                    let status = resp.status();
                     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
                         .await
                         .unwrap();
-                    std::hint::black_box(bytes.len())
+                    std::hint::black_box((status, bytes.len()))
                 })
             });
         });

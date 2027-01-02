@@ -6,7 +6,6 @@ use std::collections::HashMap;
 use std::hint::black_box;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use brouter_core::climbs::detect_climbs;
 use brouter_core::config::SearchContext;
@@ -161,75 +160,68 @@ fn bench_voice_hints(c: &mut Criterion) {
 }
 
 fn bench_track_ops(c: &mut Criterion) {
-    {
-        let base = make_track(500, false);
-        let mut seg = make_track(500, false);
-        if let (Some(first), Some(last)) = (seg.nodes.first_mut(), base.nodes.last()) {
-            first.coord = last.coord;
-        }
-        let mut group = c.benchmark_group("track_ops");
-        group.throughput(Throughput::Elements((base.nodes.len() + seg.nodes.len()) as u64));
-        group.bench_function("append_track_500plus500", |b| {
-            b.iter_batched(
-                || (base.clone(), seg.clone()),
-                |(mut base, seg)| {
-                    base.append_track(seg);
-                    black_box((base.nodes.len(), base.cost))
-                },
-                BatchSize::LargeInput,
-            );
-        });
-        group.finish();
+    let base = make_track(500, false);
+    let mut seg = make_track(500, false);
+    if let (Some(first), Some(last)) = (seg.nodes.first_mut(), base.nodes.last()) {
+        first.coord = last.coord;
     }
 
-    {
-        let mut gapped = make_track(2_000, false);
-        for start in (100..1_500).step_by(97) {
-            let end = (start + 8).min(gapped.nodes.len());
-            for node in &mut gapped.nodes[start..end] {
-                node.selev = i16::MIN;
-                if let Some(msg) = node.message.as_mut() {
-                    msg.ele = i16::MIN;
-                }
+    let mut gapped = make_track(2_000, false);
+    for start in (100..1_500).step_by(97) {
+        let end = (start + 8).min(gapped.nodes.len());
+        for node in &mut gapped.nodes[start..end] {
+            node.selev = i16::MIN;
+            if let Some(msg) = node.message.as_mut() {
+                msg.ele = i16::MIN;
             }
         }
-        let mut group = c.benchmark_group("track_ops");
-        group.throughput(Throughput::Elements(gapped.nodes.len() as u64));
-        group.bench_function("post_elevation_check_2k", |b| {
-            b.iter_batched(
-                || gapped.clone(),
-                |mut track| {
-                    track.post_elevation_check();
-                    black_box(track.nodes[900].selev)
-                },
-                BatchSize::LargeInput,
-            );
-        });
-        group.finish();
     }
 
-    {
-        let track = make_track(2_000, false);
-        let mut group = c.benchmark_group("track_ops");
-        group.throughput(Throughput::Elements(track.nodes.len() as u64));
-        group.bench_function("recalc_stats_with_filter_2k", |b| {
-            b.iter_batched(
-                || track.clone(),
-                |mut t| {
-                    t.recalc_stats_with_filter(|coord| ((coord.ilon % 97) as f64) * 0.01);
-                    black_box((t.distance, t.ascend))
-                },
-                BatchSize::LargeInput,
-            );
+    let track = make_track(2_000, false);
+
+    let mut group = c.benchmark_group("track_ops");
+    group.throughput(Throughput::Elements((base.nodes.len() + seg.nodes.len()) as u64));
+    group.bench_function("append_track_500plus500", |b| {
+        b.iter_batched(
+            || (base.clone(), seg.clone()),
+            |(mut base, seg)| {
+                base.append_track(seg);
+                black_box((base.nodes.len(), base.cost))
+            },
+            BatchSize::LargeInput,
+        );
+    });
+
+    group.throughput(Throughput::Elements(gapped.nodes.len() as u64));
+    group.bench_function("post_elevation_check_2k", |b| {
+        b.iter_batched(
+            || gapped.clone(),
+            |mut track| {
+                track.post_elevation_check();
+                black_box(track.nodes[900].selev)
+            },
+            BatchSize::LargeInput,
+        );
+    });
+
+    group.throughput(Throughput::Elements(track.nodes.len() as u64));
+    group.bench_function("recalc_stats_with_filter_2k", |b| {
+        b.iter_batched(
+            || track.clone(),
+            |mut t| {
+                t.recalc_stats_with_filter(|coord| ((coord.ilon % 97) as f64) * 0.01);
+                black_box((t.distance, t.ascend))
+            },
+            BatchSize::LargeInput,
+        );
+    });
+    group.bench_function("aggregate_messages_2k", |b| {
+        b.iter(|| {
+            let rows = black_box(&track).aggregate_messages();
+            black_box(rows.len())
         });
-        group.bench_function("aggregate_messages_2k", |b| {
-            b.iter(|| {
-                let rows = black_box(&track).aggregate_messages();
-                black_box(rows.len())
-            });
-        });
-        group.finish();
-    }
+    });
+    group.finish();
 }
 
 fn load_profile() -> (Arc<LookupMetadata>, Arc<CompiledProfile>) {
@@ -300,7 +292,6 @@ fn bench_config_and_nogos(c: &mut Criterion) {
             ));
         }
         let cfg = RoutingConfig::from_profile(&profile, &req);
-        let mut ctx = SearchContext::new(Arc::clone(&profile), cfg, nogos, None);
         let waypoints = [
             RawCoord::new(base_lon + 1_200, base_lat + 2_100),
             RawCoord::new(base_lon + 2_200, base_lat + 3_300),
@@ -309,28 +300,29 @@ fn bench_config_and_nogos(c: &mut Criterion) {
         let mut group = c.benchmark_group("nogo_list");
         group.throughput(Throughput::Elements(100));
         group.bench_function("clean_nogo_list_100_2wp", |b| {
-            b.iter_custom(|iters| {
-                let mut total = Duration::ZERO;
-                for _ in 0..iters {
-                    let start = Instant::now();
+            b.iter_batched_ref(
+                || SearchContext::new(Arc::clone(&profile), cfg.clone(), nogos.clone(), None),
+                |ctx| {
                     ctx.clean_nogo_list(black_box(&waypoints));
-                    total += start.elapsed();
-                    ctx.restore_nogo_list();
-                }
-                total
-            });
+                    black_box(ctx);
+                },
+                BatchSize::SmallInput,
+            );
         });
         group.bench_function("restore_nogo_list_100", |b| {
-            b.iter_custom(|iters| {
-                let mut total = Duration::ZERO;
-                for _ in 0..iters {
+            b.iter_batched_ref(
+                || {
+                    let mut ctx =
+                        SearchContext::new(Arc::clone(&profile), cfg.clone(), nogos.clone(), None);
                     ctx.clean_nogo_list(&waypoints);
-                    let start = Instant::now();
+                    ctx
+                },
+                |ctx| {
                     ctx.restore_nogo_list();
-                    total += start.elapsed();
-                }
-                total
-            });
+                    black_box(ctx);
+                },
+                BatchSize::SmallInput,
+            );
         });
         group.finish();
     }
