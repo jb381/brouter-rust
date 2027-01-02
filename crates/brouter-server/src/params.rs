@@ -26,6 +26,9 @@ pub struct ParsedRouteParams {
     pub explicit_format: Option<OutputFormat>,
 }
 
+const MAX_FORM_PARAMS: usize = 256;
+const MAX_FORM_KEY_LEN: usize = 256;
+
 /// Parses URL query or `application/x-www-form-urlencoded` body into an existing map.
 pub fn parse_form_urlencoded_into(input: &str, map: &mut HashMap<String, String>) {
     for pair in input.split('&') {
@@ -40,6 +43,48 @@ pub fn parse_form_urlencoded_into(input: &str, map: &mut HashMap<String, String>
         let val = percent_decode(v);
         map.insert(key, val);
     }
+}
+
+/// Parses URL query or `application/x-www-form-urlencoded` body into an existing map,
+/// rejecting inputs with more than `MAX_FORM_PARAMS` pairs or decoded keys exceeding
+/// `MAX_FORM_KEY_LEN` bytes.
+pub fn try_parse_form_urlencoded_into(
+    input: &str,
+    map: &mut HashMap<String, String>,
+) -> Result<(), ParamError> {
+    let mut count = 0usize;
+    for pair in input.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        count += 1;
+        if count > MAX_FORM_PARAMS {
+            return Err(ParamError::Invalid {
+                name: "body",
+                message: format!("too many form parameters (max {MAX_FORM_PARAMS})"),
+            });
+        }
+        let (k, v) = match pair.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (pair, ""),
+        };
+        if k.len() > MAX_FORM_KEY_LEN * 3 {
+            return Err(ParamError::Invalid {
+                name: "body",
+                message: format!("form parameter key exceeds {MAX_FORM_KEY_LEN} bytes"),
+            });
+        }
+        let key = percent_decode(k);
+        if key.len() > MAX_FORM_KEY_LEN {
+            return Err(ParamError::Invalid {
+                name: "body",
+                message: format!("form parameter key exceeds {MAX_FORM_KEY_LEN} bytes"),
+            });
+        }
+        let val = percent_decode(v);
+        map.insert(key, val);
+    }
+    Ok(())
 }
 
 /// Parses URL query or `application/x-www-form-urlencoded` body into a `HashMap<String, String>`.
@@ -842,5 +887,37 @@ mod tests {
             parse_route_params(&ok_h).unwrap().request.heading,
             Some(-360)
         );
+    }
+
+    #[test]
+    fn try_parse_form_urlencoded_rejects_excess_fields_and_long_keys() {
+        let mut map = HashMap::new();
+        let exact = (0..MAX_FORM_PARAMS)
+            .map(|i| format!("k{i}=v"))
+            .collect::<Vec<_>>()
+            .join("&");
+        assert!(try_parse_form_urlencoded_into(&format!("&&{exact}&&"), &mut map).is_ok());
+        assert_eq!(map.len(), MAX_FORM_PARAMS);
+
+        let too_many = format!("{exact}&overflow=1");
+        let mut map = HashMap::new();
+        let err = try_parse_form_urlencoded_into(&too_many, &mut map).unwrap_err();
+        assert!(err.to_string().contains("too many form parameters"), "{err}");
+
+        // Exact decoded key length (percent-encoded raw length > 256) is allowed.
+        let encoded_exact = "%61".repeat(MAX_FORM_KEY_LEN);
+        let mut map = HashMap::new();
+        assert!(try_parse_form_urlencoded_into(&format!("{encoded_exact}=ok"), &mut map).is_ok());
+        assert_eq!(map.get(&"a".repeat(MAX_FORM_KEY_LEN)).map(String::as_str), Some("ok"));
+
+        // Decoded key length exceeding cap is rejected.
+        let long_key = "k".repeat(MAX_FORM_KEY_LEN + 1);
+        let mut map = HashMap::new();
+        assert!(try_parse_form_urlencoded_into(&format!("{long_key}=v"), &mut map).is_err());
+
+        // Raw key exceeding 3x cap is rejected before decoding.
+        let huge_encoded = "%61".repeat(MAX_FORM_KEY_LEN + 1);
+        let mut map = HashMap::new();
+        assert!(try_parse_form_urlencoded_into(&format!("{huge_encoded}=v"), &mut map).is_err());
     }
 }

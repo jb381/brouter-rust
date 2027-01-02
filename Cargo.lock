@@ -293,6 +293,8 @@ dependencies = [
  "clap",
  "criterion",
  "flate2",
+ "hyper",
+ "hyper-util",
  "mimalloc",
  "peakmem-alloc",
  "reqwest",

@@ -1,6 +1,6 @@
 //! Unified `brouter` CLI subcommands (`serve`, `route`, `check`, `download`, `build-segments`, `diff`, `patch`, `mcp`, `healthcheck`).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -23,8 +23,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::info;
 
 use crate::download::{
-    DEFAULT_SEGMENTS_BASE_URL, DownloadOnDemandSegmentSource, DownloadOutcome,
-    build_download_client, download_tile, parse_bbox_tiles, validate_tile_name,
+    DEFAULT_SEGMENTS_BASE_URL, DownloadError, DownloadOnDemandSegmentSource, DownloadOptions,
+    DownloadOutcome, build_download_client, download_tile_with_options, parse_bbox_tiles,
+    validate_tile_name,
 };
 use crate::http::{
     AppState, McpHttpConfig, OPENAPI_YAML, RouterOptions, build_router_with_options,
@@ -190,8 +191,14 @@ pub enum Commands {
         #[arg(long, allow_hyphen_values = true)]
         bbox: Option<String>,
         /// Re-download tiles even if they already exist in `--output`
-        #[arg(long, default_value_t = false)]
+        #[arg(long, default_value_t = false, conflicts_with = "update")]
         force: bool,
+        /// Re-download existing tiles only when modified upstream (`If-Modified-Since`; copied files should preserve mtime)
+        #[arg(long, default_value_t = false)]
+        update: bool,
+        /// Skip tiles that return HTTP 404/410 instead of failing (always enabled for `--bbox` tiles)
+        #[arg(long, default_value_t = false)]
+        ignore_missing: bool,
         /// Maximum concurrent tile downloads (clamped to 1..=16)
         #[arg(short = 'j', long, default_value_t = 6)]
         jobs: usize,
@@ -425,6 +432,7 @@ pub async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 ui_dist_dir: ui_dir,
                 mcp,
             };
+            let shutdown_concurrency = Arc::clone(&state.concurrency);
             let app = build_router_with_options(
                 state,
                 RouterOptions {
@@ -441,12 +449,18 @@ pub async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 timing_headers,
                 "BRouter HTTP server listening"
             );
-            axum::serve(listener, app)
-                .with_graceful_shutdown(async move {
+            serve_http(
+                listener,
+                app,
+                HTTP_HEADER_READ_TIMEOUT,
+                SHUTDOWN_DRAIN_TIMEOUT,
+                async move {
                     shutdown_signal().await;
                     mcp_ct.cancel();
-                })
-                .await?;
+                    shutdown_concurrency.close();
+                },
+            )
+            .await?;
         }
 
         Commands::Route {
@@ -532,17 +546,20 @@ pub async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             base_url,
             bbox,
             force,
+            update,
+            ignore_missing,
             jobs,
             tiles,
         } => {
-            let mut requested = BTreeSet::new();
+            let has_bbox = bbox.is_some();
+            let mut requested: BTreeMap<String, bool> = BTreeMap::new();
             if let Some(b) = bbox {
                 for tile in parse_bbox_tiles(&b)? {
-                    requested.insert(tile);
+                    requested.entry(tile).or_insert(true);
                 }
             }
             for raw in tiles {
-                requested.insert(validate_tile_name(&raw)?);
+                requested.insert(validate_tile_name(&raw)?, ignore_missing);
             }
             if requested.is_empty() {
                 return Err(
@@ -554,22 +571,33 @@ pub async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let max_jobs = jobs.clamp(1, 16);
             let base_url = Arc::new(base_url);
             let output = Arc::new(output);
+            let options = DownloadOptions {
+                force,
+                update,
+                ..DownloadOptions::default()
+            };
             let mut join_set = JoinSet::new();
             let mut pending = requested.into_iter();
             let mut active = 0usize;
 
             let mut downloaded = 0usize;
             let mut skipped = 0usize;
+            let mut up_to_date = 0usize;
+            let mut not_found = 0usize;
             loop {
                 while active < max_jobs {
-                    let Some(tile) = pending.next() else {
+                    let Some((tile, allow_missing)) = pending.next() else {
                         break;
                     };
                     let client = client.clone();
                     let base_url = Arc::clone(&base_url);
                     let output = Arc::clone(&output);
                     join_set.spawn(async move {
-                        download_tile(&client, &base_url, &output, &tile, force).await
+                        let res = download_tile_with_options(
+                            &client, &base_url, &output, &tile, options,
+                        )
+                        .await;
+                        (allow_missing, res)
                     });
                     active += 1;
                 }
@@ -577,17 +605,30 @@ pub async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     break;
                 }
                 match join_set.join_next().await {
-                    Some(Ok(Ok(DownloadOutcome::Downloaded { path, bytes }))) => {
+                    Some(Ok((_, Ok(DownloadOutcome::Downloaded { path, bytes })))) => {
                         active -= 1;
                         downloaded += 1;
                         println!("DOWNLOADED: {} ({} bytes, CRC32 OK)", path.display(), bytes);
                     }
-                    Some(Ok(Ok(DownloadOutcome::AlreadyExists(path)))) => {
+                    Some(Ok((_, Ok(DownloadOutcome::AlreadyExists(path))))) => {
                         active -= 1;
                         skipped += 1;
-                        println!("EXISTS: {} (use --force to re-download)", path.display());
+                        println!(
+                            "EXISTS: {} (use --update or --force to re-download)",
+                            path.display()
+                        );
                     }
-                    Some(Ok(Err(e))) => {
+                    Some(Ok((_, Ok(DownloadOutcome::UpToDate(path))))) => {
+                        active -= 1;
+                        up_to_date += 1;
+                        println!("UP TO DATE: {} (304 Not Modified)", path.display());
+                    }
+                    Some(Ok((true, Err(DownloadError::NotFound { tile, url })))) => {
+                        active -= 1;
+                        not_found += 1;
+                        println!("MISSING: {tile} ({url}) — skipped");
+                    }
+                    Some(Ok((_, Err(e)))) => {
                         join_set.abort_all();
                         // Drain aborted workers so their temp-file cleanup guards run
                         // before the CLI returns an error.
@@ -602,7 +643,29 @@ pub async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     None => break,
                 }
             }
-            println!("Done: {downloaded} downloaded, {skipped} already present.");
+            if has_bbox
+                && !ignore_missing
+                && downloaded == 0
+                && skipped == 0
+                && up_to_date == 0
+                && not_found > 0
+            {
+                return Err(format!(
+                    "all {not_found} requested tile(s) returned HTTP 404/410; check --base-url or pass --ignore-missing"
+                )
+                .into());
+            }
+            let mut summary = vec![
+                format!("{downloaded} downloaded"),
+                format!("{skipped} already present"),
+            ];
+            if up_to_date > 0 {
+                summary.push(format!("{up_to_date} up to date"));
+            }
+            if not_found > 0 {
+                summary.push(format!("{not_found} not found (skipped)"));
+            }
+            println!("Done: {}.", summary.join(", "));
         }
 
         Commands::BuildSegments {
@@ -723,6 +786,80 @@ pub fn format_ui_base_url(bind: SocketAddr) -> String {
     format!("http://{host}:{}", bind.port())
 }
 
+// Hyper starts `header_read_timeout` as soon as a keep-alive connection goes idle;
+// stay above nginx's 60 s default idle timeout to avoid racing proxies on non-idempotent POSTs.
+const HTTP_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(65);
+// Stay below Docker/Cloud Run's default 10 s SIGKILL grace period so draining finishes
+// or logs its timeout warning before the container is force-killed.
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(8);
+
+fn is_transient_accept_error(err: &std::io::Error) -> bool {
+    !matches!(
+        err.kind(),
+        std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::ConnectionReset
+    )
+}
+
+/// Serves HTTP/1.1 connections with an explicit header read timeout (Slowloris defense)
+/// and bounded graceful connection draining on shutdown.
+async fn serve_http<F>(
+    listener: tokio::net::TcpListener,
+    app: axum::Router,
+    header_read_timeout: Duration,
+    drain_timeout: Duration,
+    shutdown: F,
+) -> std::io::Result<()>
+where
+    F: std::future::Future<Output = ()>,
+{
+    let graceful = hyper_util::server::graceful::GracefulShutdown::new();
+    let mut http = hyper::server::conn::http1::Builder::new();
+    http.timer(hyper_util::rt::TokioTimer::new())
+        .header_read_timeout(header_read_timeout);
+
+    tokio::pin!(shutdown);
+    loop {
+        let stream = tokio::select! {
+            res = listener.accept() => match res {
+                Ok((stream, _)) => stream,
+                Err(err) => {
+                    if is_transient_accept_error(&err) {
+                        tracing::error!(error = %err, "TCP accept error; backing off briefly");
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                    continue;
+                }
+            },
+            () = &mut shutdown => {
+                break;
+            }
+        };
+
+        let _ = stream.set_nodelay(true);
+        let io = hyper_util::rt::TokioIo::new(stream);
+        let svc = hyper_util::service::TowerToHyperService::new(app.clone());
+        let conn = http.serve_connection(io, svc);
+        let watcher = graceful.watcher();
+        tokio::spawn(async move {
+            let _ = watcher.watch(conn).await;
+        });
+    }
+
+    drop(listener);
+    if tokio::time::timeout(drain_timeout, graceful.shutdown())
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            timeout_secs = drain_timeout.as_secs(),
+            "graceful shutdown drain timed out; terminating remaining connections"
+        );
+    }
+    Ok(())
+}
+
 async fn shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
@@ -825,6 +962,8 @@ mod tests {
                 base_url: format!("http://{addr}"),
                 bbox: None,
                 force: false,
+                update: false,
+                ignore_missing: false,
                 jobs: 4,
                 tiles: vec![
                     "E0_N50".into(),
@@ -891,7 +1030,7 @@ mod tests {
                         tokio::time::sleep(Duration::from_millis(120)).await;
                         let _ = sock
                             .write_all(
-                                b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                             )
                             .await;
                     } else if req.contains("E25_N50.rd5") {
@@ -924,6 +1063,8 @@ mod tests {
                 base_url: format!("http://{fail_addr}"),
                 bbox: None,
                 force: false,
+                update: false,
+                ignore_missing: false,
                 jobs: 2,
                 tiles: vec!["E20_N50".into(), "E25_N50".into()],
             },
@@ -931,7 +1072,7 @@ mod tests {
         .await;
         assert!(
             fail_res.is_err(),
-            "HTTP 500 tile must fail the download command"
+            "HTTP 403 tile must fail the download command"
         );
         assert!(
             fail_t0.elapsed() < Duration::from_secs(2),
@@ -999,5 +1140,152 @@ mod tests {
         assert!(fail.is_err(), "expected 503 healthcheck to fail");
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn cli_download_bbox_skips_404_and_explicit_404_respects_ignore_missing() {
+        use axum::{Router, extract::Path as AxumPath, http::StatusCode, response::IntoResponse, routing::get};
+        use brouter_mapaccess::rd5_diff::write_rd5_container;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("brouter_cli_bbox_404_{nonce}"));
+        let out_dir = tmp.join("segments");
+        fs::create_dir_all(&tmp).unwrap();
+
+        let empty_tiles: [Option<Vec<Option<Vec<u8>>>>; 25] = std::array::from_fn(|_| None);
+        let rd5_bytes = Arc::new(write_rd5_container(10, 1_700_000_000, 3, &empty_tiles));
+
+        let mirror = Router::new().route(
+            "/{tile}",
+            get(move |AxumPath(tile): AxumPath<String>| {
+                let bytes = Arc::clone(&rd5_bytes);
+                async move {
+                    if tile == "E0_N50.rd5" {
+                        (StatusCode::OK, (*bytes).clone()).into_response()
+                    } else {
+                        StatusCode::NOT_FOUND.into_response()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mirror).await;
+        });
+
+        // --bbox covers E0_N50 (200) and E5_N50 (404 ocean tile): must succeed and write E0_N50.rd5.
+        run_cli(Cli {
+            command: Commands::Download {
+                output: out_dir.clone(),
+                base_url: format!("http://{addr}"),
+                bbox: Some("0,50,10,55".into()),
+                force: false,
+                update: false,
+                ignore_missing: false,
+                jobs: 2,
+                tiles: Vec::new(),
+            },
+        })
+        .await
+        .expect("--bbox must skip 404 ocean tiles");
+        assert!(out_dir.join("E0_N50.rd5").is_file());
+        assert!(!out_dir.join("E5_N50.rd5").exists());
+
+        // Explicit missing tile without --ignore-missing must fail.
+        let explicit_fail = run_cli(Cli {
+            command: Commands::Download {
+                output: out_dir.clone(),
+                base_url: format!("http://{addr}"),
+                bbox: None,
+                force: false,
+                update: false,
+                ignore_missing: false,
+                jobs: 1,
+                tiles: vec!["E5_N50".into()],
+            },
+        })
+        .await;
+        assert!(explicit_fail.is_err(), "explicit 404 must fail without --ignore-missing");
+
+        // --bbox where every single tile returns 404 must fail unless --ignore-missing is set.
+        let all_missing_bbox = run_cli(Cli {
+            command: Commands::Download {
+                output: out_dir.clone(),
+                base_url: format!("http://{addr}"),
+                bbox: Some("5,50,10,55".into()),
+                force: false,
+                update: false,
+                ignore_missing: false,
+                jobs: 1,
+                tiles: Vec::new(),
+            },
+        })
+        .await;
+        assert!(
+            all_missing_bbox.is_err(),
+            "all-404 --bbox must fail without --ignore-missing"
+        );
+
+        // Explicit missing tile with --ignore-missing must succeed.
+        run_cli(Cli {
+            command: Commands::Download {
+                output: out_dir.clone(),
+                base_url: format!("http://{addr}"),
+                bbox: None,
+                force: false,
+                update: false,
+                ignore_missing: true,
+                jobs: 1,
+                tiles: vec!["E5_N50".into()],
+            },
+        })
+        .await
+        .expect("explicit 404 must succeed with --ignore-missing");
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn serve_http_enforces_header_read_timeout() {
+        use axum::{Router, routing::get};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let app = Router::new().route("/ok", get(|| async { "ok" }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown = CancellationToken::new();
+        let srv_shutdown = shutdown.clone();
+        let srv = tokio::spawn(async move {
+            serve_http(
+                listener,
+                app,
+                Duration::from_millis(150),
+                Duration::from_secs(2),
+                async move { srv_shutdown.cancelled().await },
+            )
+            .await
+        });
+
+        let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+        sock.write_all(b"GET /ok HTTP/1.1\r\nHost: localhost\r\n")
+            .await
+            .unwrap();
+        sock.flush().await.unwrap();
+
+        let mut buf = [0u8; 64];
+        let n = tokio::time::timeout(Duration::from_secs(2), sock.read(&mut buf))
+            .await
+            .expect("server must close slow-header connection promptly")
+            .unwrap();
+        assert_eq!(n, 0, "expected EOF after header read timeout");
+
+        shutdown.cancel();
+        srv.await.unwrap().unwrap();
     }
 }
