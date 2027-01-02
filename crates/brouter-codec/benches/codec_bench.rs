@@ -56,50 +56,83 @@ fn sorted_nodes() -> Vec<(u32, RawCoord)> {
     nodes
 }
 
-/// Builds a realistic 20x20 MicroCache2 grid with bidirectional-style links and node tags.
-/// `churn_percent` modifies node elevations/tags for the last fraction of sorted nodes.
-fn build_micro_cache(nodes: &[(u32, RawCoord)], churn_percent: u32, variant: u16) -> MicroCache {
-    let mut builder = MicroCacheBuilder::new(LON_IDX, LAT_IDX, DIVISOR);
+struct PreparedNode {
+    coord: RawCoord,
+    col: i32,
+    row: i32,
+    elev: i16,
+    node_tags: Option<Vec<u8>>,
+    way_tags: Vec<u8>,
+}
+
+fn prepare_nodes(nodes: &[(u32, RawCoord)], churn_percent: u32, variant: u16) -> Vec<PreparedNode> {
     let churn_count = nodes.len() * churn_percent as usize / 100;
     let churn_start = nodes.len().saturating_sub(churn_count);
 
-    for (idx, &(_, coord)) in nodes.iter().enumerate() {
-        let col = (coord.ilon - BASE_LON) / 1_500;
-        let row = (coord.ilat - BASE_LAT) / 1_500;
-        let changed = idx >= churn_start && churn_percent > 0;
-        let elev = (400 + (col + row) * 7 + if changed { variant as i32 * 11 } else { 0 }) as i16;
-        let seed = (idx as u32) + if changed { u32::from(variant) * 31 } else { 0 };
-        let node_tags = (idx % 7 == 0).then(|| make_node_tags(seed));
-        let way_tags = make_way_tags(seed);
+    nodes
+        .iter()
+        .enumerate()
+        .map(|(idx, &(_, coord))| {
+            let col = (coord.ilon - BASE_LON) / 1_500;
+            let row = (coord.ilat - BASE_LAT) / 1_500;
+            let changed = idx >= churn_start && churn_percent > 0;
+            let elev =
+                (400 + (col + row) * 7 + if changed { variant as i32 * 11 } else { 0 }) as i16;
+            let seed = (idx as u32) + if changed { u32::from(variant) * 31 } else { 0 };
+            let node_tags = (idx % 7 == 0).then(|| make_node_tags(seed));
+            let way_tags = make_way_tags(seed);
+            PreparedNode {
+                coord,
+                col,
+                row,
+                elev,
+                node_tags,
+                way_tags,
+            }
+        })
+        .collect()
+}
 
+fn build_micro_cache_from_prepared(nodes: &[PreparedNode]) -> MicroCache {
+    let mut builder = MicroCacheBuilder::new(LON_IDX, LAT_IDX, DIVISOR);
+
+    for node in nodes {
         {
             let w = builder.writer_mut();
             w.write_bool(false);
-            w.write_i16(elev);
-            w.write_var_bytes(node_tags.as_deref());
+            w.write_i16(node.elev);
+            w.write_var_bytes(node.node_tags.as_deref());
 
             for (dx, dy) in [(1i32, 0i32), (0, 1)] {
-                let ncol = col + dx;
-                let nrow = row + dy;
+                let ncol = node.col + dx;
+                let nrow = node.row + dy;
                 if ncol < GRID_SIDE as i32 && nrow < GRID_SIDE as i32 {
                     let target_lon = BASE_LON + ncol * 1_500;
                     let target_lat = BASE_LAT + nrow * 1_500;
                     let ph = w.write_size_placeholder();
-                    w.write_var_i32(target_lon - coord.ilon);
-                    w.write_var_i32(target_lat - coord.ilat);
-                    w.write_mode_and_desc(false, Some(&way_tags));
+                    w.write_var_i32(target_lon - node.coord.ilon);
+                    w.write_var_i32(target_lat - node.coord.ilat);
+                    w.write_mode_and_desc(false, Some(&node.way_tags));
                     w.inject_size(ph);
                 }
             }
         }
-        builder.finish_node(coord.pack_id());
+        builder.finish_node(node.coord.pack_id());
     }
     builder.finish()
 }
 
+/// Builds a realistic 20x20 MicroCache2 grid with bidirectional-style links and node tags.
+/// `churn_percent` modifies node elevations/tags for the last fraction of sorted nodes.
+fn build_micro_cache(nodes: &[(u32, RawCoord)], churn_percent: u32, variant: u16) -> MicroCache {
+    let prepared = prepare_nodes(nodes, churn_percent, variant);
+    build_micro_cache_from_prepared(&prepared)
+}
+
 fn bench_micro_cache(c: &mut Criterion) {
     let nodes = sorted_nodes();
-    let cache = build_micro_cache(&nodes, 0, 0);
+    let prepared_nodes = prepare_nodes(&nodes, 0, 0);
+    let cache = build_micro_cache_from_prepared(&prepared_nodes);
     let encoded = cache.encode().expect("encode benchmark micro-cache");
 
     {
@@ -107,7 +140,7 @@ fn bench_micro_cache(c: &mut Criterion) {
         group.throughput(Throughput::Elements(NODE_COUNT as u64));
         group.bench_function("build_400_nodes", |b| {
             b.iter(|| {
-                let built = build_micro_cache(black_box(&nodes), 0, 0);
+                let built = build_micro_cache_from_prepared(black_box(&prepared_nodes));
                 black_box(built.len())
             });
         });

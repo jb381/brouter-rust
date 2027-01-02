@@ -117,6 +117,7 @@ fn bench_geo(c: &mut Criterion) {
         });
     });
 
+    group.throughput(Throughput::Elements((COUNT / 2) as u64));
     group.bench_function("segment_geo_new", |b| {
         b.iter(|| {
             let mut sum = 0.0f64;
@@ -133,6 +134,7 @@ fn bench_geo(c: &mut Criterion) {
         });
     });
 
+    group.throughput(Throughput::Elements(COUNT as u64));
     group.bench_function("segment_geo_d", |b| {
         b.iter(|| {
             let mut sum = 0.0f64;
@@ -289,7 +291,7 @@ fn bench_bit_and_byte_coders(c: &mut Criterion) {
 
     {
         let mut group = c.benchmark_group("byte_coder");
-        group.throughput(Throughput::Elements((COUNT * 3) as u64));
+        group.throughput(Throughput::Elements((COUNT * 2) as u64));
 
         group.bench_function("write_varints", |b| {
             b.iter(|| {

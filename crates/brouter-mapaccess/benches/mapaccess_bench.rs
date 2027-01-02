@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::hint::black_box;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -131,6 +132,155 @@ fn build_micro_cache_bytes(lon_idx: i32, lat_idx: i32, elev: i16, seed: u32) -> 
     build_micro_cache_with_tags(lon_idx, lat_idx, elev, &way)
 }
 
+fn build_grid_micro_cache_with_tags(
+    lon_idx: i32,
+    lat_idx: i32,
+    side: usize,
+    elev: i16,
+    way: &[u8],
+) -> Vec<u8> {
+    let divisor = 32;
+    let cell_size = 1_000_000 / divisor;
+    let base_lon = lon_idx * cell_size + 200;
+    let base_lat = lat_idx * cell_size + 200;
+    let step = 1_200i32;
+
+    let mut coords = Vec::with_capacity(side * side);
+    for r in 0..side {
+        for c in 0..side {
+            coords.push(RawCoord::new(
+                base_lon + c as i32 * step,
+                base_lat + r as i32 * step,
+            ));
+        }
+    }
+
+    let mut b = MicroCacheBuilder::new(lon_idx, lat_idx, divisor);
+    let mut order: Vec<(u32, usize)> = coords
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (b.shrink_id(c.pack_id()), i))
+        .collect();
+    order.sort_unstable_by_key(|&(id, _)| id);
+
+    for &(_, orig) in &order {
+        let r = orig / side;
+        let c = orig % side;
+        let coord = coords[orig];
+        {
+            let w = b.writer_mut();
+            w.write_bool(false);
+            w.write_i16(elev + ((r + c) % 17) as i16);
+            w.write_var_bytes(None);
+            if c + 1 < side {
+                let tc = coords[orig + 1];
+                let ph = w.write_size_placeholder();
+                w.write_var_i32(tc.ilon - coord.ilon);
+                w.write_var_i32(tc.ilat - coord.ilat);
+                w.write_mode_and_desc(false, Some(way));
+                w.inject_size(ph);
+            }
+            if c > 0 {
+                let tc = coords[orig - 1];
+                let ph = w.write_size_placeholder();
+                w.write_var_i32(tc.ilon - coord.ilon);
+                w.write_var_i32(tc.ilat - coord.ilat);
+                w.write_mode_and_desc(true, None);
+                w.inject_size(ph);
+            }
+            if r + 1 < side {
+                let tc = coords[orig + side];
+                let ph = w.write_size_placeholder();
+                w.write_var_i32(tc.ilon - coord.ilon);
+                w.write_var_i32(tc.ilat - coord.ilat);
+                w.write_mode_and_desc(false, Some(way));
+                w.inject_size(ph);
+            }
+            if r > 0 {
+                let tc = coords[orig - side];
+                let ph = w.write_size_placeholder();
+                w.write_var_i32(tc.ilon - coord.ilon);
+                w.write_var_i32(tc.ilat - coord.ilat);
+                w.write_mode_and_desc(true, None);
+                w.inject_size(ph);
+            }
+        }
+        b.finish_node(coord.pack_id());
+    }
+
+    b.finish().encode().unwrap()
+}
+
+struct AbortOnPanic;
+
+impl Drop for AbortOnPanic {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            std::process::abort();
+        }
+    }
+}
+
+fn bench_contended_reads<M: criterion::measurement::Measurement<Value = Duration>>(
+    group: &mut criterion::BenchmarkGroup<'_, M>,
+    bench_name: &str,
+    n_threads: usize,
+    work: impl Fn(usize, u64) + Sync,
+) {
+    let ready = Barrier::new(n_threads + 1);
+    let go = Barrier::new(n_threads + 1);
+    let done = Barrier::new(n_threads + 1);
+    let current_iters = AtomicU64::new(0);
+    let stop = AtomicBool::new(false);
+
+    std::thread::scope(|s| {
+        let _panic_guard = AbortOnPanic;
+        for tid in 0..n_threads {
+            let ready = &ready;
+            let go = &go;
+            let done = &done;
+            let current_iters = &current_iters;
+            let stop = &stop;
+            let work = &work;
+            s.spawn(move || {
+                let _panic_guard = AbortOnPanic;
+                loop {
+                    ready.wait();
+                    go.wait();
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let iters = current_iters.load(Ordering::Acquire);
+                    work(tid, iters);
+                    done.wait();
+                }
+            });
+        }
+
+        group.bench_with_input(
+            BenchmarkId::new(bench_name, n_threads),
+            &n_threads,
+            |b, _| {
+                b.iter_custom(|iters| {
+                    if iters == 0 {
+                        return Duration::ZERO;
+                    }
+                    ready.wait();
+                    current_iters.store(iters, Ordering::Release);
+                    let start = Instant::now();
+                    go.wait();
+                    done.wait();
+                    start.elapsed()
+                });
+            },
+        );
+
+        ready.wait();
+        stop.store(true, Ordering::Release);
+        go.wait();
+    });
+}
+
 fn bench_tile_cache_contention(c: &mut Criterion) {
     let tmp = TempDir::new("brouter_mapaccess_bench");
     let seg_dir = tmp.path().join("segments");
@@ -163,44 +313,17 @@ fn bench_tile_cache_contention(c: &mut Criterion) {
                 assert_eq!(p.node_count(), NODES);
             }
             group.throughput(Throughput::Elements(threads as u64));
-            group.bench_with_input(
-                BenchmarkId::new("hot_hit_spread", threads),
-                &threads,
-                |b, &n_threads| {
-                    b.iter_custom(|iters| {
-                        let ready = Barrier::new(n_threads + 1);
-                        let go = Barrier::new(n_threads + 1);
-                        let start = std::thread::scope(|s| {
-                            for tid in 0..n_threads {
-                                let src = Arc::clone(&src);
-                                let osmf = Arc::clone(&osmf);
-                                let ready = &ready;
-                                let go = &go;
-                                s.spawn(move || {
-                                    ready.wait();
-                                    go.wait();
-                                    let offset = tid * 37;
-                                    let mut acc = 0usize;
-                                    for i in 0..iters {
-                                        let sub = ((i as usize) + offset) % POPULATED;
-                                        if let Some(p) =
-                                            src.read_tile(&osmf, sub).unwrap()
-                                        {
-                                            acc = acc.wrapping_add(p.node_count());
-                                        }
-                                    }
-                                    std::hint::black_box(acc);
-                                });
-                            }
-                            ready.wait();
-                            let start = Instant::now();
-                            go.wait();
-                            start
-                        });
-                        start.elapsed()
-                    });
-                },
-            );
+            bench_contended_reads(&mut group, "hot_hit_spread", threads, |tid, iters| {
+                let offset = tid * 37;
+                let mut acc = 0usize;
+                for i in 0..iters {
+                    let sub = ((i as usize) + offset) % POPULATED;
+                    if let Some(p) = src.read_tile(&osmf, sub).unwrap() {
+                        acc = acc.wrapping_add(p.node_count());
+                    }
+                }
+                black_box(acc);
+            });
         }
 
         // 2. Empty sub-tile fast path (sub_idx = 1023 is empty)
@@ -209,43 +332,16 @@ fn bench_tile_cache_contention(c: &mut Criterion) {
             let osmf = src.open_osm_file(180, 90, None).unwrap().unwrap();
             assert!(src.read_tile(&osmf, 1023).unwrap().is_none());
             group.throughput(Throughput::Elements(threads as u64));
-            group.bench_with_input(
-                BenchmarkId::new("empty_fastpath", threads),
-                &threads,
-                |b, &n_threads| {
-                    b.iter_custom(|iters| {
-                        let ready = Barrier::new(n_threads + 1);
-                        let go = Barrier::new(n_threads + 1);
-                        let start = std::thread::scope(|s| {
-                            for tid in 0..n_threads {
-                                let src = Arc::clone(&src);
-                                let osmf = Arc::clone(&osmf);
-                                let ready = &ready;
-                                let go = &go;
-                                s.spawn(move || {
-                                    ready.wait();
-                                    go.wait();
-                                    let mut count = 0usize;
-                                    for i in 0..iters {
-                                        let sub =
-                                            POPULATED + (((i as usize) + tid) % (1024 - POPULATED));
-                                        if src.read_tile(&osmf, sub).unwrap().is_none()
-                                        {
-                                            count += 1;
-                                        }
-                                    }
-                                    std::hint::black_box(count);
-                                });
-                            }
-                            ready.wait();
-                            let start = Instant::now();
-                            go.wait();
-                            start
-                        });
-                        start.elapsed()
-                    });
-                },
-            );
+            bench_contended_reads(&mut group, "empty_fastpath", threads, |tid, iters| {
+                let mut count = 0usize;
+                for i in 0..iters {
+                    let sub = POPULATED + (((i as usize) + tid) % (1024 - POPULATED));
+                    if src.read_tile(&osmf, sub).unwrap().is_none() {
+                        count += 1;
+                    }
+                }
+                black_box(count);
+            });
         }
 
         // 3. Miss + eviction churn (32 KiB cache smaller than the 256 tiles)
@@ -253,44 +349,17 @@ fn bench_tile_cache_contention(c: &mut Criterion) {
             let src = Arc::new(FileSegmentSource::new(&seg_dir).with_tile_cache_bytes(32 * 1024));
             let osmf = src.open_osm_file(180, 90, None).unwrap().unwrap();
             group.throughput(Throughput::Elements(threads as u64));
-            group.bench_with_input(
-                BenchmarkId::new("miss_evict", threads),
-                &threads,
-                |b, &n_threads| {
-                    b.iter_custom(|iters| {
-                        let ready = Barrier::new(n_threads + 1);
-                        let go = Barrier::new(n_threads + 1);
-                        let start = std::thread::scope(|s| {
-                            for tid in 0..n_threads {
-                                let src = Arc::clone(&src);
-                                let osmf = Arc::clone(&osmf);
-                                let ready = &ready;
-                                let go = &go;
-                                s.spawn(move || {
-                                    ready.wait();
-                                    go.wait();
-                                    let offset = tid * 19;
-                                    let mut acc = 0usize;
-                                    for i in 0..iters {
-                                        let sub = ((i as usize) + offset) % POPULATED;
-                                        if let Some(p) =
-                                            src.read_tile(&osmf, sub).unwrap()
-                                        {
-                                            acc = acc.wrapping_add(p.node_count());
-                                        }
-                                    }
-                                    std::hint::black_box(acc);
-                                });
-                            }
-                            ready.wait();
-                            let start = Instant::now();
-                            go.wait();
-                            start
-                        });
-                        start.elapsed()
-                    });
-                },
-            );
+            bench_contended_reads(&mut group, "miss_evict", threads, |tid, iters| {
+                let offset = tid * 19;
+                let mut acc = 0usize;
+                for i in 0..iters {
+                    let sub = ((i as usize) + offset) % POPULATED;
+                    if let Some(p) = src.read_tile(&osmf, sub).unwrap() {
+                        acc = acc.wrapping_add(p.node_count());
+                    }
+                }
+                black_box(acc);
+            });
         }
     }
 
@@ -322,6 +391,16 @@ fn bench_tile_cache_contention(c: &mut Criterion) {
                     .read_tile(black_box(&osmf), black_box(1023))
                     .expect("read empty sub tile");
                 black_box(payload.is_none())
+            });
+        });
+        group.throughput(Throughput::Elements(1));
+        group.bench_function("open_osm_file_cached_hit", |b| {
+            b.iter(|| {
+                let file = src
+                    .open_osm_file(black_box(180), black_box(90), None)
+                    .expect("open osm file")
+                    .expect("osm file present");
+                black_box(file.instance_id())
             });
         });
         group.finish();
@@ -420,24 +499,20 @@ fn bench_waypoint_snapping(c: &mut Criterion) {
 
     for (name, wp_template, segments, pairs) in cases {
         group.bench_function(name, |b| {
-            b.iter_custom(|iters| {
-                let mut total = Duration::ZERO;
-                for _ in 0..iters {
-                    // Clone waypoints and construct the matcher outside the timed region.
-                    let mut wps = wp_template.to_vec();
-                    let mut matcher = WaypointMatcherImpl::new(&mut wps, 250.0, pairs);
-                    let start = Instant::now();
-                    for &(lon1, lat1, lon_m, lat_m, lon2, lat2) in segments {
+            b.iter_batched_ref(
+                || wp_template.to_vec(),
+                |wps| {
+                    let mut matcher = WaypointMatcherImpl::new(wps, 250.0, pairs);
+                    for &(lon1, lat1, lon_m, lat_m, lon2, lat2) in black_box(segments) {
                         if matcher.start(lon1, lat1, lon2, lat2, true) {
                             matcher.transfer_node(lon_m, lat_m);
                             matcher.end();
                         }
                     }
-                    total += start.elapsed();
-                    std::hint::black_box((wps[0].radius, wps[0].crosspoint));
-                }
-                total
-            });
+                    black_box((wps[0].radius, wps[0].crosspoint));
+                },
+                BatchSize::SmallInput,
+            );
         });
     }
 
@@ -603,6 +678,31 @@ fn bench_nodes_cache_load_tile(c: &mut Criterion) {
             .expect("warm tile weave")
     );
 
+    let encoded_400 = build_grid_micro_cache_with_tags(lon_idx, lat_idx, 20, 400, &way_tags);
+    let mut subs_400 = vec![None; (divisor * divisor) as usize];
+    subs_400[sub_idx] = Some(encoded_400.clone());
+    let mut tiles_400: [Option<Vec<Option<Vec<u8>>>>; 25] = std::array::from_fn(|_| None);
+    tiles_400[tile_idx] = Some(subs_400);
+    let rd5_bytes_400 = write_rd5_container_with_minor(
+        lookups.lookup_version,
+        lookups.lookup_minor_version,
+        1_700_000_000,
+        3,
+        &tiles_400,
+    );
+    let mut mem_400 = MemorySegmentSource::new();
+    mem_400.insert("E5_N50.rd5", rd5_bytes_400);
+    let source_400: Arc<dyn SegmentSource> = Arc::new(mem_400);
+    {
+        let mut cache = NodesCache::new(Arc::clone(&source_400), lookup_version, false);
+        let mut way_eval = WayEvaluator::new(Arc::clone(&profile));
+        let loaded = cache
+            .load_tile_for(coord.ilon, coord.ilat, &mut way_eval, None, false)
+            .expect("cold 400-node tile weave");
+        assert!(loaded, "synthetic 400-node tile should be woven");
+        assert!(cache.arena.node_count() >= 400);
+    }
+
     let mut group = c.benchmark_group("nodes_cache_load_tile");
     group.throughput(Throughput::Bytes(encoded.len() as u64));
     group.bench_function("cold_weave_3node_tile", |b| {
@@ -623,6 +723,30 @@ fn bench_nodes_cache_load_tile(c: &mut Criterion) {
                         false,
                     )
                     .expect("cold tile weave");
+                black_box((loaded, cache.arena.node_count(), cache.arena.link_count()))
+            },
+            BatchSize::SmallInput,
+        );
+    });
+    group.throughput(Throughput::Bytes(encoded_400.len() as u64));
+    group.bench_function("cold_weave_400node_tile", |b| {
+        b.iter_batched(
+            || {
+                (
+                    NodesCache::new(Arc::clone(&source_400), lookup_version, false),
+                    WayEvaluator::new(Arc::clone(&profile)),
+                )
+            },
+            |(mut cache, mut way_eval)| {
+                let loaded = cache
+                    .load_tile_for(
+                        black_box(coord.ilon),
+                        black_box(coord.ilat),
+                        &mut way_eval,
+                        None,
+                        false,
+                    )
+                    .expect("cold 400-node tile weave");
                 black_box((loaded, cache.arena.node_count(), cache.arena.link_count()))
             },
             BatchSize::SmallInput,

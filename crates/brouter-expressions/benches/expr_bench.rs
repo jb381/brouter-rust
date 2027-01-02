@@ -165,7 +165,7 @@ fn bench_compile(c: &mut Criterion) {
 
     let mut group = c.benchmark_group("compile");
     group.throughput(Throughput::Elements(all_profiles.len() as u64));
-    group.bench_function("all_20_profiles", |b| {
+    group.bench_function("all_profiles", |b| {
         b.iter(|| {
             let mut total_vars = 0usize;
             for (name, src) in &all_profiles {
@@ -475,7 +475,7 @@ fn bench_lookup(c: &mut Criterion) {
 
     group.throughput(Throughput::Elements(1));
     group.bench_function("resolve_crossing_class_lookup", |b| {
-        b.iter(|| black_box(lookups.node.resolve_crossing_class_lookup()));
+        b.iter(|| black_box(black_box(&lookups.node).resolve_crossing_class_lookup()));
     });
 
     group.finish();
