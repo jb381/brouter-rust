@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -14,20 +15,137 @@ import {
   waitForRouteSummary,
 } from "./helpers.mjs";
 import {
+  createCdpPerfCollector,
   installPerfProbe,
   resolveOfflineTileFixtures,
   round2,
+  summarizeSamples,
 } from "./perf_helpers.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const e2eDir = path.resolve(__dirname, "..");
+
+function readGitSha() {
+  try {
+    return execFileSync("git", ["rev-parse", "--short", "HEAD"], {
+      cwd: e2eDir,
+      encoding: "utf-8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+async function waitForUpdatedRouteSummary(page, previousText, expectedDistM = null) {
+  const summary = page.locator(".nav-stat-strong");
+  await expect(summary).toBeVisible({ timeout: 20_000 });
+  if (
+    previousText &&
+    expectedDistM !== null &&
+    Number.isFinite(expectedDistM) &&
+    expectedDistM > 0
+  ) {
+    const prevDist = parseDistanceMeters(previousText);
+    const diffM = Number.isFinite(prevDist) ? Math.abs(prevDist - expectedDistM) : Infinity;
+    const shouldDiffer = expectedDistM >= 1000 ? diffM >= 15 : diffM >= 5;
+    if (shouldDiffer) {
+      await expect(summary).not.toHaveText(previousText, { timeout: 20_000 });
+    }
+  }
+  await expect(page.locator(".map-loading-pill")).toHaveCount(0, { timeout: 20_000 });
+  return ((await summary.textContent()) || "").trim();
+}
+
+function buildSummaryFlat(metrics) {
+  const boot = metrics.boot || {};
+  const online = metrics.online_routing || {};
+  const hover = metrics.elevation_hover || {};
+  const canvas = metrics.canvas_and_overlays || {};
+  const panZoom = canvas.pan_zoom || {};
+  const squadrats = canvas.squadrats || {};
+  const poi = canvas.poi || {};
+  const offline = metrics.offline_wasm || {};
+
+  const entries = [
+    ["cold_boot_ms", boot.cold_boot_ms],
+    ["warm_boot_ms", boot.warm_boot_ms],
+    ["dom_content_loaded_ms", boot.dom_content_loaded_ms],
+    ["fcp_ms", boot.fcp_ms],
+    ["lcp_ms", boot.lcp_ms],
+    ["app_hydrated_ms", boot.app_hydrated_ms],
+    ["first_map_frame_ms", boot.first_map_frame_ms],
+    ["boot_long_tasks_count", boot.long_tasks_count],
+    ["boot_long_tasks_max_ms", boot.long_tasks_max_ms],
+    ["short_route_ms", online.first_route_ms],
+    ["short_route_load_and_render_ms", online.first_route_ms],
+    ["route_network_ms", online.network_ms],
+    ["ui_render_ms", online.ui_render_ms],
+    ["reroute_ms", online.reroute_ms],
+    ["reroute_warm_ms", online.reroute_warm_ms],
+    ["multi_waypoint_route_ms", online.multi_waypoint_route_ms],
+    ["hover_avg_ms", hover.avg_ms],
+    ["elevation_hover_avg_ms", hover.avg_ms],
+    ["hover_frames", hover.frames],
+    ["hover_p50_ms", hover.p50_ms],
+    ["hover_p95_ms", hover.p95_ms],
+    ["hover_p99_ms", hover.p99_ms],
+    ["hover_max_ms", hover.max_ms],
+    ["hover_dropped_frames", hover.dropped_frames],
+    ["hover_long_frames_50ms", hover.long_frames_50ms],
+    ["pan_zoom_p95_ms", panZoom.p95_ms],
+    ["pan_zoom_max_ms", panZoom.max_ms],
+    ["color_mode_swap_ms", canvas.color_mode_swap_ms],
+    ["squadrats_ingest_ms", squadrats.ingest_ms],
+    ["squadrats_route_new_ms", squadrats.route_new_ms],
+    ["squadrats_pan_zoom_p95_ms", squadrats.pan_zoom_p95_ms],
+    ["squadrats_pan_zoom_max_ms", squadrats.pan_zoom_max_ms],
+    ["poi_fetch_project_render_ms", poi.fetch_project_render_ms],
+    ["poi_main_thread_max_gap_ms", poi.main_thread_max_gap_ms],
+    ["poi_show_more_ms", poi.show_more_ms],
+  ];
+
+  const summaryFlat = {};
+  for (const [key, value] of entries) {
+    if (typeof value === "number" && Number.isFinite(value)) {
+      summaryFlat[key] = value;
+    }
+  }
+
+  if (online.long_route && !online.long_route.skipped) {
+    if (typeof online.long_route.long_route_ms === "number") {
+      summaryFlat.long_route_ms = online.long_route.long_route_ms;
+      summaryFlat.long_180km_route_render_ms = online.long_route.long_route_ms;
+    }
+  }
+  if (offline && !offline.skipped && typeof offline.worker_boot_ms === "number") {
+    Object.assign(summaryFlat, {
+      worker_boot_ms: offline.worker_boot_ms,
+      rd5_transfer_ingest_ms: offline.rd5_transfer_ingest_ms,
+      rd5_total_bytes: offline.rd5_total_bytes,
+      rd5_throughput_mb_s: offline.rd5_throughput_mb_s,
+      offline_route_cold_ms: offline.offline_route_cold_ms,
+      offline_route_warm_ms: offline.offline_route_warm_ms,
+      main_thread_max_frame_gap_ms: offline.main_thread_max_frame_gap_ms,
+      main_thread_p95_frame_ms: offline.main_thread_p95_frame_ms,
+      main_thread_dropped_frames: offline.main_thread_dropped_frames,
+      main_thread_long_tasks_count: offline.main_thread_long_tasks_count,
+      main_thread_long_tasks_max_ms: offline.main_thread_long_tasks_max_ms,
+    });
+  }
+  return summaryFlat;
+}
 
 test.describe.configure({ mode: "serial" });
 
 function isRouteResponse(response) {
   try {
     const url = new URL(response.url());
-    return url.pathname === "/brouter" && response.request().method() === "GET";
+    return (
+      url.pathname === "/brouter" &&
+      url.searchParams.get("preview") !== "1" &&
+      response.request().method() === "GET"
+    );
   } catch {
     return false;
   }
@@ -71,7 +189,14 @@ async function getLatestRouteResource(page) {
   const entry = await page.evaluate(() => {
     const entries = window.__perf
       .getResources()
-      .filter((item) => item.pathname === "/brouter")
+      .filter((item) => {
+        if (item.pathname !== "/brouter") return false;
+        try {
+          return new URL(item.name, location.href).searchParams.get("preview") !== "1";
+        } catch {
+          return true;
+        }
+      })
       .sort((a, b) => a.start_time - b.start_time);
     return entries.length > 0 ? entries[entries.length - 1] : null;
   });
@@ -135,67 +260,88 @@ test("measures boot, online routing, elevation hover, offline WASM & canvas/over
   await installPerfProbe(page);
   const viewport = page.viewportSize() || { width: 1440, height: 900 };
   const fixtureMode = usingFullSegments ? "full" : "dreieich";
+  const browserVersion = page.context().browser()?.version() ?? null;
+  const gitSha = readGitSha();
+  const perfSamples = Math.max(
+    1,
+    Number.parseInt(process.env.PERF_SAMPLES || "1", 10) || 1
+  );
   const metrics = {
     boot: {},
     online_routing: {},
     elevation_hover: {},
     offline_wasm: {},
     canvas_and_overlays: {},
+    cdp_metrics: {},
   };
+  const samples = {};
+  let completed = false;
+  let failedError = null;
+  const cdp = await createCdpPerfCollector(page);
 
-  // -------------------------------------------------------------------------
-  // 1. Cold & Warm boot
-  // -------------------------------------------------------------------------
-  const tCold0 = performance.now();
-  await openApp(page);
-  const coldAppHydratedMs = await page.evaluate(() => performance.now());
-  await waitForRafs(page, 2);
-  const coldFirstMapFrameMs = await page.evaluate(() => performance.now());
-  const coldBootMs = performance.now() - tCold0;
-  const coldSnapshot = await page.evaluate(() => window.__perf.getBootSnapshot());
+  try {
+    // -------------------------------------------------------------------------
+    // 1. Cold & Warm boot
+    // -------------------------------------------------------------------------
+    const tCold0 = performance.now();
+    await openApp(page);
+    const coldAppHydratedMs = await page.evaluate(() => performance.now());
+    await waitForRafs(page, 2);
+    const coldFirstMapFrameMs = await page.evaluate(() => performance.now());
+    const coldBootMs = performance.now() - tCold0;
+    const coldSnapshot = await page.evaluate(() => window.__perf.getBootSnapshot());
 
-  const tWarm0 = performance.now();
-  await openApp(page);
-  const warmAppHydratedMs = await page.evaluate(() => performance.now());
-  await waitForRafs(page, 2);
-  const warmFirstMapFrameMs = await page.evaluate(() => performance.now());
-  const warmBootMs = performance.now() - tWarm0;
-  const warmSnapshot = await page.evaluate(() => window.__perf.getBootSnapshot());
+    const tWarm0 = performance.now();
+    await openApp(page);
+    const warmAppHydratedMs = await page.evaluate(() => performance.now());
+    await waitForRafs(page, 2);
+    const warmFirstMapFrameMs = await page.evaluate(() => performance.now());
+    const warmBootMs = performance.now() - tWarm0;
+    const warmSnapshot = await page.evaluate(() => window.__perf.getBootSnapshot());
+    const cdpBootSnap = cdp ? await cdp.snapshot() : null;
+    metrics.cdp_metrics.after_boot = cdpBootSnap || {
+      skipped: true,
+      reason: "CDP unavailable",
+    };
 
-  metrics.boot = {
-    cold_boot_ms: round2(coldBootMs),
-    warm_boot_ms: round2(warmBootMs),
-    dom_content_loaded_ms: coldSnapshot.dom_content_loaded_ms,
-    load_event_end_ms: coldSnapshot.load_event_end_ms,
-    fcp_ms: coldSnapshot.fcp_ms,
-    lcp_ms: coldSnapshot.lcp_ms,
-    app_hydrated_ms: round2(coldAppHydratedMs),
-    first_map_frame_ms: round2(coldFirstMapFrameMs),
-    long_tasks_count: coldSnapshot.long_tasks_count,
-    long_tasks_max_ms: coldSnapshot.long_tasks_max_ms,
-    long_tasks_total_ms: coldSnapshot.long_tasks_total_ms,
-    js_resource_count: coldSnapshot.js_resource_count,
-    js_transfer_bytes: coldSnapshot.js_transfer_bytes,
-    wasm_resource_count: coldSnapshot.wasm_resource_count,
-    wasm_fetch_ms: coldSnapshot.wasm_fetch_ms,
-    wasm_transfer_bytes: coldSnapshot.wasm_transfer_bytes,
-    wasm_decoded_bytes: coldSnapshot.wasm_decoded_bytes,
-    resource_count: coldSnapshot.resource_count,
-    warm: {
-      dom_content_loaded_ms: warmSnapshot.dom_content_loaded_ms,
-      load_event_end_ms: warmSnapshot.load_event_end_ms,
-      fcp_ms: warmSnapshot.fcp_ms,
-      lcp_ms: warmSnapshot.lcp_ms,
-      app_hydrated_ms: round2(warmAppHydratedMs),
-      first_map_frame_ms: round2(warmFirstMapFrameMs),
-      long_tasks_count: warmSnapshot.long_tasks_count,
-      long_tasks_max_ms: warmSnapshot.long_tasks_max_ms,
-      long_tasks_total_ms: warmSnapshot.long_tasks_total_ms,
-      js_transfer_bytes: warmSnapshot.js_transfer_bytes,
-      wasm_fetch_ms: warmSnapshot.wasm_fetch_ms,
-      wasm_transfer_bytes: warmSnapshot.wasm_transfer_bytes,
-    },
-  };
+    metrics.boot = {
+      cold_boot_ms: round2(coldBootMs),
+      warm_boot_ms: round2(warmBootMs),
+      dom_content_loaded_ms: coldSnapshot.dom_content_loaded_ms,
+      load_event_end_ms: coldSnapshot.load_event_end_ms,
+      fcp_ms: coldSnapshot.fcp_ms,
+      lcp_ms: coldSnapshot.lcp_ms,
+      app_hydrated_ms: round2(coldAppHydratedMs),
+      first_map_frame_ms: round2(coldFirstMapFrameMs),
+      long_tasks_count: coldSnapshot.long_tasks_count,
+      long_tasks_max_ms: coldSnapshot.long_tasks_max_ms,
+      long_tasks_total_ms: coldSnapshot.long_tasks_total_ms,
+      js_resource_count: coldSnapshot.js_resource_count,
+      js_transfer_bytes: coldSnapshot.js_transfer_bytes,
+      wasm_resource_count: coldSnapshot.wasm_resource_count,
+      wasm_fetch_ms: coldSnapshot.wasm_fetch_ms,
+      wasm_transfer_bytes: coldSnapshot.wasm_transfer_bytes,
+      wasm_decoded_bytes: coldSnapshot.wasm_decoded_bytes,
+      resource_count: coldSnapshot.resource_count,
+      warm: {
+        dom_content_loaded_ms: warmSnapshot.dom_content_loaded_ms,
+        load_event_end_ms: warmSnapshot.load_event_end_ms,
+        fcp_ms: warmSnapshot.fcp_ms,
+        lcp_ms: warmSnapshot.lcp_ms,
+        app_hydrated_ms: round2(warmAppHydratedMs),
+        first_map_frame_ms: round2(warmFirstMapFrameMs),
+        long_tasks_count: warmSnapshot.long_tasks_count,
+        long_tasks_max_ms: warmSnapshot.long_tasks_max_ms,
+        long_tasks_total_ms: warmSnapshot.long_tasks_total_ms,
+        js_resource_count: warmSnapshot.js_resource_count,
+        js_transfer_bytes: warmSnapshot.js_transfer_bytes,
+        wasm_resource_count: warmSnapshot.wasm_resource_count,
+        wasm_fetch_ms: warmSnapshot.wasm_fetch_ms,
+        wasm_transfer_bytes: warmSnapshot.wasm_transfer_bytes,
+        wasm_decoded_bytes: warmSnapshot.wasm_decoded_bytes,
+        resource_count: warmSnapshot.resource_count,
+      },
+    };
 
   // -------------------------------------------------------------------------
   // 2. Online route load, reroute & multi-waypoint route (hydrated page)
@@ -241,16 +387,50 @@ test("measures boot, online routing, elevation hover, offline WASM & canvas/over
   await page.locator(".nav-profile-select").selectOption("fastbike");
   const rerouteResponse = await rerouteResponsePromise;
   const tRerouteResponse = performance.now();
-  await waitForRouteSummary(page);
+  const rerouteJson = await rerouteResponse.json();
+  const rerouteExpectedDist = routeDistanceFromJson(rerouteJson);
+  const rerouteDistText = await waitForUpdatedRouteSummary(
+    page,
+    firstRouteDistText,
+    rerouteExpectedDist
+  );
   await waitForRafs(page, 2);
   const tRerouteDone = performance.now();
   const rerouteMs = round2(tRerouteDone - tReroute0);
   const rerouteUiMs = round2(tRerouteDone - tRerouteResponse);
-  const rerouteJson = await rerouteResponse.json();
-  const rerouteDist = parseDistanceMeters((await page.locator(".nav-stat-strong").textContent()) || "");
+  const rerouteDist = parseDistanceMeters(rerouteDistText);
   expect(rerouteDist).toBeGreaterThan(0);
   const rerouteResource = await getLatestRouteResource(page);
   const rerouteNetworkMs = rerouteResource ? rerouteResource.duration : 0;
+
+  // Repeated identical warm-server reroutes (tretvieh -> fastbike) when PERF_SAMPLES > 1.
+  // Each extra sample reloads the permalink so the client route cache starts cold and every
+  // trial measures the same profile/route pair identically.
+  const warmRerouteSamples = [rerouteMs];
+  for (let i = 1; i < perfSamples; i += 1) {
+    await openApp(page, TEST_ROUTE.hash);
+    await openPlanner(page);
+    const baseText = await waitForRouteSummary(page);
+    const warmPromise = page.waitForResponse((response) => {
+      if (!isRouteResponse(response)) return false;
+      try {
+        return new URL(response.url()).searchParams.get("profile") === "fastbike";
+      } catch {
+        return false;
+      }
+    });
+    const tWarmReroute0 = performance.now();
+    await page.locator(".nav-profile-select").selectOption("fastbike");
+    const warmResp = await warmPromise;
+    const warmJson = await warmResp.json();
+    await waitForUpdatedRouteSummary(page, baseText, routeDistanceFromJson(warmJson));
+    await waitForRafs(page, 2);
+    warmRerouteSamples.push(round2(performance.now() - tWarmReroute0));
+  }
+  const rerouteWarmStats = summarizeSamples(warmRerouteSamples);
+  if (warmRerouteSamples.length >= 2) {
+    samples["online_routing.reroute_warm_ms"] = warmRerouteSamples;
+  }
 
   // Multi-waypoint route: add a 3rd waypoint via the map coordinate search box
   // (deterministic, avoids fragile map-pixel hit-testing across viewport/sidebar layouts).
@@ -289,6 +469,8 @@ test("measures boot, online routing, elevation hover, offline WASM & canvas/over
     reroute_network_ms: rerouteNetworkMs,
     reroute_ui_render_ms: rerouteUiMs,
     reroute_distance_m: rerouteDist,
+    reroute_warm_ms: rerouteWarmStats.p50_ms,
+    reroute_warm_stats: rerouteWarmStats,
     multi_waypoint_route_ms: multiRouteMs,
     multi_waypoint_network_ms: multiNetworkMs,
     multi_waypoint_ui_render_ms: multiUiMs,
@@ -375,23 +557,40 @@ test("measures boot, online routing, elevation hover, offline WASM & canvas/over
     tooltip_sample: hoverResult.final_tooltip.slice(0, 80),
   };
 
+  const cdpOnlineSnap = cdp ? await cdp.snapshot() : null;
+  metrics.cdp_metrics.after_online_routing = cdp
+    ? cdp.delta(cdpBootSnap, cdpOnlineSnap) || { skipped: true, reason: "CDP unavailable" }
+    : { skipped: true, reason: "CDP unavailable" };
+
   // -------------------------------------------------------------------------
   // 2b. Optional 180 km long route (requires segments-full)
   // -------------------------------------------------------------------------
   if (usingFullSegments) {
     await page.goto("about:blank");
+    let tLongResponse = null;
+    const longResponsePromise = page.waitForResponse(isRouteResponse).then((resp) => {
+      tLongResponse = performance.now();
+      return resp;
+    });
     const tLong0 = performance.now();
     await openApp(
       page,
       "#map=9/50.52/7.82&lonlats=8.6821,50.1109;6.9570,50.9375&profile=tretvieh"
     );
     await openPlanner(page);
+    await longResponsePromise;
     const longDistText = await waitForRouteSummary(page);
     await waitForRafs(page, 2);
-    const longMs = performance.now() - tLong0;
+    const tLongDone = performance.now();
+    const longMs = tLongDone - tLong0;
     const longDist = parseDistanceMeters(longDistText);
     expect(longDist).toBeGreaterThan(0);
     const longResource = await getLatestRouteResource(page);
+    const longNetworkMs = longResource ? longResource.duration : 0;
+    const longUiRenderMs =
+      tLongResponse !== null
+        ? round2(Math.max(0, tLongDone - tLongResponse))
+        : round2(Math.max(0, longMs - longNetworkMs));
 
     const longDrawer = page.locator(".elevation-drawer");
     if (await longDrawer.evaluate((el) => el.classList.contains("elevation-collapsed"))) {
@@ -404,8 +603,8 @@ test("measures boot, online routing, elevation hover, offline WASM & canvas/over
     metrics.online_routing.long_route = {
       long_route_ms: round2(longMs),
       distance_m: longDist,
-      network_ms: longResource ? longResource.duration : 0,
-      ui_render_ms: round2(longMs),
+      network_ms: longNetworkMs,
+      ui_render_ms: longUiRenderMs,
       elevation_svg_paths: svgPaths,
     };
   } else {
@@ -566,28 +765,36 @@ test("measures boot, online routing, elevation hover, offline WASM & canvas/over
   await openPlanner(page);
   const canvasRouteDistText = await waitForRouteSummary(page);
   await waitForRafs(page, 2);
+  const cdpCanvasStartSnap = cdp ? await cdp.snapshot() : null;
   const canvasRouteDist = parseDistanceMeters(canvasRouteDistText);
   expect(canvasRouteDist).toBeGreaterThan(0);
   await expect(page.locator(".leaflet-overlay-pane canvas").first()).toBeVisible();
 
-  // Color mode toggle latency (Slope <-> Blue)
+  // Color mode toggle latency (Slope <-> Blue), multi-sample
   const canvasDrawer = page.locator(".elevation-drawer");
   await expect(canvasDrawer).toBeVisible();
   if (await canvasDrawer.evaluate((el) => el.classList.contains("elevation-collapsed"))) {
     await canvasDrawer.locator(".ele-collapse-btn").click();
   }
   await expect(page.locator(".elevation-svg")).toBeVisible();
-  const tColor0 = performance.now();
-  await canvasDrawer.getByRole("button", { name: "Blue", exact: true }).click();
-  await expect(canvasDrawer.getByRole("button", { name: "Blue", exact: true })).toHaveClass(
-    /active/
-  );
-  await waitForRafs(page, 2);
-  const colorModeSwapMs = round2(performance.now() - tColor0);
-  await canvasDrawer.getByRole("button", { name: "Slope", exact: true }).click();
-  await expect(canvasDrawer.getByRole("button", { name: "Slope", exact: true })).toHaveClass(
-    /active/
-  );
+  const blueBtn = canvasDrawer.getByRole("button", { name: "Blue", exact: true });
+  const slopeBtn = canvasDrawer.getByRole("button", { name: "Slope", exact: true });
+  const colorSwapSamples = [];
+  for (let i = 0; i < perfSamples; i += 1) {
+    const tColor0 = performance.now();
+    await blueBtn.click();
+    await expect(blueBtn).toHaveClass(/active/);
+    await waitForRafs(page, 2);
+    colorSwapSamples.push(round2(performance.now() - tColor0));
+    await slopeBtn.click();
+    await expect(slopeBtn).toHaveClass(/active/);
+    await waitForRafs(page, 2);
+  }
+  const colorModeSwapStats = summarizeSamples(colorSwapSamples);
+  const colorModeSwapMs = colorModeSwapStats.p50_ms;
+  if (colorSwapSamples.length >= 2) {
+    samples["canvas_and_overlays.color_mode_swap_ms"] = colorSwapSamples;
+  }
 
   // Route canvas pan/zoom rAF pacing
   const panZoomStats = await runPanZoomPacing(
@@ -778,15 +985,7 @@ test("measures boot, online routing, elevation hover, offline WASM & canvas/over
   metrics.canvas_and_overlays = {
     route_distance_m: canvasRouteDist,
     color_mode_swap_ms: colorModeSwapMs,
-    pan_zoom_p95_ms: panZoomStats.p95_ms,
-    pan_zoom_max_ms: panZoomStats.max_ms,
-    squadrats_ingest_ms: squadratsIngestMs,
-    squadrats_route_new_ms: squadratsRouteNewMs,
-    squadrats_pan_zoom_p95_ms: squadratsPanZoomStats.p95_ms,
-    squadrats_pan_zoom_max_ms: squadratsPanZoomStats.max_ms,
-    poi_fetch_project_render_ms: poiFetchProjectRenderMs,
-    poi_main_thread_max_gap_ms: poiFrames.max_ms,
-    poi_show_more_ms: poiShowMoreMs,
+    color_mode_swap_stats: colorModeSwapStats,
     pan_zoom: {
       ...panZoomStats,
     },
@@ -822,105 +1021,16 @@ test("measures boot, online routing, elevation hover, offline WASM & canvas/over
     },
   };
 
-  // Build backward-compatible flat numeric summary alongside structured metrics.
-  const summaryFlat = {
-    cold_boot_ms: metrics.boot.cold_boot_ms,
-    warm_boot_ms: metrics.boot.warm_boot_ms,
-    dom_content_loaded_ms: metrics.boot.dom_content_loaded_ms,
-    fcp_ms: metrics.boot.fcp_ms,
-    lcp_ms: metrics.boot.lcp_ms,
-    app_hydrated_ms: metrics.boot.app_hydrated_ms,
-    first_map_frame_ms: metrics.boot.first_map_frame_ms,
-    boot_long_tasks_count: metrics.boot.long_tasks_count,
-    boot_long_tasks_max_ms: metrics.boot.long_tasks_max_ms,
-    short_route_ms: metrics.online_routing.first_route_ms,
-    short_route_load_and_render_ms: metrics.online_routing.first_route_ms,
-    route_network_ms: metrics.online_routing.network_ms,
-    ui_render_ms: metrics.online_routing.ui_render_ms,
-    reroute_ms: metrics.online_routing.reroute_ms,
-    multi_waypoint_route_ms: metrics.online_routing.multi_waypoint_route_ms,
-    hover_avg_ms: metrics.elevation_hover.avg_ms,
-    elevation_hover_avg_ms: metrics.elevation_hover.avg_ms,
-    hover_frames: metrics.elevation_hover.frames,
-    hover_p50_ms: metrics.elevation_hover.p50_ms,
-    hover_p95_ms: metrics.elevation_hover.p95_ms,
-    hover_p99_ms: metrics.elevation_hover.p99_ms,
-    hover_max_ms: metrics.elevation_hover.max_ms,
-    hover_dropped_frames: metrics.elevation_hover.dropped_frames,
-    hover_long_frames_50ms: metrics.elevation_hover.long_frames_50ms,
-    pan_zoom_p95_ms: metrics.canvas_and_overlays.pan_zoom.p95_ms,
-    pan_zoom_max_ms: metrics.canvas_and_overlays.pan_zoom.max_ms,
-    color_mode_swap_ms: metrics.canvas_and_overlays.color_mode_swap_ms,
-    squadrats_ingest_ms: metrics.canvas_and_overlays.squadrats.ingest_ms,
-    squadrats_route_new_ms: metrics.canvas_and_overlays.squadrats.route_new_ms,
-    squadrats_pan_zoom_p95_ms:
-      metrics.canvas_and_overlays.squadrats.pan_zoom_p95_ms,
-    squadrats_pan_zoom_max_ms:
-      metrics.canvas_and_overlays.squadrats.pan_zoom_max_ms,
-    poi_fetch_project_render_ms:
-      metrics.canvas_and_overlays.poi.fetch_project_render_ms,
-    poi_main_thread_max_gap_ms:
-      metrics.canvas_and_overlays.poi.main_thread_max_gap_ms,
-    poi_show_more_ms: metrics.canvas_and_overlays.poi.show_more_ms,
-  };
+  const cdpCanvasEndSnap = cdp ? await cdp.snapshot() : null;
+  metrics.cdp_metrics.after_canvas_and_overlays = cdp
+    ? cdp.delta(cdpCanvasStartSnap, cdpCanvasEndSnap) || {
+        skipped: true,
+        reason: "CDP unavailable",
+      }
+    : { skipped: true, reason: "CDP unavailable" };
 
-  if (!metrics.online_routing.long_route.skipped) {
-    summaryFlat.long_route_ms = metrics.online_routing.long_route.long_route_ms;
-    summaryFlat.long_180km_route_render_ms =
-      metrics.online_routing.long_route.long_route_ms;
-  }
-  if (!metrics.offline_wasm.skipped) {
-    Object.assign(summaryFlat, {
-      worker_boot_ms: metrics.offline_wasm.worker_boot_ms,
-      rd5_transfer_ingest_ms: metrics.offline_wasm.rd5_transfer_ingest_ms,
-      rd5_total_bytes: metrics.offline_wasm.rd5_total_bytes,
-      rd5_throughput_mb_s: metrics.offline_wasm.rd5_throughput_mb_s,
-      offline_route_cold_ms: metrics.offline_wasm.offline_route_cold_ms,
-      offline_route_warm_ms: metrics.offline_wasm.offline_route_warm_ms,
-      main_thread_max_frame_gap_ms:
-        metrics.offline_wasm.main_thread_max_frame_gap_ms,
-      main_thread_p95_frame_ms: metrics.offline_wasm.main_thread_p95_frame_ms,
-      main_thread_dropped_frames: metrics.offline_wasm.main_thread_dropped_frames,
-      main_thread_long_tasks_count:
-        metrics.offline_wasm.main_thread_long_tasks_count,
-      main_thread_long_tasks_max_ms:
-        metrics.offline_wasm.main_thread_long_tasks_max_ms,
-    });
-  }
-
-  const payload = {
-    schema_version: 2,
-    generated_at: new Date().toISOString(),
-    fixture_mode: fixtureMode,
-    viewport,
-    metrics,
-    summary_flat: summaryFlat,
-  };
-
-  const outPath =
-    process.env.PERF_JSON_OUT ||
-    process.env.FRONTEND_PERF_OUT ||
-    path.join(e2eDir, "test-results", "frontend-perf.json");
-  fs.mkdirSync(path.dirname(path.resolve(outPath)), { recursive: true });
-  const serialized = JSON.stringify(payload, null, 2) + "\n";
-  fs.writeFileSync(outPath, serialized, "utf-8");
-  await testInfo.attach("frontend-perf.json", {
-    body: serialized,
-    contentType: "application/json",
-  });
-
-  console.log("\n=== Frontend Performance Metrics (schema v2) ===");
-  console.log(
-    `fixture_mode=${payload.fixture_mode} viewport=${payload.viewport.width}x${payload.viewport.height} output=${outPath}`
-  );
-  console.log("\n--- summary_flat ---");
-  for (const [key, value] of Object.entries(summaryFlat)) {
-    console.log(`${key.padEnd(38)} ${value}`);
-  }
-  console.log("\n--- structured metric groups ---");
-  for (const [group, value] of Object.entries(metrics)) {
-    const skipped = value?.skipped ? ` (skipped: ${value.reason})` : "";
-    console.log(`${group.padEnd(22)} keys=${Object.keys(value).length}${skipped}`);
+  if (!metrics.cdp_metrics.after_boot.skipped) {
+    expect(metrics.cdp_metrics.after_boot.layout_count).toBeGreaterThan(0);
   }
 
   // Generous CI-safe functional & ceiling guardrails (tight gating lives in perf-compare.mjs)
@@ -946,4 +1056,57 @@ test("measures boot, online routing, elevation hover, offline WASM & canvas/over
   }
 
   tracker.assertNoErrors();
+  completed = true;
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    failedError = rawMsg.split("\n")[0];
+    throw err;
+  } finally {
+    await cdp?.close();
+    const summaryFlat = buildSummaryFlat(metrics);
+    const payload = {
+      schema_version: 2,
+      generated_at: new Date().toISOString(),
+      fixture_mode: fixtureMode,
+      viewport,
+      browser_version: browserVersion,
+      git_sha: gitSha,
+      perf_samples: perfSamples,
+      completed,
+      ...(failedError ? { failed_error: failedError } : {}),
+      metrics,
+      samples,
+      summary_flat: summaryFlat,
+    };
+
+    const outPath =
+      process.env.PERF_JSON_OUT ||
+      process.env.FRONTEND_PERF_OUT ||
+      path.join(e2eDir, "test-results", "frontend-perf.json");
+    fs.mkdirSync(path.dirname(path.resolve(outPath)), { recursive: true });
+    const serialized = JSON.stringify(payload, null, 2) + "\n";
+    fs.writeFileSync(outPath, serialized, "utf-8");
+    try {
+      await testInfo.attach("frontend-perf.json", {
+        body: serialized,
+        contentType: "application/json",
+      });
+    } catch {
+      // Never mask a test failure with an attachment error.
+    }
+
+    console.log("\n=== Frontend Performance Metrics (schema v2) ===");
+    console.log(
+      `fixture_mode=${payload.fixture_mode} viewport=${payload.viewport.width}x${payload.viewport.height} browser=${browserVersion ?? "unknown"} completed=${completed} output=${outPath}`
+    );
+    console.log("\n--- summary_flat ---");
+    for (const [key, value] of Object.entries(summaryFlat)) {
+      console.log(`${key.padEnd(38)} ${value}`);
+    }
+    console.log("\n--- structured metric groups ---");
+    for (const [group, value] of Object.entries(metrics)) {
+      const skipped = value?.skipped ? ` (skipped: ${value.reason})` : "";
+      console.log(`${group.padEnd(22)} keys=${Object.keys(value).length}${skipped}`);
+    }
+  }
 });

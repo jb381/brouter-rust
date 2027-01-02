@@ -56,7 +56,7 @@ Each file in `tests/` covers one topic, and its name says which. Add to a matchi
 
 ## Performance benchmark
 
-`07_frontend_performance.spec.mjs` measures start-up, online routing, hovering over the elevation graph, offline routing, and drawing on the map. To compare two versions, build and run each, then compare the files:
+`07_frontend_performance.spec.mjs` measures start-up, online routing, hovering over the elevation graph, offline routing, drawing on the map, and Chromium CDP heap/DOM/layout/style/script counters (`cdp_metrics`). Set `PERF_SAMPLES` (default `1` in CI; use `PERF_SAMPLES=10` locally for tight bootstrap 95% CIs) to repeat identical warm reroute and color-swap trials and emit `samples` arrays. Reports are written to `PERF_JSON_OUT` (falling back to `FRONTEND_PERF_OUT`) even when a late assertion fails. To compare two versions, build and run each, then compare the files:
 
 ```bash
 # Old version
@@ -68,8 +68,14 @@ npm run perf:compare -- \
   --baseline /tmp/frontend-perf-baseline.json \
   --current /tmp/frontend-perf.json \
   --markdown-out /tmp/frontend-perf-diff.md
+
+# Compare raw/gzip-9/brotli-9 bundle-size-v1 reports from CI
+npm run perf:compare -- \
+  --bundle-before /tmp/bundle-size-baseline.json \
+  --bundle-after /tmp/bundle-size.json \
+  --markdown-out /tmp/bundle-size-diff.md
 ```
 
-A time counts as a regression if it is more than 20% and more than 15 ms worse. Change this with `--max-regression-pct` and `--max-regression-abs-ms`. Other values, such as MB/s, only use the percentage. With `--fail-on-regression`, the command exits with an error if there is one.
+`perf-compare.mjs` excludes fixture metadata, fixed counts, and absolute timestamps (`*_at_ms`, `distance_m`, `frames`, `z14_tiles`, `rendered_rows`, `worker_starts`, `postpass_calls`, `server_route_calls`, etc.), deduplicates legacy flat aliases in `canvas_and_overlays`, and warns on `fixture_mode`, `viewport`, or browser-version mismatches. A latency metric counts as a regression if it is more than 20% and more than 15 ms worse (`--max-regression-pct`, `--max-regression-abs-ms`). Count metrics such as `long_tasks_count` and `dropped_frames` also require exceeding `--max-regression-abs-count` (default `2`), and byte metrics require exceeding `--max-regression-abs-bytes` (default `4096`). Rate metrics such as MB/s use only the percentage. When both reports carry multi-sample arrays, `perf-compare.mjs` computes a deterministic bootstrap 95% CI using the same SplitMix64 generator and verdict rules as `scripts/bench_verdict_vectors.json`. With `--fail-on-regression`, the command exits with an error if any compared metric regresses.
 
-Compare only runs with the same map files. The report warns if one run used `segments-full/` and the other the Dreieich tiles, but not if the files themselves differ. The offline part needs tiles below 25 MB, and the 180 km route needs `segments-full/`.
+Compare only runs with the same map files. The report warns if one run used `segments-full/` and the other the Dreieich tiles, or if viewport or browser version differs, but not if the tile contents themselves differ. The offline part needs tiles below 25 MB (and checks `BROUTER_SEGMENTS` first, matching `playwright.config.mjs`), and the 180 km route needs `segments-full/`.

@@ -524,17 +524,29 @@ Set up the browser tests as described in the
 [browser test guide](../crates/brouter-ui/e2e/README.md), then run in `crates/brouter-ui/e2e`:
 
 ```bash
-# With the old version, then with the new one
-PERF_JSON_OUT=/tmp/frontend-perf-baseline.json npm run test:perf
-PERF_JSON_OUT=/tmp/frontend-perf.json npm run test:perf
+# With the old version, then with the new one (PERF_SAMPLES=10 for tight bootstrap 95% CIs)
+PERF_JSON_OUT=/tmp/frontend-perf-baseline.json PERF_SAMPLES=10 npm run test:perf
+PERF_JSON_OUT=/tmp/frontend-perf.json PERF_SAMPLES=10 npm run test:perf
 
 npm run perf:compare -- \
   --baseline /tmp/frontend-perf-baseline.json \
-  --current /tmp/frontend-perf.json
+  --current /tmp/frontend-perf.json \
+  --markdown-out /tmp/frontend-perf-diff.md
+
+# Compare WASM/UI bundle-size-v1 artifacts (raw, gzip-9, brotli-9)
+npm run perf:compare -- \
+  --bundle-before /tmp/bundle-size-baseline.json \
+  --bundle-after /tmp/bundle-size.json \
+  --markdown-out /tmp/bundle-size-diff.md
 ```
 
 The benchmark measures start-up, online routing, hovering over the elevation graph, offline
-routing, and drawing on the map. The browser test guide explains the report and the limits.
+routing, drawing on the map, and Chromium CDP heap/DOM/layout/style/script counters. Reports
+are written to `PERF_JSON_OUT` (with `FRONTEND_PERF_OUT` accepted as a fallback), even if a
+late assertion fails, and include `samples` arrays for deterministic bootstrap 95% CIs
+(same SplitMix64 + verdict rules as `scripts/bench_verdict_vectors.json`). CI uploads both
+`frontend-perf.json` and `bundle-size.json` as workflow artifacts. The browser test guide
+explains the report and the limits.
 
 ## 10. CI Benchmark Workflow
 
