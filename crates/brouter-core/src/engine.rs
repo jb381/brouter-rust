@@ -2696,32 +2696,36 @@ impl RoutingEngine {
             let d_idx = directed_link_idx(&cache.arena, cur_link, current_node);
 
             nodes_visited += 1;
-            let source_id64 = cache.arena.node(source_node).coord.pack_id();
             let current_id64 = cache.arena.node(current_node).coord.pack_id();
 
             if nodes_visited <= MAX_NODES_ISLAND_CHECK && !path_entered_dest {
+                let source_id64 = cache.arena.node(source_node).coord.pack_id();
                 island_pairs.add_temp_pair(source_id64, current_id64);
             }
 
             // Check goal arrival (skipping tree_depth == 1 unless same_segment marked depth == 0)
             if path_depth != 1
-                && ((source_id64 == end_id1 && current_id64 == end_id2)
-                    || (source_id64 == end_id2 && current_id64 == end_id1))
                 && path_snapped
+                && (current_id64 == end_id2 || current_id64 == end_id1)
             {
-                let end_trace_idx = closed_trace.len();
-                closed_trace.push(SearchTraceNode {
-                    parent: open_slab[entry_idx].parent_idx,
-                    link: cur_link,
-                    cost: path_cost,
-                });
-                let guide = SearchGuide::from_trace(
-                    closed_trace,
-                    end_trace_idx,
-                    current_node,
-                    &cache.arena,
-                );
-                return Ok(AstarOutcome::Found(guide));
+                let source_id64 = cache.arena.node(source_node).coord.pack_id();
+                if (source_id64 == end_id1 && current_id64 == end_id2)
+                    || (source_id64 == end_id2 && current_id64 == end_id1)
+                {
+                    let end_trace_idx = closed_trace.len();
+                    closed_trace.push(SearchTraceNode {
+                        parent: open_slab[entry_idx].parent_idx,
+                        link: cur_link,
+                        cost: path_cost,
+                    });
+                    let guide = SearchGuide::from_trace(
+                        closed_trace,
+                        end_trace_idx,
+                        current_node,
+                        &cache.arena,
+                    );
+                    return Ok(AstarOutcome::Found(guide));
+                }
             }
 
             // Collect undominated holders on this directed link and close it (only for depth > 1;
@@ -2932,21 +2936,7 @@ impl RoutingEngine {
                 }
 
                 if let Some(mut best) = best_candidate {
-                    let next_coord = cache.arena.node(next_nid).coord;
-                    best.airdistance = if is_final_link {
-                        0
-                    } else {
-                        whole_meters(distance(
-                            next_coord.ilon,
-                            next_coord.ilat,
-                            end_cp.ilon,
-                            end_cp.ilat,
-                        ))
-                    };
-
-                    if !is_final_link
-                        && i64::from(best.cost) + i64::from(best.airdistance) > enqueue_limit + 100
-                    {
+                    if !is_final_link && i64::from(best.cost) > enqueue_limit + 100 {
                         continue;
                     }
 
@@ -2963,6 +2953,24 @@ impl RoutingEngine {
                         dom_idx = next_holder[dom_idx as usize];
                     }
                     if dominated {
+                        continue;
+                    }
+
+                    best.airdistance = if is_final_link {
+                        0
+                    } else {
+                        let next_coord = cache.arena.node(next_nid).coord;
+                        whole_meters(distance(
+                            next_coord.ilon,
+                            next_coord.ilat,
+                            end_cp.ilon,
+                            end_cp.ilat,
+                        ))
+                    };
+
+                    if !is_final_link
+                        && i64::from(best.cost) + i64::from(best.airdistance) > enqueue_limit + 100
+                    {
                         continue;
                     }
 
