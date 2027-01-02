@@ -205,6 +205,99 @@ impl From<SourceVersion> for ProfileSourceVersion {
 struct CacheEntry {
     version: SourceVersion,
     profile: Arc<CompiledProfile>,
+    bytes: usize,
+}
+
+#[derive(Debug, Default)]
+struct BaseCache {
+    entries: HashMap<String, BaseCacheEntry>,
+    used_bytes: usize,
+}
+
+impl BaseCache {
+    fn insert(&mut self, clean: &str, entry: BaseCacheEntry) {
+        if let Some(old) = self.entries.remove(clean) {
+            self.used_bytes = self.used_bytes.saturating_sub(old.bytes);
+        }
+        if entry.bytes > MAX_COMPILED_BYTES {
+            return;
+        }
+        while self.entries.len() >= MAX_BASE_CACHE_ENTRIES
+            || (!self.entries.is_empty()
+                && self.used_bytes.saturating_add(entry.bytes) > MAX_COMPILED_BYTES)
+        {
+            // Prefer evicting custom/shared profiles so built-in profiles stay hot.
+            let victim = self
+                .entries
+                .iter()
+                .filter(|(k, _)| k.starts_with(CUSTOM_PREFIX) || k.starts_with(SHARED_PREFIX))
+                .min_by_key(|(_, v)| v.last_used.load(Ordering::Relaxed))
+                .or_else(|| {
+                    self.entries
+                        .iter()
+                        .min_by_key(|(_, v)| v.last_used.load(Ordering::Relaxed))
+                })
+                .map(|(k, _)| k.clone());
+            let Some(k) = victim else { break };
+            if let Some(removed) = self.entries.remove(&k) {
+                self.used_bytes = self.used_bytes.saturating_sub(removed.bytes);
+            }
+        }
+        self.used_bytes = self.used_bytes.saturating_add(entry.bytes);
+        self.entries.insert(clean.to_owned(), entry);
+    }
+}
+
+#[derive(Debug)]
+struct OverrideCache {
+    lru: FastLru<CacheKey, CacheEntry>,
+    used_bytes: usize,
+}
+
+impl OverrideCache {
+    fn new(max_len: usize) -> Self {
+        Self {
+            lru: FastLru::new(max_len),
+            used_bytes: 0,
+        }
+    }
+
+    fn get_lru(&mut self, key: &CacheKey) -> Option<&CacheEntry> {
+        self.lru.get_lru(key)
+    }
+
+    fn retain_by_name(&mut self, name: &str) {
+        let mut removed = 0usize;
+        self.lru.retain(|k, v| {
+            if k.name != name {
+                true
+            } else {
+                removed = removed.saturating_add(v.bytes);
+                false
+            }
+        });
+        self.used_bytes = self.used_bytes.saturating_sub(removed);
+    }
+
+    fn insert(&mut self, key: CacheKey, entry: CacheEntry) {
+        if let Some(old) = self.lru.remove(&key) {
+            self.used_bytes = self.used_bytes.saturating_sub(old.bytes);
+        }
+        if entry.bytes > MAX_COMPILED_BYTES {
+            return;
+        }
+        while self.lru.map.len() >= self.lru.max_len
+            || (!self.lru.map.is_empty()
+                && self.used_bytes.saturating_add(entry.bytes) > MAX_COMPILED_BYTES)
+        {
+            let Some(evicted) = self.lru.remove_oldest() else {
+                break;
+            };
+            self.used_bytes = self.used_bytes.saturating_sub(evicted.bytes);
+        }
+        self.used_bytes = self.used_bytes.saturating_add(entry.bytes);
+        self.lru.insert(key, entry);
+    }
 }
 
 #[derive(Debug)]
@@ -421,7 +514,7 @@ impl<K: Eq + Hash + Clone, V> FastLru<K, V> {
             }
             return;
         }
-        while self.map.len() >= self.max_len && self.remove_oldest() {}
+        while self.map.len() >= self.max_len && self.remove_oldest().is_some() {}
         self.order.push_back((key.clone(), g));
         self.map.insert(key, (value, g));
         if self.order.len() > self.map.len().saturating_mul(4).max(256) {
@@ -429,21 +522,32 @@ impl<K: Eq + Hash + Clone, V> FastLru<K, V> {
         }
     }
 
-    /// Returns `false` if there was nothing to remove.
-    fn remove_oldest(&mut self) -> bool {
+    /// Removes `key` if present and returns its value.
+    fn remove<Q>(&mut self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let (value, _) = self.map.remove(key)?;
+        self.compact_order();
+        Some(value)
+    }
+
+    /// Removes and returns the oldest live entry, or `None` if empty.
+    fn remove_oldest(&mut self) -> Option<V> {
         while let Some((oldest_key, oldest_gen)) = self.order.pop_front() {
             if self
                 .map
                 .get(&oldest_key)
                 .is_some_and(|(_, cur_gen)| *cur_gen == oldest_gen)
             {
-                self.map.remove(&oldest_key);
-                return true;
+                return self.map.remove(&oldest_key).map(|(value, _)| value);
             }
         }
-        false
+        None
     }
 
+    #[cfg(test)]
     fn values(&self) -> impl Iterator<Item = &V> {
         self.map.values().map(|(value, _)| value)
     }
@@ -480,9 +584,9 @@ pub struct ProfileStore {
     /// In-memory custom profiles fallback `(generation, source)` when no `custom_dir` is configured.
     memory_custom: Mutex<FastLru<String, (u64, String)>>,
     /// Partitioned read-mostly cache for base profiles (zero overrides) and known-param metadata.
-    base_cache: RwLock<HashMap<String, BaseCacheEntry>>,
+    base_cache: RwLock<BaseCache>,
     /// Bounded O(1) LRU cache strictly for parameterized `profile:*` override compilations.
-    override_cache: Mutex<FastLru<CacheKey, CacheEntry>>,
+    override_cache: Mutex<OverrideCache>,
     /// Per-(key, source_version) singleflight table deduplicating concurrent cold compilations.
     in_flight: Mutex<HashMap<FlightKey, Arc<CompileFlight>>>,
     /// Cached `/api/profiles` listing and pre-serialized JSON response.
@@ -513,8 +617,8 @@ impl ProfileStore {
             custom_dir,
             shared_dir,
             memory_custom: Mutex::new(FastLru::new(MAX_MEMORY_CUSTOM_PROFILES)),
-            base_cache: RwLock::new(HashMap::new()),
-            override_cache: Mutex::new(FastLru::new(MAX_OVERRIDE_CACHE_ENTRIES)),
+            base_cache: RwLock::new(BaseCache::default()),
+            override_cache: Mutex::new(OverrideCache::new(MAX_OVERRIDE_CACHE_ENTRIES)),
             in_flight: Mutex::new(HashMap::new()),
             list_cache: RwLock::new(None),
             list_epoch: AtomicU64::new(0),
@@ -747,29 +851,7 @@ impl ProfileStore {
         let Ok(mut guard) = self.base_cache.write() else {
             return;
         };
-        guard.remove(clean);
-        let bytes = |cache: &HashMap<String, BaseCacheEntry>| -> usize {
-            cache.values().map(|e| e.bytes).sum()
-        };
-        while guard.len() >= MAX_BASE_CACHE_ENTRIES
-            || (!guard.is_empty()
-                && bytes(&guard) + entry.bytes > MAX_COMPILED_BYTES)
-        {
-            // Prefer evicting custom/shared profiles so built-in profiles stay hot.
-            let victim = guard
-                .iter()
-                .filter(|(k, _)| k.starts_with(CUSTOM_PREFIX) || k.starts_with(SHARED_PREFIX))
-                .min_by_key(|(_, v)| v.last_used.load(Ordering::Relaxed))
-                .or_else(|| {
-                    guard
-                        .iter()
-                        .min_by_key(|(_, v)| v.last_used.load(Ordering::Relaxed))
-                })
-                .map(|(k, _)| k.clone());
-            let Some(k) = victim else { break };
-            guard.remove(&k);
-        }
-        guard.insert(clean.to_owned(), entry);
+        guard.insert(clean, entry);
     }
 
     /// Singleflight helper: either joins an in-flight compilation for `(key, version)` or
@@ -831,7 +913,7 @@ impl ProfileStore {
         current_ver: &SourceVersion,
     ) -> Result<BaseCompiled, ProfileStoreError> {
         if let Ok(guard) = self.base_cache.read()
-            && let Some(entry) = guard.get(clean)
+            && let Some(entry) = guard.entries.get(clean)
             && &entry.version == current_ver
         {
             let tick = self.access_tick.fetch_add(1, Ordering::Relaxed);
@@ -851,7 +933,7 @@ impl ProfileStore {
             self.singleflight_compile(base_key, current_ver.clone(), || {
                 // Re-check cache in case another thread finished just before we entered singleflight
                 if let Ok(guard) = self.base_cache.read()
-                    && let Some(entry) = guard.get(clean)
+                    && let Some(entry) = guard.entries.get(clean)
                     && &entry.version == current_ver
                 {
                     return Ok((Arc::clone(&entry.profile), entry.version.clone()));
@@ -874,7 +956,7 @@ impl ProfileStore {
             })?;
 
         if let Ok(guard) = self.base_cache.read()
-            && let Some(entry) = guard.get(clean)
+            && let Some(entry) = guard.entries.get(clean)
             && Arc::ptr_eq(&entry.profile, &compiled)
             && entry.version == version
         {
@@ -920,21 +1002,18 @@ impl ProfileStore {
                 false,
             )?);
 
+            let bytes = compiled.memory_bytes();
             // Only populate cache if the source version has not advanced during compilation
             if let Ok(Some(latest_ver)) = self.current_source_version(clean)
                 && latest_ver == version
                 && let Ok(mut guard) = self.override_cache.lock()
             {
-                while guard.values().map(|e| e.profile.memory_bytes()).sum::<usize>()
-                    + compiled.memory_bytes()
-                    > MAX_COMPILED_BYTES
-                    && guard.remove_oldest()
-                {}
                 guard.insert(
                     key.clone(),
                     CacheEntry {
                         version: version.clone(),
                         profile: Arc::clone(&compiled),
+                        bytes,
                     },
                 );
             }
@@ -1128,7 +1207,7 @@ impl ProfileStore {
             // Update caches while still holding `disk_upload_lock` so concurrent overwrites
             // to the same custom ID always commit disk and cache in identical order.
             if let Ok(mut ov_guard) = self.override_cache.lock() {
-                ov_guard.retain(|k, _| k.name != full_id);
+                ov_guard.retain_by_name(&full_id);
             }
             self.insert_base_entry(&full_id, SourceVersion::Disk(tmp_stamp), compiled);
             self.invalidate_list_cache();
@@ -1139,7 +1218,7 @@ impl ProfileStore {
                 guard.insert(full_id.clone(), (gen_id, body.to_owned()));
             }
             if let Ok(mut ov_guard) = self.override_cache.lock() {
-                ov_guard.retain(|k, _| k.name != full_id);
+                ov_guard.retain_by_name(&full_id);
             }
             self.insert_base_entry(&full_id, SourceVersion::Memory(gen_id), compiled);
             self.invalidate_list_cache();
@@ -1323,6 +1402,50 @@ impl ProfileRepository for ProfileStore {
     ) -> Result<(Arc<CompiledProfile>, Option<ProfileSourceVersion>), ProfileStoreError> {
         ProfileStore::get_compiled_with_version(self, name, overrides)
             .map(|(profile, version)| (profile, Some(ProfileSourceVersion::from(version))))
+    }
+
+    fn canonicalize_overrides(
+        &self,
+        name: &str,
+        overrides: &HashMap<String, String>,
+    ) -> Vec<(String, String)> {
+        if overrides.is_empty() {
+            return Vec::new();
+        }
+        let sorted_all = || {
+            let mut pairs: Vec<(String, String)> = overrides
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            pairs.sort();
+            pairs
+        };
+        let Ok(clean) = ProfileStore::validate_id(name) else {
+            return sorted_all();
+        };
+        // Invalid values must never be filtered out, or a route cache hit would skip validation.
+        if ProfileStore::validate_override_values(clean, overrides).is_err() {
+            return sorted_all();
+        }
+        let Ok(Some(current_ver)) = self.current_source_version(clean) else {
+            return sorted_all();
+        };
+        let Ok(guard) = self.base_cache.read() else {
+            return sorted_all();
+        };
+        let Some(entry) = guard.entries.get(clean) else {
+            return sorted_all();
+        };
+        if entry.version != current_ver {
+            return sorted_all();
+        }
+        let mut filtered: Vec<(String, String)> = overrides
+            .iter()
+            .filter(|(k, _)| entry.known_override_keys.contains(k.as_str()) || is_engine_variable(k))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        filtered.sort();
+        filtered
     }
 
     fn validate_source(&self, source: &str) -> Result<ProfileSummary, ProfileStoreError> {
@@ -1541,7 +1664,7 @@ mod tests {
                 "unknown override key must reuse cached base profile Arc"
             );
         }
-        assert_eq!(store.override_cache.lock().unwrap().len(), 0);
+        assert_eq!(store.override_cache.lock().unwrap().lru.len(), 0);
 
         // The engine knows some variables that the profile does not mention.
         let setting = "correctMisplacedViaPoints";
@@ -1556,7 +1679,7 @@ mod tests {
             let _ = store.get_compiled("trekking", &ov).unwrap();
         }
         assert_eq!(
-            store.override_cache.lock().unwrap().len(),
+            store.override_cache.lock().unwrap().lru.len(),
             MAX_OVERRIDE_CACHE_ENTRIES
         );
         let base_after = store.get_compiled("trekking", &empty).unwrap();
@@ -1582,9 +1705,13 @@ mod tests {
         let taken = |store: &ProfileStore| -> [(usize, usize); 2] {
             let base = store.base_cache.read().unwrap();
             let overrides = store.override_cache.lock().unwrap();
+            let base_sum: usize = base.entries.values().map(|e| e.bytes).sum();
+            let ov_sum: usize = overrides.lru.values().map(|e| e.bytes).sum();
+            assert_eq!(base.used_bytes, base_sum, "base_cache used_bytes drifted");
+            assert_eq!(overrides.used_bytes, ov_sum, "override_cache used_bytes drifted");
             [
-                (base.len(), base.values().map(|e| e.bytes).sum()),
-                (overrides.len(), overrides.values().map(|e| e.profile.memory_bytes()).sum()),
+                (base.entries.len(), base.used_bytes),
+                (overrides.lru.len(), overrides.used_bytes),
             ]
         };
         for i in 0..20 {
@@ -1780,10 +1907,93 @@ mod tests {
         // Overwrite with v2: stale override variant must be invalidated and base updated
         store.upload_custom(Some("custom_dyn"), v2).unwrap();
         let base_v2 = store.get_compiled("custom_dyn", &HashMap::new()).unwrap();
-        assert!((base_v2.global_var("speed_bias", 0.0) - 5.0).abs() < 1e-6);
+        assert_eq!(base_v2.global_var("speed_bias", 0.0), 5.0);
         let p2 = store.get_compiled("custom_dyn", &ov).unwrap();
         assert!(!Arc::ptr_eq(&p1, &p2));
 
         let _ = fs::remove_dir_all(&custom_dir);
+    }
+
+    #[test]
+    fn oversized_entry_does_not_evict_existing_cache_entries() {
+        let profiles_dir = fixtures_profiles_dir();
+        let store = ProfileStore::new(&profiles_dir.join("lookups.dat"), &profiles_dir, None, None)
+            .unwrap();
+        let empty = HashMap::new();
+        let trekking = store.get_compiled("trekking", &empty).unwrap();
+        let ov = HashMap::from([("avoid_unsafe".to_owned(), "0.5".to_owned())]);
+        let trekking_ov = store.get_compiled("trekking", &ov).unwrap();
+
+        let base_before = store.base_cache.read().unwrap().used_bytes;
+        let ov_before = store.override_cache.lock().unwrap().used_bytes;
+        assert!(base_before > 0);
+        assert!(ov_before > 0);
+
+        // Insert a synthetic oversized entry into base_cache via a temporary huge bytes value.
+        let tick = store.access_tick.fetch_add(1, Ordering::Relaxed);
+        let huge_base = BaseCacheEntry {
+            version: SourceVersion::Memory(1),
+            profile: Arc::clone(&trekking),
+            known_override_keys: Arc::new(HashSet::new()),
+            bytes: MAX_COMPILED_BYTES + 1,
+            last_used: AtomicU64::new(tick),
+        };
+        {
+            let mut guard = store.base_cache.write().unwrap();
+            guard.insert("custom_huge", huge_base);
+        }
+        assert!(store.base_cache.read().unwrap().entries.contains_key("trekking"));
+        assert_eq!(store.base_cache.read().unwrap().used_bytes, base_before);
+
+        // Insert an oversized entry through OverrideCache::insert directly.
+        {
+            let mut guard = store.override_cache.lock().unwrap();
+            guard.insert(
+                CacheKey {
+                    name: "custom_huge".to_owned(),
+                    overrides: Vec::new(),
+                },
+                CacheEntry {
+                    version: SourceVersion::Memory(1),
+                    profile: Arc::clone(&trekking_ov),
+                    bytes: MAX_COMPILED_BYTES + 1,
+                },
+            );
+            assert_eq!(guard.lru.len(), 1);
+            assert_eq!(guard.used_bytes, ov_before);
+        }
+    }
+
+    #[test]
+    fn canonicalize_overrides_filters_unknown_keys_and_preserves_invalid_values() {
+        let profiles_dir = fixtures_profiles_dir();
+        let store = ProfileStore::new(&profiles_dir.join("lookups.dat"), &profiles_dir, None, None)
+            .unwrap();
+        let _ = store.get_compiled("trekking", &HashMap::new()).unwrap();
+
+        let ov = HashMap::from([
+            ("unknown_key_1".to_owned(), "42".to_owned()),
+            ("avoid_unsafe".to_owned(), "0.7".to_owned()),
+            ("correctMisplacedViaPoints".to_owned(), "1".to_owned()),
+        ]);
+        let canon = ProfileRepository::canonicalize_overrides(&store, "trekking", &ov);
+        assert_eq!(
+            canon,
+            vec![
+                ("avoid_unsafe".to_owned(), "0.7".to_owned()),
+                ("correctMisplacedViaPoints".to_owned(), "1".to_owned()),
+            ]
+        );
+
+        let only_unknown = HashMap::from([("unknown_key_1".to_owned(), "42".to_owned())]);
+        assert!(
+            ProfileRepository::canonicalize_overrides(&store, "trekking", &only_unknown).is_empty()
+        );
+
+        let invalid = HashMap::from([("unknown_key_1".to_owned(), "NaN".to_owned())]);
+        assert_eq!(
+            ProfileRepository::canonicalize_overrides(&store, "trekking", &invalid),
+            vec![("unknown_key_1".to_owned(), "NaN".to_owned())]
+        );
     }
 }

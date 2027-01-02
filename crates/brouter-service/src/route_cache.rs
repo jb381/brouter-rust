@@ -69,6 +69,10 @@ impl RouteBaseKey {
         }
     }
 
+    pub(crate) fn overrides(&self) -> &[(String, String)] {
+        &self.overrides
+    }
+
     pub(crate) fn profile_version(&self) -> &ProfileSourceVersion {
         &self.profile_version
     }
@@ -112,6 +116,7 @@ pub(crate) struct LegCacheNamespace {
 }
 
 impl LegCacheNamespace {
+    #[cfg(test)]
     pub(crate) fn new(
         profile: &str,
         overrides: &HashMap<String, String>,
@@ -123,9 +128,18 @@ impl LegCacheNamespace {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         override_pairs.sort();
+        Self::from_canonical(profile, override_pairs, profile_version, segment_revision)
+    }
+
+    pub(crate) fn from_canonical(
+        profile: &str,
+        canonical_overrides: Vec<(String, String)>,
+        profile_version: ProfileSourceVersion,
+        segment_revision: u64,
+    ) -> Self {
         Self {
             profile: profile.to_owned(),
-            overrides: override_pairs,
+            overrides: canonical_overrides,
             profile_version,
             segment_revision,
         }
@@ -181,9 +195,7 @@ impl ServiceRoutingCache {
         let pending = std::mem::take(
             &mut *self.pending.lock().unwrap_or_else(PoisonError::into_inner),
         );
-        for (key, track) in pending {
-            self.cache.insert_leg(key, track);
-        }
+        self.cache.insert_legs(pending);
     }
 }
 
@@ -209,10 +221,15 @@ impl RoutingCache for ServiceRoutingCache {
 
 }
 
-/// Builds the exhaustive request portion of the cache key.
+fn f64_canonical_bits(v: f64) -> u64 {
+    if v == 0.0 { 0.0_f64.to_bits() } else { v.to_bits() }
+}
+
+/// Builds the exhaustive request portion of the cache key using already-canonicalized,
+/// sorted override pairs.
 pub(crate) fn build_route_base_key(
     profile: &str,
-    overrides: &HashMap<String, String>,
+    canonical_overrides: Vec<(String, String)>,
     req: &RoutingRequest,
     profile_version: ProfileSourceVersion,
     segment_revision: u64,
@@ -251,11 +268,6 @@ pub(crate) fn build_route_base_key(
         export_corrected_waypoints,
         timeout_ms,
     );
-    let mut override_pairs: Vec<(String, String)> = overrides
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    override_pairs.sort();
     let request = RequestKey {
         waypoints: waypoints
             .iter()
@@ -271,8 +283,8 @@ pub(crate) fn build_route_base_key(
             .map(|n| NogoKey {
                 name: n.name.clone(),
                 center: (n.center.ilon, n.center.ilat),
-                radius_bits: n.radius.to_bits(),
-                weight_bits: n.weight.as_ref().map(|w| w.to_bits()),
+                radius_bits: f64_canonical_bits(n.radius),
+                weight_bits: n.weight.map(f64_canonical_bits),
                 polygon: n.polygon.as_ref().map(|p| PolygonKey {
                     points: p.points.iter().map(|c| (c.ilon, c.ilat)).collect(),
                     closed: p.closed,
@@ -282,14 +294,14 @@ pub(crate) fn build_route_base_key(
         turn_instruction_mode: turn_instruction_mode.as_ref().map(|m| m.code()),
         heading: *heading,
         engine_mode: *engine_mode as u8,
-        roundtrip_distance_bits: roundtrip_distance_m.as_ref().map(|v| v.to_bits()),
-        roundtrip_direction_bits: roundtrip_direction_deg.as_ref().map(|v| v.to_bits()),
+        roundtrip_distance_bits: roundtrip_distance_m.map(f64_canonical_bits),
+        roundtrip_direction_bits: roundtrip_direction_deg.map(f64_canonical_bits),
         roundtrip_points: *roundtrip_points,
         allow_same_way_back: *allow_same_way_back,
     };
     RouteBaseKey {
         profile: profile.to_owned(),
-        overrides: override_pairs,
+        overrides: canonical_overrides,
         profile_version,
         segment_revision,
         request,
@@ -524,15 +536,7 @@ impl CacheInner {
         false
     }
 
-    fn insert_route(&mut self, key: RouteKey, value: CachedRoute) {
-        if self.max_bytes == 0 {
-            return;
-        }
-        let key = Arc::new(key);
-        let bytes = value.heap_bytes() + key.heap_bytes() + std::mem::size_of::<CacheEntry>();
-        if bytes > self.max_bytes / 4 {
-            return;
-        }
+    fn insert_route(&mut self, key: Arc<RouteKey>, value: Arc<CachedRoute>, bytes: usize) {
         if let Some(old) = self.routes.remove(&key) {
             self.used_bytes = self.used_bytes.saturating_sub(old.bytes);
         }
@@ -547,7 +551,7 @@ impl CacheInner {
         self.routes.insert(
             key,
             CacheEntry {
-                data: EntryData::Route(Arc::new(value)),
+                data: EntryData::Route(value),
                 bytes,
                 generation,
             },
@@ -555,16 +559,7 @@ impl CacheInner {
         self.compact_order();
     }
 
-    fn insert_refs(&mut self, key: RouteBaseKey, value: AltRefCache) {
-        if self.max_bytes == 0 {
-            return;
-        }
-        let key = Arc::new(key);
-        let bytes =
-            alt_refs_heap_bytes(&value) + key.heap_bytes() + std::mem::size_of::<CacheEntry>();
-        if bytes > self.max_bytes / 4 {
-            return;
-        }
+    fn insert_refs(&mut self, key: Arc<RouteBaseKey>, value: Arc<AltRefCache>, bytes: usize) {
         if let Some(old) = self.refs.remove(&key) {
             self.used_bytes = self.used_bytes.saturating_sub(old.bytes);
         }
@@ -579,7 +574,7 @@ impl CacheInner {
         self.refs.insert(
             key,
             CacheEntry {
-                data: EntryData::Refs(Arc::new(value)),
+                data: EntryData::Refs(value),
                 bytes,
                 generation,
             },
@@ -587,18 +582,7 @@ impl CacheInner {
         self.compact_order();
     }
 
-    fn insert_leg(&mut self, key: LegServiceKey, value: Arc<OsmTrack>) {
-        if self.max_bytes == 0 {
-            return;
-        }
-        let key = Arc::new(key);
-        let bytes = osm_track_heap_bytes(&value)
-            + key.heap_bytes()
-            + std::mem::size_of::<CacheEntry>()
-            + 32;
-        if bytes > self.max_bytes / 4 {
-            return;
-        }
+    fn insert_leg(&mut self, key: Arc<LegServiceKey>, value: Arc<OsmTrack>, bytes: usize) {
         if let Some(old) = self.legs.remove(&key) {
             self.used_bytes = self.used_bytes.saturating_sub(old.bytes);
         }
@@ -662,11 +646,19 @@ impl RouteCache {
         }
     }
 
-    pub(crate) fn insert_route(&self, key: RouteKey, value: CachedRoute) {
+    pub(crate) fn insert_route(&self, key: RouteKey, value: Arc<CachedRoute>) {
+        if self.max_bytes == 0 {
+            return;
+        }
+        let key = Arc::new(key);
+        let bytes = value.heap_bytes() + key.heap_bytes() + std::mem::size_of::<CacheEntry>();
+        if bytes > self.max_bytes / 4 {
+            return;
+        }
         self.inner
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert_route(key, value);
+            .insert_route(key, value, bytes);
     }
 
     pub(crate) fn get_refs(&self, key: &RouteBaseKey) -> Option<Arc<AltRefCache>> {
@@ -690,10 +682,20 @@ impl RouteCache {
     }
 
     pub(crate) fn insert_refs(&self, key: RouteBaseKey, value: AltRefCache) {
+        if self.max_bytes == 0 {
+            return;
+        }
+        let key = Arc::new(key);
+        let bytes =
+            alt_refs_heap_bytes(&value) + key.heap_bytes() + std::mem::size_of::<CacheEntry>();
+        if bytes > self.max_bytes / 4 {
+            return;
+        }
+        let value = Arc::new(value);
         self.inner
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert_refs(key, value);
+            .insert_refs(key, value, bytes);
     }
 
     pub(crate) fn get_leg(&self, key: &LegServiceKey) -> Option<Arc<OsmTrack>> {
@@ -716,11 +718,34 @@ impl RouteCache {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn insert_leg(&self, key: LegServiceKey, value: Arc<OsmTrack>) {
-        self.inner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert_leg(key, value);
+        self.insert_legs(vec![(key, value)]);
+    }
+
+    pub(crate) fn insert_legs(&self, entries: Vec<(LegServiceKey, Arc<OsmTrack>)>) {
+        if self.max_bytes == 0 || entries.is_empty() {
+            return;
+        }
+        let max_entry = self.max_bytes / 4;
+        let prepared: Vec<(Arc<LegServiceKey>, Arc<OsmTrack>, usize)> = entries
+            .into_iter()
+            .filter_map(|(key, value)| {
+                let key = Arc::new(key);
+                let bytes = osm_track_heap_bytes(&value)
+                    + key.heap_bytes()
+                    + std::mem::size_of::<CacheEntry>()
+                    + 32;
+                (bytes <= max_entry).then_some((key, value, bytes))
+            })
+            .collect();
+        if prepared.is_empty() {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        for (key, value, bytes) in prepared {
+            inner.insert_leg(key, value, bytes);
+        }
     }
 
     #[cfg(test)]
@@ -747,11 +772,21 @@ pub(crate) struct CacheStats {
 }
 
 #[cfg(test)]
+fn sorted_overrides(overrides: &HashMap<String, String>) -> Vec<(String, String)> {
+    let mut pairs: Vec<(String, String)> = overrides
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    pairs.sort();
+    pairs
+}
+
+#[cfg(test)]
 pub(crate) fn test_route_key(profile: &str, alternative_idx: u8) -> RouteKey {
     let req = RoutingRequest::new(Vec::new());
     build_route_base_key(
         profile,
-        &HashMap::new(),
+        Vec::new(),
         &req,
         ProfileSourceVersion::Memory(1),
         1,
@@ -764,7 +799,7 @@ pub(crate) fn test_base_key(profile: &str) -> RouteBaseKey {
     let req = RoutingRequest::new(Vec::new());
     build_route_base_key(
         profile,
-        &HashMap::new(),
+        Vec::new(),
         &req,
         ProfileSourceVersion::Memory(1),
         1,
@@ -772,13 +807,13 @@ pub(crate) fn test_base_key(profile: &str) -> RouteBaseKey {
 }
 
 #[cfg(test)]
-pub(crate) fn test_route(track: OsmTrack) -> CachedRoute {
-    CachedRoute {
+pub(crate) fn test_route(track: OsmTrack) -> Arc<CachedRoute> {
+    Arc::new(CachedRoute {
         track,
         profile_name: "test".to_owned(),
         turn_instruction_mode: TurnInstructionMode::None,
         alt_target: 0,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -818,7 +853,7 @@ mod tests {
     fn key_of(req: &RoutingRequest) -> RouteBaseKey {
         build_route_base_key(
             "trekking",
-            &HashMap::new(),
+            Vec::new(),
             req,
             ProfileSourceVersion::Memory(1),
             7,
@@ -890,7 +925,7 @@ mod tests {
             key_of(&req),
             build_route_base_key(
                 "trekking",
-                &overrides,
+                sorted_overrides(&overrides),
                 &req,
                 ProfileSourceVersion::Memory(1),
                 7
@@ -899,18 +934,30 @@ mod tests {
         assert_ne!(
             build_route_base_key(
                 "trekking",
-                &overrides,
+                sorted_overrides(&overrides),
                 &req,
                 ProfileSourceVersion::Memory(1),
                 7
             ),
-            build_route_base_key("trekking", &ov2, &req, ProfileSourceVersion::Memory(1), 7)
-        );
-        assert_ne!(
-            build_route_base_key("mtb", &overrides, &req, ProfileSourceVersion::Memory(1), 7),
             build_route_base_key(
                 "trekking",
-                &overrides,
+                sorted_overrides(&ov2),
+                &req,
+                ProfileSourceVersion::Memory(1),
+                7
+            )
+        );
+        assert_ne!(
+            build_route_base_key(
+                "mtb",
+                sorted_overrides(&overrides),
+                &req,
+                ProfileSourceVersion::Memory(1),
+                7
+            ),
+            build_route_base_key(
+                "trekking",
+                sorted_overrides(&overrides),
                 &req,
                 ProfileSourceVersion::Memory(1),
                 7
@@ -919,14 +966,14 @@ mod tests {
         assert_ne!(
             build_route_base_key(
                 "trekking",
-                &overrides,
+                sorted_overrides(&overrides),
                 &req,
                 ProfileSourceVersion::Memory(2),
                 7
             ),
             build_route_base_key(
                 "trekking",
-                &overrides,
+                sorted_overrides(&overrides),
                 &req,
                 ProfileSourceVersion::Memory(1),
                 7
@@ -935,14 +982,14 @@ mod tests {
         assert_ne!(
             build_route_base_key(
                 "trekking",
-                &overrides,
+                sorted_overrides(&overrides),
                 &req,
                 ProfileSourceVersion::Memory(1),
                 8
             ),
             build_route_base_key(
                 "trekking",
-                &overrides,
+                sorted_overrides(&overrides),
                 &req,
                 ProfileSourceVersion::Memory(1),
                 7
@@ -965,9 +1012,26 @@ mod tests {
             ino: 2,
         };
         assert_ne!(
-            build_route_base_key("trekking", &overrides, &req, disk_a, 7),
-            build_route_base_key("trekking", &overrides, &req, disk_b, 7)
+            build_route_base_key("trekking", sorted_overrides(&overrides), &req, disk_a, 7),
+            build_route_base_key("trekking", sorted_overrides(&overrides), &req, disk_b, 7)
         );
+    }
+
+    #[test]
+    fn negative_zero_floats_normalize_to_positive_zero_in_cache_key() {
+        let mut pos = base_req();
+        pos.nogos[0].radius = 0.0;
+        pos.nogos[0].weight = Some(0.0);
+        pos.roundtrip_distance_m = Some(0.0);
+        pos.roundtrip_direction_deg = Some(0.0);
+
+        let mut neg = base_req();
+        neg.nogos[0].radius = -0.0;
+        neg.nogos[0].weight = Some(-0.0);
+        neg.roundtrip_distance_m = Some(-0.0);
+        neg.roundtrip_direction_deg = Some(-0.0);
+
+        assert_eq!(key_of(&pos), key_of(&neg));
     }
 
     fn track_with_nodes(count: usize) -> OsmTrack {
@@ -1221,5 +1285,36 @@ mod tests {
         let stats = cache.stats();
         assert!(stats.used_bytes <= stats.max_bytes);
         assert!(stats.route_entries > 0);
+    }
+
+    #[test]
+    fn insert_legs_batches_entries_and_respects_budget() {
+        let leg_key = test_leg_key();
+        let unit = entry_bytes_probe();
+        let cache = RouteCache::new(unit * 12);
+        let entries: Vec<(LegServiceKey, Arc<OsmTrack>)> = (0..3)
+            .map(|i| {
+                let ns = LegCacheNamespace::new(
+                    &format!("batch{i}"),
+                    &HashMap::new(),
+                    ProfileSourceVersion::Memory(1),
+                    7,
+                );
+                (
+                    LegServiceKey {
+                        namespace: Arc::new(ns),
+                        leg: leg_key.clone(),
+                    },
+                    Arc::new(track_with_nodes(4)),
+                )
+            })
+            .collect();
+        let keys: Vec<LegServiceKey> = entries.iter().map(|(k, _)| k.clone()).collect();
+        cache.insert_legs(entries);
+        assert_eq!(cache.stats().leg_entries, 3);
+        assert!(cache.stats().used_bytes <= cache.stats().max_bytes);
+        for key in keys {
+            assert!(cache.get_leg(&key).is_some());
+        }
     }
 }
