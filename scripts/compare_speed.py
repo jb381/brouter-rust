@@ -259,7 +259,7 @@ def compare_cache_sim(commands, suite_path, jobs):
         runs = {
             side: pool.submit(
                 run_cachegrind,
-                [*commands[side], "--suite", str(suite_path), "--warmup", "all", "--trials", "1"],
+                [*_replace_arg(commands[side], "--suite", str(suite_path)), "--warmup", "all", "--trials", "1"],
                 cache_sim=True,
             )
             for side in SIDES

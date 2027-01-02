@@ -187,6 +187,7 @@ class TestCompareSpeedMain(unittest.TestCase):
                     txt = before_help if "before" in cmd[0] else after_help
                     return subprocess.CompletedProcess(cmd, 0, stdout=txt, stderr="")
                 if cmd[0] == "valgrind":
+                    self.assertEqual(cmd.count("--suite"), 1, f"duplicate --suite in {cmd}")
                     is_after = any("after" in part for part in cmd)
                     if "--cache-sim=yes" in cmd:
                         mult = cache_sim_miss_mult if is_after else 1.0
