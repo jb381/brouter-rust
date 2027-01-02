@@ -7,15 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.0] - 2027-01-02
+
+**Surface & road coloring in the planner, richer MCP summaries, resilient downloads, and engine-wide speedups**
+
 ### Added
 - **Surface and road-type route coloring**: The elevation bar can color the route line by **Slope**, **Surface**, **Road** or **Blue**, matching the sidebar breakdown colors in light and dark mode (`brouter-ui`).
 - **Interactive breakdown highlights**: Selecting a segment or legend entry under **Road types** or **Surfaces** highlights every matching stretch on the map and along the elevation profile (`brouter-ui`).
 - **Two-way map and elevation hover sync**: Hovering the route on the map highlights the matching point on the open elevation profile, and the tooltip shows road type and surface tags when available (`brouter-ui`).
-- **Elevation and grade stats for selected sections**: Dragging a range on the elevation profile displays elevation gain, loss, average grade and max grade alongside the distance and Zoom/Clear buttons (`brouter-ui`).
+- **Filtered elevation and grade stats for selected sections**: Dragging a range on the elevation profile displays filtered elevation gain and loss, average grade and max grade alongside the distance and Zoom/Clear buttons (`brouter-ui`).
 - **Incremental tile updates**: `brouter download --update` sends `If-Modified-Since` for existing `.rd5` files (preserving upstream `Last-Modified` as the local mtime), skips unchanged tiles on `304 Not Modified`, and atomically replaces updated ones after CRC32 verification. `--ignore-missing` skips HTTP `404`/`410` responses for explicit tile names (`brouter-server`).
 - **Richer MCP route and point summaries**: `plan_route` and `plan_roundtrip` now report classified climbs (`climb_count`, `climbs`), optional `tracktype`, `smoothness` and `sac_scale` distance breakdowns (omitted when 100% `"unspecified"`), and `max_waypoint_snap_m`. `get_point_info` now reports `snap_distance_m` (`brouter-mcp`).
 - **MCP geocoding disambiguation and coverage hints**: `geocode` now extracts `district`, `locality`, `county` and `postcode` from Photon for clearer labels and structured fields, attaches `in_installed_segments` from the cached segment listing and `distance_from_bias_km` when location bias is provided (`brouter-mcp`).
 - **MCP error hints and profile resource template**: Actionable routing and missing-profile errors (including `get_profile_source`) now append a short self-correction hint, and the server exposes `brouter://profiles/{name}` to read raw `.brf` profile sources (`brouter-mcp`).
+
+### Changed
+- **Faster routing, decoding, tile caching, and map builds (exact same routes)**:
+  - Upgraded the shared tile cache to shared-lock (`RwLock`) hits with scan-resistant SIEVE eviction and added adaptive 1D sweep-and-prune waypoint snapping (`brouter-mapaccess`).
+  - Added static VM superinstructions, direction-invariant inverse-pass bytecode slicing, and read-mostly shared way-cache lookup (`brouter-expressions`).
+  - Upgraded `BitReader` to 8-byte Variant-4 refill with fused small noisy-diff decoding and flattened `DecodedTile` node tags into a contiguous slab (`brouter-util`, `brouter-codec`).
+  - Compacted `OpenQueue` entries (24 → 16 B) with a 2-level bitset summary, `O(occupied)` clear, lazy bucket allocation, and deferred A* hot-loop checks (`brouter-core`).
+  - Coalesced identical concurrent in-flight routes across HTTP and MCP with refcounted cancellation, hardened profile/route cache accounting and canonical override keys, and fast-failed zero-wait queue misses (`brouter-service`, `brouter-server`, `brouter-mcp`).
+  - Replaced map-creator node/linker hash maps with compact SoA/CSR stores and monotonic Pass-2 filtering, cutting synthetic 4-tile build times in half with bit-identical `.rd5` output (`brouter-map-creator`).
 
 ### Fixed
 - **Graceful server shutdown & HTTP limits**: `brouter serve` now closes the worker pool on shutdown so queued routing requests return `503` immediately (profile uploads use a separate semaphore) while already-admitted routes that yielded their permit finish draining (`brouter-service`), enforces a 65 s HTTP header read timeout and an 8 s drain timeout, includes `Retry-After` (`2` s when busy, `5` s when shutting down) on `503` responses, and caps `POST`/`PUT /brouter` form bodies at 256 parameters with 256-byte decoded keys (`brouter-server`).
@@ -498,7 +511,8 @@ Calculating a new route for the first time takes about as long as before.
   - Shareable URL hash permalinks, `AbortController` request cancellation, 50-step Undo/Redo, click-on-route via-point insertion, and drag-and-drop GPX reference overlay.
   - Self-hosted Leaflet 1.9.4 assets and pure inline SVG icons with zero external icon fonts or CDNs.
 
-[Unreleased]: https://github.com/jb381/brouter-rust/compare/v1.5.0...HEAD
+[Unreleased]: https://github.com/jb381/brouter-rust/compare/v1.6.0...HEAD
+[1.6.0]: https://github.com/jb381/brouter-rust/compare/v1.5.0...v1.6.0
 [1.5.0]: https://github.com/jb381/brouter-rust/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/jb381/brouter-rust/compare/v1.3.1...v1.4.0
 [1.3.1]: https://github.com/jb381/brouter-rust/compare/v1.3.0...v1.3.1
