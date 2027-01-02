@@ -690,31 +690,21 @@ async fn execute_route(state: RouterState, raw_params: HashMap<String, String>) 
     } else {
         classify_route_request(&parsed.request)
     };
-    let mut req = parsed.request;
-    let lookup = tokio::time::timeout(
-        state.app.max_running_time.saturating_sub(started.elapsed()),
-        routes.lookup_route_cache(&job_profile, &overrides, &req),
-    )
-    .await;
-    let result = match lookup {
-        Err(_) => Err(JobError::DeadlineExceeded(state.app.max_running_time)),
-        Ok(brouter_service::RouteCacheLookup::Hit(routed)) => Ok(Ok((routed, Duration::ZERO))),
-        Ok(brouter_service::RouteCacheLookup::Miss(prepared)) => {
-            let mut limits = state.routes.job_limits(started.elapsed());
-            if is_preview {
-                limits = limits.with_max_queue_wait(Duration::ZERO);
-            }
-            state
-                .routes
-                .workers()
-                .run(class, limits, std::future::pending(), move |job| {
-                    routes
-                        .route_with_lookup(job, &job_profile, &overrides, &mut req, prepared)
-                        .map(|routed| (routed, job.queue_time()))
-                })
-                .await
-        }
-    };
+    let req = parsed.request;
+    let mut limits = state.routes.job_limits(started.elapsed());
+    if is_preview {
+        limits = limits.with_max_queue_wait(Duration::ZERO);
+    }
+    let result = routes
+        .route_async(
+            class,
+            limits,
+            std::future::pending(),
+            &job_profile,
+            &overrides,
+            &req,
+        )
+        .await;
     let elapsed_ms = started.elapsed().as_millis() as u64;
 
     let (routed, queue_time) = match result {

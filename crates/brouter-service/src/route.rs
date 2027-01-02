@@ -124,7 +124,7 @@ impl Drop for WaiterGuard {
             {
                 map.remove(&self.key);
             }
-            let _ = self.flight.cancel_tx.send(true);
+            self.flight.cancel_tx.send_replace(true);
         }
     }
 }
@@ -149,7 +149,7 @@ impl FlightCleanup {
                 map.remove(&self.key);
             }
         }
-        let _ = self.flight.outcome_tx.send(Some(outcome));
+        self.flight.outcome_tx.send_replace(Some(outcome));
         self.finished = true;
     }
 }
@@ -412,6 +412,7 @@ impl RouteService {
                     .await;
             };
 
+            let mut outcome_rx = flight.outcome_tx.subscribe();
             if let Some((spawn_key, mut cancel_rx, spawn_base)) = maybe_spawn {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 let leader_limits = JobLimits::new(remaining)
@@ -472,7 +473,6 @@ impl RouteService {
                 });
             }
 
-            let mut outcome_rx = flight.outcome_tx.subscribe();
             let outcome = tokio::select! {
                 biased;
                 () = &mut client_cancelled => return Err(JobError::Cancelled),
@@ -1850,5 +1850,32 @@ mod tests {
             .unwrap();
         assert!(matches!(err, Err(RouteError::Profile(ProfileStoreError::Compile(_)))));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn flight_outcome_is_visible_even_if_finished_before_subscribing() {
+        let (flight, _cancel_rx) = RouteFlight::new();
+        let flight = Arc::new(flight);
+        let in_flight: InFlightRoutes = Arc::new(Mutex::new(HashMap::new()));
+        let key = crate::route_cache::test_route_key("trekking", 0);
+        in_flight.lock().unwrap().insert(key.clone(), Arc::clone(&flight));
+
+        let cleanup = FlightCleanup {
+            in_flight: Arc::clone(&in_flight),
+            key,
+            flight: Arc::clone(&flight),
+            finished: false,
+        };
+        // Complete before any receiver has called `subscribe()`.
+        cleanup.finish(RouteFlightOutcome::Cancelled);
+        assert!(in_flight.lock().unwrap().is_empty());
+
+        let mut rx = flight.outcome_tx.subscribe();
+        let got = tokio::time::timeout(Duration::from_secs(1), rx.wait_for(Option::is_some))
+            .await
+            .expect("late subscriber must see stored outcome immediately")
+            .unwrap()
+            .clone();
+        assert!(matches!(got, Some(RouteFlightOutcome::Cancelled)));
     }
 }
