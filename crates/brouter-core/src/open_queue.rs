@@ -606,4 +606,14 @@ mod tests {
         assert!(queue.buckets.iter().all(|&b| b == Bucket::EMPTY));
         assert_eq!(queue.pop(), None);
     }
+
+    #[test]
+    fn unaligned_regression_evacuates_next_summary_block() {
+        let mut q = OpenQueue::default();
+        q.ensure_capacity(1024);
+        q.push(8000, 0, 0);
+        q.push(WINDOW as i32 + 4100, 1, 1);
+        q.push(100, 2, 2); // evacuates residues [100, 8000); summary block 0 is empty
+        assert_eq!([q.pop(), q.pop(), q.pop(), q.pop()], [Some(2), Some(0), Some(1), None]);
+    }
 }
