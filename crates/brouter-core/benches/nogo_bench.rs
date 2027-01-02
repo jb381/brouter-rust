@@ -310,6 +310,7 @@ fn build_grid_rd5(
 fn bench_circles(c: &mut Criterion) {
     let (_, profile) = load_profile();
     let mut group = c.benchmark_group("nogo_circles");
+    group.sample_size(50);
     group.warm_up_time(Duration::from_millis(500));
     group.measurement_time(Duration::from_secs(2));
 
@@ -339,6 +340,7 @@ fn bench_circles(c: &mut Criterion) {
 fn bench_polygons(c: &mut Criterion) {
     let (_, profile) = load_profile();
     let mut group = c.benchmark_group("nogo_polygons");
+    group.sample_size(50);
     group.warm_up_time(Duration::from_millis(500));
     group.measurement_time(Duration::from_secs(2));
 
@@ -375,6 +377,7 @@ fn bench_polygons(c: &mut Criterion) {
 fn bench_mixed(c: &mut Criterion) {
     let (_, profile) = load_profile();
     let mut group = c.benchmark_group("nogo_mixed");
+    group.sample_size(50);
     group.warm_up_time(Duration::from_millis(500));
     group.measurement_time(Duration::from_secs(2));
 

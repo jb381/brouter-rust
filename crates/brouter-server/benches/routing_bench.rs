@@ -446,6 +446,14 @@ fn bench_routing(c: &mut Criterion) {
         let total: i32 = handles.into_iter().map(|h| h.join().unwrap()).sum();
         assert_eq!(total, expected_distance * 4);
     });
+    struct AbortOnPanic;
+    impl Drop for AbortOnPanic {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                std::process::abort();
+            }
+        }
+    }
     group.throughput(Throughput::Elements(4));
     {
         let n_threads = 4usize;
@@ -455,6 +463,7 @@ fn bench_routing(c: &mut Criterion) {
         let current_iters = AtomicU64::new(0);
         let stop = AtomicBool::new(false);
         std::thread::scope(|s| {
+            let _panic_guard = AbortOnPanic;
             for _ in 0..n_threads {
                 let engine = &engine_cached_trekking;
                 let r = &req;
@@ -464,6 +473,7 @@ fn bench_routing(c: &mut Criterion) {
                 let current_iters = &current_iters;
                 let stop = &stop;
                 s.spawn(move || {
+                    let _panic_guard = AbortOnPanic;
                     loop {
                         ready.wait();
                         go.wait();
@@ -552,7 +562,6 @@ fn bench_routing(c: &mut Criterion) {
         });
     });
 
-    group.throughput(Throughput::Elements(1));
     for alt_idx in 1u8..=3 {
         let mut alt_req = req.clone();
         alt_req.alternative_idx = alt_idx;

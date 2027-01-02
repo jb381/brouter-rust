@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::hint::black_box;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use brouter_core::climbs::detect_climbs;
 use brouter_core::config::SearchContext;
@@ -292,6 +293,7 @@ fn bench_config_and_nogos(c: &mut Criterion) {
             ));
         }
         let cfg = RoutingConfig::from_profile(&profile, &req);
+        let mut ctx = SearchContext::new(Arc::clone(&profile), cfg, nogos, None);
         let waypoints = [
             RawCoord::new(base_lon + 1_200, base_lat + 2_100),
             RawCoord::new(base_lon + 2_200, base_lat + 3_300),
@@ -300,29 +302,22 @@ fn bench_config_and_nogos(c: &mut Criterion) {
         let mut group = c.benchmark_group("nogo_list");
         group.throughput(Throughput::Elements(100));
         group.bench_function("clean_nogo_list_100_2wp", |b| {
-            b.iter_batched_ref(
-                || SearchContext::new(Arc::clone(&profile), cfg.clone(), nogos.clone(), None),
-                |ctx| {
-                    ctx.clean_nogo_list(black_box(&waypoints));
-                    black_box(ctx);
-                },
-                BatchSize::SmallInput,
-            );
+            b.iter(|| {
+                ctx.clean_nogo_list(black_box(&waypoints));
+                black_box(&mut ctx);
+            });
         });
         group.bench_function("restore_nogo_list_100", |b| {
-            b.iter_batched_ref(
-                || {
-                    let mut ctx =
-                        SearchContext::new(Arc::clone(&profile), cfg.clone(), nogos.clone(), None);
+            b.iter_custom(|iters| {
+                let mut total = Duration::ZERO;
+                for _ in 0..iters {
                     ctx.clean_nogo_list(&waypoints);
-                    ctx
-                },
-                |ctx| {
+                    let start = Instant::now();
                     ctx.restore_nogo_list();
-                    black_box(ctx);
-                },
-                BatchSize::SmallInput,
-            );
+                    total += start.elapsed();
+                }
+                total
+            });
         });
         group.finish();
     }

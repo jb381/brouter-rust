@@ -211,6 +211,16 @@ fn build_grid_micro_cache_with_tags(
     b.finish().encode().unwrap()
 }
 
+struct AbortOnPanic;
+
+impl Drop for AbortOnPanic {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            std::process::abort();
+        }
+    }
+}
+
 fn bench_contended_reads<M: criterion::measurement::Measurement<Value = Duration>>(
     group: &mut criterion::BenchmarkGroup<'_, M>,
     bench_name: &str,
@@ -224,6 +234,7 @@ fn bench_contended_reads<M: criterion::measurement::Measurement<Value = Duration
     let stop = AtomicBool::new(false);
 
     std::thread::scope(|s| {
+        let _panic_guard = AbortOnPanic;
         for tid in 0..n_threads {
             let ready = &ready;
             let go = &go;
@@ -232,6 +243,7 @@ fn bench_contended_reads<M: criterion::measurement::Measurement<Value = Duration
             let stop = &stop;
             let work = &work;
             s.spawn(move || {
+                let _panic_guard = AbortOnPanic;
                 loop {
                     ready.wait();
                     go.wait();
