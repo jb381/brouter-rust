@@ -213,7 +213,7 @@ pub(crate) trait PbfPass1Visitor {
 
 /// Pass-2 visitor for two-pass PBF ingestion (filtered nodes only).
 pub(crate) trait PbfPass2Visitor {
-    fn want_node(&self, id: i64) -> bool;
+    fn want_node(&mut self, id: i64) -> bool;
     fn on_skipped_node(&mut self);
     fn on_node(&mut self, id: i64, coord: RawCoord, tags: &[(&str, &str)]) -> Result<()>;
 }
@@ -356,7 +356,7 @@ struct AllNodesAdapter<'a, V>(&'a mut V);
 #[cfg(test)]
 impl<V: PbfVisitor> PbfPass2Visitor for AllNodesAdapter<'_, V> {
     #[inline]
-    fn want_node(&self, _id: i64) -> bool {
+    fn want_node(&mut self, _id: i64) -> bool {
         true
     }
     #[inline]
@@ -1791,7 +1791,7 @@ mod tests {
 
         struct Pass2Rec(Snapshot);
         impl PbfPass2Visitor for Pass2Rec {
-            fn want_node(&self, id: i64) -> bool {
+            fn want_node(&mut self, id: i64) -> bool {
                 id % 3 == 0
             }
             fn on_skipped_node(&mut self) {
