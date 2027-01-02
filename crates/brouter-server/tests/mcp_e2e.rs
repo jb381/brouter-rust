@@ -202,6 +202,33 @@ async fn mcp_protocol_tools_and_resources_end_to_end() {
             .is_err()
     );
 
+    for bad_uri in ["brouter://profiles/../x", "brouter://profiles/..%2Fx"] {
+        let err = client
+            .read_resource(ReadResourceRequestParams::new(bad_uri))
+            .await
+            .expect_err("invalid profile name must fail");
+        assert!(
+            format!("{err:?}").contains("-32602"),
+            "expected invalid_params (-32602) for {bad_uri}, got: {err:?}"
+        );
+    }
+
+    // 2b. Call geocode BEFORE list_segments (cold cache) and verify in_installed_segments is populated
+    let sc_cold = call_tool_ok(
+        &client,
+        "geocode",
+        Some(json!({ "query": "Dreieich", "limit": 3, "bias_lon": 8.72, "bias_lat": 50.00 })),
+    )
+    .await;
+    assert_eq!(sc_cold["provider"], "photon");
+    assert_eq!(sc_cold["results"][0]["district"], "Sprendlingen");
+    assert_eq!(sc_cold["results"][0]["postcode"], "63303");
+    assert_eq!(sc_cold["results"][0]["in_installed_segments"], true);
+    assert!(sc_cold["results"][0]["distance_from_bias_km"].as_f64().unwrap() < 1.0);
+    assert_eq!(sc_cold["results"][0]["bbox"]["min_lat"], 49.99);
+    assert_eq!(sc_cold["results"][0]["bbox"]["max_lat"], 50.02);
+    assert_eq!(photon_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
     // 3. Call list_profiles (filtered to bikes)
     let sc = call_tool_ok(&client, "list_profiles", Some(json!({"mode": "bike"}))).await;
     assert!(sc["count"].as_u64().unwrap() >= 4);
@@ -347,24 +374,7 @@ async fn mcp_protocol_tools_and_resources_end_to_end() {
     .await;
     assert_eq!(res.is_error, Some(true));
 
-    // 10. Call geocode against local mock Photon server and verify normalized TTL cache hit
-    let sc = call_tool_ok(
-        &client,
-        "geocode",
-        Some(json!({ "query": "Dreieich", "limit": 3, "bias_lon": 8.72, "bias_lat": 50.00 })),
-    )
-    .await;
-    assert_eq!(sc["provider"], "photon");
-    assert_eq!(sc["query"], "Dreieich");
-    assert_eq!(sc["results"].as_array().unwrap().len(), 1);
-    assert_eq!(sc["results"][0]["district"], "Sprendlingen");
-    assert_eq!(sc["results"][0]["postcode"], "63303");
-    assert_eq!(sc["results"][0]["in_installed_segments"], true);
-    assert!(sc["results"][0]["distance_from_bias_km"].as_f64().unwrap() < 1.0);
-    assert_eq!(sc["results"][0]["bbox"]["min_lat"], 49.99);
-    assert_eq!(sc["results"][0]["bbox"]["max_lat"], 50.02);
-    assert_eq!(photon_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
-
+    // 10. Normalized geocode call hits TTL cache without another HTTP request
     let sc_cached = call_tool_ok(
         &client,
         "geocode",
@@ -380,6 +390,16 @@ async fn mcp_protocol_tools_and_resources_end_to_end() {
         1,
         "second normalized geocode call should hit cache without another HTTP request"
     );
+
+    // 10a. get_profile_source on unknown profile returns list_profiles hint
+    let bad_src = call_tool(
+        &client,
+        "get_profile_source",
+        Some(json!({ "name": "no-such-profile" })),
+    )
+    .await;
+    assert_eq!(bad_src.is_error, Some(true));
+    assert!(format!("{bad_src:?}").contains("list_profiles"));
 
     // 10b. Unknown profile & unmapped waypoint return actionable self-correction hints
     let bad_prof = call_tool(
@@ -432,6 +452,27 @@ async fn mcp_protocol_tools_and_resources_end_to_end() {
     assert!(
         format!("{in_nogo:?}").contains("nogo_polygons"),
         "expected nogo hint, got: {in_nogo:?}"
+    );
+
+    // 10c. Dropped middle via point inside a hard no-go must NOT skew max_waypoint_snap_m
+    let sc_dropped_via = call_tool_ok(
+        &client,
+        "plan_route",
+        Some(json!({
+            "waypoints": [
+                {"lon": 8.720897, "lat": 50.002515},
+                {"lon": 8.721850, "lat": 50.000500},
+                {"lon": 8.723658, "lat": 49.997510}
+            ],
+            "nogos": [{"lon": 8.721850, "lat": 50.000500, "radius_m": 40.0}],
+            "profile": "trekking"
+        })),
+    )
+    .await;
+    let dropped_snap = sc_dropped_via["max_waypoint_snap_m"].as_f64().unwrap();
+    assert!(
+        dropped_snap < 50.0,
+        "expected accurate start/end snap (< 50 m) despite dropped via, got {dropped_snap}"
     );
 
     // 11. Call plan_route with a nogo_polygon

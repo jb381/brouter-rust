@@ -603,7 +603,7 @@ pub struct GeocodeHit {
     pub osm_value: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bbox: Option<BoundingBox>,
-    /// Whether this candidate falls within an installed `.rd5` segment tile (when cached).
+    /// Whether this candidate falls within an installed `.rd5` segment tile (when tile listing succeeds).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub in_installed_segments: Option<bool>,
     /// Distance in kilometers from `(bias_lon, bias_lat)` when location bias was requested.
@@ -1091,17 +1091,18 @@ pub fn summarize_route(
         sac_scale_breakdown,
     } = track_summary_stats(&track, 8);
 
-    let max_waypoint_snap_m = waypoints
+    let n = if waypoints.len() >= 2 { usize::MAX } else { 1 };
+    let max_waypoint_snap_m = track
+        .matched_waypoints
         .iter()
-        .zip(track.matched_waypoints.iter())
-        .filter_map(|(wp, mwp)| {
-            let snapped = mwp.crosspoint?;
-            let input = RawCoord::from_lon_lat(wp.lon, wp.lat);
+        .take(n)
+        .filter_map(|m| {
+            let s = m.crosspoint?;
             Some(brouter_util::geo::distance(
-                input.ilon,
-                input.ilat,
-                snapped.ilon,
-                snapped.ilat,
+                m.waypoint.ilon,
+                m.waypoint.ilat,
+                s.ilon,
+                s.ilat,
             ))
         })
         .reduce(f64::max)
@@ -1845,5 +1846,68 @@ mod tests {
         assert!(flat_json.get("smoothness_breakdown").is_none());
         assert!(flat_json.get("sac_scale_breakdown").is_none());
         assert!(flat_json.get("max_waypoint_snap_m").is_none());
+    }
+
+    #[test]
+    fn max_waypoint_snap_m_ignores_dropped_via_waypoints() {
+        use brouter_mapaccess::MatchedWaypoint;
+
+        // 3 input waypoints where the middle via point (~300 m away) was dropped by a hard no-go,
+        // leaving only start and end in track.matched_waypoints.
+        let wp_start = Coordinate {
+            lon: 8.7200,
+            lat: 50.0000,
+            name: Some("Start".into()),
+            direct: false,
+        };
+        let wp_via_dropped = Coordinate {
+            lon: 8.7200,
+            lat: 50.0027,
+            name: Some("DroppedVia".into()),
+            direct: false,
+        };
+        let wp_end = Coordinate {
+            lon: 8.7200,
+            lat: 50.0054,
+            name: Some("End".into()),
+            direct: false,
+        };
+
+        let mut m_start = MatchedWaypoint::new("Start", RawCoord::from_lon_lat(8.7200, 50.0000));
+        m_start.crosspoint = Some(RawCoord::from_lon_lat(8.7200, 50.0000));
+        let mut m_end = MatchedWaypoint::new("End", RawCoord::from_lon_lat(8.7200, 50.0054));
+        // End snapped only ~0.9 m away (0.000008 deg lat)
+        m_end.crosspoint = Some(RawCoord::from_lon_lat(8.7200, 50.005408));
+
+        let mut track = OsmTrack::new("dropped_via");
+        track.matched_waypoints = vec![m_start, m_end];
+
+        let summary = summarize_route(
+            RouteOutput {
+                track: Some(track),
+                formatted: String::new(),
+                mime_type: OutputFormat::Gpx.mime_type(false),
+                file_name: "dropped_via.gpx".into(),
+            },
+            "trekking",
+            0,
+            &[wp_start, wp_via_dropped, wp_end],
+            &[],
+            &[],
+            &HashMap::new(),
+            false,
+            false,
+            0,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+
+        let snap = summary.max_waypoint_snap_m.expect("max_waypoint_snap_m");
+        assert!(
+            snap < 2.0,
+            "expected ~0.9 m snap distance unaffected by dropped via, got {snap}"
+        );
     }
 }

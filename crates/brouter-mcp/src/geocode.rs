@@ -583,21 +583,27 @@ async fn run_geocode_endpoints(
         }
     };
 
-    let results = query_nominatim(client, nominatim_url, query, limit, req, nominatim_gate, ct)
-        .await
-        .map_err(|nom_err| {
-            if ct.is_cancelled() {
-                "operation cancelled".to_owned()
-            } else if let Some(photon_msg) = photon_err_msg {
-                format!("geocoding failed (photon: {photon_msg}; nominatim: {nom_err})")
-            } else {
-                format!("geocoding returned no Photon results and Nominatim fallback failed: {nom_err}")
+    let (provider, results) =
+        match query_nominatim(client, nominatim_url, query, limit, req, nominatim_gate, ct).await {
+            Ok(results) => ("nominatim", results),
+            Err(nom_err) => {
+                if ct.is_cancelled() {
+                    return Err("operation cancelled".to_owned());
+                }
+                if let Some(photon_msg) = photon_err_msg {
+                    return Err(format!(
+                        "geocoding failed (photon: {photon_msg}; nominatim: {nom_err})"
+                    ));
+                }
+                tracing::warn!(
+                    query,
+                    error = %nom_err,
+                    "Nominatim fallback after empty Photon result failed; returning empty result"
+                );
+                ("photon", Vec::new())
             }
-        })?;
-    let entry = CachedGeocode {
-        provider: "nominatim",
-        results,
-    };
+        };
+    let entry = CachedGeocode { provider, results };
     if let (Some(cache), Some(key)) = (cache, cache_key) {
         cache.insert(key, entry.clone());
     }
@@ -2356,6 +2362,67 @@ mod tests {
             4,
             "empty Nominatim fallback result must not be cached"
         );
+
+        photon_srv.abort();
+        nom_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn empty_photon_200_with_failing_nominatim_returns_empty_ok() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let photon_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let photon_addr = photon_listener.local_addr().unwrap();
+        let photon_srv = tokio::spawn(async move {
+            let (mut sock, _) = photon_listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"type":"FeatureCollection","features":[]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        let nom_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let nom_addr = nom_listener.local_addr().unwrap();
+        let nom_srv = tokio::spawn(async move {
+            let (mut sock, _) = nom_listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        });
+
+        let cache = Arc::new(GeocodeCache::new());
+        let gate = Arc::new(NominatimGate::new(Duration::from_millis(1)));
+        let client = build_geocode_client().unwrap();
+        let req = GeocodeRequest {
+            query: "nothinghere".to_owned(),
+            limit: 1,
+            bias_lon: None,
+            bias_lat: None,
+            lang: None,
+        };
+        let res = run_geocode_endpoints(
+            &client,
+            &req,
+            "nothinghere",
+            1,
+            &format!("http://{photon_addr}/api"),
+            true,
+            Some(&cache),
+            None,
+            &format!("http://{nom_addr}/search"),
+            &gate,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("empty Photon + failing Nominatim should return empty Ok");
+        assert_eq!(res.provider, "photon");
+        assert!(res.results.is_empty());
 
         photon_srv.abort();
         nom_srv.abort();

@@ -628,9 +628,12 @@ impl BrouterMcpServer {
         let name_for_task = name.clone();
         let source = self
             .run_metadata(&ctx, move |_job| {
-                profiles
-                    .read_source(&name_for_task)
-                    .map_err(|e| e.to_string())
+                profiles.read_source(&name_for_task).map_err(|e| match e {
+                    ProfileStoreError::NotFound(_) => {
+                        format!("{e}. Call list_profiles to see available profile names.")
+                    }
+                    other => other.to_string(),
+                })
             })
             .await?;
         Ok(Json(GetProfileSourceResponse { name, source }))
@@ -969,12 +972,22 @@ impl BrouterMcpServer {
         .await
         .map_err(|_| format!("geocoding timed out after {timeout_secs} s"))??;
 
-        let cached_segments = self
-            .routes
-            .segments()
-            .try_list_segments_cached()
-            .map(|(tiles, _rev)| tiles)
-            .filter(|tiles| !tiles.is_empty());
+        let cached_segments = if !resp.results.is_empty() {
+            let segments = Arc::clone(self.routes.segments());
+            match self
+                .run_metadata(&ctx, move |_job| Ok(segments.list_segments_cached()))
+                .await
+            {
+                Ok((tiles, Some(_rev))) => Some(tiles),
+                Ok((_, None)) => None,
+                Err(err) => {
+                    tracing::debug!(error = %err, "failed listing segments for geocode annotation");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let bias = match (req.bias_lon, req.bias_lat) {
             (Some(lon), Some(lat)) => Some(RawCoord::from_lon_lat(lon, lat)),
             _ => None,
@@ -1276,6 +1289,9 @@ impl ServerHandler for BrouterMcpServer {
                         ProfileStoreError::NotFound(_) => {
                             McpError::resource_not_found(e.to_string(), None)
                         }
+                        ProfileStoreError::InvalidName(_) => {
+                            McpError::invalid_params(e.to_string(), None)
+                        }
                         other => McpError::internal_error(other.to_string(), None),
                     })?;
                     Ok(text_resource(uri, "text/plain", source))
@@ -1327,19 +1343,19 @@ fn route_error_message(err: RouteError) -> String {
     match err {
         RouteError::Routing(RoutingError::Cancelled) => "routing cancelled".to_owned(),
         RouteError::Routing(RoutingError::WaypointNotMapped(_)) => format!(
-            "{err} Call list_segments to check installed tile coverage, or get_point_info to find the nearest routable road."
+            "{err}. Call list_segments to check tile coverage, or move the waypoint closer to a road (geocode can help)."
         ),
         RouteError::Routing(RoutingError::MapAccess(MapAccessError::DatafileNotFound(_))) => {
-            format!("{err} Call list_segments to check installed tile coverage.")
+            format!("{err}. Call list_segments to check installed tile coverage.")
         }
         RouteError::Routing(RoutingError::WaypointInNogo(_)) => format!(
-            "{err} Remove, shrink, or add a finite penalty weight to overlapping nogos/nogo_polygons, or move the waypoint."
+            "{err}. Remove, shrink, or add a finite penalty weight to overlapping nogos/nogo_polygons, or move the waypoint."
         ),
         RouteError::Routing(RoutingError::NoTrackFound(_)) => format!(
-            "{err} Start and end may be disconnected for this profile or blocked by hard nogos; try get_point_info, another profile, or soft nogo weights."
+            "{err}. Start and end may be disconnected for this profile or blocked by hard nogos; try get_point_info, another profile, or soft nogo weights."
         ),
         RouteError::Profile(ProfileStoreError::NotFound(_)) => {
-            format!("{err} Call list_profiles to see available profile names.")
+            format!("{err}. Call list_profiles to see available profile names.")
         }
         other => other.to_string(),
     }
@@ -1848,22 +1864,28 @@ mod tests {
         let unmapped = route_error_message(RouteError::Routing(RoutingError::WaypointNotMapped(
             "from".into(),
         )));
-        assert!(unmapped.contains("list_segments"), "got: {unmapped}");
-        assert!(unmapped.contains("get_point_info"), "got: {unmapped}");
+        assert!(unmapped.contains(". Call list_segments"), "got: {unmapped}");
+        assert!(unmapped.contains("geocode"), "got: {unmapped}");
+        assert!(!unmapped.contains("get_point_info"), "got: {unmapped}");
 
         let missing_tile = route_error_message(RouteError::Routing(RoutingError::MapAccess(
             MapAccessError::DatafileNotFound("E0_N0.rd5".into()),
         )));
-        assert!(missing_tile.contains("list_segments"), "got: {missing_tile}");
+        assert!(
+            missing_tile.contains(". Call list_segments"),
+            "got: {missing_tile}"
+        );
 
         let nogo = route_error_message(RouteError::Routing(RoutingError::WaypointInNogo(
             "to".into(),
         )));
+        assert!(nogo.contains(". Remove,"), "got: {nogo}");
         assert!(nogo.contains("nogo_polygons"), "got: {nogo}");
 
         let notrack = route_error_message(RouteError::Routing(RoutingError::NoTrackFound(
             "disconnected".into(),
         )));
+        assert!(notrack.contains(". Start"), "got: {notrack}");
         assert!(notrack.contains("get_point_info"), "got: {notrack}");
         assert!(notrack.contains("soft nogo"), "got: {notrack}");
 
@@ -1871,7 +1893,7 @@ mod tests {
             "bogus".into(),
         )));
         assert!(
-            missing_profile.contains("list_profiles"),
+            missing_profile.contains(". Call list_profiles"),
             "got: {missing_profile}"
         );
     }
@@ -1881,11 +1903,11 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         #[derive(Debug)]
-        struct CachedTileSegmentSource {
+        struct ColdTileSegmentSource {
             tiles: Arc<[SegmentBounds]>,
         }
 
-        impl SegmentSource for CachedTileSegmentSource {
+        impl SegmentSource for ColdTileSegmentSource {
             fn open_segment(
                 &self,
                 _base_name: &str,
@@ -1896,7 +1918,11 @@ mod tests {
                 self.tiles.to_vec()
             }
             fn try_list_segments_cached(&self) -> Option<(Arc<[SegmentBounds]>, u64)> {
-                Some((Arc::clone(&self.tiles), 1))
+                // Simulate cold/expired cache
+                None
+            }
+            fn list_segments_cached(&self) -> (Arc<[SegmentBounds]>, Option<u64>) {
+                (Arc::clone(&self.tiles), Some(1))
             }
             fn open_physical_file(
                 &self,
@@ -1922,6 +1948,9 @@ mod tests {
                 Ok(Vec::new())
             }
             fn read_source(&self, name: &str) -> Result<String, ProfileStoreError> {
+                if name.contains("..") || name.contains('/') || name.contains('%') {
+                    return Err(ProfileStoreError::InvalidName(name.to_owned()));
+                }
                 if name == "trekking" {
                     Ok("---context:global\n# trekking\n".to_owned())
                 } else {
@@ -1974,7 +2003,7 @@ mod tests {
             size_bytes: 1024,
         }]);
         let server = BrouterMcpServer::new(
-            Arc::new(CachedTileSegmentSource { tiles }),
+            Arc::new(ColdTileSegmentSource { tiles }),
             Arc::new(NamedProfileRepo),
             McpConfig {
                 geocode_base_url: Some(format!("http://{addr}/api")),
@@ -2017,7 +2046,37 @@ mod tests {
             .unwrap_err();
         assert!(format!("{err:?}").contains("-32002") || format!("{err:?}").contains("unknown profile"), "got: {err:?}");
 
-        // 3. geocode attaches in_installed_segments (half-open tile bounds) and distance_from_bias_km
+        for bad_uri in ["brouter://profiles/../x", "brouter://profiles/..%2Fx"] {
+            let err = client
+                .read_resource(ReadResourceRequestParams::new(bad_uri))
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{err:?}").contains("-32602")
+                    || format!("{err:?}").contains("invalid profile name"),
+                "expected invalid_params for {bad_uri}, got: {err:?}"
+            );
+        }
+
+        // get_profile_source includes list_profiles hint on unknown profile
+        let missing_src = client
+            .call_tool(
+                CallToolRequestParams::new("get_profile_source").with_arguments(
+                    serde_json::json!({ "name": "missing" })
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_src.is_error, Some(true));
+        assert!(
+            format!("{missing_src:?}").contains(". Call list_profiles"),
+            "got: {missing_src:?}"
+        );
+
+        // 3. geocode populates in_installed_segments even on cold cache (half-open tile bounds) and distance_from_bias_km
         let geo = client
             .call_tool(
                 CallToolRequestParams::new("geocode").with_arguments(
