@@ -31,10 +31,17 @@ def _init_repo_with_worktree(tmp: Path) -> tuple[Path, Path]:
     shutil.copy2(COMPARE_SCRIPT, main_repo / "scripts" / "compare_routes.sh")
     shutil.copy2(FETCH_SCRIPT, main_repo / "scripts" / "fetch_test_segments.sh")
 
+    git_env = {
+        **_base_env(),
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+
     def git(cwd: Path, *args: str) -> None:
         subprocess.run(
             ["git", *args],
             cwd=cwd,
+            env=git_env,
             check=True,
             capture_output=True,
             text=True,

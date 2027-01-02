@@ -137,9 +137,9 @@ if [[ -n "$out_explicit" ]]; then
   out="$(resolve_path "$out")"
 fi
 
-repo_root="$(realpath -m "$(git rev-parse --show-toplevel)")"
-common_dir="$(git rev-parse --path-format=absolute --git-common-dir)"
-common_root="$(realpath -m "$(dirname "$common_dir")")"
+repo_root="$(cd "$(git rev-parse --show-toplevel)" && pwd -P)"
+common_dir="$(cd "$(git rev-parse --git-common-dir)" && pwd -P)"
+common_root="$(dirname "$common_dir")"
 
 cd "$repo_root"
 

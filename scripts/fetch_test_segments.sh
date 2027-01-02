@@ -55,13 +55,13 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-orig_pwd="$(pwd)"
+orig_pwd="$(pwd -P)"
 resolve_path() {
   local p="$1"
   if [[ "$p" = /* ]]; then
-    realpath -m "$p"
+    printf '%s\n' "$p"
   else
-    realpath -m "${orig_pwd}/${p}"
+    printf '%s/%s\n' "$orig_pwd" "$p"
   fi
 }
 
@@ -71,9 +71,9 @@ elif [[ -n "${BROUTER_SEGMENTS_DIR:-}" ]]; then
   dir="$(resolve_path "$BROUTER_SEGMENTS_DIR")"
 fi
 
-repo_root="$(realpath -m "$(git rev-parse --show-toplevel)")"
-common_dir="$(git rev-parse --path-format=absolute --git-common-dir)"
-common_root="$(realpath -m "$(dirname "$common_dir")")"
+repo_root="$(cd "$(git rev-parse --show-toplevel)" && pwd -P)"
+common_dir="$(cd "$(git rev-parse --git-common-dir)" && pwd -P)"
+common_root="$(dirname "$common_dir")"
 
 cd "$repo_root"
 dir="${dir:-${repo_root}/segments-full}"
@@ -92,7 +92,7 @@ if [[ -z "$force" && -z "${CI:-}" && -z "$dir_explicit" && -z "${BROUTER_SEGMENT
   common_segments="${common_root}/segments-full"
   if has_required_tiles "$common_segments" && "$brouter" check "$common_segments"; then
     echo "Main checkout already has intact map files in ${common_segments} (compare_routes.sh auto-discovers them)."
-    echo "Pass --force to download a separate copy into ${dir}."
+    echo "For route_suite/run_route_suite.py/bench_vs_java.py, pass --segments ${common_segments} or run with --force."
     exit 0
   fi
 fi
