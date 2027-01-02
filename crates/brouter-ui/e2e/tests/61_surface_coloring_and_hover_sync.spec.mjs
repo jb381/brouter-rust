@@ -81,10 +81,12 @@ test("switches route color modes, highlights breakdown tags, syncs map hover, an
   await page.mouse.up();
   const stats = page.locator(".ele-selection-stats");
   await expect(stats).toBeVisible();
-  await expect(stats).toHaveAttribute("aria-live", "polite");
-  await expect(stats).toContainText(/\+\d+ m · -\d+ m · avg -?\d+\.\d% · max -?\d+\.\d%/);
+  await expect(stats).toContainText(/\+\d+ m · (?:\d+|-\d+) m · avg -?\d+\.\d% · max -?\d+\.\d%/);
+  const live = page.locator('.elevation-drawer [role="status"][aria-live="polite"]');
+  await expect(live).toContainText(/^Selected [\d.]+ k?m: \+\d+ m · (?:\d+|-\d+) m · avg -?\d+\.\d% · max -?\d+\.\d%$/);
   await page.keyboard.press("Escape");
   await expect(stats).toHaveCount(0);
+  await expect(live).toHaveText("");
 
   // Interactive breakdown highlighting works from both bar segment and legend item
   await openPlanner(page);

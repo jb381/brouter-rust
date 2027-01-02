@@ -2391,9 +2391,12 @@ fn extract_tag_value<'a>(tags: &'a str, key: &str) -> &'a str {
 
 /// Builds sorted distance spans carrying `highway` and `surface` labels aligned to `points`.
 ///
-/// Matches each message row's ending `(lon, lat)` microdegree coordinate sequentially along
-/// `points` (falling back to cumulative distance when stubbed rows carry no matching coords).
-/// Gaps caused by synthetic straight/direct legs stay explicitly `"unspecified"`.
+/// Matches each message row's ending `(lon, lat)` microdegree coordinate starting from the
+/// current cursor, choosing the occurrence closest to `prev_end_dist + dist` so loops passing
+/// through the same node do not terminate early (falling back to cumulative distance when
+/// stubbed rows carry no matching coords). Synthetic `direct_segment=N` rows from
+/// `build_beeline_segment` carry no `highway`/`surface` tags and, like missing-row gaps,
+/// stay explicitly `"unspecified"`.
 pub fn build_attribute_spans(
     points: &[RoutePoint],
     message_rows: &[Vec<String>],
@@ -2442,15 +2445,26 @@ pub fn build_attribute_spans(
         let row_lat = cols.get(1).and_then(|s| s.trim().parse::<i64>().ok());
 
         let found_idx = row_lon.zip(row_lat).and_then(|(rlon, rlat)| {
-            points
-                .iter()
-                .enumerate()
-                .skip(cursor)
-                .find(|(_, p)| {
-                    (p.lon * 1_000_000.0).round() as i64 == rlon
-                        && (p.lat * 1_000_000.0).round() as i64 == rlat
-                })
-                .map(|(i, _)| i)
+            let want = (prev_end_dist + f64::from(dist)).min(total_dist_m);
+            let mut best: Option<(usize, f64)> = None;
+            // Keep `skip(cursor)` (a 1 m first row can end on the start node) and pick the
+            // matching node closest to `want`, stopping once we are safely past the best match.
+            for (i, p) in points.iter().enumerate().skip(cursor) {
+                if let Some((_, best_err)) = best
+                    && p.cum_dist_m > want + best_err.max(50.0)
+                {
+                    break;
+                }
+                if (p.lon * 1_000_000.0).round() as i64 == rlon
+                    && (p.lat * 1_000_000.0).round() as i64 == rlat
+                {
+                    let err = (p.cum_dist_m - want).abs();
+                    if best.is_none_or(|(_, best_err)| err < best_err) {
+                        best = Some((i, err));
+                    }
+                }
+            }
+            best.map(|(i, _)| i)
         });
 
         let (start_d, end_d) = if let Some(idx) = found_idx {
@@ -3638,7 +3652,8 @@ mod tests {
             vec!["Longitude".to_owned(), "Latitude".to_owned()], // header ignored
             row("8001000", "50000000", "100", "highway=cycleway surface=asphalt"),
             row("8002000", "50000000", "100", "highway=track surface=gravel"),
-            // Direct leg 200..1200 has no message row; next row ends at 1400 with dist=200.
+            // `build_beeline_segment` emits `direct_segment=N` rows with no highway/surface tags.
+            row("8012000", "50000000", "1000", "direct_segment=1"),
             row("8014000", "50000000", "200", "highway=cycleway surface=asphalt"),
         ];
         let spans = build_attribute_spans(&points, &message_rows, 1400.0);
@@ -3647,6 +3662,15 @@ mod tests {
         assert_eq!((spans[1].start_dist_m, spans[1].end_dist_m, spans[1].surface.as_str()), (100.0, 200.0, "gravel"));
         assert_eq!((spans[2].start_dist_m, spans[2].end_dist_m, spans[2].surface.as_str()), (200.0, 1200.0, "unspecified"));
         assert_eq!((spans[3].start_dist_m, spans[3].end_dist_m, spans[3].surface.as_str()), (1200.0, 1400.0, "asphalt"));
+
+        // Missing-row gap (no `direct_segment=N` row emitted) also stays explicitly unspecified.
+        let gap_rows = vec![
+            row("8001000", "50000000", "100", "highway=cycleway surface=asphalt"),
+            row("8002000", "50000000", "100", "highway=track surface=gravel"),
+            row("8014000", "50000000", "200", "highway=cycleway surface=asphalt"),
+        ];
+        let gap_spans = build_attribute_spans(&points, &gap_rows, 1400.0);
+        assert_eq!(gap_spans, spans);
 
         let surface_breakdown = aggregate_message_tag_breakdown(&message_rows, "surface", 1400, 6);
         let highway_breakdown = aggregate_message_tag_breakdown(&message_rows, "highway", 1400, 6);
@@ -3689,5 +3713,65 @@ mod tests {
         assert_eq!(stub_spans.len(), 2);
         assert_eq!((stub_spans[0].start_dist_m, stub_spans[0].end_dist_m), (0.0, 600.0));
         assert_eq!((stub_spans[1].start_dist_m, stub_spans[1].end_dist_m), (600.0, 1400.0));
+    }
+
+    #[test]
+    fn attribute_spans_handle_closed_ring_and_embedded_loop() {
+        let mk_pt = |lon: f64, lat: f64, cum_dist_m: f64| RoutePoint {
+            lon,
+            lat,
+            ele: Some(100.0),
+            cum_dist_m,
+            grade_pct: 0.0,
+        };
+        let row = |lon: &str, lat: &str, dist: &str, tags: &str| {
+            vec![
+                lon.to_owned(),
+                lat.to_owned(),
+                "100".to_owned(),
+                dist.to_owned(),
+                "1000".to_owned(),
+                "0".to_owned(),
+                "0".to_owned(),
+                "0".to_owned(),
+                "0".to_owned(),
+                tags.to_owned(),
+            ]
+        };
+        // Full 845 m closed ring with a single tag set starting and ending on the same node.
+        let ring = vec![
+            mk_pt(8.000_000, 50.000_000, 0.0),
+            mk_pt(8.003_000, 50.000_000, 215.0),
+            mk_pt(8.003_000, 50.002_000, 435.0),
+            mk_pt(8.000_000, 50.002_000, 645.0),
+            mk_pt(8.000_000, 50.000_000, 845.0),
+        ];
+        let ring_rows = vec![row("8000000", "50000000", "845", "highway=cycleway surface=asphalt")];
+        let ring_spans = build_attribute_spans(&ring, &ring_rows, 845.0);
+        assert_eq!(ring_spans.len(), 1);
+        assert_eq!(
+            (ring_spans[0].start_dist_m, ring_spans[0].end_dist_m, ring_spans[0].surface.as_str()),
+            (0.0, 845.0, "asphalt")
+        );
+
+        // Embedded 148 m drive-through loop inside a longer route.
+        let route = vec![
+            mk_pt(8.000_000, 50.000_000, 0.0),
+            mk_pt(8.001_000, 50.000_000, 100.0),
+            mk_pt(8.001_500, 50.000_400, 150.0),
+            mk_pt(8.001_000, 50.000_800, 200.0),
+            mk_pt(8.001_000, 50.000_000, 248.0), // returns to same node after 148 m loop
+            mk_pt(8.002_500, 50.000_000, 398.0),
+        ];
+        let rows = vec![
+            row("8001000", "50000000", "100", "highway=residential surface=asphalt"),
+            row("8001000", "50000000", "148", "highway=track surface=gravel"),
+            row("8002500", "50000000", "150", "highway=cycleway surface=asphalt"),
+        ];
+        let spans = build_attribute_spans(&route, &rows, 398.0);
+        assert_eq!(spans.len(), 3);
+        assert_eq!((spans[0].start_dist_m, spans[0].end_dist_m, spans[0].surface.as_str()), (0.0, 100.0, "asphalt"));
+        assert_eq!((spans[1].start_dist_m, spans[1].end_dist_m, spans[1].surface.as_str()), (100.0, 248.0, "gravel"));
+        assert_eq!((spans[2].start_dist_m, spans[2].end_dist_m, spans[2].surface.as_str()), (248.0, 398.0, "asphalt"));
     }
 }

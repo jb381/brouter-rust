@@ -132,6 +132,25 @@ struct SelectionStats {
     has_ele: bool,
 }
 
+fn zero_safe_grade(pct: f64) -> f64 {
+    if pct.abs() < 0.05 { 0.0 } else { pct }
+}
+
+fn format_selection_summary(stats: SelectionStats) -> String {
+    let loss_rounded = stats.loss_m.round() as i32;
+    let loss = if loss_rounded == 0 {
+        "0 m".to_owned()
+    } else {
+        format!("-{loss_rounded} m")
+    };
+    format!(
+        "+{:.0} m · {loss} · avg {:.1}% · max {:.1}%",
+        stats.gain_m,
+        zero_safe_grade(stats.avg_grade_pct),
+        zero_safe_grade(stats.max_grade_pct),
+    )
+}
+
 fn compute_selection_stats(points: &[RoutePoint], start: f64, end: f64) -> Option<SelectionStats> {
     if points.len() < 2 || start.partial_cmp(&end) != Some(std::cmp::Ordering::Less) {
         return None;
@@ -141,9 +160,14 @@ fn compute_selection_stats(points: &[RoutePoint], start: f64, end: f64) -> Optio
     if len < 2 {
         return None;
     }
+    // Match BRouter's 10 m hysteresis buffer (`recalc_stats_with_filter` in brouter-core)
+    // so full-route selection gain agrees with the header's filtered Ascent.
+    const ELE_FILTER_M: f64 = 10.0;
     let dist_m = end - start;
     let mut gain_m = 0.0f64;
     let mut loss_m = 0.0f64;
+    let mut up_buf = 0.0f64;
+    let mut down_buf = 0.0f64;
     let mut max_grade_pct = 0.0f64;
     let mut has_ele = false;
     for i in 0..len {
@@ -156,15 +180,24 @@ fn compute_selection_stats(points: &[RoutePoint], start: f64, end: f64) -> Optio
         {
             has_ele = true;
             let de = e1 - e0;
-            if de > 0.0 {
-                gain_m += de;
-            } else {
-                loss_m -= de;
+            up_buf += de;
+            if up_buf > 0.0 {
+                gain_m += up_buf;
+                up_buf = 0.0;
+            } else if up_buf < -ELE_FILTER_M {
+                up_buf = -ELE_FILTER_M;
+            }
+            down_buf -= de;
+            if down_buf > 0.0 {
+                loss_m += down_buf;
+                down_buf = 0.0;
+            } else if down_buf < -ELE_FILTER_M {
+                down_buf = -ELE_FILTER_M;
             }
         }
     }
     let avg_grade_pct = match (profile[0].ele, profile[len - 1].ele) {
-        (Some(e0), Some(e1)) if dist_m > 0.0 => (e1 - e0) / dist_m * 100.0,
+        (Some(e0), Some(e1)) if dist_m > 0.0 => zero_safe_grade((e1 - e0) / dist_m * 100.0),
         _ => 0.0,
     };
     Some(SelectionStats {
@@ -172,7 +205,7 @@ fn compute_selection_stats(points: &[RoutePoint], start: f64, end: f64) -> Optio
         gain_m,
         loss_m,
         avg_grade_pct,
-        max_grade_pct,
+        max_grade_pct: zero_safe_grade(max_grade_pct),
         has_ele,
     })
 }
@@ -305,6 +338,7 @@ fn climb_picker<F: Fn() + Copy + 'static>(
     climbs: &[Climb],
     state: UiState,
     selection: RwSignal<Option<Selection>>,
+    selection_announcement: RwSignal<String>,
     zoom: RwSignal<Option<(f64, f64)>>,
     cancel_pointer_raf: F,
 ) -> impl IntoView + use<F> {
@@ -335,6 +369,18 @@ fn climb_picker<F: Fn() + Copy + 'static>(
             end: climb.end_m,
             climb: Some(index),
         }));
+        if let Some(stats) = compute_selection_stats(&route.points, climb.start_m, climb.end_m) {
+            let msg = if stats.has_ele {
+                format!(
+                    "Selected {}: {}",
+                    format_distance(stats.dist_m.round() as i32),
+                    format_selection_summary(stats),
+                )
+            } else {
+                format!("Selected {}", format_distance(stats.dist_m.round() as i32))
+            };
+            selection_announcement.set(msg);
+        }
         map_bridge::set_route_selection(
             track_index(&route.points, climb.start_m),
             track_index(&route.points, climb.end_m),
@@ -415,6 +461,18 @@ pub fn ElevationChart(
 
     let drag = StoredValue::new(None::<Drag>);
     let selection = RwSignal::new(None::<Selection>);
+    let selection_announcement = RwSignal::new(String::new());
+    let announce_selection = move |points: &[RoutePoint], start: f64, end: f64| {
+        if let Some(stats) = compute_selection_stats(points, start, end) {
+            let dist = format_distance(stats.dist_m.round() as i32);
+            let msg = if stats.has_ele {
+                format!("Selected {dist}: {}", format_selection_summary(stats))
+            } else {
+                format!("Selected {dist}")
+            };
+            let _ = selection_announcement.try_set(msg);
+        }
+    };
     let pending_pointer = StoredValue::new_local(None::<PendingPointerUpdate>);
     let pointer_raf = StoredValue::new_local(
         None::<leptos::leptos_dom::helpers::AnimationFrameRequestHandle>,
@@ -474,6 +532,9 @@ pub fn ElevationChart(
         if selection.try_get_untracked() != Some(None) {
             let _ = selection.try_set(None);
         }
+        if selection_announcement.try_with_untracked(String::is_empty) == Some(false) {
+            let _ = selection_announcement.try_set(String::new());
+        }
         map_bridge::set_route_selection(0.0, 0.0, false);
     };
     Effect::new(move |_| {
@@ -508,6 +569,9 @@ pub fn ElevationChart(
 
     view! {
         <section hidden=move || state.route.read().is_none() class="elevation-drawer" class:elevation-collapsed=move || !state.elevation_open.get()>
+            <span class="visually-hidden" role="status" aria-live="polite">
+                {move || selection_announcement.get()}
+            </span>
             <div class="elevation-header">
                 <div class="elevation-header-left" role="group" aria-label="Route tools">
                     <button class="ride-shortcut" aria-controls="planner"
@@ -660,7 +724,7 @@ pub fn ElevationChart(
 
                 let zoom = RwSignal::new(None::<(f64, f64)>);
                 let picker = (!route.climbs.is_empty())
-                    .then(|| climb_picker(&route.climbs, state, selection, zoom, cancel_pointer_raf));
+                    .then(|| climb_picker(&route.climbs, state, selection, selection_announcement, zoom, cancel_pointer_raf));
 
                 let chart = move || {
                     let route = state.route.read_untracked();
@@ -775,6 +839,7 @@ pub fn ElevationChart(
                                     end,
                                     climb: None,
                                 }));
+                                announce_selection(points, start, end);
                                 map_bridge::set_route_selection(start_idx, end_idx, true);
                             } else {
                                 schedule_pointer_update(PendingPointerUpdate::Selection {
@@ -1063,20 +1128,9 @@ pub fn ElevationChart(
                                             if !stats.has_ele {
                                                 return None;
                                             }
-                                            let visible_text = format!(
-                                                "+{:.0} m · -{:.0} m · avg {:.1}% · max {:.1}%",
-                                                stats.gain_m,
-                                                stats.loss_m,
-                                                stats.avg_grade_pct,
-                                                stats.max_grade_pct,
-                                            );
-                                            let spoken = format!(
-                                                "Selected {}: {visible_text}",
-                                                format_distance(stats.dist_m.round() as i32),
-                                            );
                                             Some(view! {
-                                                <span class="ele-selection-stats" role="status" aria-live="polite" aria-label=spoken>
-                                                    {visible_text}
+                                                <span class="ele-selection-stats">
+                                                    {format_selection_summary(stats)}
                                                 </span>
                                             })
                                         })}
@@ -1249,11 +1303,38 @@ mod tests {
         let stats = compute_selection_stats(&points, 250.0, 1250.0).unwrap();
         assert_eq!(stats.dist_m, 1000.0);
         assert!(stats.has_ele);
-        // Start interpolated = 125 m; 500 = 150 (+25); 1000 = 120 (-30); end = 145 (+25)
-        assert!((stats.gain_m - 50.0).abs() < 1e-6);
-        assert!((stats.loss_m - 30.0).abs() < 1e-6);
+        // Start interpolated = 125 m; 500 = 150 (+25); 1000 = 120 (-30, 10 m buffer => 20 loss);
+        // end = 145 (+25, 10 m buffer => 15 gain)
+        assert!((stats.gain_m - 40.0).abs() < 1e-6);
+        assert!((stats.loss_m - 20.0).abs() < 1e-6);
         assert!((stats.avg_grade_pct - 2.0).abs() < 1e-6);
         assert!((stats.max_grade_pct - 10.0).abs() < 1e-6);
         assert!(compute_selection_stats(&points, 500.0, 500.0).is_none());
+
+        // Flat 4 m oscillation does not accumulate spurious gain or loss.
+        let flat: Vec<RoutePoint> = (0..20)
+            .map(|i| RoutePoint {
+                lon: 0.0,
+                lat: 0.0,
+                ele: Some(if i % 2 == 0 { 100.0 } else { 104.0 }),
+                cum_dist_m: i as f64 * 100.0,
+                grade_pct: if i == 0 { -0.02 } else { 0.0 },
+            })
+            .collect();
+        let flat_stats = compute_selection_stats(&flat, 0.0, 1900.0).unwrap();
+        assert!((flat_stats.gain_m - 4.0).abs() < 1e-6);
+        assert!(flat_stats.loss_m.abs() < 1e-6);
+        assert_eq!(format_selection_summary(flat_stats), "+4 m · 0 m · avg 0.2% · max 0.0%");
+
+        // Zero-safe formatting suppresses -0.0% and -0 m.
+        let tiny_down = SelectionStats {
+            dist_m: 1000.0,
+            gain_m: 0.0,
+            loss_m: 0.2,
+            avg_grade_pct: -0.02,
+            max_grade_pct: -0.04,
+            has_ele: true,
+        };
+        assert_eq!(format_selection_summary(tiny_down), "+0 m · 0 m · avg 0.0% · max 0.0%");
     }
 }
