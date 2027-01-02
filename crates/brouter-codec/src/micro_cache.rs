@@ -309,6 +309,9 @@ fn decode_micro_cache_inner<V: MicroCacheVisitor>(
                 let mut count = i32::try_from(trans_count_u32 + 1).map_err(|_| {
                     CodecError::CorruptData("transfer node count exceeds i32 range".into())
                 })?;
+                // Max bits per transfer node: 2 * (30 + 61 + 1) + (24 + 61 + 1) = 270.
+                // Skip per-node bounds checks when enough bits remain for the worst case.
+                let fast_transfer = remaining_bits >= trans_count.saturating_mul(270);
                 for _ in 0..trans_count {
                     let dlon = bc.decode_predicted_value(dlon_rem / count);
                     let dlat = bc.decode_predicted_value(dlat_rem / count);
@@ -316,7 +319,7 @@ fn decode_micro_cache_inner<V: MicroCacheVisitor>(
                     dlat_rem = dlat_rem.wrapping_sub(dlat);
                     count -= 1;
                     let ele_diff = trans_ele_diff.decode_signed(&mut bc);
-                    if bc.bit_position() > max_bits {
+                    if !fast_transfer && bc.bit_position() > max_bits {
                         return Err(CodecError::CorruptData(
                             "truncated micro-cache bit stream".into(),
                         ));
