@@ -392,15 +392,12 @@ test("measures boot, online routing, elevation hover, offline WASM & canvas/over
   const rerouteResource = await getLatestRouteResource(page);
   const rerouteNetworkMs = rerouteResource ? rerouteResource.duration : 0;
 
-  // Quick multi-sample warm reroutes (always ends on `fastbike` to preserve state).
-  const warmRerouteCycle = ["trekking", "gravel", "fastbike"];
-  const warmRerouteSamples = [];
+  // Quick multi-sample warm reroutes using remaining uncached built-in profiles,
+  // then return to `fastbike` (served from the client-side route cache) to preserve state.
+  const freshWarmProfiles = ["gravel", "vibepacking"];
+  const warmRerouteSamples = [rerouteMs];
   let prevRerouteText = rerouteDistText;
-  for (let i = 0; i < quickSamples; i += 1) {
-    const profile =
-      i === quickSamples - 1
-        ? "fastbike"
-        : warmRerouteCycle[i % (warmRerouteCycle.length - 1)];
+  for (const profile of freshWarmProfiles.slice(0, Math.max(1, quickSamples - 1))) {
     const warmPromise = page.waitForResponse((response) => {
       if (!isRouteResponse(response)) return false;
       try {
@@ -421,6 +418,9 @@ test("measures boot, online routing, elevation hover, offline WASM & canvas/over
     await waitForRafs(page, 2);
     warmRerouteSamples.push(round2(performance.now() - tWarmReroute0));
   }
+  await page.locator(".nav-profile-select").selectOption("fastbike");
+  await waitForUpdatedRouteSummary(page, prevRerouteText, rerouteExpectedDist);
+  await waitForRafs(page, 2);
   const rerouteWarmStats = summarizeSamples(warmRerouteSamples);
   samples["online_routing.reroute_warm_ms"] = warmRerouteSamples;
 
