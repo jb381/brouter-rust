@@ -469,6 +469,39 @@ mod native {
         }
     }
 
+    /// Number of cache-line-padded stat stripes for concurrent `RwLock` read hits.
+    const DEFAULT_STAT_STRIPES: usize = 16;
+
+    static NEXT_STAT_STRIPE: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+    std::thread_local! {
+        static STAT_STRIPE: usize = NEXT_STAT_STRIPE.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Cache-line-padded per-thread counter stripe so concurrent `RwLock` read hits never bounce
+    /// a shared cache line across cores.
+    #[repr(align(64))]
+    #[derive(Debug)]
+    struct StatStripe {
+        hits: AtomicU64,
+        misses: AtomicU64,
+    }
+
+    /// Snapshot of the cross-request decoded micro-tile SIEVE cache occupancy and counters.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct TileCacheStats {
+        /// Number of decoded micro-tiles currently resident in the cache.
+        pub entries: usize,
+        /// Total budgeted bytes currently occupied by cached tiles and slot overhead.
+        pub used_bytes: usize,
+        /// Cumulative cache lookups served from memory.
+        pub hits: u64,
+        /// Cumulative cache lookups that missed and required decoding from `.rd5`.
+        pub misses: u64,
+        /// Cumulative tile slots evicted to satisfy the byte budget.
+        pub evictions: u64,
+    }
+
     #[derive(Debug)]
     struct TileSlot {
         key: PackedTileKey,
@@ -491,6 +524,7 @@ mod native {
         head: u32,
         tail: u32,
         hand: u32,
+        evictions: u64,
     }
 
     impl TileShard {
@@ -504,6 +538,7 @@ mod native {
                 head: EMPTY_SLOT,
                 tail: EMPTY_SLOT,
                 hand: EMPTY_SLOT,
+                evictions: 0,
             }
         }
 
@@ -576,6 +611,7 @@ mod native {
                     self.index.remove(&removed.key);
                     self.used_bytes = self.used_bytes.saturating_sub(removed.bytes);
                     self.free.push(cursor);
+                    self.evictions = self.evictions.saturating_add(1);
                     return true;
                 }
                 cursor = if slot.prev == EMPTY_SLOT {
@@ -656,6 +692,8 @@ mod native {
     struct ShardedTileClock {
         shards: Box<[PaddedShard]>,
         shard_mask: usize,
+        stripes: Box<[StatStripe]>,
+        stripe_mask: usize,
     }
 
     impl ShardedTileClock {
@@ -675,9 +713,19 @@ mod native {
                 .map(|i| PaddedShard(RwLock::new(TileShard::new(base + usize::from(i < rem)))))
                 .collect::<Vec<_>>()
                 .into_boxed_slice();
+            let stripe_count = if count > 1 { DEFAULT_STAT_STRIPES } else { 1 };
+            let stripes = (0..stripe_count)
+                .map(|_| StatStripe {
+                    hits: AtomicU64::new(0),
+                    misses: AtomicU64::new(0),
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice();
             Self {
                 shards,
                 shard_mask: count - 1,
+                stripes,
+                stripe_mask: stripe_count - 1,
             }
         }
 
@@ -689,8 +737,17 @@ mod native {
 
         #[inline]
         fn get(&self, key: PackedTileKey, owner_id: u64) -> Option<Arc<DecodedTile>> {
-            let shard = self.shard_for(key).read().ok()?;
-            shard.get(key, owner_id)
+            let hit = {
+                let shard = self.shard_for(key).read().ok()?;
+                shard.get(key, owner_id)
+            };
+            let stripe_idx = STAT_STRIPE.with(|&i| i) & self.stripe_mask;
+            if hit.is_some() {
+                self.stripes[stripe_idx].hits.fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.stripes[stripe_idx].misses.fetch_add(1, Ordering::Relaxed);
+            }
+            hit
         }
 
         #[inline]
@@ -710,20 +767,30 @@ mod native {
             }
         }
 
-        #[cfg(test)]
-        fn total_entries(&self) -> usize {
-            self.shards
-                .iter()
-                .map(|s| s.0.read().map(|g| g.index.len()).unwrap_or(0))
-                .sum()
-        }
-
-        #[cfg(test)]
-        fn total_used_bytes(&self) -> usize {
-            self.shards
-                .iter()
-                .map(|s| s.0.read().map(|g| g.used_bytes).unwrap_or(0))
-                .sum()
+        fn stats(&self) -> TileCacheStats {
+            let mut entries = 0usize;
+            let mut used_bytes = 0usize;
+            let mut evictions = 0u64;
+            for shard in &self.shards {
+                if let Ok(guard) = shard.0.read() {
+                    entries += guard.index.len();
+                    used_bytes += guard.used_bytes;
+                    evictions = evictions.saturating_add(guard.evictions);
+                }
+            }
+            let mut hits = 0u64;
+            let mut misses = 0u64;
+            for stripe in &self.stripes {
+                hits = hits.saturating_add(stripe.hits.load(Ordering::Relaxed));
+                misses = misses.saturating_add(stripe.misses.load(Ordering::Relaxed));
+            }
+            TileCacheStats {
+                entries,
+                used_bytes,
+                hits,
+                misses,
+                evictions,
+            }
         }
     }
 
@@ -1017,11 +1084,13 @@ mod native {
             &self.primary_dir
         }
 
-        #[cfg(test)]
-        pub(super) fn tile_cache_stats(&self) -> (usize, usize) {
+        /// Returns a snapshot of decoded micro-tile cache occupancy and cumulative hit/miss/eviction counters.
+        ///
+        /// Returns all zeroes when micro-tile caching is disabled (`with_tile_cache_bytes(0)`).
+        pub fn tile_cache_stats(&self) -> TileCacheStats {
             self.tile_cache
                 .as_ref()
-                .map_or((0, 0), |c| (c.total_entries(), c.total_used_bytes()))
+                .map_or_else(TileCacheStats::default, |c| c.stats())
         }
 
         fn stamp_from_meta(path: PathBuf, meta: &std::fs::Metadata) -> FileStamp {
@@ -1374,7 +1443,7 @@ mod native {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use native::{FileSegmentReader, FileSegmentSource};
+pub use native::{FileSegmentReader, FileSegmentSource, TileCacheStats};
 
 #[cfg(test)]
 mod tests {
@@ -1526,7 +1595,7 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert_eq!(src.tile_cache_stats(), (0, 0));
+        assert_eq!(src.tile_cache_stats(), TileCacheStats::default());
 
         // Out-of-bounds sub-tile must still return CorruptFile error
         assert!(matches!(
@@ -1539,8 +1608,13 @@ mod tests {
             let p = src.read_tile(&old_osmf, sub).unwrap().unwrap();
             assert_eq!(p.node_count(), 1 + sub);
         }
-        let (entries, used) = src.tile_cache_stats();
-        assert!(entries > 0 && used <= 1024, "entries={entries} used={used}");
+        let stats = src.tile_cache_stats();
+        assert!(
+            stats.entries > 0 && stats.used_bytes <= 1024,
+            "entries={} used={}",
+            stats.entries,
+            stats.used_bytes
+        );
 
         // Atomically replace segment file on disk with different length/content
         let tmp_path = dir.join("E0_N0.rd5.tmp");
@@ -1629,7 +1703,10 @@ mod tests {
         read(4); // evicts tile 0
         read(1); // uses tile 1 again
         read(5); // must evict a tile that was not used since, not tile 1
-        assert_eq!(source.tile_cache_stats(), (4, 4 * size));
+        assert_eq!(
+            (source.tile_cache_stats().entries, source.tile_cache_stats().used_bytes),
+            (4, 4 * size)
+        );
         assert!(Arc::ptr_eq(&first[1], &read(1)), "the tile in use was evicted");
         assert!(Arc::ptr_eq(&first[3], &read(3)), "more than needed was evicted");
         assert!(!Arc::ptr_eq(&first[2], &read(2)), "the unused tile is still cached");
@@ -1659,10 +1736,76 @@ mod tests {
             assert_eq!(t.node_count(), 100);
         }
 
-        assert_eq!(source.tile_cache_stats(), (4, 4 * size));
+        let stats = source.tile_cache_stats();
+        assert_eq!((stats.entries, stats.used_bytes), (4, 4 * size));
         assert!(
             Arc::ptr_eq(&hot, &read(0)),
             "hot tile should survive a burst of one-hit scans under SIEVE"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn tile_cache_stats_tracks_hits_misses_and_evictions() {
+        let dir = tiles_of_sizes("stats", &[100; 4]);
+        let base = FileSegmentSource::new(&dir);
+        let file = base.open_osm_file(180, 90, None).unwrap().unwrap();
+        let size = file.read_tile(0).unwrap().unwrap().memory_bytes() + SLOT_BYTES;
+
+        // Disabled cache reports zeroes for all occupancy and counter fields.
+        let disabled = base.clone().with_tile_cache_bytes(0);
+        let _ = disabled.read_tile(&file, 0).unwrap().unwrap();
+        assert_eq!(disabled.tile_cache_stats(), TileCacheStats::default());
+
+        // Room for two equal tiles so reading four forces two evictions.
+        let source = base.with_tile_cache_bytes(2 * size);
+        let read = |sub| source.read_tile(&file, sub).unwrap();
+
+        // Empty sub-tile skips the cache completely.
+        assert!(read(1023).is_none());
+        assert_eq!(source.tile_cache_stats(), TileCacheStats::default());
+
+        // Two cold misses fill the cache.
+        let _ = read(0).unwrap();
+        let _ = read(1).unwrap();
+        assert_eq!(
+            source.tile_cache_stats(),
+            TileCacheStats {
+                entries: 2,
+                used_bytes: 2 * size,
+                hits: 0,
+                misses: 2,
+                evictions: 0,
+            }
+        );
+
+        // Two repeat reads hit without evicting.
+        let _ = read(0).unwrap();
+        let _ = read(1).unwrap();
+        assert_eq!(
+            source.tile_cache_stats(),
+            TileCacheStats {
+                entries: 2,
+                used_bytes: 2 * size,
+                hits: 2,
+                misses: 2,
+                evictions: 0,
+            }
+        );
+
+        // Reading two more tiles evicts the two resident ones.
+        let _ = read(2).unwrap();
+        let _ = read(3).unwrap();
+        assert_eq!(
+            source.tile_cache_stats(),
+            TileCacheStats {
+                entries: 2,
+                used_bytes: 2 * size,
+                hits: 2,
+                misses: 4,
+                evictions: 2,
+            }
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1700,9 +1843,9 @@ mod tests {
             }
         });
 
-        let (entries, used) = source.tile_cache_stats();
-        assert!(entries > 0 && entries <= 6, "entries={entries}");
-        assert!(used <= budget, "used={used} budget={budget}");
+        let stats = source.tile_cache_stats();
+        assert!(stats.entries > 0 && stats.entries <= 6, "entries={}", stats.entries);
+        assert!(stats.used_bytes <= budget, "used={} budget={budget}", stats.used_bytes);
         // Verify pointers remain valid after contention.
         assert_eq!(hot0.node_count(), 100);
         assert_eq!(hot1.node_count(), 100);
@@ -1731,13 +1874,14 @@ mod tests {
                 let read = || source.read_tile(&file, sub).unwrap().unwrap();
                 let tile = read();
                 assert!(Arc::ptr_eq(&tile, &read()), "tile {sub} not cached within {budget}");
-                let (entries, used) = source.tile_cache_stats();
-                assert!(used <= budget, "{used} bytes cached, budget {budget}");
-                assert!(entries > 0);
+                let stats = source.tile_cache_stats();
+                assert!(stats.used_bytes <= budget, "{} bytes cached, budget {budget}", stats.used_bytes);
+                assert!(stats.entries > 0);
             }
             if budget >= 16 << 20 {
                 let all = (sizes.len(), sizes.iter().sum());
-                assert_eq!(source.tile_cache_stats(), all, "budget {budget}");
+                let stats = source.tile_cache_stats();
+                assert_eq!((stats.entries, stats.used_bytes), all, "budget {budget}");
             }
         }
         std::fs::remove_dir_all(dir).unwrap();

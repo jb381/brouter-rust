@@ -11,6 +11,10 @@ description = "BRouter HTTP routing server (Axum) and unified CLI"
 name = "brouter"
 path = "src/main.rs"
 
+[features]
+# Opt-in deterministic allocation, allocated-byte, and peak-live-heap counters in `examples/route_suite.rs`.
+alloc-stats = []
+
 [dependencies]
 brouter-util.workspace = true
 brouter-expressions.workspace = true

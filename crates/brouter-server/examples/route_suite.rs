@@ -21,12 +21,15 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use brouter_core::{EngineMode, OsmTrack, OutputFormat, RoutingEngine, format_track};
-use brouter_mapaccess::{FileSegmentSource, SegmentSource};
+use brouter_mapaccess::{
+    DecodedTile, FileSegmentSource, OsmFile, PhysicalFile, Result as MapResult, SegmentBounds,
+    SegmentReader, SegmentSource, TileCacheStats,
+};
 use brouter_server::ProfileStore;
 use brouter_server::bench_stats::{
     DEFAULT_THRESHOLD_PCT, LatencyComparison, LatencyStats, MemorySnapshot, RssSampler, Verdict,
@@ -38,9 +41,168 @@ use brouter_util::distance;
 use clap::Parser;
 use serde::{Deserialize, Serialize};
 
-// Same allocator as the `brouter` binary.
+// Same allocator as the `brouter` binary unless deterministic allocation stats are enabled.
+#[cfg(not(feature = "alloc-stats"))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+#[cfg(feature = "alloc-stats")]
+#[global_allocator]
+static PEAK: peakmem_alloc::PeakMemAlloc<&stats_alloc::StatsAlloc<std::alloc::System>> =
+    peakmem_alloc::PeakMemAlloc::new(&stats_alloc::INSTRUMENTED_SYSTEM);
+
+/// Thread-safe tile I/O and cache-counter accumulator used for `cold-source` runs.
+#[derive(Debug, Default)]
+struct TileIoTotals {
+    tiles_read: AtomicU64,
+    bytes_read: AtomicU64,
+    cache_hits: AtomicU64,
+    cache_misses: AtomicU64,
+    cache_evictions: AtomicU64,
+}
+
+impl TileIoTotals {
+    fn record(&self, tiles_read: u64, bytes_read: u64, cache: TileCacheStats) {
+        self.tiles_read.fetch_add(tiles_read, Ordering::Relaxed);
+        self.bytes_read.fetch_add(bytes_read, Ordering::Relaxed);
+        self.cache_hits.fetch_add(cache.hits, Ordering::Relaxed);
+        self.cache_misses.fetch_add(cache.misses, Ordering::Relaxed);
+        self.cache_evictions
+            .fetch_add(cache.evictions, Ordering::Relaxed);
+    }
+
+    fn summary(&self) -> TileIoSummary {
+        let hits = self.cache_hits.load(Ordering::Relaxed);
+        let misses = self.cache_misses.load(Ordering::Relaxed);
+        TileIoSummary::from_counts(
+            self.tiles_read.load(Ordering::Relaxed),
+            self.bytes_read.load(Ordering::Relaxed),
+            hits,
+            misses,
+            self.cache_evictions.load(Ordering::Relaxed),
+            0,
+            0,
+        )
+    }
+}
+
+/// Wraps `FileSegmentSource` to count non-empty tile requests and their compressed `.rd5` byte
+/// sizes while forwarding all header/index/listing methods unchanged.
+#[derive(Debug)]
+struct CountingSegmentSource {
+    inner: FileSegmentSource,
+    tiles_read: AtomicU64,
+    bytes_read: AtomicU64,
+}
+
+impl CountingSegmentSource {
+    fn new(inner: FileSegmentSource) -> Self {
+        Self {
+            inner,
+            tiles_read: AtomicU64::new(0),
+            bytes_read: AtomicU64::new(0),
+        }
+    }
+
+    fn reset_io_counters(&self) {
+        self.tiles_read.store(0, Ordering::Relaxed);
+        self.bytes_read.store(0, Ordering::Relaxed);
+    }
+
+    fn io_counts(&self) -> (u64, u64) {
+        (
+            self.tiles_read.load(Ordering::Relaxed),
+            self.bytes_read.load(Ordering::Relaxed),
+        )
+    }
+
+    fn tile_cache_stats(&self) -> TileCacheStats {
+        self.inner.tile_cache_stats()
+    }
+}
+
+impl SegmentSource for CountingSegmentSource {
+    fn open_segment(&self, base_name: &str) -> MapResult<Option<Arc<dyn SegmentReader>>> {
+        self.inner.open_segment(base_name)
+    }
+
+    fn list_segments(&self) -> Vec<SegmentBounds> {
+        self.inner.list_segments()
+    }
+
+    fn list_segments_cached(&self) -> (Arc<[SegmentBounds]>, Option<u64>) {
+        self.inner.list_segments_cached()
+    }
+
+    fn try_list_segments_cached(&self) -> Option<(Arc<[SegmentBounds]>, u64)> {
+        self.inner.try_list_segments_cached()
+    }
+
+    fn open_physical_file(
+        &self,
+        base_name: &str,
+        expected_lookup_version: Option<i16>,
+    ) -> MapResult<Option<Arc<PhysicalFile>>> {
+        self.inner
+            .open_physical_file(base_name, expected_lookup_version)
+    }
+
+    fn open_osm_file(
+        &self,
+        lon_degree: i32,
+        lat_degree: i32,
+        expected_lookup_version: Option<i16>,
+    ) -> MapResult<Option<Arc<OsmFile>>> {
+        self.inner
+            .open_osm_file(lon_degree, lat_degree, expected_lookup_version)
+    }
+
+    fn read_tile(&self, osmf: &Arc<OsmFile>, sub_idx: usize) -> MapResult<Option<Arc<DecodedTile>>> {
+        if let Some((_, size)) = osmf.sub_tile_range(sub_idx)? {
+            self.tiles_read.fetch_add(1, Ordering::Relaxed);
+            self.bytes_read.fetch_add(size as u64, Ordering::Relaxed);
+        }
+        self.inner.read_tile(osmf, sub_idx)
+    }
+}
+
+#[cfg(feature = "alloc-stats")]
+fn stats_alloc_counts(
+    before: stats_alloc::Stats,
+    after: stats_alloc::Stats,
+) -> (u64, u64) {
+    let allocations = (after.allocations + after.reallocations)
+        .saturating_sub(before.allocations + before.reallocations) as u64;
+    let allocated_bytes = after.bytes_allocated.saturating_sub(before.bytes_allocated) as u64;
+    (allocations, allocated_bytes)
+}
+
+#[cfg(feature = "alloc-stats")]
+fn measure_route_alloc<T>(enabled: bool, f: impl FnOnce() -> T) -> (T, Option<RouteAllocStats>) {
+    use peakmem_alloc::PeakMemAllocTrait;
+    if !enabled {
+        return (f(), None);
+    }
+    PEAK.reset_peak_memory();
+    let before = stats_alloc::INSTRUMENTED_SYSTEM.stats();
+    let out = f();
+    let after = stats_alloc::INSTRUMENTED_SYSTEM.stats();
+    let (allocations, allocated_bytes) = stats_alloc_counts(before, after);
+    let peak_live_bytes = PEAK.get_peak_memory() as u64;
+    (
+        out,
+        Some(RouteAllocStats {
+            allocations,
+            allocated_bytes,
+            peak_live_bytes,
+        }),
+    )
+}
+
+#[cfg(not(feature = "alloc-stats"))]
+fn measure_route_alloc<T>(_enabled: bool, f: impl FnOnce() -> T) -> (T, Option<RouteAllocStats>) {
+    (f(), None)
+}
 
 const REPORT_SCHEMA_VERSION: u32 = 2;
 
@@ -285,6 +447,114 @@ struct StageTimes {
     total_ms: f64,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct RouteAllocStats {
+    allocations: u64,
+    allocated_bytes: u64,
+    peak_live_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct AllocSummary {
+    total_allocations: u64,
+    total_allocated_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_peak_live_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    median_allocated_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    median_peak_live_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct TileIoSummary {
+    tiles_read: u64,
+    bytes_read: u64,
+    tile_cache_hits: u64,
+    tile_cache_misses: u64,
+    tile_cache_evictions: u64,
+    tile_cache_entries: usize,
+    tile_cache_used_bytes: usize,
+    tile_cache_hit_rate_pct: f64,
+}
+
+impl TileIoSummary {
+    fn from_counts(
+        tiles_read: u64,
+        bytes_read: u64,
+        tile_cache_hits: u64,
+        tile_cache_misses: u64,
+        tile_cache_evictions: u64,
+        tile_cache_entries: usize,
+        tile_cache_used_bytes: usize,
+    ) -> Self {
+        let lookups = tile_cache_hits.saturating_add(tile_cache_misses);
+        let tile_cache_hit_rate_pct = if lookups > 0 {
+            round2(tile_cache_hits as f64 * 100.0 / lookups as f64)
+        } else {
+            0.0
+        };
+        Self {
+            tiles_read,
+            bytes_read,
+            tile_cache_hits,
+            tile_cache_misses,
+            tile_cache_evictions,
+            tile_cache_entries,
+            tile_cache_used_bytes,
+            tile_cache_hit_rate_pct,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct CountDelta {
+    baseline: u64,
+    candidate: u64,
+    delta: i128,
+    delta_pct: f64,
+}
+
+impl CountDelta {
+    fn new(baseline: u64, candidate: u64) -> Self {
+        let delta = i128::from(candidate) - i128::from(baseline);
+        let delta_pct = if baseline > 0 {
+            round2(delta as f64 * 100.0 / baseline as f64)
+        } else {
+            0.0
+        };
+        Self {
+            baseline,
+            candidate,
+            delta,
+            delta_pct,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct TileIoComparison {
+    tiles_read: CountDelta,
+    bytes_read: CountDelta,
+    tile_cache_hits: CountDelta,
+    tile_cache_misses: CountDelta,
+    tile_cache_evictions: CountDelta,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct AllocComparison {
+    total_allocations: CountDelta,
+    total_allocated_bytes: CountDelta,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_peak_live_bytes: Option<CountDelta>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct RouteResult {
@@ -320,6 +590,8 @@ struct RouteResult {
     formatted_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     geometry_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    alloc: Option<RouteAllocStats>,
 }
 
 impl RouteResult {
@@ -361,6 +633,7 @@ impl RouteResult {
             output_bytes: 0,
             formatted_sha256: None,
             geometry_sha256: None,
+            alloc: None,
         }
     }
 }
@@ -408,6 +681,10 @@ struct SuiteReport {
     rss_mib: f64,
     hwm_mib: f64,
     memory: MemorySnapshot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tile_io: Option<TileIoSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    alloc: Option<AllocSummary>,
     overall: LatencyStats,
     by_category: BTreeMap<String, LatencyStats>,
     by_profile: BTreeMap<String, LatencyStats>,
@@ -429,6 +706,8 @@ struct LoadedReport {
     tile_cache_mib: usize,
     wall_time_secs: f64,
     routes_per_sec: f64,
+    tile_io: Option<TileIoSummary>,
+    alloc: Option<AllocSummary>,
     overall: LatencyStats,
     by_category: BTreeMap<String, LatencyStats>,
     by_profile: BTreeMap<String, LatencyStats>,
@@ -496,6 +775,10 @@ struct ComparisonReport {
     by_profile: BTreeMap<String, LatencyComparison>,
     top_regressions: Vec<RouteDelta>,
     top_improvements: Vec<RouteDelta>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tile_io: Option<TileIoComparison>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    alloc: Option<AllocComparison>,
 }
 
 /// Looks up a preset of the suite by name or alias. Returns its name and the route ids, or `None`
@@ -892,12 +1175,14 @@ fn canonical_track_geometry(track: &OsmTrack) -> String {
 #[derive(Clone, Copy)]
 struct ExecEnv<'a> {
     shared_source: Option<&'a Arc<dyn SegmentSource>>,
+    cold_io_totals: Option<&'a TileIoTotals>,
     segments_dir: &'a Path,
     fresh_cache_bytes: usize,
     profiles: &'a ProfileStore,
     timeout_ms: u64,
     hash_output: bool,
     leg_helper: bool,
+    measure_alloc: bool,
 }
 
 fn execute_case(
@@ -968,13 +1253,18 @@ fn execute_case(
         }
     };
 
-    let source: Arc<dyn SegmentSource> = match env.shared_source {
-        Some(shared) => Arc::clone(shared),
-        None => Arc::new(
-            FileSegmentSource::new(env.segments_dir)
-                .with_tile_cache_bytes(env.fresh_cache_bytes),
-        ),
-    };
+    let (source, fresh_counting): (Arc<dyn SegmentSource>, Option<Arc<CountingSegmentSource>>) =
+        match env.shared_source {
+            Some(shared) => (Arc::clone(shared), None),
+            None => {
+                let counting = Arc::new(CountingSegmentSource::new(
+                    FileSegmentSource::new(env.segments_dir)
+                        .with_tile_cache_bytes(env.fresh_cache_bytes),
+                ));
+                let dyn_src: Arc<dyn SegmentSource> = counting.clone();
+                (dyn_src, Some(counting))
+            }
+        };
     let mut engine = RoutingEngine::new(source, compiled);
     if env.leg_helper {
         engine = engine.with_leg_helper(Arc::new(|| Some(Box::new(()))));
@@ -994,7 +1284,7 @@ fn execute_case(
         },
     }
 
-    let outcome = match mode {
+    let (outcome, alloc) = measure_route_alloc(env.measure_alloc, || match mode {
         EngineMode::GetElev | EngineMode::GetInfo => {
             let route_started = Instant::now();
             let result = engine.route(&req);
@@ -1036,7 +1326,12 @@ fn execute_case(
                 },
             }
         }
-    };
+    });
+
+    if let (Some(counting), Some(totals)) = (&fresh_counting, env.cold_io_totals) {
+        let (tiles, bytes) = counting.io_counts();
+        totals.record(tiles, bytes, counting.tile_cache_stats());
+    }
 
     let (route_ms, format_ms, track_opt, formatted) = match outcome {
         StageOutcome::Ready {
@@ -1205,6 +1500,7 @@ fn execute_case(
         output_bytes: formatted.len(),
         formatted_sha256,
         geometry_sha256,
+        alloc,
     }
 }
 
@@ -1540,6 +1836,34 @@ fn build_comparison(
         0.0
     };
 
+    let tile_io = match (baseline.tile_io, current.tile_io) {
+        (Some(base), Some(cur)) => Some(TileIoComparison {
+            tiles_read: CountDelta::new(base.tiles_read, cur.tiles_read),
+            bytes_read: CountDelta::new(base.bytes_read, cur.bytes_read),
+            tile_cache_hits: CountDelta::new(base.tile_cache_hits, cur.tile_cache_hits),
+            tile_cache_misses: CountDelta::new(base.tile_cache_misses, cur.tile_cache_misses),
+            tile_cache_evictions: CountDelta::new(
+                base.tile_cache_evictions,
+                cur.tile_cache_evictions,
+            ),
+        }),
+        _ => None,
+    };
+    let alloc = match (baseline.alloc, current.alloc) {
+        (Some(base), Some(cur)) => Some(AllocComparison {
+            total_allocations: CountDelta::new(base.total_allocations, cur.total_allocations),
+            total_allocated_bytes: CountDelta::new(
+                base.total_allocated_bytes,
+                cur.total_allocated_bytes,
+            ),
+            max_peak_live_bytes: match (base.max_peak_live_bytes, cur.max_peak_live_bytes) {
+                (Some(b), Some(c)) => Some(CountDelta::new(b, c)),
+                _ => None,
+            },
+        }),
+        _ => None,
+    };
+
     let status_regression_count = status_regressions.len();
     let status_fix_count = status_fixes.len();
     ComparisonReport {
@@ -1562,6 +1886,8 @@ fn build_comparison(
         by_profile,
         top_regressions,
         top_improvements,
+        tile_io,
+        alloc,
     }
 }
 
@@ -1609,6 +1935,68 @@ fn print_comparison(cmp: &ComparisonReport) {
     }
     if !cmp.status_fixes.is_empty() {
         println!("Status fixes: {}", cmp.status_fixes.join(", "));
+    }
+
+    if let Some(io) = &cmp.tile_io {
+        println!("\n--- Deterministic Tile I/O & Cache ---");
+        println!(
+            "  tiles_read:           {} -> {} ({:+}, {:+.2}%)",
+            io.tiles_read.baseline,
+            io.tiles_read.candidate,
+            io.tiles_read.delta,
+            io.tiles_read.delta_pct
+        );
+        println!(
+            "  bytes_read:           {} -> {} ({:+}, {:+.2}%)",
+            io.bytes_read.baseline,
+            io.bytes_read.candidate,
+            io.bytes_read.delta,
+            io.bytes_read.delta_pct
+        );
+        println!(
+            "  tile_cache_hits:      {} -> {} ({:+}, {:+.2}%)",
+            io.tile_cache_hits.baseline,
+            io.tile_cache_hits.candidate,
+            io.tile_cache_hits.delta,
+            io.tile_cache_hits.delta_pct
+        );
+        println!(
+            "  tile_cache_misses:    {} -> {} ({:+}, {:+.2}%)",
+            io.tile_cache_misses.baseline,
+            io.tile_cache_misses.candidate,
+            io.tile_cache_misses.delta,
+            io.tile_cache_misses.delta_pct
+        );
+        println!(
+            "  tile_cache_evictions: {} -> {} ({:+}, {:+.2}%)",
+            io.tile_cache_evictions.baseline,
+            io.tile_cache_evictions.candidate,
+            io.tile_cache_evictions.delta,
+            io.tile_cache_evictions.delta_pct
+        );
+    }
+    if let Some(alloc) = &cmp.alloc {
+        println!("\n--- Deterministic Allocations ---");
+        println!(
+            "  total_allocations:     {} -> {} ({:+}, {:+.2}%)",
+            alloc.total_allocations.baseline,
+            alloc.total_allocations.candidate,
+            alloc.total_allocations.delta,
+            alloc.total_allocations.delta_pct
+        );
+        println!(
+            "  total_allocated_bytes: {} -> {} ({:+}, {:+.2}%)",
+            alloc.total_allocated_bytes.baseline,
+            alloc.total_allocated_bytes.candidate,
+            alloc.total_allocated_bytes.delta,
+            alloc.total_allocated_bytes.delta_pct
+        );
+        if let Some(peak) = &alloc.max_peak_live_bytes {
+            println!(
+                "  max_peak_live_bytes:   {} -> {} ({:+}, {:+.2}%)",
+                peak.baseline, peak.candidate, peak.delta, peak.delta_pct
+            );
+        }
     }
 
     if !cmp.by_category.is_empty() {
@@ -1787,6 +2175,49 @@ fn render_comparison_md(md: &mut String, cmp: &ComparisonReport) {
         md.push('\n');
     }
 
+    if let Some(io) = &cmp.tile_io {
+        md.push_str("### Deterministic Tile I/O & Cache\n\n");
+        md.push_str("| Metric | Baseline | Candidate | Δ | Δ % |\n|---|---:|---:|---:|---:|\n");
+        for (name, d) in [
+            ("tiles_read", io.tiles_read),
+            ("bytes_read", io.bytes_read),
+            ("tile_cache_hits", io.tile_cache_hits),
+            ("tile_cache_misses", io.tile_cache_misses),
+            ("tile_cache_evictions", io.tile_cache_evictions),
+        ] {
+            md.push_str(&format!(
+                "| `{name}` | {} | {} | {:+} | {:+.2}% |\n",
+                d.baseline, d.candidate, d.delta, d.delta_pct
+            ));
+        }
+        md.push('\n');
+    }
+    if let Some(alloc) = &cmp.alloc {
+        md.push_str("### Deterministic Allocations\n\n");
+        md.push_str("| Metric | Baseline | Candidate | Δ | Δ % |\n|---|---:|---:|---:|---:|\n");
+        md.push_str(&format!(
+            "| `total_allocations` | {} | {} | {:+} | {:+.2}% |\n",
+            alloc.total_allocations.baseline,
+            alloc.total_allocations.candidate,
+            alloc.total_allocations.delta,
+            alloc.total_allocations.delta_pct
+        ));
+        md.push_str(&format!(
+            "| `total_allocated_bytes` | {} | {} | {:+} | {:+.2}% |\n",
+            alloc.total_allocated_bytes.baseline,
+            alloc.total_allocated_bytes.candidate,
+            alloc.total_allocated_bytes.delta,
+            alloc.total_allocated_bytes.delta_pct
+        ));
+        if let Some(peak) = alloc.max_peak_live_bytes {
+            md.push_str(&format!(
+                "| `max_peak_live_bytes` | {} | {} | {:+} | {:+.2}% |\n",
+                peak.baseline, peak.candidate, peak.delta, peak.delta_pct
+            ));
+        }
+        md.push('\n');
+    }
+
     if !cmp.by_category.is_empty() {
         render_groups_md(md, "By Category", &cmp.by_category);
     }
@@ -1925,7 +2356,7 @@ fn render_markdown(report: &SuiteReport) -> String {
         report.overall.max_ms
     ));
     md.push_str(&format!(
-        "- **Total routed distance:** {:.1} km | **Memory (MiB):** idle={:.1}, warm={:.1}, steady_median={:.1}, peak={:.1}, HWM={:.1}\n\n",
+        "- **Total routed distance:** {:.1} km | **Memory (MiB):** idle={:.1}, warm={:.1}, steady_median={:.1}, peak={:.1}, HWM={:.1}\n",
         report.overall.total_distance_m / 1000.0,
         report.memory.idle_mb,
         report.memory.warm_mb,
@@ -1933,6 +2364,37 @@ fn render_markdown(report: &SuiteReport) -> String {
         report.memory.peak_mb,
         report.memory.hwm_mb
     ));
+    if let Some(io) = &report.tile_io {
+        md.push_str(&format!(
+            "- **Tile I/O & cache:** tiles_read={}, bytes_read={}, hits={}, misses={}, evictions={}, entries={}, used_bytes={}, hit_rate={:.2}%\n",
+            io.tiles_read,
+            io.bytes_read,
+            io.tile_cache_hits,
+            io.tile_cache_misses,
+            io.tile_cache_evictions,
+            io.tile_cache_entries,
+            io.tile_cache_used_bytes,
+            io.tile_cache_hit_rate_pct
+        ));
+    }
+    if let Some(alloc) = &report.alloc {
+        let mut line = format!(
+            "- **Allocations:** total_allocations={}, total_allocated_bytes={}",
+            alloc.total_allocations, alloc.total_allocated_bytes
+        );
+        if let (Some(max_peak), Some(med_alloc), Some(med_peak)) = (
+            alloc.max_peak_live_bytes,
+            alloc.median_allocated_bytes,
+            alloc.median_peak_live_bytes,
+        ) {
+            line.push_str(&format!(
+                ", max_peak_live_bytes={max_peak}, median_allocated_bytes={med_alloc}, median_peak_live_bytes={med_peak}"
+            ));
+        }
+        line.push('\n');
+        md.push_str(&line);
+    }
+    md.push('\n');
 
     let medians = stage_medians(&report.results);
     let means = stage_means(&report.results);
@@ -2139,26 +2601,39 @@ fn main() -> ExitCode {
     } else {
         cli.tile_cache_mib.saturating_mul(1024 * 1024)
     };
-    let shared_source: Option<Arc<dyn SegmentSource>> = match cache_mode {
+    let shared_counting: Option<Arc<CountingSegmentSource>> = match cache_mode {
         CacheMode::ColdSource => None,
-        CacheMode::Warm | CacheMode::TileDisabled => Some(Arc::new(
+        CacheMode::Warm | CacheMode::TileDisabled => Some(Arc::new(CountingSegmentSource::new(
             FileSegmentSource::new(&cli.segments).with_tile_cache_bytes(source_cache_bytes),
-        )),
+        ))),
     };
+    let shared_source: Option<Arc<dyn SegmentSource>> = shared_counting
+        .as_ref()
+        .map(|s| Arc::clone(s) as Arc<dyn SegmentSource>);
+    let cold_io_totals = Arc::new(TileIoTotals::default());
     let tile_cache_mib = if cache_mode == CacheMode::TileDisabled {
         0
     } else {
         cli.tile_cache_mib
     };
+    let alloc_stats_enabled = cfg!(feature = "alloc-stats");
+    let measure_per_route_alloc = alloc_stats_enabled && threads == 1;
+    if alloc_stats_enabled && threads > 1 {
+        eprintln!(
+            "note: --features alloc-stats with --threads {threads} only emits aggregate process-wide total_allocations/total_allocated_bytes; use --threads 1 for deterministic per-route and peak-live-heap stats"
+        );
+    }
 
     let env = ExecEnv {
         shared_source: shared_source.as_ref(),
+        cold_io_totals: None,
         segments_dir: &cli.segments,
         fresh_cache_bytes: source_cache_bytes,
         profiles: profiles.as_ref(),
         timeout_ms: cli.timeout_ms,
         hash_output,
         leg_helper: threads > 1,
+        measure_alloc: false,
     };
 
     if !cli.quiet {
@@ -2219,6 +2694,18 @@ fn main() -> ExitCode {
     }
     let warm_mb = read_proc_memory_mb().map_or(idle_mb, |(rss, _)| rss);
 
+    // Reset tile I/O counters and snapshot tile cache counters right after warmup so measured
+    // stats exclude warmup traffic.
+    let cache_before = shared_counting.as_ref().map(|s| {
+        s.reset_io_counters();
+        s.tile_cache_stats()
+    });
+    let measured_env = ExecEnv {
+        cold_io_totals: (cache_mode == CacheMode::ColdSource).then_some(cold_io_totals.as_ref()),
+        measure_alloc: measure_per_route_alloc,
+        ..env
+    };
+
     // Build work queue with explicit trial indices so duplicate route IDs are never overwritten.
     let mut work: Vec<(usize, RouteCase)> = Vec::with_capacity(selected.len() * trials);
     for trial in 0..trials {
@@ -2235,7 +2722,11 @@ fn main() -> ExitCode {
     let results: Arc<Mutex<Vec<(usize, RouteResult)>>> =
         Arc::new(Mutex::new(Vec::with_capacity(total_work)));
 
-    let sampler = RssSampler::start();
+    // Skip the background RSS polling thread when collecting deterministic single-threaded
+    // allocation stats so off-thread `/proc/self/status` reads do not pollute the counters.
+    let sampler = (!measure_per_route_alloc).then(RssSampler::start);
+    #[cfg(feature = "alloc-stats")]
+    let alloc_before = (!measure_per_route_alloc).then(|| stats_alloc::INSTRUMENTED_SYSTEM.stats());
     let wall_t0 = Instant::now();
     std::thread::scope(|scope| {
         for _ in 0..threads {
@@ -2258,7 +2749,7 @@ fn main() -> ExitCode {
                         break;
                     }
                     let (trial, case) = &work[idx];
-                    let res = execute_case(case, &env, *trial, calibrating);
+                    let res = execute_case(case, &measured_env, *trial, calibrating);
                     if !res.ok {
                         fail_count.fetch_add(1, Ordering::Relaxed);
                         if !quiet {
@@ -2290,20 +2781,83 @@ fn main() -> ExitCode {
         }
     });
     let wall_secs = wall_t0.elapsed().as_secs_f64();
-    let memory = sampler.finish(idle_mb, warm_mb).unwrap_or_else(|| {
-        let (rss, hwm) = read_proc_memory_mb().unwrap_or((warm_mb, warm_mb));
-        MemorySnapshot {
-            idle_mb,
-            warm_mb,
-            steady_median_mb: warm_mb,
-            peak_mb: rss.max(warm_mb),
-            hwm_mb: hwm,
+    #[cfg(feature = "alloc-stats")]
+    let process_alloc_after =
+        alloc_before.map(|before| (before, stats_alloc::INSTRUMENTED_SYSTEM.stats()));
+    let memory = sampler
+        .and_then(|s| s.finish(idle_mb, warm_mb))
+        .unwrap_or_else(|| {
+            let (rss, hwm) = read_proc_memory_mb().unwrap_or((warm_mb, warm_mb));
+            MemorySnapshot {
+                idle_mb,
+                warm_mb,
+                steady_median_mb: warm_mb,
+                peak_mb: rss.max(warm_mb),
+                hwm_mb: hwm,
+            }
+        });
+    let tile_io = match (&shared_counting, cache_before) {
+        (Some(counting), Some(before)) => {
+            let (tiles_read, bytes_read) = counting.io_counts();
+            let after = counting.tile_cache_stats();
+            Some(TileIoSummary::from_counts(
+                tiles_read,
+                bytes_read,
+                after.hits.saturating_sub(before.hits),
+                after.misses.saturating_sub(before.misses),
+                after.evictions.saturating_sub(before.evictions),
+                after.entries,
+                after.used_bytes,
+            ))
         }
-    });
+        _ => Some(cold_io_totals.summary()),
+    };
 
     let mut ordered = results.lock().unwrap().clone();
     ordered.sort_by_key(|(idx, _)| *idx);
     let ordered_results: Vec<RouteResult> = ordered.into_iter().map(|(_, r)| r).collect();
+
+    #[cfg(feature = "alloc-stats")]
+    let alloc: Option<AllocSummary> = if measure_per_route_alloc {
+        let mut total_allocations = 0u64;
+        let mut total_allocated_bytes = 0u64;
+        let mut max_peak_live_bytes = 0u64;
+        let mut alloc_bytes_samples = Vec::new();
+        let mut peak_bytes_samples = Vec::new();
+        for r in &ordered_results {
+            if let Some(a) = r.alloc {
+                total_allocations = total_allocations.saturating_add(a.allocations);
+                total_allocated_bytes = total_allocated_bytes.saturating_add(a.allocated_bytes);
+                max_peak_live_bytes = max_peak_live_bytes.max(a.peak_live_bytes);
+                alloc_bytes_samples.push(a.allocated_bytes as f64);
+                peak_bytes_samples.push(a.peak_live_bytes as f64);
+            }
+        }
+        alloc_bytes_samples.sort_by(|a, b| a.total_cmp(b));
+        peak_bytes_samples.sort_by(|a, b| a.total_cmp(b));
+        Some(AllocSummary {
+            total_allocations,
+            total_allocated_bytes,
+            max_peak_live_bytes: (!peak_bytes_samples.is_empty()).then_some(max_peak_live_bytes),
+            median_allocated_bytes: (!alloc_bytes_samples.is_empty())
+                .then(|| quantile(&alloc_bytes_samples, 0.5).round() as u64),
+            median_peak_live_bytes: (!peak_bytes_samples.is_empty())
+                .then(|| quantile(&peak_bytes_samples, 0.5).round() as u64),
+        })
+    } else {
+        process_alloc_after.map(|(before, after)| {
+            let (total_allocations, total_allocated_bytes) = stats_alloc_counts(before, after);
+            AllocSummary {
+                total_allocations,
+                total_allocated_bytes,
+                max_peak_live_bytes: None,
+                median_allocated_bytes: None,
+                median_peak_live_bytes: None,
+            }
+        })
+    };
+    #[cfg(not(feature = "alloc-stats"))]
+    let alloc: Option<AllocSummary> = None;
 
     let refs: Vec<&RouteResult> = ordered_results.iter().collect();
     let overall = compute_stats(&refs);
@@ -2358,6 +2912,8 @@ fn main() -> ExitCode {
         rss_mib: round2(memory.steady_median_mb),
         hwm_mib: round2(memory.hwm_mb),
         memory,
+        tile_io,
+        alloc,
         overall,
         by_category,
         by_profile,
@@ -2398,6 +2954,40 @@ fn main() -> ExitCode {
         report.memory.peak_mb,
         report.memory.hwm_mb
     );
+    if let Some(io) = &report.tile_io {
+        println!(
+            "Tile I/O & cache: tiles_read={} bytes_read={} hits={} misses={} evictions={} entries={} used_bytes={} hit_rate={:.2}%",
+            io.tiles_read,
+            io.bytes_read,
+            io.tile_cache_hits,
+            io.tile_cache_misses,
+            io.tile_cache_evictions,
+            io.tile_cache_entries,
+            io.tile_cache_used_bytes,
+            io.tile_cache_hit_rate_pct
+        );
+    }
+    if let Some(alloc) = &report.alloc {
+        if let (Some(max_peak), Some(med_alloc), Some(med_peak)) = (
+            alloc.max_peak_live_bytes,
+            alloc.median_allocated_bytes,
+            alloc.median_peak_live_bytes,
+        ) {
+            println!(
+                "Allocations: total_allocations={} total_allocated_bytes={} max_peak_live_bytes={} median_allocated_bytes={} median_peak_live_bytes={}",
+                alloc.total_allocations,
+                alloc.total_allocated_bytes,
+                max_peak,
+                med_alloc,
+                med_peak
+            );
+        } else {
+            println!(
+                "Allocations (process-wide): total_allocations={} total_allocated_bytes={}",
+                alloc.total_allocations, alloc.total_allocated_bytes
+            );
+        }
+    }
 
     print_stats_table("By Category", &report.by_category);
     print_stats_table("By Profile", &report.by_profile);
