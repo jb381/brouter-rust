@@ -1485,9 +1485,9 @@ mod tests {
         // Budget of 4 entries: insert 4, overwrite 1 (not an eviction), hit/miss, then evict 2.
         let cache = RouteCache::new(unit * 4);
         for name in ["key00", "key01", "key02", "key03"] {
-            cache.insert_route(k(name), Arc::new(test_route(track_with_nodes(4))));
+            cache.insert_route(k(name), test_route(track_with_nodes(4)));
         }
-        cache.insert_route(k("key00"), Arc::new(test_route(track_with_nodes(4))));
+        cache.insert_route(k("key00"), test_route(track_with_nodes(4)));
         assert_eq!(cache.stats().evictions, 0);
 
         assert!(cache.get_route(&k("key00")).is_some());
@@ -1496,8 +1496,8 @@ mod tests {
         assert_eq!(cache.stats().route_misses, 1);
 
         // Inserting key04 and key05 forces one eviction each.
-        cache.insert_route(k("key04"), Arc::new(test_route(track_with_nodes(4))));
-        cache.insert_route(k("key05"), Arc::new(test_route(track_with_nodes(4))));
+        cache.insert_route(k("key04"), test_route(track_with_nodes(4)));
+        cache.insert_route(k("key05"), test_route(track_with_nodes(4)));
         assert_eq!(cache.stats().evictions, 2);
 
         // Repeatedly reading a single live entry grows stale generations past 4 * live + 64 and

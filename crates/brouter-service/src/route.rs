@@ -556,6 +556,7 @@ impl RouteService {
                             output,
                             profile_time,
                             route_time,
+                            queue_time,
                         },
                         queue_time,
                     )));

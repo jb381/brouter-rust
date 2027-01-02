@@ -39,7 +39,7 @@ use brouter_server::bench_stats::LatencyStats;
 use brouter_server::params::parse_route_params;
 use brouter_service::{
     JobClass, ProfileRepository, ProfileSourceVersion, ProfileStoreError, ProfileSummary,
-    RouteCacheLookup, RouteCacheStats, RouteService, WorkerPool, classify_route_request,
+    RouteCacheStats, RouteService, WorkerPool, classify_route_request,
 };
 use brouter_util::{RawCoord, distance};
 use clap::Parser;
@@ -188,6 +188,16 @@ impl ProfileRepository for CountingProfiles {
     ) -> Result<(Arc<CompiledProfile>, Option<ProfileSourceVersion>), ProfileStoreError> {
         self.engine_executions.fetch_add(1, Ordering::Relaxed);
         self.inner.get_compiled_with_version(name, overrides)
+    }
+
+    fn canonicalize_overrides(
+        &self,
+        name: &str,
+        overrides: &HashMap<String, String>,
+        expected_version: Option<&ProfileSourceVersion>,
+    ) -> Vec<(String, String)> {
+        self.inner
+            .canonicalize_overrides(name, overrides, expected_version)
     }
 
     fn validate_source(&self, source: &str) -> Result<ProfileSummary, ProfileStoreError> {
@@ -507,22 +517,29 @@ async fn execute_request(
     service: &RouteService,
     route: &BenchRoute,
     class: JobClass,
-    use_lookup_precheck: bool,
+    use_singleflight: bool,
 ) -> (f64, f64, Result<(), String>) {
     let started = Instant::now();
-    let lookup = if use_lookup_precheck {
-        match service
-            .lookup_route_cache(&route.profile, &route.overrides, &route.request)
-            .await
-        {
-            RouteCacheLookup::Hit(_) => {
-                return (started.elapsed().as_secs_f64() * 1_000.0, 0.0, Ok(()));
+    if use_singleflight {
+        let res = service
+            .route_async(
+                class,
+                service.job_limits(started.elapsed()),
+                std::future::pending(),
+                &route.profile,
+                &route.overrides,
+                &route.request,
+            )
+            .await;
+        let total_ms = started.elapsed().as_secs_f64() * 1_000.0;
+        return match res {
+            Ok(Ok((_routed, queue_time))) => {
+                (total_ms, queue_time.as_secs_f64() * 1_000.0, Ok(()))
             }
-            RouteCacheLookup::Miss(lookup) => Some(lookup),
-        }
-    } else {
-        None
-    };
+            Ok(Err(e)) => (total_ms, 0.0, Err(e.to_string())),
+            Err(e) => (total_ms, 0.0, Err(e.to_string())),
+        };
+    }
 
     let service_clone = service.clone();
     let profile = route.profile.clone();
@@ -534,10 +551,7 @@ async fn execute_request(
             class,
             service.job_limits(started.elapsed()),
             std::future::pending(),
-            move |job| match lookup {
-                Some(l) => service_clone.route_with_lookup(job, &profile, &overrides, &mut req, l),
-                None => service_clone.route(job, &profile, &overrides, &mut req),
-            },
+            move |job| service_clone.route(job, &profile, &overrides, &mut req),
         )
         .await;
     let total_ms = started.elapsed().as_secs_f64() * 1_000.0;
