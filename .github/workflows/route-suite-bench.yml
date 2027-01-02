@@ -320,6 +320,7 @@ jobs:
             "brouter-expressions expr_bench" \
             "brouter-mapaccess mapaccess_bench" \
             "brouter-mcp mcp_bench" \
+            "brouter-service service_bench" \
             "brouter-server routing_bench" \
             "brouter-server region_bench"; do
             read -r crate bench <<< "${target}"

@@ -1,6 +1,7 @@
 //! Byte-bounded LRU cache for finished routes and alternative reference node sets.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use brouter_core::{
@@ -484,11 +485,12 @@ impl CacheInner {
     }
 
     /// Drops outdated order entries once they outnumber the live ones, so a lookup does not walk
-    /// the whole cache. Eviction skips outdated entries by itself.
-    fn compact_order(&mut self) {
+    /// the whole cache. Eviction skips outdated entries by itself. Returns `true` when compaction
+    /// actually ran.
+    fn compact_order(&mut self) -> bool {
         let live = self.routes.len() + self.refs.len() + self.legs.len();
         if self.order.len() <= live.saturating_mul(4) + 64 {
-            return;
+            return false;
         }
         let routes = &self.routes;
         let refs = &self.refs;
@@ -504,6 +506,7 @@ impl CacheInner {
                 .get(key)
                 .is_some_and(|entry| entry.generation == *generation),
         });
+        true
     }
 
     fn evict_one(&mut self) -> bool {
@@ -536,13 +539,21 @@ impl CacheInner {
         false
     }
 
-    fn insert_route(&mut self, key: Arc<RouteKey>, value: Arc<CachedRoute>, bytes: usize) {
+    fn insert_route(
+        &mut self,
+        key: Arc<RouteKey>,
+        value: Arc<CachedRoute>,
+        bytes: usize,
+    ) -> (u64, bool) {
         if let Some(old) = self.routes.remove(&key) {
             self.used_bytes = self.used_bytes.saturating_sub(old.bytes);
         }
-        while self.used_bytes.saturating_add(bytes) > self.max_bytes && self.evict_one() {}
+        let mut evicted = 0u64;
+        while self.used_bytes.saturating_add(bytes) > self.max_bytes && self.evict_one() {
+            evicted += 1;
+        }
         if self.used_bytes.saturating_add(bytes) > self.max_bytes {
-            return;
+            return (evicted, false);
         }
         let generation = self.next_generation();
         self.used_bytes += bytes;
@@ -556,16 +567,24 @@ impl CacheInner {
                 generation,
             },
         );
-        self.compact_order();
+        (evicted, self.compact_order())
     }
 
-    fn insert_refs(&mut self, key: Arc<RouteBaseKey>, value: Arc<AltRefCache>, bytes: usize) {
+    fn insert_refs(
+        &mut self,
+        key: Arc<RouteBaseKey>,
+        value: Arc<AltRefCache>,
+        bytes: usize,
+    ) -> (u64, bool) {
         if let Some(old) = self.refs.remove(&key) {
             self.used_bytes = self.used_bytes.saturating_sub(old.bytes);
         }
-        while self.used_bytes.saturating_add(bytes) > self.max_bytes && self.evict_one() {}
+        let mut evicted = 0u64;
+        while self.used_bytes.saturating_add(bytes) > self.max_bytes && self.evict_one() {
+            evicted += 1;
+        }
         if self.used_bytes.saturating_add(bytes) > self.max_bytes {
-            return;
+            return (evicted, false);
         }
         let generation = self.next_generation();
         self.used_bytes += bytes;
@@ -579,16 +598,24 @@ impl CacheInner {
                 generation,
             },
         );
-        self.compact_order();
+        (evicted, self.compact_order())
     }
 
-    fn insert_leg(&mut self, key: Arc<LegServiceKey>, value: Arc<OsmTrack>, bytes: usize) {
+    fn insert_leg(
+        &mut self,
+        key: Arc<LegServiceKey>,
+        value: Arc<OsmTrack>,
+        bytes: usize,
+    ) -> (u64, bool) {
         if let Some(old) = self.legs.remove(&key) {
             self.used_bytes = self.used_bytes.saturating_sub(old.bytes);
         }
-        while self.used_bytes.saturating_add(bytes) > self.max_bytes && self.evict_one() {}
+        let mut evicted = 0u64;
+        while self.used_bytes.saturating_add(bytes) > self.max_bytes && self.evict_one() {
+            evicted += 1;
+        }
         if self.used_bytes.saturating_add(bytes) > self.max_bytes {
-            return;
+            return (evicted, false);
         }
         let generation = self.next_generation();
         self.used_bytes += bytes;
@@ -602,9 +629,40 @@ impl CacheInner {
                 generation,
             },
         );
-        self.compact_order();
+        (evicted, self.compact_order())
     }
 
+}
+
+/// Snapshot of finished-route, alternative-reference, and leg cache usage and counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RouteCacheStats {
+    /// Number of finished-route lookups satisfied from the cache.
+    pub route_hits: u64,
+    /// Number of finished-route cache lookups that missed.
+    ///
+    /// Counts individual lookups rather than unique requests: one uncached request normally
+    /// increments this twice (pre-check in `lookup_route_cache` or `prepare_lookup`, plus
+    /// post-admission re-check in `route_with_lookup`).
+    pub route_misses: u64,
+    /// Number of intermediate leg lookups satisfied from the cache.
+    pub leg_hits: u64,
+    /// Number of intermediate leg lookups that missed the cache.
+    pub leg_misses: u64,
+    /// Total entries evicted to stay within `max_bytes`.
+    pub evictions: u64,
+    /// Number of times the LRU order queue was compacted to drop stale generations.
+    pub compactions: u64,
+    /// Current number of cached finished routes.
+    pub route_entries: usize,
+    /// Current number of cached alternative reference node sets.
+    pub ref_entries: usize,
+    /// Current number of cached intermediate legs.
+    pub leg_entries: usize,
+    /// Estimated bytes currently occupied by all cached entries.
+    pub used_bytes: usize,
+    /// Configured byte budget for the cache (`0` disables caching).
+    pub max_bytes: usize,
 }
 
 /// Locking wrapper around the unified route/reference cache bytes budget.
@@ -612,6 +670,12 @@ impl CacheInner {
 pub(crate) struct RouteCache {
     inner: Mutex<CacheInner>,
     max_bytes: usize,
+    route_hits: AtomicU64,
+    route_misses: AtomicU64,
+    leg_hits: AtomicU64,
+    leg_misses: AtomicU64,
+    evictions: AtomicU64,
+    compactions: AtomicU64,
 }
 
 impl RouteCache {
@@ -619,6 +683,12 @@ impl RouteCache {
         Self {
             inner: Mutex::new(CacheInner::new(max_bytes)),
             max_bytes,
+            route_hits: AtomicU64::new(0),
+            route_misses: AtomicU64::new(0),
+            leg_hits: AtomicU64::new(0),
+            leg_misses: AtomicU64::new(0),
+            evictions: AtomicU64::new(0),
+            compactions: AtomicU64::new(0),
         }
     }
 
@@ -626,24 +696,51 @@ impl RouteCache {
         self.max_bytes
     }
 
+    fn record_mutation(&self, evicted: u64, compacted: bool) {
+        if evicted > 0 {
+            self.evictions.fetch_add(evicted, Ordering::Relaxed);
+        }
+        if compacted {
+            self.compactions.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     pub(crate) fn get_route(&self, key: &RouteKey) -> Option<Arc<CachedRoute>> {
         if self.max_bytes == 0 {
+            self.route_misses.fetch_add(1, Ordering::Relaxed);
             return None;
         }
-        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        let stored_key = Arc::clone(inner.routes.get_key_value(key)?.0);
-        let access_generation = inner.next_generation();
-        if let Some(entry) = inner.routes.get_mut(key) {
-            entry.generation = access_generation;
+        let (result, compacted) = {
+            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some((stored_key, _)) = inner.routes.get_key_value(key) else {
+                drop(inner);
+                self.route_misses.fetch_add(1, Ordering::Relaxed);
+                return None;
+            };
+            let stored_key = Arc::clone(stored_key);
+            let access_generation = inner.next_generation();
+            if let Some(entry) = inner.routes.get_mut(key) {
+                entry.generation = access_generation;
+            }
+            inner
+                .order
+                .push_back((OrderKey::Route(stored_key), access_generation));
+            let compacted = inner.compact_order();
+            let result = match inner.routes.get(key).map(|entry| &entry.data) {
+                Some(EntryData::Route(route)) => Some(Arc::clone(route)),
+                _ => None,
+            };
+            (result, compacted)
+        };
+        if compacted {
+            self.compactions.fetch_add(1, Ordering::Relaxed);
         }
-        inner
-            .order
-            .push_back((OrderKey::Route(stored_key), access_generation));
-        inner.compact_order();
-        match inner.routes.get(key).map(|entry| &entry.data) {
-            Some(EntryData::Route(route)) => Some(Arc::clone(route)),
-            _ => None,
+        if result.is_some() {
+            self.route_hits.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.route_misses.fetch_add(1, Ordering::Relaxed);
         }
+        result
     }
 
     pub(crate) fn insert_route(&self, key: RouteKey, value: Arc<CachedRoute>) {
@@ -655,30 +752,39 @@ impl RouteCache {
         if bytes > self.max_bytes / 4 {
             return;
         }
-        self.inner
+        let (evicted, compacted) = self
+            .inner
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert_route(key, value, bytes);
+        self.record_mutation(evicted, compacted);
     }
 
     pub(crate) fn get_refs(&self, key: &RouteBaseKey) -> Option<Arc<AltRefCache>> {
         if self.max_bytes == 0 {
             return None;
         }
-        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        let stored_key = Arc::clone(inner.refs.get_key_value(key)?.0);
-        let access_generation = inner.next_generation();
-        if let Some(entry) = inner.refs.get_mut(key) {
-            entry.generation = access_generation;
+        let (result, compacted) = {
+            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let stored_key = Arc::clone(inner.refs.get_key_value(key)?.0);
+            let access_generation = inner.next_generation();
+            if let Some(entry) = inner.refs.get_mut(key) {
+                entry.generation = access_generation;
+            }
+            inner
+                .order
+                .push_back((OrderKey::Refs(stored_key), access_generation));
+            let compacted = inner.compact_order();
+            let result = match inner.refs.get(key).map(|entry| &entry.data) {
+                Some(EntryData::Refs(refs)) => Some(Arc::clone(refs)),
+                _ => None,
+            };
+            (result, compacted)
+        };
+        if compacted {
+            self.compactions.fetch_add(1, Ordering::Relaxed);
         }
-        inner
-            .order
-            .push_back((OrderKey::Refs(stored_key), access_generation));
-        inner.compact_order();
-        match inner.refs.get(key).map(|entry| &entry.data) {
-            Some(EntryData::Refs(refs)) => Some(Arc::clone(refs)),
-            _ => None,
-        }
+        result
     }
 
     pub(crate) fn insert_refs(&self, key: RouteBaseKey, value: AltRefCache) {
@@ -692,30 +798,50 @@ impl RouteCache {
             return;
         }
         let value = Arc::new(value);
-        self.inner
+        let (evicted, compacted) = self
+            .inner
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert_refs(key, value, bytes);
+        self.record_mutation(evicted, compacted);
     }
 
     pub(crate) fn get_leg(&self, key: &LegServiceKey) -> Option<Arc<OsmTrack>> {
         if self.max_bytes == 0 {
+            self.leg_misses.fetch_add(1, Ordering::Relaxed);
             return None;
         }
-        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        let stored_key = Arc::clone(inner.legs.get_key_value(key)?.0);
-        let access_generation = inner.next_generation();
-        if let Some(entry) = inner.legs.get_mut(key) {
-            entry.generation = access_generation;
+        let (result, compacted) = {
+            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some((stored_key, _)) = inner.legs.get_key_value(key) else {
+                drop(inner);
+                self.leg_misses.fetch_add(1, Ordering::Relaxed);
+                return None;
+            };
+            let stored_key = Arc::clone(stored_key);
+            let access_generation = inner.next_generation();
+            if let Some(entry) = inner.legs.get_mut(key) {
+                entry.generation = access_generation;
+            }
+            inner
+                .order
+                .push_back((OrderKey::Leg(stored_key), access_generation));
+            let compacted = inner.compact_order();
+            let result = match inner.legs.get(key).map(|entry| &entry.data) {
+                Some(EntryData::Leg(track)) => Some(Arc::clone(track)),
+                _ => None,
+            };
+            (result, compacted)
+        };
+        if compacted {
+            self.compactions.fetch_add(1, Ordering::Relaxed);
         }
-        inner
-            .order
-            .push_back((OrderKey::Leg(stored_key), access_generation));
-        inner.compact_order();
-        match inner.legs.get(key).map(|entry| &entry.data) {
-            Some(EntryData::Leg(track)) => Some(Arc::clone(track)),
-            _ => None,
+        if result.is_some() {
+            self.leg_hits.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.leg_misses.fetch_add(1, Ordering::Relaxed);
         }
+        result
     }
 
     #[cfg(test)]
@@ -742,16 +868,37 @@ impl RouteCache {
         if prepared.is_empty() {
             return;
         }
-        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        for (key, value, bytes) in prepared {
-            inner.insert_leg(key, value, bytes);
+        let (total_evicted, total_compacted) = {
+            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut total_evicted = 0u64;
+            let mut total_compacted = 0u64;
+            for (key, value, bytes) in prepared {
+                let (evicted, compacted) = inner.insert_leg(key, value, bytes);
+                total_evicted += evicted;
+                if compacted {
+                    total_compacted += 1;
+                }
+            }
+            (total_evicted, total_compacted)
+        };
+        if total_evicted > 0 {
+            self.evictions.fetch_add(total_evicted, Ordering::Relaxed);
+        }
+        if total_compacted > 0 {
+            self.compactions.fetch_add(total_compacted, Ordering::Relaxed);
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn stats(&self) -> CacheStats {
+    /// Returns a snapshot of current cache occupancy and lifetime counters.
+    pub fn stats(&self) -> RouteCacheStats {
         let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        CacheStats {
+        RouteCacheStats {
+            route_hits: self.route_hits.load(Ordering::Relaxed),
+            route_misses: self.route_misses.load(Ordering::Relaxed),
+            leg_hits: self.leg_hits.load(Ordering::Relaxed),
+            leg_misses: self.leg_misses.load(Ordering::Relaxed),
+            evictions: self.evictions.load(Ordering::Relaxed),
+            compactions: self.compactions.load(Ordering::Relaxed),
             route_entries: inner.routes.len(),
             ref_entries: inner.refs.len(),
             leg_entries: inner.legs.len(),
@@ -759,16 +906,6 @@ impl RouteCache {
             max_bytes: inner.max_bytes,
         }
     }
-}
-
-#[cfg(test)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CacheStats {
-    pub route_entries: usize,
-    pub ref_entries: usize,
-    pub leg_entries: usize,
-    pub used_bytes: usize,
-    pub max_bytes: usize,
 }
 
 #[cfg(test)]
@@ -1316,5 +1453,72 @@ mod tests {
         for key in keys {
             assert!(cache.get_leg(&key).is_some());
         }
+    }
+
+    #[test]
+    fn stats_counters_track_hits_misses_evictions_and_compactions() {
+        let unit = entry_bytes_probe();
+        let k = |n: &str| test_route_key(n, 0);
+
+        // Disabled cache still counts route and leg misses.
+        let disabled = RouteCache::new(0);
+        let leg_key = test_leg_key();
+        let leg_service_key = LegServiceKey {
+            namespace: Arc::new(LegCacheNamespace::new(
+                "trekking",
+                &HashMap::new(),
+                ProfileSourceVersion::Memory(1),
+                7,
+            )),
+            leg: leg_key.clone(),
+        };
+        assert!(disabled.get_route(&k("miss0")).is_none());
+        assert!(disabled.get_leg(&leg_service_key).is_none());
+        let ds = disabled.stats();
+        assert_eq!(ds.route_misses, 1);
+        assert_eq!(ds.route_hits, 0);
+        assert_eq!(ds.leg_misses, 1);
+        assert_eq!(ds.leg_hits, 0);
+        assert_eq!(ds.evictions, 0);
+        assert_eq!(ds.compactions, 0);
+
+        // Budget of 4 entries: insert 4, overwrite 1 (not an eviction), hit/miss, then evict 2.
+        let cache = RouteCache::new(unit * 4);
+        for name in ["key00", "key01", "key02", "key03"] {
+            cache.insert_route(k(name), test_route(track_with_nodes(4)));
+        }
+        cache.insert_route(k("key00"), test_route(track_with_nodes(4)));
+        assert_eq!(cache.stats().evictions, 0);
+
+        assert!(cache.get_route(&k("key00")).is_some());
+        assert!(cache.get_route(&k("nope0")).is_none());
+        assert_eq!(cache.stats().route_hits, 1);
+        assert_eq!(cache.stats().route_misses, 1);
+
+        // Inserting key04 and key05 forces one eviction each.
+        cache.insert_route(k("key04"), test_route(track_with_nodes(4)));
+        cache.insert_route(k("key05"), test_route(track_with_nodes(4)));
+        assert_eq!(cache.stats().evictions, 2);
+
+        // Repeatedly reading a single live entry grows stale generations past 4 * live + 64 and
+        // triggers order compaction.
+        for _ in 0..90 {
+            assert!(cache.get_route(&k("key05")).is_some());
+        }
+        let s = cache.stats();
+        assert_eq!(s.route_hits, 91);
+        assert_eq!(s.route_misses, 1);
+        assert!(s.compactions >= 1, "expected compaction, got {s:?}");
+
+        // Leg hit/miss counters on an enabled cache.
+        let leg_cache = RouteCache::new(unit * 12);
+        assert!(leg_cache.get_leg(&leg_service_key).is_none());
+        leg_cache.insert_leg(leg_service_key.clone(), Arc::new(track_with_nodes(4)));
+        assert!(leg_cache.get_leg(&leg_service_key).is_some());
+        assert!(leg_cache.get_leg(&leg_service_key).is_some());
+        let ls = leg_cache.stats();
+        assert_eq!(ls.leg_misses, 1);
+        assert_eq!(ls.leg_hits, 2);
+        assert_eq!(ls.leg_entries, 1);
     }
 }

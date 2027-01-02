@@ -19,8 +19,8 @@ use tokio::sync::watch;
 use crate::profiles::ProfileStoreError;
 use crate::repository::ProfileRepository;
 use crate::route_cache::{
-    CachedRoute, DEFAULT_ROUTE_CACHE_BYTES, LegCacheNamespace, RouteBaseKey, RouteCache, RouteKey,
-    ServiceRoutingCache, build_route_base_key, request_uses_route_cache,
+    CachedRoute, DEFAULT_ROUTE_CACHE_BYTES, LegCacheNamespace, RouteBaseKey, RouteCache,
+    RouteCacheStats, RouteKey, ServiceRoutingCache, build_route_base_key, request_uses_route_cache,
 };
 use crate::worker::{JobClass, JobContext, JobError, JobLimits, WorkerPool};
 
@@ -43,6 +43,10 @@ pub struct RoutedJob {
     pub output: RouteOutput,
     pub profile_time: Duration,
     pub route_time: Duration,
+    /// How long the job waited for a worker permit before executing (`Duration::ZERO` on
+    /// pre-check cache hits returned by [`RouteService::lookup_route_cache`] without taking a
+    /// worker permit).
+    pub queue_time: Duration,
 }
 
 /// Opaque cache lookup key prepared once per request before taking a worker permit.
@@ -233,6 +237,11 @@ impl RouteService {
         self.cache.max_bytes()
     }
 
+    /// Returns a snapshot of finished-route, reference, and leg cache usage and counters.
+    pub fn cache_stats(&self) -> RouteCacheStats {
+        self.cache.stats()
+    }
+
     pub fn segments(&self) -> &Arc<dyn SegmentSource> {
         &self.segments
     }
@@ -287,7 +296,10 @@ impl RouteService {
         req: &mut RoutingRequest,
     ) -> Result<RoutedJob, RouteError> {
         match self.prepare_lookup(profile, overrides, req) {
-            RouteCacheLookup::Hit(routed) => Ok(routed),
+            RouteCacheLookup::Hit(mut routed) => {
+                routed.queue_time = job.queue_time();
+                Ok(routed)
+            }
             RouteCacheLookup::Miss(lookup) => {
                 self.route_with_lookup(job, profile, overrides, req, lookup)
             }
@@ -544,6 +556,7 @@ impl RouteService {
                             output,
                             profile_time,
                             route_time,
+                            queue_time,
                         },
                         queue_time,
                     )));
@@ -635,8 +648,9 @@ impl RouteService {
         }
         // Another request may have filled the cache in the meantime.
         if let Some(base) = &lookup.base
-            && let Some((routed, cached)) = self.lookup_cached_with_entry(profile, req, base)
+            && let Some((mut routed, cached)) = self.lookup_cached_with_entry(profile, req, base)
         {
+            routed.queue_time = job.queue_time();
             return Ok((routed, Some(cached)));
         }
 
@@ -670,8 +684,10 @@ impl RouteService {
                     base.profile_version().clone(),
                     base.segment_revision(),
                 );
-                if let Some((routed, cached)) = self.lookup_cached_with_entry(profile, req, &rebased)
+                if let Some((mut routed, cached)) =
+                    self.lookup_cached_with_entry(profile, req, &rebased)
                 {
+                    routed.queue_time = job.queue_time();
                     return Ok((routed, Some(cached)));
                 }
                 store_base = Some(rebased);
@@ -744,6 +760,7 @@ impl RouteService {
                 output,
                 profile_time,
                 route_time,
+                queue_time: job.queue_time(),
             },
             shared_cached,
         ))
@@ -851,6 +868,7 @@ impl RouteService {
                 output,
                 profile_time: Duration::ZERO,
                 route_time: started.elapsed(),
+                queue_time: Duration::ZERO,
             },
             cached,
         ))
@@ -1490,8 +1508,72 @@ mod tests {
         }
         let first = &outputs[0];
         assert!(outputs.iter().all(|o| o == first));
-        let stats = service.cache.stats();
+        let stats = service.cache_stats();
         assert!(stats.used_bytes <= stats.max_bytes);
+        assert_eq!(stats.route_entries, 1);
+        assert!(stats.route_hits + stats.route_misses >= 12);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn routed_job_reports_queue_wait_when_workers_are_saturated() {
+        let dir = temp_dir("queue_time");
+        let (lookups, profiles_dir) = copy_base_profile(&dir, "trekking");
+        let store = Arc::new(ProfileStore::new(&lookups, &profiles_dir, None, None).unwrap());
+        let source = Arc::new(RevisionedSource::new(1));
+        let service = make_service(store, source, 1 << 20);
+        let workers = service.workers().clone();
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let blocker = tokio::spawn({
+            let workers = workers.clone();
+            async move {
+                workers
+                    .run(
+                        JobClass::Normal,
+                        JobLimits::new(Duration::from_secs(10)),
+                        std::future::pending(),
+                        move |_| {
+                            let _ = started_tx.send(());
+                            let _ = release_rx.recv();
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+        started_rx.await.unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            drop(release_tx);
+        });
+
+        let mut req = direct_request(false);
+        let routed = workers
+            .run(
+                JobClass::Normal,
+                JobLimits::new(Duration::from_secs(10)),
+                std::future::pending(),
+                {
+                    let service = service.clone();
+                    move |job| service.route(job, "trekking", &HashMap::new(), &mut req)
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        blocker.await.unwrap();
+        assert!(
+            routed.queue_time >= Duration::from_millis(50),
+            "expected queue_time >= 50ms, got {:?}",
+            routed.queue_time
+        );
+        let stats = service.cache_stats();
+        // `RouteService::route` checks the cache in `prepare_lookup` and again on entry to
+        // `route_with_lookup`, so a single uncached call records two misses.
+        assert_eq!(stats.route_misses, 2);
+        assert_eq!(stats.route_hits, 0);
         assert_eq!(stats.route_entries, 1);
         let _ = fs::remove_dir_all(&dir);
     }

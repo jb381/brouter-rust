@@ -129,7 +129,7 @@ the review sees that something changed on purpose.
 | Change area | Minimum recommended benchmark | Also useful |
 |---|---|---|
 | Routing hot path (`brouter-core` A*, models, no-gos, formatters, climb detection) | `cargo bench -p brouter-core --bench core_hot_bench` and `cargo bench -p brouter-core --bench nogo_bench` | Native `route_suite --preset smoke` / `quick`; `run_route_suite.py` interleaved A/B |
-| Server, HTTP API, caching, profile store, parameter parsing | Native `route_suite --preset quick --cache-mode warm` and `--cache-mode cold-source` | `cargo bench -p brouter-server --bench routing_bench`; `run_route_suite.py --timing-headers` A/B |
+| Server, HTTP API, caching, profile store, parameter parsing | Native `route_suite --preset quick --cache-mode warm` and `--cache-mode cold-source` | `cargo run --release -p brouter-server --example service_bench`; `cargo bench -p brouter-service --bench service_bench`; `cargo bench -p brouter-server --bench routing_bench` |
 | Profiles, expressions, lookup table, `.brf` compilation | `cargo bench -p brouter-expressions --bench expr_bench` | `route_suite --preset quick --profile <name>`; `run_route_suite.py` A/B |
 | Codec, bit/byte coders, `.rd5` I/O, map access, tile cache | `cargo bench -p brouter-codec --bench codec_bench` and `cargo bench -p brouter-mapaccess --bench mapaccess_bench` | `cargo bench -p brouter-util --bench util_bench`; `route_suite --preset quick --cache-mode tile-disabled` / `cold-source` |
 | Map creator / segment compiler (`brouter-map-creator`) | `bench_pipeline run-dreieich` | `bench_pipeline generate` + `run-synthetic`; `--compare-baseline` |
@@ -452,6 +452,7 @@ All native workspace benchmark targets are declared with `harness = false`:
 | `brouter-expressions` | `expr_bench` | Profile compilation, cached/uncached way and node evaluation, lookup tables, program execution |
 | `brouter-mapaccess` | `mapaccess_bench` | Multi-thread tile-cache contention, empty-tile fast path, waypoint snapping, `.rd5` diff/patch, `NodesCache` tile weaving |
 | `brouter-mcp` | `mcp_bench` | Route summarization, JSON serialization, UI permalinks, Photon response parsing, geocode cache (no network I/O) |
+| `brouter-service` | `service_bench` | Request classification, `RouteService` cache hit/miss/disabled lookups, eviction churn, `cache_stats` snapshots |
 | `brouter-server` | `routing_bench` | Node evaluation/crossing, Dreieich routing, `.rd5` verification, profile/cache concurrency, HTTP metadata, parameter parsing |
 | `brouter-server` | `region_bench` | Routes and tours of 5 to 110 km on the made-up region of the routing harness, without map downloads |
 
@@ -463,6 +464,7 @@ cargo bench -p brouter-core --bench nogo_bench
 cargo bench -p brouter-expressions --bench expr_bench
 cargo bench -p brouter-mapaccess --bench mapaccess_bench
 cargo bench -p brouter-mcp --bench mcp_bench
+cargo bench -p brouter-service --bench service_bench
 cargo bench -p brouter-server --bench routing_bench
 cargo bench -p brouter-server --bench region_bench
 ```
@@ -479,6 +481,42 @@ Criterion writes HTML reports and `estimates.json` under `target/criterion/`.
 
 A new bench target needs no change to the `Dockerfile`. Add it to the table above and to
 `route-suite-bench.yml`.
+
+### Multi-threaded `brouter-service` Concurrency Benchmark (`examples/service_bench.rs`)
+
+Measures multi-threaded `RouteService`, `WorkerPool`, and `RouteCache` behavior directly (zero
+HTTP overhead), including `RouteCacheStats` counters (hit rate, evictions, compactions),
+`RoutedJob::queue_time`, and duplicate-burst coalescing ratio (`requests / engine_executions`):
+
+```bash
+# Default synthetic 4-tile world (no map downloads required)
+cargo run --release -p brouter-server --example service_bench -- \
+  --json-out /tmp/service-bench-synthetic.json \
+  --markdown-out /tmp/service-bench-synthetic.md
+
+# Real .rd5 tiles (save a baseline in the same mode before comparing)
+cargo run --release -p brouter-server --example service_bench -- \
+  --segments segments-full --profiles fixtures/profiles2 \
+  --threads 1,2,4,8 --burst 16 \
+  --json-out /tmp/service-bench-segments-base.json
+
+cargo run --release -p brouter-server --example service_bench -- \
+  --segments segments-full --profiles fixtures/profiles2 \
+  --threads 1,2,4,8 --burst 16 \
+  --compare-baseline /tmp/service-bench-segments-base.json
+```
+
+Scenarios (`--scenario <name|all>`):
+
+- `scaling_uncached`: Distinct routes across `--threads` with `route_cache_bytes = 0`.
+- `scaling_route_cache_hot`: Fixed hot working set with warm `RouteCache` (exposes mutex contention, `spawn_blocking` overhead, and LRU order-queue compactions triggered by repeated hits).
+- `mixed_hit_miss_evict`: 70% hot / 30% unique uncached routes under a tight byte budget forcing steady byte-budget eviction churn.
+- `duplicate_burst_cold`: Barrier-released burst of `--burst` identical uncached requests against a cold cache (quantifies redundant engine executions and coalescing ratio).
+- `express_lane_isolation`: Heavy multi-stop jobs continuously saturating normal permits while `JobClass::Express` queries arrive concurrently.
+
+Flags: `--synthetic` (default), `--segments <dir>`, `--profiles <dir>`, `--suite <path>`,
+`--scenario <name|all>`, `--threads <csv>`, `--iterations <n>`, `--burst <k>`,
+`--json-out <path>`, `--markdown-out <path>`, `--compare-baseline <path>`.
 
 ## 8. Map-Creator Pipeline Benchmark (`examples/bench_pipeline.rs`)
 
