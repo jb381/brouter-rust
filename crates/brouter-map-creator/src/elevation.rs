@@ -38,6 +38,7 @@ struct MixSliceDecoder<'a> {
     pos: usize,
     b: u64,
     bits: u32,
+    eof_bits_consumed: u32,
     last_value: i32,
     diff_shift: i32,
 }
@@ -50,6 +51,7 @@ impl<'a> MixSliceDecoder<'a> {
             pos: 0,
             b: 0,
             bits: 0,
+            eof_bits_consumed: 0,
             last_value: 0,
             diff_shift: 0,
         }
@@ -69,11 +71,9 @@ impl<'a> MixSliceDecoder<'a> {
                 self.bits += 32;
                 self.pos += 4;
             } else {
-                while self.bits < 32 {
-                    if self.pos < self.data.len() {
-                        self.b |= u64::from(self.data[self.pos]) << self.bits;
-                        self.pos += 1;
-                    }
+                while self.bits < 32 && self.pos < self.data.len() {
+                    self.b |= u64::from(self.data[self.pos]) << self.bits;
+                    self.pos += 1;
                     self.bits += 8;
                 }
             }
@@ -81,20 +81,32 @@ impl<'a> MixSliceDecoder<'a> {
     }
 
     #[inline]
-    fn decode_bit(&mut self) -> bool {
-        self.fill_buffer();
+    fn decode_bit(&mut self) -> Result<bool> {
+        if self.bits == 0 {
+            self.fill_buffer();
+            if self.bits == 0 {
+                // Allow up to 7 trailing byte-alignment zero bits past EOF.
+                self.eof_bits_consumed += 1;
+                if self.eof_bits_consumed > 7 {
+                    return Err(MapCreatorError::InvalidData(
+                        "truncated .bef elevation bitstream".into(),
+                    ));
+                }
+                return Ok(false);
+            }
+        }
         let v = (self.b & 1) != 0;
         self.b >>= 1;
         self.bits -= 1;
-        v
+        Ok(v)
     }
 
     #[inline]
-    fn decode_bounded(&mut self, max: u32) -> u32 {
+    fn decode_bounded(&mut self, max: u32) -> Result<u32> {
         let mut value = 0u32;
         let mut im = 1u32;
         while (value | im) <= max {
-            if self.decode_bit() {
+            if self.decode_bit()? {
                 value |= im;
             }
             match im.checked_shl(1) {
@@ -102,15 +114,15 @@ impl<'a> MixSliceDecoder<'a> {
                 _ => break,
             }
         }
-        value
+        Ok(value)
     }
 
     #[inline]
     fn decode_var_bits(&mut self) -> Result<u32> {
         let mut range = 0u32;
         for _ in 0..31 {
-            if self.decode_bit() {
-                return Ok(range.wrapping_add(self.decode_bounded(range)));
+            if self.decode_bit()? {
+                return Ok(range.wrapping_add(self.decode_bounded(range)?));
             }
             range = range.wrapping_mul(2).wrapping_add(1);
         }
@@ -121,7 +133,7 @@ impl<'a> MixSliceDecoder<'a> {
 
     #[inline]
     fn next_run(&mut self) -> Result<(i16, usize)> {
-        let negative = self.decode_bit();
+        let negative = self.decode_bit()?;
         let d = (self.decode_var_bits()? as i32).wrapping_add(self.diff_shift);
         let rep_count = self.decode_var_bits()?.wrapping_add(1) as usize;
         self.last_value = if negative {
@@ -822,6 +834,20 @@ mod tests {
         let mut bytes = make_bef_header(1, 1, false, 0.001);
         bytes.extend_from_slice(&w.finish());
         assert!(ElevationRaster::decode_bef(&bytes).is_err());
+    }
+
+    #[test]
+    fn decode_bef_rejects_truncated_bitstream() {
+        let bytes = fs::read("../../fixtures/map-creator/srtm_38_02.bef").unwrap();
+        assert!(ElevationRaster::decode_bef(&bytes).is_ok());
+        // Truncate inside the MixCoder payload so decoder runs past EOF.
+        let truncated = &bytes[..bytes.len() - 10];
+        let err = ElevationRaster::decode_bef(truncated)
+            .expect_err("truncated .bef bitstream must fail");
+        assert!(
+            err.to_string().contains("truncated"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

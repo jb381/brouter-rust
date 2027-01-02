@@ -22,12 +22,18 @@ use crate::pbf::{
     ParsedRelation, PbfPass1Visitor, PbfPass2Visitor, parse_pbf_file_pass1, parse_pbf_file_pass2,
 };
 
+// Shared between RawWay::flags and LinkerNode::bits so bridge/tunnel bits OR directly.
 const NO_BRIDGE_BIT: u8 = 1;
 const NO_TUNNEL_BIT: u8 = 2;
+// RawWay::flags only:
+const WAY_RELATION_MODIFIED_BIT: u8 = 4;
+// LinkerNode::bits only:
 const BORDER_BIT: u8 = 4;
+const HAS_RESTRICTIONS_BIT: u8 = 8;
 const ANY_WAY_BIT: u8 = 16;
 const MULTI_WAY_BIT: u8 = 32;
 const DP_SURVIVOR_BIT: u8 = 64;
+const HAS_DESC_BIT: u8 = 128;
 
 const RESTR_POSITIVE_BIT: u8 = 1;
 const RESTR_VALID_KIND_BIT: u8 = 2;
@@ -92,12 +98,80 @@ pub struct BuildStats {
     pub stage_timings: StageTimings,
 }
 
-#[derive(Debug, Clone)]
-struct RawNode {
-    ilon: i32,
-    ilat: i32,
-    selev: i16,
-    description: Option<Arc<[u8]>>,
+#[inline]
+fn set_bit(bits: &mut [u64], idx: u32) {
+    bits[(idx / 64) as usize] |= 1u64 << (idx % 64);
+}
+
+#[inline]
+fn get_bit(bits: &[u64], idx: u32) -> bool {
+    (bits[(idx / 64) as usize] & (1u64 << (idx % 64))) != 0
+}
+
+/// Compact SoA node store indexed 1:1 by sorted, deduplicated OSM node IDs.
+struct NodeStore {
+    node_ids: Vec<i64>,
+    lons: Vec<i32>,
+    lats: Vec<i32>,
+    elevs: Vec<i16>,
+    present: Vec<u64>,
+    node_descs: HashMap<u32, Arc<[u8]>, FastBuildHasher>,
+    present_count: u64,
+}
+
+impl NodeStore {
+    fn from_sorted_ids(node_ids: Vec<i64>) -> Result<Self> {
+        if node_ids.len() >= u32::MAX as usize {
+            return Err(MapCreatorError::InvalidData(
+                "too many referenced nodes (>= u32::MAX)".into(),
+            ));
+        }
+        let n = node_ids.len();
+        Ok(Self {
+            node_ids,
+            lons: vec![0; n],
+            lats: vec![0; n],
+            elevs: vec![i16::MIN; n],
+            present: vec![0u64; n.div_ceil(64)],
+            node_descs: HashMap::with_hasher(FastBuildHasher),
+            present_count: 0,
+        })
+    }
+
+    #[inline]
+    fn is_present(&self, idx: u32) -> bool {
+        get_bit(&self.present, idx)
+    }
+
+    #[inline]
+    fn index_of(&self, nid: i64) -> Option<u32> {
+        self.node_ids.binary_search(&nid).ok().map(|i| i as u32)
+    }
+
+    #[inline]
+    fn find_present(&self, nid: i64) -> Option<u32> {
+        self.index_of(nid).filter(|&i| self.is_present(i))
+    }
+
+    #[inline]
+    fn set_node(&mut self, idx: u32, ilon: i32, ilat: i32, description: Option<Arc<[u8]>>) {
+        let was_present = self.is_present(idx);
+        if !was_present {
+            set_bit(&mut self.present, idx);
+            self.present_count += 1;
+        }
+        self.lons[idx as usize] = ilon;
+        self.lats[idx as usize] = ilat;
+        match description {
+            Some(desc) => {
+                self.node_descs.insert(idx, desc);
+            }
+            None if was_present => {
+                self.node_descs.remove(&idx);
+            }
+            None => {}
+        }
+    }
 }
 
 /// Compact CSR way descriptor referencing a slice in `WayStore::way_nodes`.
@@ -107,7 +181,23 @@ struct RawWay {
     node_start: usize,
     node_len: u32,
     description: Arc<[u8]>,
-    relation_modified: bool,
+    flags: u8,
+}
+
+#[inline]
+fn compute_way_flags(
+    way_ld: &[i32],
+    bridge_idx: Option<usize>,
+    tunnel_idx: Option<usize>,
+) -> u8 {
+    let mut flags = 0u8;
+    if !bridge_idx.is_some_and(|i| way_ld[i] == 2) {
+        flags |= NO_BRIDGE_BIT;
+    }
+    if !tunnel_idx.is_some_and(|i| way_ld[i] == 2) {
+        flags |= NO_TUNNEL_BIT;
+    }
+    flags
 }
 
 struct WayStore {
@@ -273,8 +363,8 @@ fn except_bit(tag: &str, bitpos: u8, s: &str) -> i16 {
     }
 }
 
-/// Pass-1 collector: ingests ways and relations, filters routable ways, builds `used_nodes`,
-/// inverted relation index (`way_id -> Vec<(name_idx, val)>`), and compact turn restrictions.
+/// Pass-1 collector: ingests ways and relations, filters routable ways, builds compact
+/// way store, inverted relation index (`way_id -> Vec<(name_idx, val)>`), and turn restrictions.
 struct Pass1Collector {
     lookups: Arc<LookupMetadata>,
     way_eval: WayEvaluator,
@@ -283,9 +373,10 @@ struct Pass1Collector {
     norm_buf: String,
     tagname_buf: String,
     cycle_highway_tag: Option<(usize, i32)>,
+    bridge_idx: Option<usize>,
+    tunnel_idx: Option<usize>,
 
     way_store: WayStore,
-    used_nodes: HashSet<i64, FastBuildHasher>,
     /// Inverted route relation index: `way_id -> Vec<(lookup_name_idx, val_idx)>`.
     way_route_tags: HashMap<i64, Vec<(usize, i32)>, FastBuildHasher>,
     /// Inverted extra relation tags (e.g. `cycle_highway=yes`): `way_id -> Vec<(lookup_name_idx, val_idx)>`.
@@ -306,6 +397,8 @@ impl Pass1Collector {
                 .filter(|&val_idx| val_idx > 1)
                 .map(|val_idx| (name_idx, val_idx as i32))
         });
+        let bridge_idx = lookups.way.name_idx("bridge");
+        let tunnel_idx = lookups.way.name_idx("tunnel");
         Self {
             lookups,
             way_eval: WayEvaluator::new(filter_profile),
@@ -314,8 +407,9 @@ impl Pass1Collector {
             norm_buf: String::with_capacity(64),
             tagname_buf: String::with_capacity(64),
             cycle_highway_tag,
+            bridge_idx,
+            tunnel_idx,
             way_store: WayStore::new(),
-            used_nodes: HashSet::with_hasher(FastBuildHasher),
             way_route_tags: HashMap::with_hasher(FastBuildHasher),
             way_extra_tags: HashMap::with_hasher(FastBuildHasher),
             restrictions: Vec::new(),
@@ -351,9 +445,7 @@ impl PbfPass1Visitor for Pass1Collector {
             return Ok(());
         }
 
-        for &nid in node_ids {
-            self.used_nodes.insert(nid);
-        }
+        let flags = compute_way_flags(&self.way_ld, self.bridge_idx, self.tunnel_idx);
         let node_start = self.way_store.way_nodes.len();
         self.way_store.way_nodes.extend_from_slice(node_ids);
         self.way_store.ways.push(RawWay {
@@ -361,7 +453,7 @@ impl PbfPass1Visitor for Pass1Collector {
             node_start,
             node_len: node_ids.len() as u32,
             description: desc,
-            relation_modified: false,
+            flags,
         });
         Ok(())
     }
@@ -459,33 +551,97 @@ impl PbfPass1Visitor for Pass1Collector {
     }
 }
 
-/// Pass-2 collector: loads ONLY nodes referenced in `used_nodes`, skipping ~90-95% of PBF nodes.
+/// Pass-2 collector: loads ONLY nodes in sorted `NodeStore::node_ids` using a monotonic cursor
+/// (with exponential galloping for large gaps and binary search fallback for unsorted PBFs).
 struct Pass2Collector<'a> {
     lookups: &'a LookupMetadata,
-    used_nodes: &'a HashSet<i64, FastBuildHasher>,
     node_ld: Vec<i32>,
     node_unifier: ByteArrayUnifier,
-    nodes: HashMap<i64, RawNode, FastBuildHasher>,
+    nodes: NodeStore,
+    cursor: usize,
+    prev_id: Option<i64>,
+    pending_idx: Option<u32>,
     nodes_parsed: u64,
 }
 
 impl<'a> Pass2Collector<'a> {
-    fn new(lookups: &'a LookupMetadata, used_nodes: &'a HashSet<i64, FastBuildHasher>) -> Self {
+    fn new(lookups: &'a LookupMetadata, nodes: NodeStore) -> Self {
         Self {
             lookups,
-            used_nodes,
             node_ld: lookups.node.new_lookup_data(),
             node_unifier: ByteArrayUnifier::new(),
-            nodes: HashMap::with_capacity_and_hasher(used_nodes.len(), FastBuildHasher),
+            nodes,
+            cursor: 0,
+            prev_id: None,
+            pending_idx: None,
             nodes_parsed: 0,
+        }
+    }
+
+    #[inline]
+    fn locate_node(&mut self, id: i64) -> Option<u32> {
+        let ids = &self.nodes.node_ids;
+        let len = ids.len();
+        if len == 0 {
+            return None;
+        }
+        if self.prev_id.is_some_and(|p| id < p) {
+            self.prev_id = Some(id);
+            return match ids.binary_search(&id) {
+                Ok(idx) => {
+                    self.cursor = idx;
+                    Some(idx as u32)
+                }
+                Err(insert_pos) => {
+                    self.cursor = insert_pos;
+                    None
+                }
+            };
+        }
+        self.prev_id = Some(id);
+        let mut c = self.cursor;
+        if c >= len {
+            return None;
+        }
+        let cur_id = ids[c];
+        if cur_id == id {
+            return Some(c as u32);
+        }
+        if cur_id > id {
+            return None;
+        }
+        c += 1;
+        if c < len && ids[c] >= id {
+            self.cursor = c;
+            return (ids[c] == id).then_some(c as u32);
+        }
+        let mut step = 2usize;
+        let mut lo = c;
+        while lo + step < len && ids[lo + step] < id {
+            lo += step;
+            step = step.saturating_mul(2);
+        }
+        let hi = (lo + step + 1).min(len);
+        match ids[lo..hi].binary_search(&id) {
+            Ok(rel) => {
+                let idx = lo + rel;
+                self.cursor = idx;
+                Some(idx as u32)
+            }
+            Err(rel) => {
+                self.cursor = lo + rel;
+                None
+            }
         }
     }
 }
 
 impl PbfPass2Visitor for Pass2Collector<'_> {
     #[inline]
-    fn want_node(&self, id: i64) -> bool {
-        self.used_nodes.contains(&id)
+    fn want_node(&mut self, id: i64) -> bool {
+        let found = self.locate_node(id);
+        self.pending_idx = found;
+        found.is_some()
     }
 
     #[inline]
@@ -495,6 +651,14 @@ impl PbfPass2Visitor for Pass2Collector<'_> {
 
     fn on_node(&mut self, id: i64, coord: RawCoord, tags: &[(&str, &str)]) -> Result<()> {
         self.nodes_parsed += 1;
+        let idx = self
+            .pending_idx
+            .take()
+            .filter(|&i| self.nodes.node_ids[i as usize] == id)
+            .or_else(|| self.locate_node(id));
+        let Some(idx) = idx else {
+            return Ok(());
+        };
         // Ignore out-of-range coordinates (matching OsmCutter.getTileIndex)
         if coord.ilon < 0
             || coord.ilon >= 360_000_000
@@ -514,15 +678,7 @@ impl PbfPass2Visitor for Pass2Collector<'_> {
                 .map(|b| self.node_unifier.unify(&b))
         };
 
-        self.nodes.insert(
-            id,
-            RawNode {
-                ilon: coord.ilon,
-                ilat: coord.ilat,
-                selev: i16::MIN,
-                description,
-            },
-        );
+        self.nodes.set_node(idx, coord.ilon, coord.ilat, description);
         Ok(())
     }
 }
@@ -683,15 +839,15 @@ impl<'a> WorkerElevationLookup<'a> {
     }
 }
 
-/// Arena node used during `WayLinker` phase (mirroring `OsmNodeP` / `OsmNodePT`).
+/// Compact arena node used during `WayLinker` phase (mirroring `OsmNodeP` / `OsmNodePT`).
+/// Adjacency lives in CSR arrays (`adj_offsets` / `adj_edges`), while rare node descriptions
+/// and turn restrictions live in sparse side tables guarded by `HAS_DESC_BIT` / `HAS_RESTRICTIONS_BIT`.
+#[derive(Clone, Copy)]
 struct LinkerNode {
     ilon: i32,
     ilat: i32,
     selev: i16,
     bits: u8,
-    description: Option<Arc<[u8]>>,
-    restrictions: Vec<RawRestriction>,
-    links: Vec<usize>,
 }
 
 impl LinkerNode {
@@ -713,12 +869,9 @@ impl LinkerNode {
     }
 
     #[inline]
-    fn is_transfer_node(&self) -> bool {
-        self.description.is_none()
-            && self.restrictions.is_empty()
-            && (self.bits & BORDER_BIT) == 0
-            && (self.bits & MULTI_WAY_BIT) == 0
-            && self.links.len() == 2
+    fn is_transfer_node(&self, degree: usize) -> bool {
+        (self.bits & (HAS_DESC_BIT | HAS_RESTRICTIONS_BIT | BORDER_BIT | MULTI_WAY_BIT)) == 0
+            && degree == 2
     }
 
     #[inline]
@@ -727,15 +880,16 @@ impl LinkerNode {
     }
 }
 
+#[derive(Clone, Copy)]
 struct LinkerEdge {
-    source: usize,
-    target: usize,
-    description: Arc<[u8]>,
+    source: u32,
+    target: u32,
+    way_idx: u32,
 }
 
 impl LinkerEdge {
     #[inline]
-    fn other(&self, from: usize) -> usize {
+    fn other(&self, from: u32) -> u32 {
         if self.source == from {
             self.target
         } else {
@@ -744,17 +898,29 @@ impl LinkerEdge {
     }
 
     #[inline]
-    fn is_reverse(&self, from: usize) -> bool {
+    fn is_reverse(&self, from: u32) -> bool {
         self.source != from
     }
 }
 
+#[inline]
+fn adj_slice<'a>(adj_offsets: &[u32], adj_edges: &'a [u32], node_idx: u32) -> &'a [u32] {
+    let i = node_idx as usize;
+    &adj_edges[adj_offsets[i] as usize..adj_offsets[i + 1] as usize]
+}
+
+#[inline]
+fn node_degree(adj_offsets: &[u32], node_idx: u32) -> usize {
+    let i = node_idx as usize;
+    (adj_offsets[i + 1] - adj_offsets[i]) as usize
+}
+
 /// Reusable scratch buffers hoisted across all micro-caches and nodes within a 5°×5° segment.
 struct WriteNodeScratch {
-    sorted: Vec<(u32, usize)>,
+    sorted: Vec<(u32, u32)>,
     node_buf: ByteWriter,
-    internal_reverse: Vec<(u32, usize)>,
-    chain: Vec<usize>,
+    internal_reverse: Vec<(u32, u32)>,
+    chain: Vec<u32>,
     dp_pts: Vec<DpPoint>,
     dp_stack: Vec<(usize, usize)>,
 }
@@ -815,28 +981,40 @@ pub(crate) fn build_segments_with_threads(
     // Destructure & drop Pass-1 scratch before Pass 2 to minimize peak RAM
     let ways_parsed = pass1.ways_parsed;
     let relations_parsed = pass1.relations_parsed;
+    let bridge_idx = pass1.bridge_idx;
+    let tunnel_idx = pass1.tunnel_idx;
     let mut way_store = pass1.way_store;
     let mut way_unifier = pass1.way_unifier;
     let way_route_tags = pass1.way_route_tags;
     let way_extra_tags = pass1.way_extra_tags;
     let restrictions = pass1.restrictions;
-    let used_nodes = pass1.used_nodes;
     drop(pass1.way_eval);
     drop(pass1.way_ld);
     drop(pass1.norm_buf);
     drop(pass1.tagname_buf);
 
+    if way_store.ways.len() >= u32::MAX as usize {
+        return Err(MapCreatorError::InvalidData(
+            "too many kept ways (>= u32::MAX)".into(),
+        ));
+    }
+
+    let mut node_ids = way_store.way_nodes.clone();
+    node_ids.sort_unstable();
+    node_ids.dedup();
+    node_ids.shrink_to_fit();
+    let node_store = NodeStore::from_sorted_ids(node_ids)?;
+
     let pass2_start = Instant::now();
-    let mut pass2 = Pass2Collector::new(&lookups, &used_nodes);
+    let mut pass2 = Pass2Collector::new(&lookups, node_store);
     parse_pbf_file_pass2(&config.pbf_path, node_blob_index, workers, &mut pass2)?;
     let pass2_pbf_ms = pass2_start.elapsed().as_secs_f64() * 1000.0;
 
     let nodes_parsed = pass2.nodes_parsed;
     let mut nodes = pass2.nodes;
-    let nodes_kept = nodes.len() as u64;
+    let nodes_kept = nodes.present_count;
     drop(pass2.node_unifier);
     drop(pass2.node_ld);
-    drop(used_nodes);
 
     info!(
         nodes = nodes_parsed,
@@ -905,7 +1083,8 @@ pub(crate) fn build_segments_with_threads(
                 let new_desc = way_unifier.unify(&enc);
                 if !Arc::ptr_eq(&new_desc, &way.description) {
                     way.description = new_desc;
-                    way.relation_modified = true;
+                    way.flags = WAY_RELATION_MODIFIED_BIT
+                        | compute_way_flags(&ld, bridge_idx, tunnel_idx);
                 }
             }
         }
@@ -920,45 +1099,54 @@ pub(crate) fn build_segments_with_threads(
 
     // 3. Assign nodes to 5°×5° tiles, detect border nodes, add DEM elevation & unify positions (WayCutter5 + PosUnifier)
     let indexing_start = Instant::now();
-    let mut tile_nodes: BTreeMap<(i32, i32), Vec<i64>> = BTreeMap::new();
-    for (&nid, node) in &nodes {
-        let tk = tile_key_5x5(node.ilon, node.ilat);
-        tile_nodes.entry(tk).or_default().push(nid);
+    // Dense u32 indices are pushed in ascending order, so each tile's list is already sorted by nid.
+    let mut tile_nodes: BTreeMap<(i32, i32), Vec<u32>> = BTreeMap::new();
+    for idx in 0..nodes.node_ids.len() {
+        let idx_u32 = idx as u32;
+        if !nodes.is_present(idx_u32) {
+            continue;
+        }
+        let tk = tile_key_5x5(nodes.lons[idx], nodes.lats[idx]);
+        tile_nodes.entry(tk).or_default().push(idx_u32);
     }
 
-    let mut tile_ways: BTreeMap<(i32, i32), Vec<usize>> = BTreeMap::new();
-    let mut border_nids: HashSet<i64, FastBuildHasher> = HashSet::with_hasher(FastBuildHasher);
+    let mut tile_ways: BTreeMap<(i32, i32), Vec<u32>> = BTreeMap::new();
+    let mut border_bits: Vec<u64> = vec![0u64; nodes.node_ids.len().div_ceil(64)];
     let mut hit_tiles: Vec<(i32, i32)> = Vec::with_capacity(4);
 
     for (w_idx, way) in way_store.ways.iter().enumerate() {
         hit_tiles.clear();
         let mut prev_tk: Option<(i32, i32)> = None;
-        let mut prev_nid: Option<i64> = None;
+        let mut prev_idx: Option<u32> = None;
 
         for &nid in way_store.nodes_of(way) {
-            let tk = nodes.get(&nid).map(|n| tile_key_5x5(n.ilon, n.ilat));
+            let n_idx = nodes.index_of(nid);
+            let tk = n_idx
+                .filter(|&i| nodes.is_present(i))
+                .map(|i| tile_key_5x5(nodes.lons[i as usize], nodes.lats[i as usize]));
             if let Some(t) = tk
                 && !hit_tiles.contains(&t)
             {
                 hit_tiles.push(t);
             }
-            if let (Some(pt), Some(pn)) = (prev_tk, prev_nid)
+            if let (Some(pt), Some(pn)) = (prev_tk, prev_idx)
                 && tk != Some(pt)
             {
-                border_nids.insert(pn);
+                set_bit(&mut border_bits, pn);
             }
             if let Some(t) = tk
-                && prev_nid.is_some()
+                && let Some(cur) = n_idx
+                && prev_idx.is_some()
                 && prev_tk != Some(t)
             {
-                border_nids.insert(nid);
+                set_bit(&mut border_bits, cur);
             }
             prev_tk = tk;
-            prev_nid = Some(nid);
+            prev_idx = n_idx;
         }
 
         for &t in &hit_tiles {
-            tile_ways.entry(t).or_default().push(w_idx);
+            tile_ways.entry(t).or_default().push(w_idx as u32);
         }
     }
     drop(hit_tiles);
@@ -972,19 +1160,17 @@ pub(crate) fn build_segments_with_threads(
             config.elevation_dir.clone(),
             config.elevation_fallback_dir.clone(),
         );
-        for (&tk, nids) in &mut tile_nodes {
-            // Sort deterministically by nid so position disambiguation is reproducible
-            nids.sort_unstable();
-            let mut unifier = PositionUnifier::with_capacity(nids.len());
+        for (&tk, idxs) in &tile_nodes {
+            let mut unifier = PositionUnifier::with_capacity(idxs.len());
             let mut elev_type = 3u8;
-            for &nid in nids.iter() {
-                if let Some(node) = nodes.get_mut(&nid) {
-                    node.selev = elev_provider.get_elevation(node.ilon, node.ilat);
-                    if node.selev != i16::MIN {
-                        elev_type = elev_provider.last_elevation_type;
-                    }
-                    unifier.unify(&mut node.ilon, &mut node.ilat);
+            for &idx in idxs {
+                let i = idx as usize;
+                let selev = elev_provider.get_elevation(nodes.lons[i], nodes.lats[i]);
+                nodes.elevs[i] = selev;
+                if selev != i16::MIN {
+                    elev_type = elev_provider.last_elevation_type;
                 }
+                unifier.unify(&mut nodes.lons[i], &mut nodes.lats[i]);
             }
             tile_elev_type.insert(tk, elev_type);
         }
@@ -995,16 +1181,9 @@ pub(crate) fn build_segments_with_threads(
             config.elevation_dir.clone(),
             config.elevation_fallback_dir.clone(),
         ));
-        let mut tile_entries: Vec<((i32, i32), &mut Vec<i64>)> = tile_nodes
-            .iter_mut()
-            .map(|(&tk, nids)| (tk, nids))
-            .collect();
-        for (_, nids) in &mut tile_entries {
-            nids.sort_unstable();
-        }
-        let tile_slices: Vec<((i32, i32), &[i64])> = tile_entries
+        let tile_slices: Vec<((i32, i32), &[u32])> = tile_nodes
             .iter()
-            .map(|(tk, nids)| (*tk, nids.as_slice()))
+            .map(|(&tk, idxs)| (tk, idxs.as_slice()))
             .collect();
 
         let next_idx = AtomicUsize::new(0);
@@ -1036,14 +1215,14 @@ pub(crate) fn build_segments_with_threads(
                         if idx >= slices_ref.len() {
                             break;
                         }
-                        let (_, nids) = slices_ref[idx];
-                        let mut unifier = PositionUnifier::with_capacity(nids.len());
+                        let (_, idxs) = slices_ref[idx];
+                        let mut unifier = PositionUnifier::with_capacity(idxs.len());
                         let mut elev_type = 3u8;
-                        let mut updates = Vec::with_capacity(nids.len());
-                        for &nid in nids {
-                            let rn = &nodes_ref[&nid];
-                            let mut ilon = rn.ilon;
-                            let mut ilat = rn.ilat;
+                        let mut updates = Vec::with_capacity(idxs.len());
+                        for &node_idx in idxs {
+                            let i = node_idx as usize;
+                            let mut ilon = nodes_ref.lons[i];
+                            let mut ilat = nodes_ref.lats[i];
                             let (selev, et) = elev.get_elevation(ilon, ilat);
                             if selev != i16::MIN {
                                 elev_type = et;
@@ -1058,43 +1237,42 @@ pub(crate) fn build_segments_with_threads(
         });
         drop(shared_elev);
 
-        for (idx, (tk, nids)) in tile_slices.into_iter().enumerate() {
+        for (idx, (tk, idxs)) in tile_slices.into_iter().enumerate() {
             let (elev_type, updates) = tile_results[idx]
                 .lock()
                 .unwrap()
                 .take()
                 .expect("tile PosUnifier result missing");
             tile_elev_type.insert(tk, elev_type);
-            for (&nid, (ilon, ilat, selev)) in nids.iter().zip(updates) {
-                if let Some(node) = nodes.get_mut(&nid) {
-                    node.ilon = ilon;
-                    node.ilat = ilat;
-                    node.selev = selev;
-                }
+            for (&node_idx, (ilon, ilat, selev)) in idxs.iter().zip(updates) {
+                let i = node_idx as usize;
+                nodes.lons[i] = ilon;
+                nodes.lats[i] = ilat;
+                nodes.elevs[i] = selev;
             }
         }
     }
 
-    // Group turn restrictions by via_nid for fast attachment
+    // Group turn restrictions by dense via node index for fast attachment
     let restrictions_parsed = restrictions.len() as u64;
-    let mut restrictions_by_via: HashMap<i64, Vec<RawRestriction>, FastBuildHasher> =
+    let mut restrictions_by_via: HashMap<u32, Vec<RawRestriction>, FastBuildHasher> =
         HashMap::with_hasher(FastBuildHasher);
     for r in restrictions {
-        restrictions_by_via.entry(r.via_nid).or_default().push(r);
+        if let Some(via_idx) = nodes.find_present(r.via_nid) {
+            restrictions_by_via.entry(via_idx).or_default().push(r);
+        }
     }
 
     let indexing_dem_ms = indexing_start.elapsed().as_secs_f64() * 1000.0;
 
     // 4. WayLinker pass: build 5°×5° .rd5 segment files (parallelized across independent segments)
     let linking_start = Instant::now();
-    let bridge_idx = lookups.way.name_idx("bridge");
-    let tunnel_idx = lookups.way.name_idx("tunnel");
 
     let creation_ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64);
 
-    let jobs: Vec<((i32, i32), &[usize])> = tile_ways
+    let jobs: Vec<((i32, i32), &[u32])> = tile_ways
         .iter()
         .map(|(&tk, way_indices)| (tk, way_indices.as_slice()))
         .collect();
@@ -1102,11 +1280,9 @@ pub(crate) fn build_segments_with_threads(
     let mut segments_written = Vec::with_capacity(jobs.len());
 
     if jobs.len() <= 1 || workers <= 1 {
-        let mut way_ld = lookups.way.new_lookup_data();
         let mut way_eval = WayEvaluator::new(Arc::clone(&filter_profile));
-        let mut dup_targets: HashMap<usize, usize, FastBuildHasher> =
+        let mut dup_targets: HashMap<u32, u32, FastBuildHasher> =
             HashMap::with_hasher(FastBuildHasher);
-        let mut link_scratch: Vec<usize> = Vec::with_capacity(16);
         let mut write_scratch = WriteNodeScratch::new();
 
         for (tk, way_indices) in jobs {
@@ -1116,18 +1292,15 @@ pub(crate) fn build_segments_with_threads(
                 &tile_nodes,
                 &nodes,
                 &way_store,
-                &border_nids,
+                &border_bits,
                 &restrictions_by_via,
                 &tile_elev_type,
-                &lookups,
-                bridge_idx,
-                tunnel_idx,
+                lookups.lookup_version,
+                lookups.lookup_minor_version,
                 creation_ts,
                 config,
-                &mut way_ld,
                 &mut way_eval,
                 &mut dup_targets,
-                &mut link_scratch,
                 &mut write_scratch,
             )? {
                 segments_written.push(out_path);
@@ -1146,19 +1319,18 @@ pub(crate) fn build_segments_with_threads(
             let tile_nodes_ref = &tile_nodes;
             let nodes_ref = &nodes;
             let way_store_ref = &way_store;
-            let border_nids_ref = &border_nids;
+            let border_bits_ref = &border_bits;
             let restrictions_ref = &restrictions_by_via;
             let tile_elev_ref = &tile_elev_type;
-            let lookups_ref = &lookups;
+            let lookup_version = lookups.lookup_version;
+            let lookup_minor_version = lookups.lookup_minor_version;
             let filter_profile_ref = &filter_profile;
 
             for _ in 0..seg_workers {
                 s.spawn(move || {
-                    let mut way_ld = lookups_ref.way.new_lookup_data();
                     let mut way_eval = WayEvaluator::new(Arc::clone(filter_profile_ref));
-                    let mut dup_targets: HashMap<usize, usize, FastBuildHasher> =
+                    let mut dup_targets: HashMap<u32, u32, FastBuildHasher> =
                         HashMap::with_hasher(FastBuildHasher);
-                    let mut link_scratch: Vec<usize> = Vec::with_capacity(16);
                     let mut write_scratch = WriteNodeScratch::new();
 
                     loop {
@@ -1173,18 +1345,15 @@ pub(crate) fn build_segments_with_threads(
                             tile_nodes_ref,
                             nodes_ref,
                             way_store_ref,
-                            border_nids_ref,
+                            border_bits_ref,
                             restrictions_ref,
                             tile_elev_ref,
-                            lookups_ref,
-                            bridge_idx,
-                            tunnel_idx,
+                            lookup_version,
+                            lookup_minor_version,
                             creation_ts,
                             config,
-                            &mut way_ld,
                             &mut way_eval,
                             &mut dup_targets,
-                            &mut link_scratch,
                             &mut write_scratch,
                         );
                         *results_ref[idx].lock().unwrap() = Some(res);
@@ -1229,70 +1398,92 @@ pub(crate) fn build_segments_with_threads(
 #[allow(clippy::too_many_arguments)]
 fn compile_segment(
     (min_lon, min_lat): (i32, i32),
-    way_indices: &[usize],
-    tile_nodes: &BTreeMap<(i32, i32), Vec<i64>>,
-    nodes: &HashMap<i64, RawNode, FastBuildHasher>,
+    way_indices: &[u32],
+    tile_nodes: &BTreeMap<(i32, i32), Vec<u32>>,
+    nodes: &NodeStore,
     way_store: &WayStore,
-    border_nids: &HashSet<i64, FastBuildHasher>,
-    restrictions_by_via: &HashMap<i64, Vec<RawRestriction>, FastBuildHasher>,
+    border_bits: &[u64],
+    restrictions_by_via: &HashMap<u32, Vec<RawRestriction>, FastBuildHasher>,
     tile_elev_type: &HashMap<(i32, i32), u8, FastBuildHasher>,
-    lookups: &LookupMetadata,
-    bridge_idx: Option<usize>,
-    tunnel_idx: Option<usize>,
+    lookup_version: i16,
+    lookup_minor_version: i16,
     creation_ts: i64,
     config: &MapCreatorConfig,
-    way_ld: &mut [i32],
     way_eval: &mut WayEvaluator,
-    dup_targets: &mut HashMap<usize, usize, FastBuildHasher>,
-    link_scratch: &mut Vec<usize>,
+    dup_targets: &mut HashMap<u32, u32, FastBuildHasher>,
     write_scratch: &mut WriteNodeScratch,
 ) -> Result<Option<PathBuf>> {
-    let Some(tile_nids) = tile_nodes.get(&(min_lon, min_lat)) else {
+    let Some(tile_idxs) = tile_nodes.get(&(min_lon, min_lat)) else {
         return Ok(None);
     };
 
-    // Preallocate for local tile nodes + modest border margin (not global `border_nids.len()`)
-    let mut arena_nodes: Vec<LinkerNode> = Vec::with_capacity(tile_nids.len() + 256);
-    let mut nid_to_idx: HashMap<i64, usize, FastBuildHasher> =
-        HashMap::with_capacity_and_hasher(tile_nids.len() + 64, FastBuildHasher);
+    // Preallocate for local tile nodes + modest border margin (not global border count)
+    let mut arena_nodes: Vec<LinkerNode> = Vec::with_capacity(tile_idxs.len() + 256);
+    let mut nid_to_idx: HashMap<i64, u32, FastBuildHasher> =
+        HashMap::with_capacity_and_hasher(tile_idxs.len() + 64, FastBuildHasher);
+    let mut arena_node_descs: HashMap<u32, &[u8], FastBuildHasher> =
+        HashMap::with_hasher(FastBuildHasher);
+    let mut arena_restrictions: HashMap<u32, Vec<RawRestriction>, FastBuildHasher> =
+        HashMap::with_hasher(FastBuildHasher);
 
     // Insert all nodes owned by this tile
-    for &nid in tile_nids {
-        let rn = &nodes[&nid];
-        let idx = arena_nodes.len();
+    for &global_idx in tile_idxs {
+        if arena_nodes.len() >= u32::MAX as usize {
+            return Err(MapCreatorError::InvalidData(
+                "too many segment arena nodes (>= u32::MAX)".into(),
+            ));
+        }
+        let gi = global_idx as usize;
+        let idx = arena_nodes.len() as u32;
         let mut bits = 0u8;
-        if border_nids.contains(&nid) {
+        if get_bit(border_bits, global_idx) {
             bits |= BORDER_BIT;
         }
-        let rests = restrictions_by_via.get(&nid).cloned().unwrap_or_default();
+        if let Some(desc) = nodes.node_descs.get(&global_idx) {
+            bits |= HAS_DESC_BIT;
+            arena_node_descs.insert(idx, desc.as_ref());
+        }
+        if let Some(rests) = restrictions_by_via.get(&global_idx)
+            && !rests.is_empty()
+        {
+            bits |= HAS_RESTRICTIONS_BIT;
+            arena_restrictions.insert(idx, rests.clone());
+        }
         arena_nodes.push(LinkerNode {
-            ilon: rn.ilon,
-            ilat: rn.ilat,
-            selev: rn.selev,
+            ilon: nodes.lons[gi],
+            ilat: nodes.lats[gi],
+            selev: nodes.elevs[gi],
             bits,
-            description: rn.description.clone(),
-            restrictions: rests,
-            links: Vec::new(),
         });
-        nid_to_idx.insert(nid, idx);
+        nid_to_idx.insert(nodes.node_ids[gi], idx);
     }
 
     // Insert external border nodes referenced by ways touching this tile
     for &w_idx in way_indices {
-        for &nid in way_store.nodes_of(&way_store.ways[w_idx]) {
-            if !nid_to_idx.contains_key(&nid)
-                && border_nids.contains(&nid)
-                && let Some(rn) = nodes.get(&nid)
+        for &nid in way_store.nodes_of(&way_store.ways[w_idx as usize]) {
+            if nid_to_idx.contains_key(&nid) {
+                continue;
+            }
+            if let Some(global_idx) = nodes.find_present(nid)
+                && get_bit(border_bits, global_idx)
             {
-                let idx = arena_nodes.len();
+                if arena_nodes.len() >= u32::MAX as usize {
+                    return Err(MapCreatorError::InvalidData(
+                        "too many segment arena nodes (>= u32::MAX)".into(),
+                    ));
+                }
+                let gi = global_idx as usize;
+                let idx = arena_nodes.len() as u32;
+                let mut bits = BORDER_BIT;
+                if let Some(desc) = nodes.node_descs.get(&global_idx) {
+                    bits |= HAS_DESC_BIT;
+                    arena_node_descs.insert(idx, desc.as_ref());
+                }
                 arena_nodes.push(LinkerNode {
-                    ilon: rn.ilon,
-                    ilat: rn.ilat,
-                    selev: rn.selev,
-                    bits: BORDER_BIT,
-                    description: rn.description.clone(),
-                    restrictions: Vec::new(),
-                    links: Vec::new(),
+                    ilon: nodes.lons[gi],
+                    ilat: nodes.lats[gi],
+                    selev: nodes.elevs[gi],
+                    bits,
                 });
                 nid_to_idx.insert(nid, idx);
             }
@@ -1300,12 +1491,13 @@ fn compile_segment(
     }
 
     let mut arena_edges: Vec<LinkerEdge> = Vec::with_capacity(way_indices.len() * 4);
+    let mut degrees: Vec<u32> = vec![0u32; arena_nodes.len()];
 
-    // Link ways (WayLinker.nextWay)
+    // Link ways (WayLinker.nextWay) — pass 1 collects edges and node degrees in exact order
     for &w_idx in way_indices {
-        let way = &way_store.ways[w_idx];
+        let way = &way_store.ways[w_idx as usize];
         // Ways already passed `filter_profile` in Pass 1; only re-evaluate if RelationMerger mutated tags
-        if way.relation_modified {
+        if (way.flags & WAY_RELATION_MODIFIED_BIT) != 0 {
             let fwd = way_eval.evaluate(false, &way.description);
             let rev = way_eval.inverse_builtins();
             if fwd.cost_factor >= 10_000.0 && rev.cost_factor >= 10_000.0 {
@@ -1313,73 +1505,118 @@ fn compile_segment(
             }
         }
 
-        lookups.way.decode(way_ld, false, &way.description);
-        let mut way_bits = 0u8;
-        let is_bridge = bridge_idx.is_some_and(|i| way_ld[i] == 2);
-        let is_tunnel = tunnel_idx.is_some_and(|i| way_ld[i] == 2);
-        if !is_bridge {
-            way_bits |= NO_BRIDGE_BIT;
-        }
-        if !is_tunnel {
-            way_bits |= NO_TUNNEL_BIT;
-        }
+        let way_bits = way.flags & (NO_BRIDGE_BIT | NO_TUNNEL_BIT);
 
-        let mut prev_idx: Option<usize> = None;
+        let mut prev_idx: Option<u32> = None;
         for &nid in way_store.nodes_of(way) {
             let cur_idx = nid_to_idx.get(&nid).copied();
             if let (Some(n1), Some(n2)) = (prev_idx, cur_idx)
                 && n1 != n2
             {
                 // Resolve turn restrictions on both ends
-                resolve_restriction(&mut arena_nodes, n1, n2, way.wid, true);
-                resolve_restriction(&mut arena_nodes, n2, n1, way.wid, false);
+                resolve_restriction(
+                    &mut arena_nodes,
+                    &mut arena_restrictions,
+                    n1,
+                    n2,
+                    way.wid,
+                    true,
+                );
+                resolve_restriction(
+                    &mut arena_nodes,
+                    &mut arena_restrictions,
+                    n2,
+                    n1,
+                    way.wid,
+                    false,
+                );
 
-                let edge_idx = arena_edges.len();
                 arena_edges.push(LinkerEdge {
                     source: n1,
                     target: n2,
-                    description: Arc::clone(&way.description),
+                    way_idx: w_idx,
                 });
-                arena_nodes[n1].links.push(edge_idx);
-                arena_nodes[n2].links.push(edge_idx);
+                degrees[n1 as usize] += 1;
+                degrees[n2 as usize] += 1;
 
-                let c1_lon = arena_nodes[n1].ilon / CELL_SIZE;
-                let c1_lat = arena_nodes[n1].ilat / CELL_SIZE;
-                let c2_lon = arena_nodes[n2].ilon / CELL_SIZE;
-                let c2_lat = arena_nodes[n2].ilat / CELL_SIZE;
+                let n1u = n1 as usize;
+                let n2u = n2 as usize;
+                let c1_lon = arena_nodes[n1u].ilon / CELL_SIZE;
+                let c1_lat = arena_nodes[n1u].ilat / CELL_SIZE;
+                let c2_lon = arena_nodes[n2u].ilon / CELL_SIZE;
+                let c2_lat = arena_nodes[n2u].ilat / CELL_SIZE;
                 if c1_lon != c2_lon || c1_lat != c2_lat {
-                    arena_nodes[n2].inc_way_count();
+                    arena_nodes[n2u].inc_way_count();
                 }
             }
             if let Some(n2) = cur_idx {
-                arena_nodes[n2].bits |= way_bits;
-                arena_nodes[n2].inc_way_count();
+                let n2u = n2 as usize;
+                arena_nodes[n2u].bits |= way_bits;
+                arena_nodes[n2u].inc_way_count();
             }
             prev_idx = cur_idx;
         }
     }
+    drop(nid_to_idx);
+
+    if arena_edges.len() >= u32::MAX as usize {
+        return Err(MapCreatorError::InvalidData(
+            "too many segment edges (>= u32::MAX)".into(),
+        ));
+    }
+    let total_adj = arena_edges
+        .len()
+        .checked_mul(2)
+        .filter(|&n| n <= u32::MAX as usize)
+        .ok_or_else(|| MapCreatorError::InvalidData("segment CSR adjacency overflow".into()))?;
+
+    // Build two-pass CSR adjacency arrays preserving exact edge insertion order per node
+    let mut adj_offsets: Vec<u32> = Vec::with_capacity(arena_nodes.len() + 1);
+    adj_offsets.push(0);
+    let mut acc = 0u32;
+    for deg in &mut degrees {
+        let d = *deg;
+        *deg = acc;
+        acc += d;
+        adj_offsets.push(acc);
+    }
+    let mut adj_edges: Vec<u32> = vec![0u32; total_adj];
+    for (e_idx, edge) in arena_edges.iter().enumerate() {
+        let ei = e_idx as u32;
+        let n1 = edge.source as usize;
+        let n2 = edge.target as usize;
+        adj_edges[degrees[n1] as usize] = ei;
+        degrees[n1] += 1;
+        adj_edges[degrees[n2] as usize] = ei;
+        degrees[n2] += 1;
+    }
+    drop(degrees);
 
     // Cleanup duplicate targets (OsmNodeP.checkDuplicateTargets) using hoisted scratch buffers
-    for n_idx in 0..arena_nodes.len() {
-        if arena_nodes[n_idx].links.is_empty() || arena_nodes[n_idx].is_transfer_node() {
+    for n_idx in 0..arena_nodes.len() as u32 {
+        let deg = node_degree(&adj_offsets, n_idx);
+        if deg == 0 || arena_nodes[n_idx as usize].is_transfer_node(deg) {
             continue;
         }
         check_duplicate_targets(
             &mut arena_nodes,
             &arena_edges,
+            &adj_offsets,
+            &adj_edges,
             n_idx,
             dup_targets,
-            link_scratch,
         );
     }
 
     // Bucket non-transfer nodes into 25 (1°×1°) tiles × 1024 (1/32°×1/32°) micro-caches
     let max_lon = min_lon + 5_000_000;
     let max_lat = min_lat + 5_000_000;
-    let mut seg_lists: [Vec<usize>; 25] = std::array::from_fn(|_| Vec::new());
+    let mut seg_lists: [Vec<u32>; 25] = std::array::from_fn(|_| Vec::new());
 
     for (n_idx, n) in arena_nodes.iter().enumerate() {
-        if n.links.is_empty() || n.is_transfer_node() {
+        let ni = n_idx as u32;
+        let deg = node_degree(&adj_offsets, ni);
+        if deg == 0 || n.is_transfer_node(deg) {
             continue;
         }
         if n.ilon < min_lon || n.ilon >= max_lon || n.ilat < min_lat || n.ilat >= max_lat {
@@ -1387,34 +1624,60 @@ fn compile_segment(
         }
         let lon_deg = ((n.ilon - min_lon) / 1_000_000) as usize;
         let lat_deg = ((n.ilat - min_lat) / 1_000_000) as usize;
-        seg_lists[lon_deg * 5 + lat_deg].push(n_idx);
+        seg_lists[lon_deg * 5 + lat_deg].push(ni);
     }
 
-    let ncaches = (DIVISOR * DIVISOR) as usize;
+    const NCACHES: usize = (DIVISOR * DIVISOR) as usize;
     let mut rd5_tiles: [Option<Vec<Option<Vec<u8>>>>; 25] = std::array::from_fn(|_| None);
+    let mut sub_counts = [0u32; NCACHES];
+    let mut sub_offsets = [0u32; NCACHES + 1];
+    let mut sub_cursors = [0u32; NCACHES];
+    let mut sub_nodes_buf: Vec<u32> = Vec::new();
 
     for lon_deg in 0..5usize {
         for lat_deg in 0..5usize {
             let tile_idx = lon_deg * 5 + lat_deg;
-            if seg_lists[tile_idx].is_empty() {
+            let seg_nodes = &seg_lists[tile_idx];
+            if seg_nodes.is_empty() {
                 continue;
             }
 
-            let mut sub_lists: Vec<Vec<usize>> = vec![Vec::new(); ncaches];
-            for &n_idx in &seg_lists[tile_idx] {
-                let n = &arena_nodes[n_idx];
+            sub_counts.fill(0);
+            for &n_idx in seg_nodes {
+                let n = &arena_nodes[n_idx as usize];
                 let sub_lon = (n.ilon - min_lon) / CELL_SIZE - DIVISOR * (lon_deg as i32);
                 let sub_lat = (n.ilat - min_lat) / CELL_SIZE - DIVISOR * (lat_deg as i32);
                 let si = (sub_lat * DIVISOR + sub_lon) as usize;
-                sub_lists[si].push(n_idx);
+                sub_counts[si] += 1;
             }
 
-            let mut encoded_subs: Vec<Option<Vec<u8>>> = vec![None; ncaches];
-            for (si, sub_nodes) in sub_lists.iter().enumerate() {
-                if sub_nodes.is_empty() {
+            let mut off = 0u32;
+            sub_offsets[0] = 0;
+            for si in 0..NCACHES {
+                sub_cursors[si] = off;
+                off += sub_counts[si];
+                sub_offsets[si + 1] = off;
+            }
+
+            sub_nodes_buf.resize(seg_nodes.len(), 0);
+            for &n_idx in seg_nodes {
+                let n = &arena_nodes[n_idx as usize];
+                let sub_lon = (n.ilon - min_lon) / CELL_SIZE - DIVISOR * (lon_deg as i32);
+                let sub_lat = (n.ilat - min_lat) / CELL_SIZE - DIVISOR * (lat_deg as i32);
+                let si = (sub_lat * DIVISOR + sub_lon) as usize;
+                sub_nodes_buf[sub_cursors[si] as usize] = n_idx;
+                sub_cursors[si] += 1;
+            }
+
+            let mut encoded_subs: Vec<Option<Vec<u8>>> = vec![None; NCACHES];
+            for si in 0..NCACHES {
+                let start = sub_offsets[si] as usize;
+                let end = sub_offsets[si + 1] as usize;
+                if start == end {
                     continue;
                 }
-                let first = &arena_nodes[sub_nodes[0]];
+                let sub_nodes = &sub_nodes_buf[start..end];
+                let first = &arena_nodes[sub_nodes[0] as usize];
                 let lon_idx_div = first.ilon / CELL_SIZE;
                 let lat_idx_div = first.ilat / CELL_SIZE;
                 let mut builder = MicroCacheBuilder::new(lon_idx_div, lat_idx_div, DIVISOR);
@@ -1424,7 +1687,7 @@ fn compile_segment(
                 // Sort nodes by 30-bit Morton shrink_id (preserving last-wins dedup on degenerate ties)
                 write_scratch.sorted.clear();
                 for &n_idx in sub_nodes {
-                    let id64 = arena_nodes[n_idx].id64();
+                    let id64 = arena_nodes[n_idx as usize].id64();
                     let shrink = builder.shrink_id(id64);
                     write_scratch.sorted.push((shrink, n_idx));
                 }
@@ -1441,7 +1704,12 @@ fn compile_segment(
                     write_scratch.node_buf.clear();
                     if write_node_data2(
                         &arena_nodes,
+                        &arena_node_descs,
+                        &arena_restrictions,
                         &arena_edges,
+                        &adj_offsets,
+                        &adj_edges,
+                        way_store,
                         n_idx,
                         lon_base,
                         lat_base,
@@ -1494,8 +1762,8 @@ fn compile_segment(
         .copied()
         .unwrap_or(3);
     let rd5_bytes = write_rd5_container_with_minor(
-        lookups.lookup_version,
-        lookups.lookup_minor_version,
+        lookup_version,
+        lookup_minor_version,
         creation_ts,
         elev_type,
         &rd5_tiles,
@@ -1509,15 +1777,25 @@ fn compile_segment(
 }
 
 #[inline]
-fn resolve_restriction(nodes: &mut [LinkerNode], n1: usize, n2: usize, wid: i64, check_from: bool) {
-    if nodes[n2].restrictions.is_empty() {
+fn resolve_restriction(
+    nodes: &mut [LinkerNode],
+    restrictions: &mut HashMap<u32, Vec<RawRestriction>, FastBuildHasher>,
+    n1: u32,
+    n2: u32,
+    wid: i64,
+    check_from: bool,
+) {
+    if (nodes[n2 as usize].bits & HAS_RESTRICTIONS_BIT) == 0 {
         return;
     }
-    let n1_lon = nodes[n1].ilon;
-    let n1_lat = nodes[n1].ilat;
+    let Some(rests) = restrictions.get_mut(&n2) else {
+        return;
+    };
+    let n1_lon = nodes[n1 as usize].ilon;
+    let n1_lat = nodes[n1 as usize].ilat;
     let mut mark_n1_survivor = false;
 
-    for r in &mut nodes[n2].restrictions {
+    for r in rests {
         if r.from_wid == wid && (r.from_lon == 0 || check_from) {
             r.from_lon = n1_lon;
             r.from_lat = n1_lat;
@@ -1530,17 +1808,19 @@ fn resolve_restriction(nodes: &mut [LinkerNode], n1: usize, n2: usize, wid: i64,
         }
     }
     if mark_n1_survivor {
-        nodes[n1].bits |= DP_SURVIVOR_BIT;
+        nodes[n1 as usize].bits |= DP_SURVIVOR_BIT;
     }
 }
 
 fn walk_transfer_chain(
     nodes: &[LinkerNode],
     edges: &[LinkerEdge],
-    start_idx: usize,
-    edge0: usize,
-    mut chain: Option<&mut Vec<usize>>,
-) -> Option<usize> {
+    adj_offsets: &[u32],
+    adj_edges: &[u32],
+    start_idx: u32,
+    edge0: u32,
+    mut chain: Option<&mut Vec<u32>>,
+) -> Option<u32> {
     let mut cur_edge = Some(edge0);
     let mut origin = start_idx;
     let mut steps = 0usize;
@@ -1549,18 +1829,18 @@ fn walk_transfer_chain(
         if steps > 100_000 {
             return None;
         }
-        let target = edges[ei].other(origin);
+        let target = edges[ei as usize].other(origin);
         if let Some(c) = chain.as_deref_mut() {
             c.push(target);
         }
-        if !nodes[target].is_transfer_node() {
+        let target_deg = node_degree(adj_offsets, target);
+        if !nodes[target as usize].is_transfer_node(target_deg) {
             return Some(target);
         }
-        cur_edge = nodes[target]
-            .links
+        cur_edge = adj_slice(adj_offsets, adj_edges, target)
             .iter()
             .copied()
-            .find(|&next_e| edges[next_e].other(target) != origin);
+            .find(|&next_e| edges[next_e as usize].other(target) != origin);
         origin = target;
     }
     None
@@ -1569,21 +1849,22 @@ fn walk_transfer_chain(
 fn check_duplicate_targets(
     nodes: &mut [LinkerNode],
     edges: &[LinkerEdge],
-    start_idx: usize,
-    targets: &mut HashMap<usize, usize, FastBuildHasher>,
-    link_scratch: &mut Vec<usize>,
+    adj_offsets: &[u32],
+    adj_edges: &[u32],
+    start_idx: u32,
+    targets: &mut HashMap<u32, u32, FastBuildHasher>,
 ) {
     targets.clear();
-    link_scratch.clear();
-    link_scratch.extend_from_slice(&nodes[start_idx].links);
 
-    for &edge0 in link_scratch.iter() {
-        let Some(target) = walk_transfer_chain(nodes, edges, start_idx, edge0, None) else {
+    for &edge0 in adj_slice(adj_offsets, adj_edges, start_idx) {
+        let Some(target) =
+            walk_transfer_chain(nodes, edges, adj_offsets, adj_edges, start_idx, edge0, None)
+        else {
             continue;
         };
         if let Some(old_edge) = targets.insert(target, edge0) {
-            unify_duplicate_link(nodes, edges, start_idx, old_edge);
-            unify_duplicate_link(nodes, edges, start_idx, edge0);
+            unify_duplicate_link(nodes, edges, adj_offsets, start_idx, old_edge);
+            unify_duplicate_link(nodes, edges, adj_offsets, start_idx, edge0);
         }
     }
 }
@@ -1591,59 +1872,81 @@ fn check_duplicate_targets(
 fn unify_duplicate_link(
     nodes: &mut [LinkerNode],
     edges: &[LinkerEdge],
-    from: usize,
-    edge_idx: usize,
+    adj_offsets: &[u32],
+    from: u32,
+    edge_idx: u32,
 ) {
-    if edges[edge_idx].is_reverse(from) {
+    if edges[edge_idx as usize].is_reverse(from) {
         return;
     }
-    let t = edges[edge_idx].other(from);
-    if nodes[t].is_transfer_node() {
-        nodes[t].inc_way_count();
+    let t = edges[edge_idx as usize].other(from);
+    if nodes[t as usize].is_transfer_node(node_degree(adj_offsets, t)) {
+        nodes[t as usize].inc_way_count();
     }
 }
 
 /// Serializes one network node into MicroCache2's uncompressed node format
 /// (exact port of `OsmNodeP.writeNodeData2`) using hoisted scratch buffers.
+#[allow(clippy::too_many_arguments)]
 fn write_node_data2(
     nodes: &[LinkerNode],
+    node_descs: &HashMap<u32, &[u8], FastBuildHasher>,
+    restrictions: &HashMap<u32, Vec<RawRestriction>, FastBuildHasher>,
     edges: &[LinkerEdge],
-    n_idx: usize,
+    adj_offsets: &[u32],
+    adj_edges: &[u32],
+    way_store: &WayStore,
+    n_idx: u32,
     lon_base: i32,
     lat_base: i32,
     builder: &MicroCacheBuilder,
     scratch: &mut WriteNodeScratch,
 ) -> bool {
-    let node = &nodes[n_idx];
+    let node = &nodes[n_idx as usize];
     let w = &mut scratch.node_buf;
 
     // 1. Turn restrictions
-    for r in &node.restrictions {
-        if r.is_valid() {
-            w.write_bool(true);
-            w.write_i16(r.exceptions);
-            w.write_bool(r.is_positive());
-            w.write_i32(r.from_lon);
-            w.write_i32(r.from_lat);
-            w.write_i32(r.to_lon);
-            w.write_i32(r.to_lat);
+    if (node.bits & HAS_RESTRICTIONS_BIT) != 0
+        && let Some(rests) = restrictions.get(&n_idx)
+    {
+        for r in rests {
+            if r.is_valid() {
+                w.write_bool(true);
+                w.write_i16(r.exceptions);
+                w.write_bool(r.is_positive());
+                w.write_i32(r.from_lon);
+                w.write_i32(r.from_lat);
+                w.write_i32(r.to_lon);
+                w.write_i32(r.to_lat);
+            }
         }
     }
     w.write_bool(false);
 
     // 2. Elevation & node tags
+    let desc = if (node.bits & HAS_DESC_BIT) != 0 {
+        node_descs.get(&n_idx).copied()
+    } else {
+        None
+    };
     w.write_i16(node.get_selev());
-    w.write_var_bytes(node.description.as_deref());
+    w.write_var_bytes(desc);
 
     let mut has_links = false;
     scratch.internal_reverse.clear();
 
-    for &edge0 in &node.links {
+    for &edge0 in adj_slice(adj_offsets, adj_edges, n_idx) {
         scratch.chain.clear();
         scratch.chain.push(n_idx);
-        let Some(target) =
-            walk_transfer_chain(nodes, edges, n_idx, edge0, Some(&mut scratch.chain))
-        else {
+        let Some(target) = walk_transfer_chain(
+            nodes,
+            edges,
+            adj_offsets,
+            adj_edges,
+            n_idx,
+            edge0,
+            Some(&mut scratch.chain),
+        ) else {
             continue;
         };
         if target == n_idx {
@@ -1651,8 +1954,8 @@ fn write_node_data2(
         }
         has_links = true;
 
-        let is_reverse = edges[edge0].is_reverse(n_idx);
-        let target_node = &nodes[target];
+        let is_reverse = edges[edge0 as usize].is_reverse(n_idx);
+        let target_node = &nodes[target as usize];
         if is_reverse
             && target_node.ilon >= lon_base
             && target_node.ilon < lon_base + CELL_SIZE
@@ -1668,16 +1971,18 @@ fn write_node_data2(
         let size_offset = w.write_size_placeholder();
         w.write_var_i32(target_node.ilon - node.ilon);
         w.write_var_i32(target_node.ilat - node.ilat);
-        w.write_mode_and_desc(is_reverse, Some(&edges[edge0].description));
+        let edge_desc = &way_store.ways[edges[edge0 as usize].way_idx as usize].description;
+        w.write_mode_and_desc(is_reverse, Some(edge_desc));
 
         // Write DP-filtered geometry for forward links with intermediate transfer nodes
         if !is_reverse && scratch.chain.len() > 2 {
             scratch.dp_pts.clear();
             for &idx in &scratch.chain {
+                let n = &nodes[idx as usize];
                 scratch.dp_pts.push(DpPoint {
-                    ilon: nodes[idx].ilon,
-                    ilat: nodes[idx].ilat,
-                    survivor: (nodes[idx].bits & DP_SURVIVOR_BIT) != 0,
+                    ilon: n.ilon,
+                    ilat: n.ilat,
+                    survivor: (n.bits & DP_SURVIVOR_BIT) != 0,
                 });
             }
             dp_filter_with_stack(&mut scratch.dp_pts, &mut scratch.dp_stack);
@@ -1687,7 +1992,7 @@ fn write_node_data2(
             let mut prev_selev = node.get_selev();
             for i in 1..(scratch.chain.len() - 1) {
                 if scratch.dp_pts[i].survivor {
-                    let tn = &nodes[scratch.chain[i]];
+                    let tn = &nodes[scratch.chain[i] as usize];
                     let tn_selev = tn.get_selev();
                     w.write_var_i32(tn.ilon - prev_lon);
                     w.write_var_i32(tn.ilat - prev_lat);
@@ -1706,7 +2011,7 @@ fn write_node_data2(
         .internal_reverse
         .sort_by_key(|a| std::cmp::Reverse(a.0));
     for &(_, target) in &scratch.internal_reverse {
-        let tn = &nodes[target];
+        let tn = &nodes[target as usize];
         let size_offset = w.write_size_placeholder();
         w.write_var_i32(tn.ilon - node.ilon);
         w.write_var_i32(tn.ilat - node.ilat);
@@ -1938,6 +2243,61 @@ mod tests {
 
         let _ = fs::remove_dir_all(&out_1);
         let _ = fs::remove_dir_all(&out_4);
+    }
+
+    #[test]
+    fn pass2_collector_handles_unsorted_node_ids_identically() {
+        let lookups = LookupMetadata::from_file("../../fixtures/profiles2/lookups.dat").unwrap();
+        let ids = vec![10, 20, 50, 100, 1000, 1005, 50000];
+        type TestNodeRecord<'a> = (i64, RawCoord, &'a [(&'a str, &'a str)]);
+        let records: &[TestNodeRecord<'_>] = &[
+            (5, RawCoord::new(100, 100), &[]),
+            (10, RawCoord::new(1000, 2000), &[("highway", "traffic_signals")]),
+            (20, RawCoord::new(1010, 2010), &[]),
+            (35, RawCoord::new(1020, 2020), &[]),
+            (100, RawCoord::new(1050, 2050), &[("barrier", "gate")]),
+            (1000, RawCoord::new(1100, 2100), &[]),
+            (50000, RawCoord::new(1200, 2200), &[]),
+            (60000, RawCoord::new(1300, 2300), &[]),
+        ];
+
+        let run_order = |order: &[usize]| -> NodeStore {
+            let store = NodeStore::from_sorted_ids(ids.clone()).unwrap();
+            let mut collector = Pass2Collector::new(&lookups, store);
+            for &i in order {
+                let (id, coord, tags) = records[i];
+                if collector.want_node(id) {
+                    collector.on_node(id, coord, tags).unwrap();
+                } else {
+                    collector.on_skipped_node();
+                }
+            }
+            assert_eq!(collector.nodes_parsed, order.len() as u64);
+            collector.nodes
+        };
+
+        let sorted_order: Vec<usize> = (0..records.len()).collect();
+        let unsorted_order = vec![7, 3, 5, 1, 6, 0, 4, 2];
+
+        let s = run_order(&sorted_order);
+        let u = run_order(&unsorted_order);
+
+        assert_eq!(s.present_count, 5);
+        assert_eq!(s.present_count, u.present_count);
+        assert_eq!(s.present, u.present);
+        assert_eq!(s.lons, u.lons);
+        assert_eq!(s.lats, u.lats);
+        assert_eq!(s.elevs, u.elevs);
+        assert_eq!(s.node_descs.len(), u.node_descs.len());
+        for (&idx, desc) in &s.node_descs {
+            assert_eq!(u.node_descs.get(&idx).map(|d| d.as_ref()), Some(desc.as_ref()));
+        }
+        // Node 50 and 1005 were absent in input and must stay not-present
+        assert!(!u.is_present(u.index_of(50).unwrap()));
+        assert!(!u.is_present(u.index_of(1005).unwrap()));
+        // Struct sizes stay compact
+        assert!(std::mem::size_of::<LinkerNode>() <= 16);
+        assert_eq!(std::mem::size_of::<LinkerEdge>(), 12);
     }
 
     #[test]
