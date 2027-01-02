@@ -147,8 +147,10 @@ impl<'a> BitReader<'a> {
         self.decode_var_bits_large(z)
     }
 
-    /// Decodes a signed noisy diff with `nb <= 16` using a single refill
-    /// on the common `z <= 15` path (`nb + 2*z + 2 <= 48`).
+    /// Decodes a signed noisy diff using a single refill on the common `z <= 15` path
+    /// (`nb + 2*z + 2 <= 48`).
+    ///
+    /// Precondition: callers must pass `nb <= 16` (checked by `debug_assert!`).
     #[inline]
     pub fn decode_noisy_diff_small(&mut self, nb: u32) -> i32 {
         debug_assert!(nb <= 16);

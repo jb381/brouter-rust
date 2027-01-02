@@ -797,9 +797,9 @@ fn memory_bytes_matches_what_a_tile_holds() {
             let decoded = Arc::new(tile.decode(&tile.payload).unwrap());
             let more = live() - before - decoded.memory_bytes() as isize;
             // The `Arc` around the tile takes 16 bytes (the cache counts them in its fixed cost
-            // per entry), and each set of node tags is rounded up to a multiple of 8.
-            let expected = 16..=16 + 8 * decoded.node_tag_count() as isize;
-            (!expected.contains(&more)).then_some(more)
+            // per entry). Node tags are stored in a flat contiguous slab with no per-set header.
+            let expected = 16;
+            (more != expected).then_some(more)
         };
         // The test runner's own thread may allocate or free something meanwhile, but not in
         // every attempt. A wrong count is wrong in all of them.

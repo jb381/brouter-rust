@@ -378,4 +378,23 @@ mod tests {
             assert_eq!(rt.bit_position(), (nb + 31) as usize);
         }
     }
+
+    #[test]
+    fn noisy_diff_worst_case_consumes_nb_plus_62_bits() {
+        for nb in 0..=30u32 {
+            let mut w = StatBitWriter::new();
+            w.encode_bits_lsb(nb, 0);
+            // z = 30 is the longest var-bits code (2 * 30 + 1 = 61 bits), and its odd value
+            // stays non-zero after shifting left by any nb <= 30, triggering the sign bit.
+            w.encode_var_bits((1u32 << 30) - 1);
+            w.encode_bit(true);
+            let expected_bits = w.bit_position();
+            assert_eq!(expected_bits, (nb + 62) as usize, "nb={nb}");
+            let data = w.finish();
+
+            let mut r = StatBitReader::new(&data);
+            let _ = r.decode_noisy_diff(nb);
+            assert_eq!(r.bit_position(), expected_bits, "nb={nb}");
+        }
+    }
 }
