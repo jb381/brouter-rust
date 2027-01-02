@@ -169,7 +169,8 @@ pub struct CompiledProfile {
     /// Pre-resolved `estimated_crossing_class` lookup table for zero-alloc A* crossing checks.
     pub crossing_class_lookup: Option<CrossingClassLookup>,
     memory_bytes: usize,
-    pub(crate) way_eval_cache: Arc<std::sync::Mutex<crate::eval::SharedWayCache>>,
+    pub(crate) way_eval_cache: Arc<std::sync::RwLock<crate::eval::SharedWayCache>>,
+    pub(crate) shared_full: std::sync::atomic::AtomicBool,
 }
 
 impl Clone for CompiledProfile {
@@ -184,9 +185,10 @@ impl Clone for CompiledProfile {
             declared_params: self.declared_params.clone(),
             crossing_class_lookup: self.crossing_class_lookup.clone(),
             memory_bytes: self.memory_bytes,
-            way_eval_cache: Arc::new(std::sync::Mutex::new(
+            way_eval_cache: Arc::new(std::sync::RwLock::new(
                 crate::eval::SharedWayCache::default(),
             )),
+            shared_full: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -286,9 +288,10 @@ impl CompiledProfile {
             declared_params,
             crossing_class_lookup,
             memory_bytes,
-            way_eval_cache: Arc::new(std::sync::Mutex::new(
+            way_eval_cache: Arc::new(std::sync::RwLock::new(
                 crate::eval::SharedWayCache::default(),
             )),
+            shared_full: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -879,7 +882,11 @@ fn parse_context_from_global(
         is_first_assignment && value.reads_variable(*var_idx)
     });
 
-    let program = BytecodeProgram::compile(profile_name, &expressions)?;
+    let program = if context == "way" {
+        BytecodeProgram::compile_way(profile_name, &expressions, !reads_previous_vars)?
+    } else {
+        BytecodeProgram::compile(profile_name, &expressions)?
+    };
     let model_class = ctx_state.tokenizer.model_class.map(str::to_owned);
     let total_vars = ctx_state.var_names.len();
     let var_names: HashMap<String, usize> = ctx_state.var_names.into_iter().collect();

@@ -462,9 +462,10 @@ fn vm_nan_signed_zero_div_zero_deep_switch_and_deep_stack() {
     for i in (0..80).rev() {
         deep_switch = format!("switch ( equal step {i} ) {i} ( {deep_switch} )");
     }
+    // Use a non-constant left operand so AddConst folding cannot collapse stack depth below 64.
     let mut deep_add = String::from("1");
     for _ in 0..72 {
-        deep_add = format!("add 1 ( {deep_add} )");
+        deep_add = format!("add ( max 1.0 dyn_pos_zero ) ( {deep_add} )");
     }
 
     let src = format!(

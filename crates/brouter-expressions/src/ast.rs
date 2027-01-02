@@ -174,8 +174,9 @@ impl Expr {
         }
     }
 
-    /// Returns true if this expression is guaranteed to evaluate to `0.0` or `1.0`.
-    fn is_boolean(&self) -> bool {
+    /// Returns true if this expression is guaranteed to evaluate to exact `+0.0f32` or `+1.0f32`
+    /// (never `-0.0`, `NaN`, or other numbers).
+    fn is_canonical_boolean(&self) -> bool {
         match self {
             Expr::Lookup { .. } | Expr::Not(_) => true,
             Expr::Binary(
@@ -183,10 +184,10 @@ impl Expr {
                 _,
                 _,
             ) => true,
-            Expr::Number(v) => *v == 0.0 || *v == 1.0,
+            Expr::Number(v) => v.to_bits() == 0.0f32.to_bits() || v.to_bits() == 1.0f32.to_bits(),
             Expr::Switch {
                 then_br, else_br, ..
-            } => then_br.is_boolean() && else_br.is_boolean(),
+            } => then_br.is_canonical_boolean() && else_br.is_canonical_boolean(),
             _ => false,
         }
     }
@@ -197,20 +198,34 @@ impl Expr {
             Expr::Binary(BinOp::Or, a, b) => match (a.as_number(), b.as_number()) {
                 (Some(v), _) if v != 0.0 => Expr::Number(1.0),
                 (_, Some(v)) if v != 0.0 => Expr::Number(1.0),
-                (Some(v), _) if v == 0.0 && b.is_boolean() => *b,
-                (_, Some(v)) if v == 0.0 && a.is_boolean() => *a,
+                (Some(v), _) if v == 0.0 && b.is_canonical_boolean() => *b,
+                (_, Some(v)) if v == 0.0 && a.is_canonical_boolean() => *a,
                 _ => Expr::Binary(BinOp::Or, a, b),
             },
             Expr::Binary(BinOp::And, a, b) => match (a.as_number(), b.as_number()) {
                 (Some(0.0), _) | (_, Some(0.0)) => Expr::Number(0.0),
-                (Some(v), _) if v != 0.0 && b.is_boolean() => *b,
-                (_, Some(v)) if v != 0.0 && a.is_boolean() => *a,
+                (Some(v), _) if v != 0.0 && b.is_canonical_boolean() => *b,
+                (_, Some(v)) if v != 0.0 && a.is_canonical_boolean() => *a,
                 _ => Expr::Binary(BinOp::And, a, b),
             },
             Expr::Binary(BinOp::Add, a, b) => match (a.as_number(), b.as_number()) {
                 (Some(0.0), _) => *b,
                 (_, Some(0.0)) => *a,
                 _ => Expr::Binary(BinOp::Add, a, b),
+            },
+            Expr::Binary(BinOp::Sub, a, b) => match b.as_number() {
+                // Strictly +0.0: (-0.0) - (-0.0) == +0.0, not -0.0.
+                Some(v) if v.to_bits() == 0.0f32.to_bits() => *a,
+                _ => Expr::Binary(BinOp::Sub, a, b),
+            },
+            Expr::Binary(BinOp::Mul, a, b) => match (a.as_number(), b.as_number()) {
+                (Some(1.0), _) => *b,
+                (_, Some(1.0)) => *a,
+                _ => Expr::Binary(BinOp::Mul, a, b),
+            },
+            Expr::Not(inner) => match *inner {
+                Expr::Not(x) if x.is_canonical_boolean() => *x,
+                other => Expr::Not(Box::new(other)),
             },
             Expr::Switch {
                 cond,

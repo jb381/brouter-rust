@@ -13,4 +13,4 @@ pub use lookup::{CrossingClassLookup, LookupMetadata, LookupTable, LookupValue};
 pub use parser::{
     CompiledContext, CompiledProfile, ParamType, ProfileParamMeta,
 };
-pub use vm::{BytecodeProgram, Instr};
+pub use vm::{BytecodeProgram, CmpOp, Instr};
