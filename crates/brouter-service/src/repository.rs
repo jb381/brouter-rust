@@ -49,14 +49,16 @@ pub trait ProfileRepository: Send + Sync + std::fmt::Debug {
         Ok((self.get_compiled(name, overrides)?, None))
     }
 
-    /// Returns the sorted override pairs that can affect compilation of `name`, or all sorted
-    /// pairs when the repository cannot cheaply determine the valid keys without compiling.
+    /// Returns the sorted override pairs that can affect compilation of `name` at
+    /// `expected_version`, or all sorted pairs when the repository cannot cheaply confirm the
+    /// valid keys for that exact snapshot without compiling.
     fn canonicalize_overrides(
         &self,
         name: &str,
         overrides: &HashMap<String, String>,
+        expected_version: Option<&ProfileSourceVersion>,
     ) -> Vec<(String, String)> {
-        let _ = name;
+        let _ = (name, expected_version);
         let mut pairs: Vec<(String, String)> = overrides
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))

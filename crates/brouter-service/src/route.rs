@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use brouter_core::{
@@ -81,7 +81,8 @@ enum RouteFlightOutcome {
 #[derive(Debug)]
 struct RouteFlight {
     waiters: AtomicUsize,
-    cancel: Arc<AtomicBool>,
+    admitted: AtomicBool,
+    admitted_at: OnceLock<Instant>,
     cancel_tx: watch::Sender<bool>,
     outcome_tx: watch::Sender<Option<RouteFlightOutcome>>,
 }
@@ -93,7 +94,8 @@ impl RouteFlight {
         (
             Self {
                 waiters: AtomicUsize::new(1),
-                cancel: Arc::new(AtomicBool::new(false)),
+                admitted: AtomicBool::new(false),
+                admitted_at: OnceLock::new(),
                 cancel_tx,
                 outcome_tx,
             },
@@ -117,7 +119,6 @@ impl Drop for WaiterGuard {
     fn drop(&mut self) {
         let mut map = self.in_flight.lock().unwrap_or_else(PoisonError::into_inner);
         if self.flight.waiters.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.flight.cancel.store(true, Ordering::Release);
             if map
                 .get(&self.key)
                 .is_some_and(|cur| Arc::ptr_eq(cur, &self.flight))
@@ -321,7 +322,8 @@ impl RouteService {
         overrides: &HashMap<String, String>,
         req: &RoutingRequest,
     ) -> Result<Result<(RoutedJob, Duration), RouteError>, JobError> {
-        let started = Instant::now();
+        let joined_at = Instant::now();
+        let started = tokio::time::Instant::now();
         let deadline = started + limits.timeout;
         let mut client_cancelled = std::pin::pin!(client_cancelled);
 
@@ -329,7 +331,7 @@ impl RouteService {
             biased;
             () = &mut client_cancelled => return Err(JobError::Cancelled),
             lookup = self.lookup_route_cache(profile, overrides, req) => lookup,
-            () = tokio::time::sleep_until(deadline.into()) => {
+            () = tokio::time::sleep_until(deadline) => {
                 return Err(JobError::DeadlineExceeded(limits.timeout));
             }
         };
@@ -339,12 +341,17 @@ impl RouteService {
             RouteCacheLookup::Miss(lookup) => lookup,
         };
 
-        // Non-cacheable requests and disabled caches bypass singleflight completely.
-        if self.cache.max_bytes() == 0 || !request_uses_route_cache(req) {
+        // Non-cacheable requests, disabled caches, and zero-queue-wait probes (`preview=1`)
+        // bypass singleflight completely so previews never wait behind a queued flight.
+        if self.cache.max_bytes() == 0
+            || !request_uses_route_cache(req)
+            || limits.max_queue_wait.is_zero()
+        {
             return self
                 .run_uncoalesced(
                     class,
                     limits,
+                    started,
                     deadline,
                     client_cancelled,
                     profile,
@@ -361,6 +368,7 @@ impl RouteService {
                     .run_uncoalesced(
                         class,
                         limits,
+                        started,
                         deadline,
                         client_cancelled,
                         profile,
@@ -383,7 +391,7 @@ impl RouteService {
                         flight: Arc::clone(&f),
                     };
                     Some((f, guard, None))
-                } else if limits.max_queue_wait.is_zero() || map.len() >= MAX_IN_FLIGHT_ROUTES {
+                } else if map.len() >= MAX_IN_FLIGHT_ROUTES {
                     None
                 } else {
                     let (f, cancel_rx) = RouteFlight::new();
@@ -402,6 +410,7 @@ impl RouteService {
                     .run_uncoalesced(
                         class,
                         limits,
+                        started,
                         deadline,
                         client_cancelled,
                         profile,
@@ -412,14 +421,17 @@ impl RouteService {
                     .await;
             };
 
+            let is_leader = maybe_spawn.is_some();
             let mut outcome_rx = flight.outcome_tx.subscribe();
             if let Some((spawn_key, mut cancel_rx, spawn_base)) = maybe_spawn {
-                let remaining = deadline.saturating_duration_since(Instant::now());
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let rem_queue = limits.max_queue_wait.saturating_sub(started.elapsed());
                 let leader_limits = JobLimits::new(remaining)
-                    .with_max_queue_wait(limits.max_queue_wait.min(remaining));
+                    .with_max_queue_wait(rem_queue.min(remaining));
                 let service = self.clone();
                 let in_flight = Arc::clone(&self.in_flight);
                 let flight_for_task = Arc::clone(&flight);
+                let flight_for_worker = Arc::clone(&flight);
                 let profile_owned = profile.to_owned();
                 let overrides_owned = overrides.clone();
                 let mut leader_req = req.clone();
@@ -438,6 +450,8 @@ impl RouteService {
                     let workers = service.workers.clone();
                     let run_res = workers
                         .run(class, leader_limits, all_cancelled, move |job| {
+                            flight_for_worker.admitted.store(true, Ordering::Release);
+                            let _ = flight_for_worker.admitted_at.set(Instant::now());
                             let queue_time = job.queue_time();
                             service
                                 .route_with_lookup_inner(
@@ -480,7 +494,12 @@ impl RouteService {
                     Ok(guard) => guard.clone().unwrap_or(RouteFlightOutcome::Cancelled),
                     Err(_) => RouteFlightOutcome::Cancelled,
                 },
-                () = tokio::time::sleep_until(deadline.into()) => {
+                () = tokio::time::sleep_until(deadline) => {
+                    if !flight.admitted.load(Ordering::Acquire)
+                        && limits.max_queue_wait >= limits.timeout
+                    {
+                        return Err(JobError::QueueTimeout(limits.max_queue_wait));
+                    }
                     return Err(JobError::DeadlineExceeded(limits.timeout));
                 }
             };
@@ -493,6 +512,22 @@ impl RouteService {
                     route_time,
                     queue_time,
                 } => {
+                    let (queue_time, profile_time, route_time) = if is_leader {
+                        (queue_time, profile_time, route_time)
+                    } else {
+                        let follower_elapsed = joined_at.elapsed();
+                        let q = flight
+                            .admitted_at
+                            .get()
+                            .map_or(Duration::ZERO, |admitted_at| {
+                                admitted_at.saturating_duration_since(joined_at)
+                            })
+                            .min(follower_elapsed);
+                        let after_queue = follower_elapsed.saturating_sub(q);
+                        let p = profile_time.min(after_queue);
+                        let r = route_time.min(after_queue.saturating_sub(p));
+                        (q, p, r)
+                    };
                     let req_for_fmt = req.clone();
                     let fmt_task =
                         tokio::task::spawn_blocking(move || cached_output(&cached, &req_for_fmt));
@@ -500,7 +535,7 @@ impl RouteService {
                         biased;
                         () = &mut client_cancelled => return Err(JobError::Cancelled),
                         res = fmt_task => res.map_err(|e| JobError::WorkerFailed(e.to_string()))?,
-                        () = tokio::time::sleep_until(deadline.into()) => {
+                        () = tokio::time::sleep_until(deadline) => {
                             return Err(JobError::DeadlineExceeded(limits.timeout));
                         }
                     };
@@ -515,12 +550,18 @@ impl RouteService {
                 }
                 RouteFlightOutcome::Failed(failure) => match failure.as_ref() {
                     FlightFailure::Route(err) => return Ok(Err(clone_route_error(err))),
+                    FlightFailure::Job(JobError::QueueTimeout(_))
+                        if attempt < MAX_FLIGHT_RETRIES
+                            && started.elapsed() < limits.max_queue_wait
+                            && tokio::time::Instant::now() < deadline => {}
                     FlightFailure::Job(JobError::DeadlineExceeded(_))
-                        if attempt < MAX_FLIGHT_RETRIES && Instant::now() < deadline => {}
+                        if attempt < MAX_FLIGHT_RETRIES
+                            && tokio::time::Instant::now() < deadline => {}
                     FlightFailure::Job(err) => return Err(clone_job_error(err)),
                 },
                 RouteFlightOutcome::Cancelled
-                    if attempt < MAX_FLIGHT_RETRIES && Instant::now() < deadline => {}
+                    if attempt < MAX_FLIGHT_RETRIES
+                        && tokio::time::Instant::now() < deadline => {}
                 RouteFlightOutcome::Cancelled => return Err(JobError::Cancelled),
             }
 
@@ -529,7 +570,7 @@ impl RouteService {
                 biased;
                 () = &mut client_cancelled => return Err(JobError::Cancelled),
                 lookup = self.lookup_route_cache(profile, overrides, req) => lookup,
-                () = tokio::time::sleep_until(deadline.into()) => {
+                () = tokio::time::sleep_until(deadline) => {
                     return Err(JobError::DeadlineExceeded(limits.timeout));
                 }
             };
@@ -546,19 +587,21 @@ impl RouteService {
         &self,
         class: JobClass,
         limits: JobLimits,
-        deadline: Instant,
+        started: tokio::time::Instant,
+        deadline: tokio::time::Instant,
         client_cancelled: std::pin::Pin<&mut impl Future<Output = ()>>,
         profile: &str,
         overrides: &HashMap<String, String>,
         req: &RoutingRequest,
         prepared: RouteLookup,
     ) -> Result<Result<(RoutedJob, Duration), RouteError>, JobError> {
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             return Err(JobError::DeadlineExceeded(limits.timeout));
         }
+        let rem_queue = limits.max_queue_wait.saturating_sub(started.elapsed());
         let remaining_limits = JobLimits::new(remaining)
-            .with_max_queue_wait(limits.max_queue_wait.min(remaining));
+            .with_max_queue_wait(rem_queue.min(remaining));
         let routes = self.clone();
         let profile = profile.to_owned();
         let overrides = overrides.clone();
@@ -610,19 +653,28 @@ impl RouteService {
             .base
             .filter(|base| profile_version.as_ref().is_some_and(|v| base.profile_version() == v));
         // A cold base compile may have just populated `known_override_keys`; re-canonicalize so
-        // the very first request with unknown `?profile:*` keys stores under the canonical key.
+        // the very first request with unknown `?profile:*` keys checks/stores under the canonical key.
         if !overrides.is_empty()
             && let Some(base) = store_base.as_ref()
         {
-            let canonical = self.profiles.canonicalize_overrides(profile, overrides);
+            let canonical = self.profiles.canonicalize_overrides(
+                profile,
+                overrides,
+                Some(base.profile_version()),
+            );
             if canonical.as_slice() != base.overrides() {
-                store_base = Some(build_route_base_key(
+                let rebased = build_route_base_key(
                     profile,
                     canonical,
                     req,
                     base.profile_version().clone(),
                     base.segment_revision(),
-                ));
+                );
+                if let Some((routed, cached)) = self.lookup_cached_with_entry(profile, req, &rebased)
+                {
+                    return Ok((routed, Some(cached)));
+                }
+                store_base = Some(rebased);
             }
         }
         let mut engine = RoutingEngine::new(Arc::clone(&self.segments), Arc::clone(&compiled));
@@ -661,25 +713,28 @@ impl RouteService {
         };
         let route_time = started.elapsed();
 
-        let shared_cached = if let Some(base) = &store_base
-            && !job.is_cancelled()
-            && !job.remaining().is_zero()
-        {
-            let cached = self.store_result(
-                profile,
-                &mut output,
-                computed_refs,
-                base,
-                req,
-                &compiled,
-                move_track,
-            );
-            if let Some(legs) = &leg_cache
-                && self.versions_match(profile, base)
-            {
-                legs.commit();
+        let shared_cached = if !job.is_cancelled() && !job.remaining().is_zero() {
+            if let Some(base) = &store_base {
+                let cached = self.store_result(
+                    profile,
+                    &mut output,
+                    computed_refs,
+                    base,
+                    req,
+                    &compiled,
+                    move_track,
+                );
+                if let Some(legs) = &leg_cache
+                    && self.versions_match(profile, base)
+                {
+                    legs.commit();
+                }
+                cached
+            } else if move_track {
+                build_cached_route(&mut output, req, &compiled, true)
+            } else {
+                None
             }
-            cached
         } else {
             None
         };
@@ -738,7 +793,9 @@ impl RouteService {
         let Some(segment_revision) = self.segments.list_segments_cached().1 else {
             return Ok(None);
         };
-        let canonical_overrides = self.profiles.canonicalize_overrides(profile, overrides);
+        let canonical_overrides =
+            self.profiles
+                .canonicalize_overrides(profile, overrides, Some(&profile_version));
         Ok(Some(build_route_base_key(
             profile,
             canonical_overrides,
@@ -820,17 +877,7 @@ impl RouteService {
         compiled: &Arc<brouter_expressions::CompiledProfile>,
         move_track: bool,
     ) -> Option<Arc<CachedRoute>> {
-        let track = if move_track {
-            output.track.take()?
-        } else {
-            output.track.as_ref()?.clone()
-        };
-        let cached = Arc::new(CachedRoute {
-            turn_instruction_mode: turn_instruction_mode_of(&track),
-            track,
-            profile_name: compiled.name.clone(),
-            alt_target: req.alternative_idx.min(3),
-        });
+        let cached = build_cached_route(output, req, compiled, move_track)?;
         if !self.versions_match(profile, base) {
             return Some(cached);
         }
@@ -849,6 +896,25 @@ impl RouteService {
             .insert_route(base.route_key(req.alternative_idx), Arc::clone(&cached));
         Some(cached)
     }
+}
+
+fn build_cached_route(
+    output: &mut RouteOutput,
+    req: &RoutingRequest,
+    compiled: &Arc<brouter_expressions::CompiledProfile>,
+    move_track: bool,
+) -> Option<Arc<CachedRoute>> {
+    let track = if move_track {
+        output.track.take()?
+    } else {
+        output.track.as_ref()?.clone()
+    };
+    Some(Arc::new(CachedRoute {
+        turn_instruction_mode: turn_instruction_mode_of(&track),
+        track,
+        profile_name: compiled.name.clone(),
+        alt_target: req.alternative_idx.min(3),
+    }))
 }
 
 fn clone_job_error(err: &JobError) -> JobError {
@@ -885,14 +951,12 @@ fn clone_expr_error(err: &ExprError) -> ExprError {
 fn clone_map_error(err: &MapAccessError) -> MapAccessError {
     match err {
         MapAccessError::Io(e) => MapAccessError::Io(std::io::Error::new(e.kind(), e.to_string())),
-        MapAccessError::Util(e) => MapAccessError::CorruptFile {
-            file: String::new(),
-            detail: e.to_string(),
-        },
-        MapAccessError::Codec(e) => MapAccessError::CorruptFile {
-            file: String::new(),
-            detail: e.to_string(),
-        },
+        MapAccessError::Util(_) | MapAccessError::Codec(_) => {
+            MapAccessError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                err.to_string(),
+            ))
+        }
         MapAccessError::DatafileNotFound(s) => MapAccessError::DatafileNotFound(s.clone()),
         MapAccessError::LookupVersionMismatch {
             file,
@@ -1517,8 +1581,9 @@ mod tests {
             &self,
             name: &str,
             overrides: &HashMap<String, String>,
+            expected_version: Option<&ProfileSourceVersion>,
         ) -> Vec<(String, String)> {
-            ProfileRepository::canonicalize_overrides(&*self.inner, name, overrides)
+            ProfileRepository::canonicalize_overrides(&*self.inner, name, overrides, expected_version)
         }
         fn validate_source(&self, source: &str) -> Result<ProfileSummary, ProfileStoreError> {
             self.inner.validate_source(source)
@@ -1877,5 +1942,324 @@ mod tests {
             .unwrap()
             .clone();
         assert!(matches!(got, Some(RouteFlightOutcome::Cancelled)));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn follower_retries_with_remaining_queue_budget_after_leader_queue_timeout() {
+        let dir = temp_dir("sf_queue_retry");
+        let (lookups, profiles_dir) = copy_base_profile(&dir, "trekking");
+        let store = Arc::new(ProfileStore::new(&lookups, &profiles_dir, None, None).unwrap());
+        let source = Arc::new(RevisionedSource::new(1));
+        let workers = WorkerPool::with_express_permits(1, 0);
+        let service = RouteService::new(
+            source,
+            Arc::clone(&store) as Arc<dyn ProfileRepository>,
+            workers.clone(),
+            Duration::from_secs(10),
+        )
+        .with_route_cache_bytes(1 << 20);
+
+        // Occupy the sole worker for 650 ms (longer than the 500 ms queue limit).
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let _ = workers
+                .run(
+                    JobClass::Normal,
+                    JobLimits::new(Duration::from_secs(10)),
+                    std::future::pending(),
+                    move |_| {
+                        let _ = started_tx.send(());
+                        let _ = release_rx.recv();
+                    },
+                )
+                .await;
+        });
+        started_rx.await.unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(650)).await;
+            drop(release_tx);
+        });
+
+        let req = direct_request(true);
+        let leader = tokio::spawn({
+            let service = service.clone();
+            let req = req.clone();
+            async move {
+                service
+                    .route_async(
+                        JobClass::Normal,
+                        JobLimits::new(Duration::from_secs(10))
+                            .with_max_queue_wait(Duration::from_millis(500)),
+                        std::future::pending(),
+                        "trekking",
+                        &HashMap::new(),
+                        &req,
+                    )
+                    .await
+            }
+        });
+
+        // Follower joins 350 ms later with its own 500 ms queue budget (expires at ~850 ms).
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let follower = tokio::spawn({
+            let service = service.clone();
+            async move {
+                service
+                    .route_async(
+                        JobClass::Normal,
+                        JobLimits::new(Duration::from_secs(10))
+                            .with_max_queue_wait(Duration::from_millis(500)),
+                        std::future::pending(),
+                        "trekking",
+                        &HashMap::new(),
+                        &req,
+                    )
+                    .await
+            }
+        });
+
+        assert!(matches!(
+            leader.await.unwrap(),
+            Err(JobError::QueueTimeout(_))
+        ));
+        let (routed, _) = follower
+            .await
+            .unwrap()
+            .expect("follower must retry with remaining queue budget and succeed")
+            .unwrap();
+        assert!(routed.output.formatted.contains("FeatureCollection"));
+        assert_eq!(service.in_flight_len(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn zero_queue_wait_request_never_joins_existing_queued_flight() {
+        let dir = temp_dir("sf_preview_skip");
+        let (lookups, profiles_dir) = copy_base_profile(&dir, "trekking");
+        let store = Arc::new(ProfileStore::new(&lookups, &profiles_dir, None, None).unwrap());
+        let source = Arc::new(RevisionedSource::new(1));
+        let workers = WorkerPool::with_express_permits(1, 0);
+        let service = RouteService::new(
+            source,
+            Arc::clone(&store) as Arc<dyn ProfileRepository>,
+            workers.clone(),
+            Duration::from_secs(10),
+        )
+        .with_route_cache_bytes(1 << 20);
+
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let _ = workers
+                .run(
+                    JobClass::Normal,
+                    JobLimits::new(Duration::from_secs(10)),
+                    std::future::pending(),
+                    move |_| {
+                        let _ = started_tx.send(());
+                        let _ = release_rx.recv();
+                    },
+                )
+                .await;
+        });
+        started_rx.await.unwrap();
+
+        let req = direct_request(true);
+        let queued = tokio::spawn({
+            let service = service.clone();
+            let req = req.clone();
+            async move {
+                service
+                    .route_async(
+                        JobClass::Normal,
+                        JobLimits::new(Duration::from_secs(10)),
+                        std::future::pending(),
+                        "trekking",
+                        &HashMap::new(),
+                        &req,
+                    )
+                    .await
+            }
+        });
+
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while service.in_flight_len() == 0 && Instant::now() < wait_deadline {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert_eq!(service.in_flight_len(), 1);
+
+        let preview_started = Instant::now();
+        let preview_res = service
+            .route_async(
+                JobClass::Normal,
+                JobLimits::new(Duration::from_secs(10)).with_max_queue_wait(Duration::ZERO),
+                std::future::pending(),
+                "trekking",
+                &HashMap::new(),
+                &req,
+            )
+            .await;
+        assert!(
+            matches!(preview_res, Err(JobError::QueueTimeout(d)) if d.is_zero()),
+            "preview must fail fast instead of waiting on queued flight, got {preview_res:?}"
+        );
+        assert!(preview_started.elapsed() < Duration::from_millis(200));
+
+        drop(release_tx);
+        let _ = queued.await.unwrap().unwrap().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn version_change_before_compile_still_returns_finished_route() {
+        let dir = temp_dir("sf_ver_change");
+        let (lookups, profiles_dir) = copy_base_profile(&dir, "trekking");
+        let store = Arc::new(ProfileStore::new(&lookups, &profiles_dir, None, None).unwrap());
+        let repo = Arc::new(VersionChangingRepo {
+            inner: store,
+            source_calls: AtomicUsize::new(0),
+        });
+        let source = Arc::new(RevisionedSource::new(1));
+        let service = make_service(repo as Arc<dyn ProfileRepository>, source, 1 << 20);
+        let req = direct_request(true);
+
+        let (routed, _) = service
+            .route_async(
+                JobClass::Normal,
+                JobLimits::new(Duration::from_secs(10)),
+                std::future::pending(),
+                "trekking",
+                &HashMap::new(),
+                &req,
+            )
+            .await
+            .expect("version change before compile must not return Cancelled")
+            .unwrap();
+        assert!(routed.output.formatted.contains("FeatureCollection"));
+        assert_eq!(service.cache.stats().route_entries, 0);
+        assert_eq!(service.in_flight_len(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn follower_timings_never_exceed_follower_elapsed() {
+        let dir = temp_dir("sf_timing");
+        let (lookups, profiles_dir) = copy_base_profile(&dir, "trekking");
+        let store = Arc::new(ProfileStore::new(&lookups, &profiles_dir, None, None).unwrap());
+        let repo = Arc::new(GatedProfileRepo::new(store, true));
+        let source = Arc::new(RevisionedSource::new(1));
+        let service = make_service(
+            Arc::clone(&repo) as Arc<dyn ProfileRepository>,
+            source,
+            1 << 20,
+        );
+        let req = direct_request(true);
+
+        let leader = tokio::spawn({
+            let service = service.clone();
+            let req = req.clone();
+            async move {
+                service
+                    .route_async(
+                        JobClass::Normal,
+                        JobLimits::new(Duration::from_secs(10)),
+                        std::future::pending(),
+                        "trekking",
+                        &HashMap::new(),
+                        &req,
+                    )
+                    .await
+            }
+        });
+        repo.wait_entered().await;
+        // Let the leader sit inside the worker before the follower joins.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        let follower_start = Instant::now();
+        let follower = tokio::spawn({
+            let service = service.clone();
+            async move {
+                service
+                    .route_async(
+                        JobClass::Normal,
+                        JobLimits::new(Duration::from_secs(10)),
+                        std::future::pending(),
+                        "trekking",
+                        &HashMap::new(),
+                        &req,
+                    )
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        repo.open();
+
+        let _ = leader.await.unwrap().unwrap().unwrap();
+        let (follower_routed, follower_queue) = follower.await.unwrap().unwrap().unwrap();
+        let follower_elapsed = follower_start.elapsed();
+        assert!(
+            follower_queue <= follower_elapsed,
+            "queue_time {follower_queue:?} > follower_elapsed {follower_elapsed:?}"
+        );
+        assert!(
+            follower_queue + follower_routed.profile_time + follower_routed.route_time
+                <= follower_elapsed,
+            "sum {:?} > follower_elapsed {:?}",
+            follower_queue + follower_routed.profile_time + follower_routed.route_time,
+            follower_elapsed
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn unadmitted_deadline_with_full_queue_budget_returns_queue_timeout() {
+        let dir = temp_dir("sf_qtimeout_race");
+        let (lookups, profiles_dir) = copy_base_profile(&dir, "trekking");
+        let store = Arc::new(ProfileStore::new(&lookups, &profiles_dir, None, None).unwrap());
+        let source = Arc::new(RevisionedSource::new(1));
+        let workers = WorkerPool::with_express_permits(1, 0);
+        let service = RouteService::new(
+            source,
+            Arc::clone(&store) as Arc<dyn ProfileRepository>,
+            workers.clone(),
+            Duration::from_millis(60),
+        )
+        .with_route_cache_bytes(1 << 20);
+
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let _ = workers
+                .run(
+                    JobClass::Normal,
+                    JobLimits::new(Duration::from_secs(10)),
+                    std::future::pending(),
+                    move |_| {
+                        let _ = started_tx.send(());
+                        let _ = release_rx.recv();
+                    },
+                )
+                .await;
+        });
+        started_rx.await.unwrap();
+
+        let req = direct_request(true);
+        let res = service
+            .route_async(
+                JobClass::Normal,
+                JobLimits::new(Duration::from_millis(60)),
+                std::future::pending(),
+                "trekking",
+                &HashMap::new(),
+                &req,
+            )
+            .await;
+        assert!(
+            matches!(res, Err(JobError::QueueTimeout(_))),
+            "expected QueueTimeout when unadmitted at deadline with max_queue_wait >= timeout, got {res:?}"
+        );
+        drop(release_tx);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

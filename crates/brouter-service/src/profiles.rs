@@ -185,6 +185,39 @@ enum SourceVersion {
     Memory(u64),
 }
 
+impl SourceVersion {
+    fn matches_public(&self, expected: &ProfileSourceVersion) -> bool {
+        match (self, expected) {
+            (
+                Self::Disk(stamp),
+                ProfileSourceVersion::Disk {
+                    len,
+                    modified,
+                    #[cfg(unix)]
+                    dev,
+                    #[cfg(unix)]
+                    ino,
+                },
+            ) => {
+                stamp.len == *len
+                    && stamp.modified == *modified
+                    && {
+                        #[cfg(unix)]
+                        {
+                            stamp.dev == *dev && stamp.ino == *ino
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            true
+                        }
+                    }
+            }
+            (Self::Memory(a), ProfileSourceVersion::Memory(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
 impl From<SourceVersion> for ProfileSourceVersion {
     fn from(version: SourceVersion) -> Self {
         match version {
@@ -1408,6 +1441,7 @@ impl ProfileRepository for ProfileStore {
         &self,
         name: &str,
         overrides: &HashMap<String, String>,
+        expected_version: Option<&ProfileSourceVersion>,
     ) -> Vec<(String, String)> {
         if overrides.is_empty() {
             return Vec::new();
@@ -1420,6 +1454,9 @@ impl ProfileRepository for ProfileStore {
             pairs.sort();
             pairs
         };
+        let Some(expected_version) = expected_version else {
+            return sorted_all();
+        };
         let Ok(clean) = ProfileStore::validate_id(name) else {
             return sorted_all();
         };
@@ -1427,16 +1464,13 @@ impl ProfileRepository for ProfileStore {
         if ProfileStore::validate_override_values(clean, overrides).is_err() {
             return sorted_all();
         }
-        let Ok(Some(current_ver)) = self.current_source_version(clean) else {
-            return sorted_all();
-        };
         let Ok(guard) = self.base_cache.read() else {
             return sorted_all();
         };
         let Some(entry) = guard.entries.get(clean) else {
             return sorted_all();
         };
-        if entry.version != current_ver {
+        if !entry.version.matches_public(expected_version) {
             return sorted_all();
         }
         let mut filtered: Vec<(String, String)> = overrides
@@ -1970,13 +2004,16 @@ mod tests {
         let store = ProfileStore::new(&profiles_dir.join("lookups.dat"), &profiles_dir, None, None)
             .unwrap();
         let _ = store.get_compiled("trekking", &HashMap::new()).unwrap();
+        let ver = ProfileRepository::source_version(&store, "trekking")
+            .unwrap()
+            .unwrap();
 
         let ov = HashMap::from([
             ("unknown_key_1".to_owned(), "42".to_owned()),
             ("avoid_unsafe".to_owned(), "0.7".to_owned()),
             ("correctMisplacedViaPoints".to_owned(), "1".to_owned()),
         ]);
-        let canon = ProfileRepository::canonicalize_overrides(&store, "trekking", &ov);
+        let canon = ProfileRepository::canonicalize_overrides(&store, "trekking", &ov, Some(&ver));
         assert_eq!(
             canon,
             vec![
@@ -1985,14 +2022,35 @@ mod tests {
             ]
         );
 
+        // Version mismatch must return all sorted pairs unfiltered so a racing upload never
+        // drops a valid override or joins the wrong flight.
+        let wrong_ver = ProfileSourceVersion::Memory(u64::MAX);
+        assert_eq!(
+            ProfileRepository::canonicalize_overrides(&store, "trekking", &ov, Some(&wrong_ver)),
+            vec![
+                ("avoid_unsafe".to_owned(), "0.7".to_owned()),
+                ("correctMisplacedViaPoints".to_owned(), "1".to_owned()),
+                ("unknown_key_1".to_owned(), "42".to_owned()),
+            ]
+        );
+        assert_eq!(
+            ProfileRepository::canonicalize_overrides(&store, "trekking", &ov, None),
+            vec![
+                ("avoid_unsafe".to_owned(), "0.7".to_owned()),
+                ("correctMisplacedViaPoints".to_owned(), "1".to_owned()),
+                ("unknown_key_1".to_owned(), "42".to_owned()),
+            ]
+        );
+
         let only_unknown = HashMap::from([("unknown_key_1".to_owned(), "42".to_owned())]);
         assert!(
-            ProfileRepository::canonicalize_overrides(&store, "trekking", &only_unknown).is_empty()
+            ProfileRepository::canonicalize_overrides(&store, "trekking", &only_unknown, Some(&ver))
+                .is_empty()
         );
 
         let invalid = HashMap::from([("unknown_key_1".to_owned(), "NaN".to_owned())]);
         assert_eq!(
-            ProfileRepository::canonicalize_overrides(&store, "trekking", &invalid),
+            ProfileRepository::canonicalize_overrides(&store, "trekking", &invalid, Some(&ver)),
             vec![("unknown_key_1".to_owned(), "NaN".to_owned())]
         );
     }
