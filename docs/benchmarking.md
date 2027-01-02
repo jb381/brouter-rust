@@ -232,10 +232,11 @@ Reports include pass/fail counts, throughput, latency dispersion (mean, median/p
 IQR, MAD, stddev, CV, p90/p95/p99, min/max), **stage timings** (`parse_ms`,
 `profile_ms`, `route_ms`, `format_ms`, `total_ms` means/medians), **memory** (idle,
 warm, steady median, peak, and `VmHWM`), **deterministic tile I/O and cache stats**
-(`tiles_read`, `bytes_read` in compressed `.rd5` bytes, `tile_cache_hits`, `tile_cache_misses`,
-`tile_cache_evictions`, `tile_cache_entries`, `tile_cache_used_bytes`, and
-`tile_cache_hit_rate_pct`, measured after warmup), plus breakdowns by category, profile, and
-distance bucket.
+(`tiles_read`, `bytes_read` in compressed `.rd5` bytes across all requested tiles including
+cache hits, `tile_cache_hits`, `tile_cache_misses`, `tile_cache_evictions`,
+`tile_cache_entries`, `tile_cache_used_bytes`, and `tile_cache_hit_rate_pct`, measured
+after warmup; multi-threaded runs produce approximate totals because of concurrent cache
+timing), plus breakdowns by category, profile, and distance bucket.
 
 ### Deterministic allocation and peak live heap (`--features alloc-stats`)
 
@@ -261,10 +262,13 @@ cargo run --release -p brouter-server --example route_suite --features alloc-sta
   formatting window, and the report adds `alloc: { total_allocations, total_allocated_bytes,
   max_peak_live_bytes, median_allocated_bytes, median_peak_live_bytes }`.
 - With `--threads > 1`, per-route and peak-live-heap numbers are not isolated across threads, so
-  `route_suite` omits per-route `alloc` entries and emits only aggregate process-wide
-  `total_allocations` and `total_allocated_bytes`.
-- `--compare-baseline` automatically prints `Δ` / `Δ%` tables for `tile_io` (when both reports
-  contain it) and for `alloc` totals and `max_peak_live_bytes` (when both reports contain them).
+  `route_suite` omits per-route `alloc` entries and emits only approximate process-wide
+  `total_allocations` and `total_allocated_bytes` (use `--threads 1` for strictly deterministic
+  counts).
+- `--compare-baseline` prints `Δ` / `Δ%` tables for `tile_io` and `alloc` only when both reports
+  include them, share the same `threads`, `trials`, `cache_mode`, `tile_cache_mib`, `warmup`, and
+  route IDs, and have zero failed routes (otherwise printing `not comparable: <reason>`). Zero-to-nonzero
+  deltas display `n/a` instead of `+0.00%`.
 - Because `alloc-stats` replaces `mimalloc` with `stats_alloc<System>`, do not use an
   `alloc-stats` build to compare wall-clock latency or throughput against normal builds.
 

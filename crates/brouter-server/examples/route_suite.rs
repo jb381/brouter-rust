@@ -516,22 +516,32 @@ struct CountDelta {
     baseline: u64,
     candidate: u64,
     delta: i128,
-    delta_pct: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delta_pct: Option<f64>,
 }
 
 impl CountDelta {
     fn new(baseline: u64, candidate: u64) -> Self {
         let delta = i128::from(candidate) - i128::from(baseline);
         let delta_pct = if baseline > 0 {
-            round2(delta as f64 * 100.0 / baseline as f64)
+            Some(round2(delta as f64 * 100.0 / baseline as f64))
+        } else if candidate == 0 {
+            Some(0.0)
         } else {
-            0.0
+            None
         };
         Self {
             baseline,
             candidate,
             delta,
             delta_pct,
+        }
+    }
+
+    fn fmt_pct(&self) -> String {
+        match self.delta_pct {
+            Some(pct) => format!("{pct:+.2}%"),
+            None => "n/a".to_owned(),
         }
     }
 }
@@ -704,6 +714,7 @@ struct LoadedReport {
     repeat: usize,
     trials: usize,
     tile_cache_mib: usize,
+    cache_mode: String,
     wall_time_secs: f64,
     routes_per_sec: f64,
     tile_io: Option<TileIoSummary>,
@@ -776,9 +787,88 @@ struct ComparisonReport {
     top_regressions: Vec<RouteDelta>,
     top_improvements: Vec<RouteDelta>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    totals_not_comparable_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     tile_io: Option<TileIoComparison>,
     #[serde(skip_serializing_if = "Option::is_none")]
     alloc: Option<AllocComparison>,
+}
+
+fn totals_comparability_error(
+    current: &SuiteReport,
+    baseline: &LoadedReport,
+    missing_ids: &[String],
+    extra_ids: &[String],
+) -> Option<String> {
+    if baseline.threads == 0 || baseline.trials == 0 || baseline.cache_mode.is_empty() {
+        return Some("baseline lacks run config fields (threads/trials/cache_mode)".to_owned());
+    }
+    let Some(base_warmup) = baseline
+        .meta
+        .as_ref()
+        .and_then(|m| m.get("warmup"))
+        .and_then(serde_json::Value::as_str)
+    else {
+        return Some("baseline lacks meta.warmup".to_owned());
+    };
+    if baseline
+        .meta
+        .as_ref()
+        .and_then(|m| m.get("tile_cache_mib"))
+        .is_none()
+    {
+        return Some("baseline lacks meta.tile_cache_mib".to_owned());
+    }
+    let mut reasons = Vec::new();
+    if baseline.threads != current.threads {
+        reasons.push(format!(
+            "threads {} vs {}",
+            baseline.threads, current.threads
+        ));
+    }
+    if baseline.trials != current.trials {
+        reasons.push(format!("trials {} vs {}", baseline.trials, current.trials));
+    }
+    if baseline.cache_mode != current.cache_mode {
+        reasons.push(format!(
+            "cache_mode `{}` vs `{}`",
+            baseline.cache_mode, current.cache_mode
+        ));
+    }
+    if baseline.tile_cache_mib != current.tile_cache_mib {
+        reasons.push(format!(
+            "tile_cache_mib {} vs {}",
+            baseline.tile_cache_mib, current.tile_cache_mib
+        ));
+    }
+    if base_warmup != current.meta.warmup {
+        reasons.push(format!(
+            "warmup `{base_warmup}` vs `{}`",
+            current.meta.warmup
+        ));
+    }
+    if !missing_ids.is_empty() || !extra_ids.is_empty() {
+        reasons.push(format!(
+            "route IDs differ (missing={}, extra={})",
+            missing_ids.len(),
+            extra_ids.len()
+        ));
+    }
+    let base_fails = baseline.results.iter().filter(|r| !r.ok).count();
+    let cur_fails = current.results.iter().filter(|r| !r.ok).count();
+    if base_fails > 0 || cur_fails > 0 {
+        reasons.push(format!(
+            "failed routes (baseline={base_fails}, candidate={cur_fails})"
+        ));
+    }
+    if baseline.results.len() != current.results.len() && reasons.is_empty() {
+        reasons.push(format!(
+            "result count {} vs {}",
+            baseline.results.len(),
+            current.results.len()
+        ));
+    }
+    (!reasons.is_empty()).then(|| reasons.join(", "))
 }
 
 /// Looks up a preset of the suite by name or alias. Returns its name and the route ids, or `None`
@@ -1836,32 +1926,44 @@ fn build_comparison(
         0.0
     };
 
-    let tile_io = match (baseline.tile_io, current.tile_io) {
-        (Some(base), Some(cur)) => Some(TileIoComparison {
-            tiles_read: CountDelta::new(base.tiles_read, cur.tiles_read),
-            bytes_read: CountDelta::new(base.bytes_read, cur.bytes_read),
-            tile_cache_hits: CountDelta::new(base.tile_cache_hits, cur.tile_cache_hits),
-            tile_cache_misses: CountDelta::new(base.tile_cache_misses, cur.tile_cache_misses),
-            tile_cache_evictions: CountDelta::new(
-                base.tile_cache_evictions,
-                cur.tile_cache_evictions,
-            ),
-        }),
-        _ => None,
+    let has_paired_totals = (baseline.tile_io.is_some() && current.tile_io.is_some())
+        || (baseline.alloc.is_some() && current.alloc.is_some());
+    let totals_not_comparable_reason = if has_paired_totals {
+        totals_comparability_error(current, baseline, &missing_ids, &extra_ids)
+    } else {
+        None
     };
-    let alloc = match (baseline.alloc, current.alloc) {
-        (Some(base), Some(cur)) => Some(AllocComparison {
-            total_allocations: CountDelta::new(base.total_allocations, cur.total_allocations),
-            total_allocated_bytes: CountDelta::new(
-                base.total_allocated_bytes,
-                cur.total_allocated_bytes,
-            ),
-            max_peak_live_bytes: match (base.max_peak_live_bytes, cur.max_peak_live_bytes) {
-                (Some(b), Some(c)) => Some(CountDelta::new(b, c)),
-                _ => None,
-            },
-        }),
-        _ => None,
+    let (tile_io, alloc) = if totals_not_comparable_reason.is_some() {
+        (None, None)
+    } else {
+        let tile_io = match (baseline.tile_io, current.tile_io) {
+            (Some(base), Some(cur)) => Some(TileIoComparison {
+                tiles_read: CountDelta::new(base.tiles_read, cur.tiles_read),
+                bytes_read: CountDelta::new(base.bytes_read, cur.bytes_read),
+                tile_cache_hits: CountDelta::new(base.tile_cache_hits, cur.tile_cache_hits),
+                tile_cache_misses: CountDelta::new(base.tile_cache_misses, cur.tile_cache_misses),
+                tile_cache_evictions: CountDelta::new(
+                    base.tile_cache_evictions,
+                    cur.tile_cache_evictions,
+                ),
+            }),
+            _ => None,
+        };
+        let alloc = match (baseline.alloc, current.alloc) {
+            (Some(base), Some(cur)) => Some(AllocComparison {
+                total_allocations: CountDelta::new(base.total_allocations, cur.total_allocations),
+                total_allocated_bytes: CountDelta::new(
+                    base.total_allocated_bytes,
+                    cur.total_allocated_bytes,
+                ),
+                max_peak_live_bytes: match (base.max_peak_live_bytes, cur.max_peak_live_bytes) {
+                    (Some(b), Some(c)) => Some(CountDelta::new(b, c)),
+                    _ => None,
+                },
+            }),
+            _ => None,
+        };
+        (tile_io, alloc)
     };
 
     let status_regression_count = status_regressions.len();
@@ -1886,6 +1988,7 @@ fn build_comparison(
         by_profile,
         top_regressions,
         top_improvements,
+        totals_not_comparable_reason,
         tile_io,
         alloc,
     }
@@ -1937,64 +2040,71 @@ fn print_comparison(cmp: &ComparisonReport) {
         println!("Status fixes: {}", cmp.status_fixes.join(", "));
     }
 
+    if let Some(reason) = &cmp.totals_not_comparable_reason {
+        println!("\n--- Deterministic Tile I/O & Allocations ---");
+        println!("  not comparable: {reason}");
+    }
     if let Some(io) = &cmp.tile_io {
         println!("\n--- Deterministic Tile I/O & Cache ---");
         println!(
-            "  tiles_read:           {} -> {} ({:+}, {:+.2}%)",
+            "  tiles_read:           {} -> {} ({:+}, {})",
             io.tiles_read.baseline,
             io.tiles_read.candidate,
             io.tiles_read.delta,
-            io.tiles_read.delta_pct
+            io.tiles_read.fmt_pct()
         );
         println!(
-            "  bytes_read:           {} -> {} ({:+}, {:+.2}%)",
+            "  bytes_read:           {} -> {} ({:+}, {})",
             io.bytes_read.baseline,
             io.bytes_read.candidate,
             io.bytes_read.delta,
-            io.bytes_read.delta_pct
+            io.bytes_read.fmt_pct()
         );
         println!(
-            "  tile_cache_hits:      {} -> {} ({:+}, {:+.2}%)",
+            "  tile_cache_hits:      {} -> {} ({:+}, {})",
             io.tile_cache_hits.baseline,
             io.tile_cache_hits.candidate,
             io.tile_cache_hits.delta,
-            io.tile_cache_hits.delta_pct
+            io.tile_cache_hits.fmt_pct()
         );
         println!(
-            "  tile_cache_misses:    {} -> {} ({:+}, {:+.2}%)",
+            "  tile_cache_misses:    {} -> {} ({:+}, {})",
             io.tile_cache_misses.baseline,
             io.tile_cache_misses.candidate,
             io.tile_cache_misses.delta,
-            io.tile_cache_misses.delta_pct
+            io.tile_cache_misses.fmt_pct()
         );
         println!(
-            "  tile_cache_evictions: {} -> {} ({:+}, {:+.2}%)",
+            "  tile_cache_evictions: {} -> {} ({:+}, {})",
             io.tile_cache_evictions.baseline,
             io.tile_cache_evictions.candidate,
             io.tile_cache_evictions.delta,
-            io.tile_cache_evictions.delta_pct
+            io.tile_cache_evictions.fmt_pct()
         );
     }
     if let Some(alloc) = &cmp.alloc {
         println!("\n--- Deterministic Allocations ---");
         println!(
-            "  total_allocations:     {} -> {} ({:+}, {:+.2}%)",
+            "  total_allocations:     {} -> {} ({:+}, {})",
             alloc.total_allocations.baseline,
             alloc.total_allocations.candidate,
             alloc.total_allocations.delta,
-            alloc.total_allocations.delta_pct
+            alloc.total_allocations.fmt_pct()
         );
         println!(
-            "  total_allocated_bytes: {} -> {} ({:+}, {:+.2}%)",
+            "  total_allocated_bytes: {} -> {} ({:+}, {})",
             alloc.total_allocated_bytes.baseline,
             alloc.total_allocated_bytes.candidate,
             alloc.total_allocated_bytes.delta,
-            alloc.total_allocated_bytes.delta_pct
+            alloc.total_allocated_bytes.fmt_pct()
         );
         if let Some(peak) = &alloc.max_peak_live_bytes {
             println!(
-                "  max_peak_live_bytes:   {} -> {} ({:+}, {:+.2}%)",
-                peak.baseline, peak.candidate, peak.delta, peak.delta_pct
+                "  max_peak_live_bytes:   {} -> {} ({:+}, {})",
+                peak.baseline,
+                peak.candidate,
+                peak.delta,
+                peak.fmt_pct()
             );
         }
     }
@@ -2175,6 +2285,10 @@ fn render_comparison_md(md: &mut String, cmp: &ComparisonReport) {
         md.push('\n');
     }
 
+    if let Some(reason) = &cmp.totals_not_comparable_reason {
+        md.push_str("### Deterministic Tile I/O & Allocations\n\n");
+        md.push_str(&format!("_Not comparable: {reason}_\n\n"));
+    }
     if let Some(io) = &cmp.tile_io {
         md.push_str("### Deterministic Tile I/O & Cache\n\n");
         md.push_str("| Metric | Baseline | Candidate | Δ | Δ % |\n|---|---:|---:|---:|---:|\n");
@@ -2186,8 +2300,11 @@ fn render_comparison_md(md: &mut String, cmp: &ComparisonReport) {
             ("tile_cache_evictions", io.tile_cache_evictions),
         ] {
             md.push_str(&format!(
-                "| `{name}` | {} | {} | {:+} | {:+.2}% |\n",
-                d.baseline, d.candidate, d.delta, d.delta_pct
+                "| `{name}` | {} | {} | {:+} | {} |\n",
+                d.baseline,
+                d.candidate,
+                d.delta,
+                d.fmt_pct()
             ));
         }
         md.push('\n');
@@ -2196,23 +2313,26 @@ fn render_comparison_md(md: &mut String, cmp: &ComparisonReport) {
         md.push_str("### Deterministic Allocations\n\n");
         md.push_str("| Metric | Baseline | Candidate | Δ | Δ % |\n|---|---:|---:|---:|---:|\n");
         md.push_str(&format!(
-            "| `total_allocations` | {} | {} | {:+} | {:+.2}% |\n",
+            "| `total_allocations` | {} | {} | {:+} | {} |\n",
             alloc.total_allocations.baseline,
             alloc.total_allocations.candidate,
             alloc.total_allocations.delta,
-            alloc.total_allocations.delta_pct
+            alloc.total_allocations.fmt_pct()
         ));
         md.push_str(&format!(
-            "| `total_allocated_bytes` | {} | {} | {:+} | {:+.2}% |\n",
+            "| `total_allocated_bytes` | {} | {} | {:+} | {} |\n",
             alloc.total_allocated_bytes.baseline,
             alloc.total_allocated_bytes.candidate,
             alloc.total_allocated_bytes.delta,
-            alloc.total_allocated_bytes.delta_pct
+            alloc.total_allocated_bytes.fmt_pct()
         ));
         if let Some(peak) = alloc.max_peak_live_bytes {
             md.push_str(&format!(
-                "| `max_peak_live_bytes` | {} | {} | {:+} | {:+.2}% |\n",
-                peak.baseline, peak.candidate, peak.delta, peak.delta_pct
+                "| `max_peak_live_bytes` | {} | {} | {:+} | {} |\n",
+                peak.baseline,
+                peak.candidate,
+                peak.delta,
+                peak.fmt_pct()
             ));
         }
         md.push('\n');
@@ -3157,5 +3277,196 @@ fn main() -> ExitCode {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_route(id: &str, ok: bool) -> RouteResult {
+        RouteResult {
+            id: id.to_owned(),
+            category: "short".to_owned(),
+            profile: "trekking".to_owned(),
+            ok,
+            total_ms: 10.0,
+            latency_ms: 10.0,
+            ..RouteResult::default()
+        }
+    }
+
+    fn sample_meta() -> RunMeta {
+        RunMeta {
+            tool: "route_suite".to_owned(),
+            tool_version: "1.5.0".to_owned(),
+            timestamp_unix_secs: 0,
+            git_sha: "abc".to_owned(),
+            git_dirty: false,
+            rustc_version: "rustc".to_owned(),
+            brouter_version: "1.7.7-rs".to_owned(),
+            suite_path: "suite.json".to_owned(),
+            suite_name: "suite".to_owned(),
+            segments_dir: "segments".to_owned(),
+            threads: 1,
+            trials: 1,
+            tile_cache_mib: 128,
+            cache_mode: "warm".to_owned(),
+            preset: Some("smoke".to_owned()),
+            stratified: None,
+            seed: 0,
+            warmup: "all".to_owned(),
+            timeout_ms: 60_000,
+            hash_output: true,
+            regression_threshold_pct: DEFAULT_THRESHOLD_PCT,
+        }
+    }
+
+    fn sample_report(results: Vec<RouteResult>, tile_io: TileIoSummary, alloc: AllocSummary) -> SuiteReport {
+        SuiteReport {
+            schema_version: REPORT_SCHEMA_VERSION,
+            meta: sample_meta(),
+            suite_name: "suite".to_owned(),
+            suite_path: "suite.json".to_owned(),
+            segments_dir: "segments".to_owned(),
+            threads: 1,
+            repeat: 1,
+            trials: 1,
+            tile_cache_mib: 128,
+            cache_mode: "warm".to_owned(),
+            preset: Some("smoke".to_owned()),
+            wall_time_secs: 1.0,
+            routes_per_sec: 1.0,
+            rss_mib: 10.0,
+            hwm_mib: 10.0,
+            memory: MemorySnapshot::default(),
+            tile_io: Some(tile_io),
+            alloc: Some(alloc),
+            overall: LatencyStats::default(),
+            by_category: BTreeMap::new(),
+            by_profile: BTreeMap::new(),
+            by_distance_bucket: BTreeMap::new(),
+            results,
+            comparison: None,
+        }
+    }
+
+    fn sample_baseline(results: Vec<RouteResult>, tile_io: TileIoSummary, alloc: AllocSummary) -> LoadedReport {
+        LoadedReport {
+            schema_version: REPORT_SCHEMA_VERSION,
+            meta: Some(serde_json::json!({
+                "warmup": "all",
+                "tile_cache_mib": 128,
+            })),
+            threads: 1,
+            repeat: 1,
+            trials: 1,
+            tile_cache_mib: 128,
+            cache_mode: "warm".to_owned(),
+            wall_time_secs: 1.0,
+            routes_per_sec: 1.0,
+            tile_io: Some(tile_io),
+            alloc: Some(alloc),
+            overall: LatencyStats::default(),
+            by_category: BTreeMap::new(),
+            by_profile: BTreeMap::new(),
+            results,
+        }
+    }
+
+    #[test]
+    fn count_delta_formats_zero_baseline_as_na() {
+        let zero_to_nonzero = CountDelta::new(0, 42);
+        assert_eq!(zero_to_nonzero.delta, 42);
+        assert_eq!(zero_to_nonzero.delta_pct, None);
+        assert_eq!(zero_to_nonzero.fmt_pct(), "n/a");
+
+        let zero_to_zero = CountDelta::new(0, 0);
+        assert_eq!(zero_to_zero.delta_pct, Some(0.0));
+        assert_eq!(zero_to_zero.fmt_pct(), "+0.00%");
+
+        let nonzero = CountDelta::new(200, 250);
+        assert_eq!(nonzero.delta, 50);
+        assert_eq!(nonzero.delta_pct, Some(25.0));
+        assert_eq!(nonzero.fmt_pct(), "+25.00%");
+    }
+
+    #[test]
+    fn build_comparison_compares_matching_configs_and_renders_na() {
+        let base_io = TileIoSummary::from_counts(100, 1000, 40, 60, 0, 10, 500);
+        let cur_io = TileIoSummary::from_counts(120, 1200, 40, 80, 5, 10, 500);
+        let base_alloc = AllocSummary {
+            total_allocations: 1000,
+            total_allocated_bytes: 50_000,
+            max_peak_live_bytes: Some(10_000),
+            median_allocated_bytes: Some(25_000),
+            median_peak_live_bytes: Some(5_000),
+        };
+        let cur_alloc = AllocSummary {
+            total_allocations: 1100,
+            total_allocated_bytes: 55_000,
+            max_peak_live_bytes: Some(10_000),
+            median_allocated_bytes: Some(27_500),
+            median_peak_live_bytes: Some(5_000),
+        };
+        let routes = vec![sample_route("r1", true), sample_route("r2", true)];
+        let current = sample_report(routes.clone(), cur_io, cur_alloc);
+        let baseline = sample_baseline(routes, base_io, base_alloc);
+
+        let cmp = build_comparison(&current, &baseline, Path::new("base.json"), 5.0, 0, false);
+        assert!(cmp.totals_not_comparable_reason.is_none());
+        let io_cmp = cmp.tile_io.expect("tile_io compared");
+        assert_eq!(io_cmp.tiles_read.delta, 20);
+        assert_eq!(io_cmp.tile_cache_evictions.delta_pct, None);
+        assert_eq!(io_cmp.tile_cache_evictions.fmt_pct(), "n/a");
+        let alloc_cmp = cmp.alloc.expect("alloc compared");
+        assert_eq!(alloc_cmp.total_allocations.delta, 100);
+        assert_eq!(alloc_cmp.total_allocated_bytes.delta_pct, Some(10.0));
+
+        let mut md = String::new();
+        render_comparison_md(&mut md, &cmp);
+        assert!(md.contains("| `tile_cache_evictions` | 0 | 5 | +5 | n/a |"));
+    }
+
+    #[test]
+    fn build_comparison_guards_mismatched_and_failed_runs() {
+        let io = TileIoSummary::from_counts(100, 1000, 50, 50, 0, 10, 500);
+        let alloc = AllocSummary {
+            total_allocations: 1000,
+            total_allocated_bytes: 50_000,
+            max_peak_live_bytes: Some(10_000),
+            ..AllocSummary::default()
+        };
+        let routes = vec![sample_route("r1", true)];
+        let current = sample_report(routes.clone(), io, alloc);
+
+        let cases: Vec<(&str, Box<dyn FnOnce(&mut LoadedReport)>)> = vec![
+            ("trials", Box::new(|b| b.trials = 3)),
+            ("threads", Box::new(|b| b.threads = 2)),
+            ("cache_mode", Box::new(|b| b.cache_mode = "tile-disabled".to_owned())),
+            ("tile_cache_mib", Box::new(|b| b.tile_cache_mib = 64)),
+            ("warmup", Box::new(|b| b.meta = Some(serde_json::json!({"warmup": "0", "tile_cache_mib": 128})))),
+            ("route IDs", Box::new(|b| b.results.push(sample_route("r2", true)))),
+            ("failed routes", Box::new(|b| b.results[0].ok = false)),
+            ("lacks run config", Box::new(|b| b.cache_mode.clear())),
+            ("lacks meta.warmup", Box::new(|b| b.meta = Some(serde_json::json!({"tile_cache_mib": 128})))),
+        ];
+
+        for (label, mutate) in cases {
+            let mut baseline = sample_baseline(routes.clone(), io, alloc);
+            mutate(&mut baseline);
+            let cmp = build_comparison(&current, &baseline, Path::new("base.json"), 5.0, 0, false);
+            assert!(cmp.tile_io.is_none(), "{label}: tile_io should not be compared");
+            assert!(cmp.alloc.is_none(), "{label}: alloc should not be compared");
+            let reason = cmp
+                .totals_not_comparable_reason
+                .as_deref()
+                .unwrap_or_else(|| panic!("{label}: expected not-comparable reason"));
+            assert!(reason.contains(label), "{label}: reason `{reason}` did not mention `{label}`");
+
+            let mut md = String::new();
+            render_comparison_md(&mut md, &cmp);
+            assert!(md.contains("_Not comparable:"), "{label}: markdown missing notice");
+        }
     }
 }
