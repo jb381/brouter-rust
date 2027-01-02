@@ -10,7 +10,7 @@ The planner runs at [brouter.courses](https://brouter.courses/) and on your own 
 - **Compare** up to three alternatives to the main route.
 - **Create round trip** makes a loop from a length and a direction.
 - **Avoid areas** draws areas that routes go around.
-- Under the route you see its road types and surfaces in kilometres.
+- Under the route you see its road types and surfaces in kilometres. Select any bar segment or legend entry to highlight those stretches on the map and in the elevation graph; select it again to clear the highlight.
 
 ### Settings of a profile
 
@@ -18,7 +18,7 @@ The planner runs at [brouter.courses](https://brouter.courses/) and on your own 
 
 ### Elevation and climbs
 
-Open **Elevation** below the map. Drag across the graph to highlight a section on the map, then choose **Zoom** to enlarge it. **Clear** or `Esc` removes the highlight.
+Open **Elevation** below the map. Switch the route line between **Slope**, **Surface**, **Road** and **Blue**. Point at the route on the map or on the graph to see distance, height, grade, surface and road type together. Drag across the graph to highlight a section on the map and see its distance, elevation gain/loss, average grade and steepest grade, then choose **Zoom** to enlarge it. **Clear** or `Esc` removes the highlight.
 
 Climbs are listed above the graph and rated like [on Strava](https://support.strava.com/en-us/articles/15402015-how-does-strava-categorize-climbs): length in metres × average grade in percent must be above 8,000 for category 4, 16,000 for 3, 32,000 for 2, 64,000 for 1, and 80,000 for HC. A climb is a sustained rise of more than 2%. It ends at its best point once the route falls 15 m behind that grade. The start and end can therefore differ from named climbs elsewhere.
 

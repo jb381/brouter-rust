@@ -784,7 +784,8 @@ fn handle_worker_response(rc: &Rc<RefCell<ClientInner>>, resp: WorkerResponse) {
                 (pending, session)
             };
             if let Some(PendingReply::Route(tx)) = pending {
-                let mapped = result.map(|r: RouteReply| {
+                let mapped = result.map(|r: Box<RouteReply>| {
+                    let r = *r;
                     Box::new(LocalRouteResult {
                         route: r.route,
                         exports: LocalExportHandle::Worker {

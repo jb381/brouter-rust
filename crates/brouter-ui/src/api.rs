@@ -91,6 +91,51 @@ pub struct NogoPolygon {
     pub points: Vec<(f64, f64)>, // (lon, lat)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TagKind {
+    Highway,
+    Surface,
+}
+
+/// Plain words for OSM tag values that are hard to understand.
+pub(crate) fn tag_display_name(value: &str) -> String {
+    match value {
+        "unspecified" => "unknown".to_owned(),
+        "unclassified" => "minor road".to_owned(),
+        "sett" => "flat cobbles".to_owned(),
+        _ => value.replace(['_', ':'], " "),
+    }
+}
+
+/// Distance span along a route carrying its OSM `highway` and `surface` tag values.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AttributeSpan {
+    pub start_dist_m: f64,
+    pub end_dist_m: f64,
+    pub highway: String,
+    pub surface: String,
+}
+
+impl AttributeSpan {
+    pub fn value(&self, kind: TagKind) -> &str {
+        match kind {
+            TagKind::Highway => &self.highway,
+            TagKind::Surface => &self.surface,
+        }
+    }
+}
+
+/// Packed contiguous polyline runs indexed into a color palette (zero-JSON JS transfer).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ColorRuns {
+    /// Flat `[lat0, lon0, lat1, lon1, ...]` vertices for contiguous runs.
+    pub lat_lon: Vec<f64>,
+    /// Palette index per contiguous run.
+    pub colors: Vec<u8>,
+    /// Vertex count per contiguous run (sums to `lat_lon.len() / 2`).
+    pub counts: Vec<u32>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TagShare {
     pub label: String,
@@ -154,6 +199,35 @@ pub struct ComputedRoute {
     pub message_rows: Vec<Vec<String>>,
     pub highway_breakdown: Vec<TagShare>,
     pub surface_breakdown: Vec<TagShare>,
+    /// Per-segment OSM `highway`/`surface` spans sorted by `start_dist_m`.
+    pub attribute_spans: Vec<AttributeSpan>,
+    /// Packed surface-colored polyline runs aligned to `surface_breakdown` palette indices.
+    pub surface_runs: ColorRuns,
+    /// Packed road-type-colored polyline runs aligned to `highway_breakdown` palette indices.
+    pub highway_runs: ColorRuns,
+}
+
+/// Fractional track point index for `distance` along `points`.
+pub(crate) fn track_index(points: &[RoutePoint], distance: f64) -> f64 {
+    let i = points.partition_point(|p| p.cum_dist_m < distance);
+    if i == 0 || i == points.len() {
+        return i.saturating_sub(1) as f64;
+    }
+    let prev = points[i - 1].cum_dist_m;
+    let span = points[i].cum_dist_m - prev;
+    if span <= 0.0 {
+        return (i - 1) as f64;
+    }
+    (i - 1) as f64 + (distance - prev) / span
+}
+
+fn span_matches_tag(span: &AttributeSpan, kind: TagKind, label: &str, breakdown: &[TagShare]) -> bool {
+    let val = span.value(kind);
+    if label == "other" {
+        !breakdown.iter().any(|b| b.label != "other" && b.label == val)
+    } else {
+        val == label
+    }
 }
 
 impl ComputedRoute {
@@ -161,6 +235,67 @@ impl ComputedRoute {
     pub fn geo_bounds(&self) -> Option<(f64, f64, f64, f64)> {
         self.bounds
             .or_else(|| compute_geo_bounds(self.points.iter().map(|p| (p.lon, p.lat))))
+    }
+
+    /// Returns the breakdown list for `kind`.
+    pub fn breakdown(&self, kind: TagKind) -> &[TagShare] {
+        match kind {
+            TagKind::Highway => &self.highway_breakdown,
+            TagKind::Surface => &self.surface_breakdown,
+        }
+    }
+
+    /// Looks up the attribute span covering cumulative route distance `dist_m`.
+    pub fn span_at_distance(&self, dist_m: f64) -> Option<&AttributeSpan> {
+        let idx = self.attribute_spans.partition_point(|s| s.end_dist_m < dist_m);
+        self.attribute_spans
+            .get(idx)
+            .filter(|s| s.start_dist_m <= dist_m && dist_m <= s.end_dist_m)
+    }
+
+    /// Returns merged `(start_dist_m, end_dist_m)` spans matching `(kind, label)`.
+    pub fn highlight_distance_spans(&self, kind: TagKind, label: &str) -> Vec<(f64, f64)> {
+        let breakdown = self.breakdown(kind);
+        let mut out: Vec<(f64, f64)> = Vec::new();
+        for span in &self.attribute_spans {
+            if span.end_dist_m <= span.start_dist_m
+                || !span_matches_tag(span, kind, label, breakdown)
+            {
+                continue;
+            }
+            if let Some(last) = out.last_mut()
+                && (span.start_dist_m - last.1).abs() <= 1.0
+            {
+                last.1 = last.1.max(span.end_dist_m);
+            } else {
+                out.push((span.start_dist_m, span.end_dist_m));
+            }
+        }
+        out
+    }
+
+    /// Returns flattened fractional point index ranges `[s0, e0, s1, e1, ...]` and hex color
+    /// for highlighting all segments matching `(kind, label)` on the Leaflet map.
+    pub fn highlight_map_ranges(&self, kind: TagKind, label: &str) -> (Vec<f64>, &str) {
+        let color = self
+            .breakdown(kind)
+            .iter()
+            .find(|b| b.label == label)
+            .map_or(TAG_UNSPECIFIED_COLOR, |b| b.color.as_ref());
+        if self.points.len() < 2 {
+            return (Vec::new(), color);
+        }
+        let spans = self.highlight_distance_spans(kind, label);
+        let mut flat = Vec::with_capacity(spans.len() * 2);
+        for (start_m, end_m) in spans {
+            let si = track_index(&self.points, start_m);
+            let ei = track_index(&self.points, end_m);
+            if ei > si {
+                flat.push(si);
+                flat.push(ei);
+            }
+        }
+        (flat, color)
     }
 }
 
@@ -2006,6 +2141,22 @@ fn build_computed_route(
         aggregate_message_tag_breakdown(&message_rows, "highway", distance_m, 6);
     let surface_breakdown =
         aggregate_message_tag_breakdown(&message_rows, "surface", distance_m, 6);
+    let total_dist_m = points.last().map_or(0.0, |p| p.cum_dist_m);
+    let attribute_spans = build_attribute_spans(&points, &message_rows, total_dist_m);
+    let highway_runs = pack_tag_runs(
+        &points,
+        &sampled_indices,
+        &attribute_spans,
+        TagKind::Highway,
+        &highway_breakdown,
+    );
+    let surface_runs = pack_tag_runs(
+        &points,
+        &sampled_indices,
+        &attribute_spans,
+        TagKind::Surface,
+        &surface_breakdown,
+    );
 
     Ok(ComputedRoute {
         distance_m,
@@ -2020,6 +2171,9 @@ fn build_computed_route(
         message_rows,
         highway_breakdown,
         surface_breakdown,
+        attribute_spans,
+        surface_runs,
+        highway_runs,
     })
 }
 
@@ -2227,6 +2381,173 @@ pub fn aggregate_message_tag_breakdown(
         });
     }
     out
+}
+
+fn extract_tag_value<'a>(tags: &'a str, key: &str) -> &'a str {
+    tags.split_whitespace()
+        .find_map(|tok| tok.strip_prefix(key).and_then(|rest| rest.strip_prefix('=')))
+        .unwrap_or("unspecified")
+}
+
+/// Builds sorted distance spans carrying `highway` and `surface` labels aligned to `points`.
+///
+/// Matches each message row's ending `(lon, lat)` microdegree coordinate sequentially along
+/// `points` (falling back to cumulative distance when stubbed rows carry no matching coords).
+/// Gaps caused by synthetic straight/direct legs stay explicitly `"unspecified"`.
+pub fn build_attribute_spans(
+    points: &[RoutePoint],
+    message_rows: &[Vec<String>],
+    total_dist_m: f64,
+) -> Vec<AttributeSpan> {
+    if points.len() < 2 || total_dist_m <= 0.0 {
+        return Vec::new();
+    }
+    let mut spans: Vec<AttributeSpan> = Vec::new();
+    let mut cursor = 0usize;
+    let mut prev_end_dist = 0.0f64;
+    let mut fallback_dist = 0.0f64;
+    let mut matched_any = false;
+    let push_span = |spans: &mut Vec<AttributeSpan>, start: f64, end: f64, hw: &str, sf: &str| {
+        if end <= start {
+            return;
+        }
+        if let Some(last) = spans.last_mut()
+            && (start - last.end_dist_m).abs() <= 0.01
+            && last.highway == hw
+            && last.surface == sf
+        {
+            last.end_dist_m = end;
+        } else {
+            spans.push(AttributeSpan {
+                start_dist_m: start,
+                end_dist_m: end,
+                highway: hw.to_owned(),
+                surface: sf.to_owned(),
+            });
+        }
+    };
+
+    for cols in message_rows {
+        let dist = cols
+            .get(3)
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .unwrap_or(0);
+        if dist <= 0 {
+            continue;
+        }
+        let tags = cols.get(9).map_or("", String::as_str);
+        let hw = extract_tag_value(tags, "highway");
+        let sf = extract_tag_value(tags, "surface");
+        let row_lon = cols.first().and_then(|s| s.trim().parse::<i64>().ok());
+        let row_lat = cols.get(1).and_then(|s| s.trim().parse::<i64>().ok());
+
+        let found_idx = row_lon.zip(row_lat).and_then(|(rlon, rlat)| {
+            points
+                .iter()
+                .enumerate()
+                .skip(cursor)
+                .find(|(_, p)| {
+                    (p.lon * 1_000_000.0).round() as i64 == rlon
+                        && (p.lat * 1_000_000.0).round() as i64 == rlat
+                })
+                .map(|(i, _)| i)
+        });
+
+        let (start_d, end_d) = if let Some(idx) = found_idx {
+            matched_any = true;
+            cursor = idx;
+            let end_d = points[idx].cum_dist_m.clamp(prev_end_dist, total_dist_m);
+            let gap = end_d - prev_end_dist;
+            let start_d = if gap > f64::from(dist) * 1.25 + 50.0 {
+                (end_d - f64::from(dist)).max(prev_end_dist)
+            } else {
+                prev_end_dist
+            };
+            fallback_dist = end_d;
+            (start_d, end_d)
+        } else if matched_any {
+            continue;
+        } else {
+            let start_d = fallback_dist.min(total_dist_m);
+            let end_d = (fallback_dist + f64::from(dist)).min(total_dist_m);
+            fallback_dist = end_d;
+            (start_d, end_d)
+        };
+
+        if start_d > prev_end_dist + 1.0 {
+            push_span(&mut spans, prev_end_dist, start_d, "unspecified", "unspecified");
+        }
+        push_span(&mut spans, start_d, end_d, hw, sf);
+        prev_end_dist = prev_end_dist.max(end_d);
+    }
+
+    if !spans.is_empty() && total_dist_m - prev_end_dist > 1.0 {
+        push_span(&mut spans, prev_end_dist, total_dist_m, "unspecified", "unspecified");
+    }
+    spans
+}
+
+fn breakdown_color_idx(val: &str, breakdown: &[TagShare]) -> u8 {
+    if let Some(idx) = breakdown.iter().position(|b| b.label != "other" && b.label == val) {
+        return idx as u8;
+    }
+    if let Some(idx) = breakdown.iter().position(|b| b.label == "other") {
+        return idx as u8;
+    }
+    if let Some(idx) = breakdown.iter().position(|b| b.label == "unspecified") {
+        return idx as u8;
+    }
+    breakdown.len() as u8
+}
+
+/// Packs contiguous polyline runs colored by `kind` using palette indices from `breakdown`.
+pub(crate) fn pack_tag_runs(
+    points: &[RoutePoint],
+    sampled_indices: &[usize],
+    spans: &[AttributeSpan],
+    kind: TagKind,
+    breakdown: &[TagShare],
+) -> ColorRuns {
+    if sampled_indices.len() < 2 || spans.is_empty() || breakdown.is_empty() {
+        return ColorRuns::default();
+    }
+    let mut lat_lon: Vec<f64> = Vec::with_capacity(sampled_indices.len() * 2);
+    let mut colors: Vec<u8> = Vec::new();
+    let mut counts: Vec<u32> = Vec::new();
+    let mut span_cursor = 0usize;
+
+    for pair in sampled_indices.windows(2) {
+        let a = &points[pair[0]];
+        let b = &points[pair[1]];
+        let mid_d = (a.cum_dist_m + b.cum_dist_m) * 0.5;
+        while span_cursor + 1 < spans.len() && spans[span_cursor].end_dist_m < mid_d {
+            span_cursor += 1;
+        }
+        let val = spans
+            .get(span_cursor)
+            .filter(|s| s.start_dist_m <= mid_d && mid_d <= s.end_dist_m)
+            .map_or("unspecified", |s| s.value(kind));
+        let col_idx = breakdown_color_idx(val, breakdown);
+        if colors.last().copied() == Some(col_idx)
+            && let Some(count) = counts.last_mut()
+        {
+            lat_lon.push(b.lat);
+            lat_lon.push(b.lon);
+            *count += 1;
+        } else {
+            colors.push(col_idx);
+            counts.push(2);
+            lat_lon.push(a.lat);
+            lat_lon.push(a.lon);
+            lat_lon.push(b.lat);
+            lat_lon.push(b.lon);
+        }
+    }
+    ColorRuns {
+        lat_lon,
+        colors,
+        counts,
+    }
 }
 
 /// Shareable URL hash state (`#map=12/50.05/8.68&lonlats=...&nogos=...&polygons=...&profile=trekking&profile:k=v&alt=0`).
@@ -3281,5 +3602,92 @@ mod tests {
             assert_eq!(names_town(place, town), known, "{place}, {town}");
         }
         assert_eq!(name(serde_json::json!({ "name": " ", "country": "DE" })), None);
+    }
+
+    #[test]
+    fn attribute_spans_handle_coords_direct_gaps_and_other_highlights() {
+        let mk_pt = |lon: f64, lat: f64, cum_dist_m: f64| RoutePoint {
+            lon,
+            lat,
+            ele: Some(100.0),
+            cum_dist_m,
+            grade_pct: 0.0,
+        };
+        let points = vec![
+            mk_pt(8.000_000, 50.000_000, 0.0),
+            mk_pt(8.001_000, 50.000_000, 100.0),
+            mk_pt(8.002_000, 50.000_000, 200.0),
+            mk_pt(8.012_000, 50.000_000, 1200.0), // 1000 m synthetic direct leg gap
+            mk_pt(8.014_000, 50.000_000, 1400.0),
+        ];
+        let row = |lon: &str, lat: &str, dist: &str, tags: &str| {
+            vec![
+                lon.to_owned(),
+                lat.to_owned(),
+                "100".to_owned(),
+                dist.to_owned(),
+                "1000".to_owned(),
+                "0".to_owned(),
+                "0".to_owned(),
+                "0".to_owned(),
+                "0".to_owned(),
+                tags.to_owned(),
+            ]
+        };
+        let message_rows = vec![
+            vec!["Longitude".to_owned(), "Latitude".to_owned()], // header ignored
+            row("8001000", "50000000", "100", "highway=cycleway surface=asphalt"),
+            row("8002000", "50000000", "100", "highway=track surface=gravel"),
+            // Direct leg 200..1200 has no message row; next row ends at 1400 with dist=200.
+            row("8014000", "50000000", "200", "highway=cycleway surface=asphalt"),
+        ];
+        let spans = build_attribute_spans(&points, &message_rows, 1400.0);
+        assert_eq!(spans.len(), 4);
+        assert_eq!((spans[0].start_dist_m, spans[0].end_dist_m, spans[0].surface.as_str()), (0.0, 100.0, "asphalt"));
+        assert_eq!((spans[1].start_dist_m, spans[1].end_dist_m, spans[1].surface.as_str()), (100.0, 200.0, "gravel"));
+        assert_eq!((spans[2].start_dist_m, spans[2].end_dist_m, spans[2].surface.as_str()), (200.0, 1200.0, "unspecified"));
+        assert_eq!((spans[3].start_dist_m, spans[3].end_dist_m, spans[3].surface.as_str()), (1200.0, 1400.0, "asphalt"));
+
+        let surface_breakdown = aggregate_message_tag_breakdown(&message_rows, "surface", 1400, 6);
+        let highway_breakdown = aggregate_message_tag_breakdown(&message_rows, "highway", 1400, 6);
+        let sampled = strided_indices(points.len(), 2500);
+        let runs = pack_tag_runs(&points, &sampled, &spans, TagKind::Surface, &surface_breakdown);
+        assert_eq!(runs.colors.len(), runs.counts.len());
+        let total_verts: u32 = runs.counts.iter().sum();
+        assert_eq!(total_verts as usize, runs.lat_lon.len() / 2);
+
+        let route = ComputedRoute {
+            distance_m: 1400,
+            filtered_ascend_m: 0,
+            total_time_s: 300,
+            bounds: None,
+            slope_lat_lon: Vec::new(),
+            slope_run_colors: Vec::new(),
+            slope_run_counts: Vec::new(),
+            points,
+            climbs: Vec::new(),
+            message_rows,
+            highway_breakdown,
+            surface_breakdown,
+            attribute_spans: spans,
+            surface_runs: runs,
+            highway_runs: ColorRuns::default(),
+        };
+        assert_eq!(route.span_at_distance(50.0).map(|s| s.surface.as_str()), Some("asphalt"));
+        assert_eq!(route.span_at_distance(150.0).map(|s| s.highway.as_str()), Some("track"));
+        assert_eq!(route.span_at_distance(700.0).map(|s| s.surface.as_str()), Some("unspecified"));
+        let (ranges, color) = route.highlight_map_ranges(TagKind::Surface, "asphalt");
+        assert_eq!(ranges, vec![0.0, 1.0, 3.0, 4.0]);
+        assert_eq!(color, "#2563eb");
+
+        // Fallback when stubbed rows carry no matching coordinates
+        let stub_rows = vec![
+            row("0", "0", "600", "highway=path surface=fine_gravel"),
+            row("0", "0", "800", "highway=track surface=dirt"),
+        ];
+        let stub_spans = build_attribute_spans(&route.points, &stub_rows, 1400.0);
+        assert_eq!(stub_spans.len(), 2);
+        assert_eq!((stub_spans[0].start_dist_m, stub_spans[0].end_dist_m), (0.0, 600.0));
+        assert_eq!((stub_spans[1].start_dist_m, stub_spans[1].end_dist_m), (600.0, 1400.0));
     }
 }

@@ -13,8 +13,13 @@
   let routeHitLine = null;
   let routeCache = null;
   let selection = null;
+  let tagHighlight = null;
   let selRaf = null;
   let pendingSelection = null;
+  let hoverRaf = null;
+  let pendingHoverLatLng = null;
+  let lastEmittedHoverIdx = -1;
+  let lastPointerType = "mouse";
   let parcoursLayer = null;
   let savedLegsLayer = null;
   let segmentLayer = null;
@@ -34,6 +39,7 @@
     onSavedLegClick: null,
     onViewChange: null,
     onDoubleClick: null,
+    onRouteHover: null,
     onPoiAddVia: null,
     onPoiTogglePin: null,
   };
@@ -307,6 +313,7 @@
   // Laptops with a touch screen have both, so the pointer in use decides, not the device.
   // Right-clicks have no meaning on these lines and go to the avoid area below.
   function trackPointer(ev) {
+    if (ev.pointerType) lastPointerType = ev.pointerType;
     hitDistance = ev.type === "contextmenu" ? -1 : ev.pointerType === "touch" ? HIT_TOUCH : HIT_MOUSE;
   }
 
@@ -598,7 +605,17 @@
     },
   };
   const sqLines = () => SQ_LINES[document.documentElement.dataset.theme] || SQ_LINES.light;
-  window.addEventListener("themechange", () => repaintSquadrats());
+  function themeHex(hex) {
+    const safe = safeColor(hex, "#94a3b8");
+    if (document.documentElement.dataset.theme !== "dark" || safe.length !== 7) return safe;
+    // Match CSS --tint-fill: 22% (color-mix toward white) so map lines and breakdown bars agree.
+    const mix = (s) => Math.round(parseInt(s, 16) * 0.78 + 255 * 0.22).toString(16).padStart(2, "0");
+    return `#${mix(safe.slice(1, 3))}${mix(safe.slice(3, 5))}${mix(safe.slice(5, 7))}`;
+  }
+  window.addEventListener("themechange", () => {
+    repaintSquadrats();
+    refreshRouteTheme();
+  });
 
   // Fills the cells of each layer ({ alpha, keep(key) }) in one color.
   // Returns whether the canvas contains any cell.
@@ -1083,8 +1100,95 @@
   }
 
   function refreshSelectionOnViewChange() {
+    if (tagHighlight && tagHighlight.cache === routeCache) applyTagHighlightPaths();
     if (!selection || pendingSelection || selection.cache !== routeCache) return;
     scheduleSelectionApply(selection.start, selection.end, false);
+  }
+
+  function clearTagHighlights() {
+    tagHighlight?.group.remove();
+    tagHighlight = null;
+  }
+
+  function applyTagHighlightPaths() {
+    if (!tagHighlight || !routeCache || !routeCache.latlngs || routeCache.latlngs.length < 2) {
+      return;
+    }
+    const points = routeCache.latlngs;
+    const maxIdx = points.length - 1;
+    const parts = [];
+    const ranges = tagHighlight.ranges;
+    for (let i = 0; i + 1 < ranges.length; i += 2) {
+      const start = Math.max(0, Math.min(maxIdx, ranges[i]));
+      const end = Math.max(0, Math.min(maxIdx, ranges[i + 1]));
+      if (!(start < end)) continue;
+      const atStart = selectionPointAt(points, start);
+      const atEnd = selectionPointAt(points, end);
+      const segParts = selectionParts(routeCache, points, start, end, atStart, atEnd);
+      for (let k = 0; k < segParts.length; k++) parts.push(segParts[k]);
+    }
+    const latlngs = parts.length === 0 ? [] : parts.length === 1 ? parts[0] : parts;
+    tagHighlight.casing.setLatLngs(latlngs);
+    tagHighlight.line.setLatLngs(latlngs);
+  }
+
+  function cancelRouteHoverRaf() {
+    if (hoverRaf !== null) {
+      cancelAnimationFrame(hoverRaf);
+      hoverRaf = null;
+    }
+    pendingHoverLatLng = null;
+  }
+
+  function resetRouteHover() {
+    cancelRouteHoverRaf();
+    if (lastEmittedHoverIdx !== -1) {
+      lastEmittedHoverIdx = -1;
+      callbacks.onRouteHover?.(-1);
+    }
+  }
+
+  function nearestRouteIndex(rc, latlng) {
+    const { wx, wy } = selectionWorld(rc);
+    const n = wx.length;
+    if (n === 0) return -1;
+    if (n === 1) return 0;
+    const lat = Math.max(-85.0511287798, Math.min(85.0511287798, latlng.lat)) * (Math.PI / 180);
+    const mx = 256 * ((latlng.lng + 180) / 360);
+    const my = 128 * (1 - Math.log(Math.tan(lat) + 1 / Math.cos(lat)) / Math.PI);
+    let bestIdx = 0;
+    let bestD2 = Infinity;
+    for (let i = 0; i < n - 1; i++) {
+      const ax = wx[i], ay = wy[i];
+      const dx = wx[i + 1] - ax, dy = wy[i + 1] - ay;
+      const len2 = dx * dx + dy * dy;
+      const t = len2 > 0 ? Math.max(0, Math.min(1, ((mx - ax) * dx + (my - ay) * dy) / len2)) : 0;
+      const ex = ax + t * dx - mx;
+      const ey = ay + t * dy - my;
+      const d2 = ex * ex + ey * ey;
+      if (d2 < bestD2) {
+        bestD2 = d2;
+        bestIdx = t < 0.5 ? i : i + 1;
+      }
+    }
+    return bestIdx;
+  }
+
+  function scheduleRouteHover(latlng) {
+    if (drawing || previewShown || lastPointerType === "touch" || !routeCache) return;
+    pendingHoverLatLng = latlng;
+    if (hoverRaf !== null) return;
+    hoverRaf = requestAnimationFrame(() => {
+      hoverRaf = null;
+      const next = pendingHoverLatLng;
+      pendingHoverLatLng = null;
+      if (!next || !routeCache || drawing || previewShown) return;
+      const idx = nearestRouteIndex(routeCache, next);
+      if (idx >= 0 && idx !== lastEmittedHoverIdx) {
+        lastEmittedHoverIdx = idx;
+        callbacks.onRouteHover?.(idx);
+      }
+    });
   }
 
   function applyRouteSelection(start, end, reveal) {
@@ -1142,17 +1246,18 @@
     if (willFit) map.fitBounds(bounds, { padding: [36, 36], maxZoom: map.getZoom() });
   }
 
-  function buildSlopeGroup(slopeFlat, slopeColors, slopeCounts) {
+  function buildRunGroup(flat, colors, counts, palette, adaptTheme) {
     const group = L.layerGroup();
-    if (!slopeFlat || !slopeColors || !slopeCounts) return group;
+    if (!flat || !colors || !counts || !palette) return group;
     let pairOffset = 0;
-    const totalPairs = slopeFlat.length >> 1;
-    const nRuns = Math.min(slopeColors.length, slopeCounts.length);
+    const totalPairs = flat.length >> 1;
+    const nRuns = Math.min(colors.length, counts.length);
     for (let r = 0; r < nRuns; r++) {
-      const count = slopeCounts[r];
+      const count = counts[r];
       if (count >= 2 && pairOffset + count <= totalPairs) {
-        const col = SLOPE_PALETTE[slopeColors[r]] || "#315bee";
-        L.polyline(flatToLatLngs(slopeFlat, pairOffset, count), {
+        const raw = palette[colors[r]] || "#94a3b8";
+        const col = adaptTheme ? themeHex(raw) : raw;
+        L.polyline(flatToLatLngs(flat, pairOffset, count), {
           color: col,
           weight: 4.8,
           opacity: 0.95,
@@ -1165,6 +1270,60 @@
     return group;
   }
 
+  function ensureRouteModeLayer(rc, mode) {
+    if (mode === 1) {
+      if (!rc.slopeGroup) {
+        rc.slopeGroup = buildRunGroup(rc.slopeFlat, rc.slopeColors, rc.slopeCounts, SLOPE_PALETTE, false);
+      }
+      return rc.slopeGroup;
+    }
+    if (mode === 2 && rc.surfaceFlat?.length >= 4 && rc.surfacePalette?.length > 0) {
+      if (!rc.surfaceGroup) {
+        rc.surfaceGroup = buildRunGroup(rc.surfaceFlat, rc.surfaceColors, rc.surfaceCounts, rc.surfacePalette, true);
+      }
+      return rc.surfaceGroup;
+    }
+    if (mode === 3 && rc.highwayFlat?.length >= 4 && rc.highwayPalette?.length > 0) {
+      if (!rc.highwayGroup) {
+        rc.highwayGroup = buildRunGroup(rc.highwayFlat, rc.highwayColors, rc.highwayCounts, rc.highwayPalette, true);
+      }
+      return rc.highwayGroup;
+    }
+    if (!rc.classicLine) {
+      rc.classicLine = L.polyline(rc.latlngs, {
+        color: "#315bee",
+        weight: 4.8,
+        opacity: 0.95,
+        renderer: vectorRenderer,
+        ...LINE_CAPS,
+      });
+    }
+    return rc.classicLine;
+  }
+
+  function refreshRouteTheme() {
+    if (!map || !routeLayer || !routeCache) return;
+    if (routeCache.surfaceGroup) {
+      routeLayer.removeLayer(routeCache.surfaceGroup);
+      routeCache.surfaceGroup = null;
+    }
+    if (routeCache.highwayGroup) {
+      routeLayer.removeLayer(routeCache.highwayGroup);
+      routeCache.highwayGroup = null;
+    }
+    const mode = routeCache.colorMode;
+    if (mode === 2 || mode === 3) {
+      routeCache.activeLayer = ensureRouteModeLayer(routeCache, mode).addTo(routeLayer);
+      routeHitLine?.bringToFront();
+    }
+    if (tagHighlight) {
+      tagHighlight.line.setStyle({ color: themeHex(tagHighlight.color) });
+    }
+    tagHighlight?.group.bringToFront();
+    selection?.group.bringToFront();
+    hoverMarker?.bringToFront();
+  }
+
   function teardownMap() {
     window.removeEventListener("pointerdown", startClick, true);
     if (resizeRaf !== null) {
@@ -1175,6 +1334,7 @@
       cancelAnimationFrame(selRaf);
       selRaf = null;
     }
+    cancelRouteHoverRaf();
     if (sqFrame !== null) {
       cancelAnimationFrame(sqFrame);
       sqFrame = null;
@@ -1191,6 +1351,8 @@
     routeHitLine = null;
     routeCache = null;
     selection = null;
+    tagHighlight = null;
+    lastEmittedHoverIdx = -1;
     waypointMarkers = [];
     vectorRenderer = null;
     svgRenderer = null;
@@ -1357,6 +1519,7 @@
       onSavedLegClick,
       onViewChange,
       onDoubleClick,
+      onRouteHover,
       initialLat,
       initialLon,
       initialZoom
@@ -1371,6 +1534,7 @@
         onSavedLegClick,
         onViewChange,
         onDoubleClick,
+        onRouteHover,
       });
 
       const container = document.getElementById(containerId);
@@ -1491,6 +1655,7 @@
       previewLayer = L.layerGroup().addTo(map);
       previewShown = false;
       selection = null;
+      tagHighlight = null;
       poiLayer = L.layerGroup().addTo(map);
       weatherLayer = L.layerGroup().addTo(map);
       waypointLayer = L.layerGroup().addTo(map);
@@ -1776,13 +1941,29 @@
       if (on) closeStopPopup();
     },
 
-    setRouteBinary(coordsFlat, slopeFlat, slopeColors, slopeCounts, useSlope) {
+    setRouteBinary(
+      coordsFlat,
+      slopeFlat,
+      slopeColors,
+      slopeCounts,
+      surfaceFlat,
+      surfaceColors,
+      surfaceCounts,
+      surfacePalette,
+      highwayFlat,
+      highwayColors,
+      highwayCounts,
+      highwayPalette,
+      colorMode
+    ) {
       if (!map || !routeLayer) return;
       if (selRaf !== null) {
         cancelAnimationFrame(selRaf);
         selRaf = null;
       }
       pendingSelection = null;
+      resetRouteHover();
+      clearTagHighlights();
       routeLayer.clearLayers();
       routeHitLine = null;
       routeCache = null;
@@ -1802,20 +1983,28 @@
         ...LINE_CAPS,
       }).addTo(routeLayer);
 
-      const showingSlope = Boolean(useSlope);
-      let classicLine = null;
-      let slopeGroup = null;
-      if (showingSlope) {
-        slopeGroup = buildSlopeGroup(slopeFlat, slopeColors, slopeCounts).addTo(routeLayer);
-      } else {
-        classicLine = L.polyline(latlngs, {
-          color: "#315bee",
-          weight: 4.8,
-          opacity: 0.95,
-          renderer: vectorRenderer,
-          ...LINE_CAPS,
-        }).addTo(routeLayer);
-      }
+      const mode = Number(colorMode) || 0;
+      routeCache = {
+        latlngs,
+        classicLine: null,
+        slopeGroup: null,
+        surfaceGroup: null,
+        highwayGroup: null,
+        activeLayer: null,
+        slopeFlat,
+        slopeColors,
+        slopeCounts,
+        surfaceFlat,
+        surfaceColors,
+        surfaceCounts,
+        surfacePalette,
+        highwayFlat,
+        highwayColors,
+        highwayCounts,
+        highwayPalette,
+        colorMode: mode,
+      };
+      routeCache.activeLayer = ensureRouteModeLayer(routeCache, mode).addTo(routeLayer);
 
       // On top, so clicking anywhere along the route inserts a via-point
       routeHitLine = addHitLine(
@@ -1827,17 +2016,48 @@
           if (callbacks.onRouteClick) clicksAdded[1] = callbacks.onRouteClick(...lonLat(ev.latlng));
         }
       );
+      routeHitLine.on("mousemove", (ev) => scheduleRouteHover(ev.latlng));
+      routeHitLine.on("mouseout", () => resetRouteHover());
 
-      routeCache = {
-        latlngs,
-        classicLine,
-        slopeGroup,
-        slopeFlat,
-        slopeColors,
-        slopeCounts,
-        showingSlope,
-      };
-      // Keep any active selection and hover marker stacked above the route.
+      // Keep any active highlight, selection and hover marker stacked above the route.
+      tagHighlight?.group.bringToFront();
+      selection?.group.bringToFront();
+      hoverMarker?.bringToFront();
+    },
+
+    setRouteTagHighlights(rangesFlat, color) {
+      if (!map || !routeCache || !rangesFlat || rangesFlat.length < 2 || previewShown) {
+        clearTagHighlights();
+        return;
+      }
+      const adapted = themeHex(color);
+      if (!tagHighlight) {
+        const group = L.featureGroup().addTo(map);
+        const casing = L.polyline([], {
+          ...LINE_CAPS,
+          weight: 11,
+          color: "#0f172a",
+          opacity: 0.85,
+          className: "route-tag-highlight-casing",
+          renderer: svgRenderer,
+        }).addTo(group);
+        const line = L.polyline([], {
+          ...LINE_CAPS,
+          weight: 6.5,
+          color: adapted,
+          opacity: 0.95,
+          className: "route-tag-highlight",
+          renderer: svgRenderer,
+        }).addTo(group);
+        tagHighlight = { group, casing, line, ranges: rangesFlat, color, cache: routeCache };
+      } else {
+        tagHighlight.ranges = rangesFlat;
+        tagHighlight.color = color;
+        tagHighlight.cache = routeCache;
+        tagHighlight.line.setStyle({ color: adapted });
+      }
+      applyTagHighlightPaths();
+      tagHighlight.group.bringToFront();
       selection?.group.bringToFront();
       hoverMarker?.bringToFront();
     },
@@ -1851,6 +2071,8 @@
         if (!map.hasLayer(routeLayer)) {
           routeLayer.addTo(map);
           routeHitLine?.bringToFront();
+          tagHighlight?.group.addTo(map);
+          tagHighlight?.group.bringToFront();
           selection?.group.addTo(map);
           selection?.group.bringToFront();
         }
@@ -1858,7 +2080,9 @@
       }
       // The elevation chart still belongs to the previous route, so its marks go as well.
       previewShown = true;
+      resetRouteHover();
       routeLayer.remove();
+      tagHighlight?.group.remove();
       selection?.group.remove();
       hoverMarker?.remove();
       hoverMarker = null;
@@ -1874,36 +2098,15 @@
       }).addTo(previewLayer);
     },
 
-    setRouteColorMode(useSlope) {
+    setRouteColorMode(colorMode) {
       if (!map || !routeLayer || !routeCache) return;
-      const wantSlope = Boolean(useSlope);
-      if (routeCache.showingSlope === wantSlope) return;
-
-      if (wantSlope) {
-        if (routeCache.classicLine) routeLayer.removeLayer(routeCache.classicLine);
-        if (!routeCache.slopeGroup) {
-          routeCache.slopeGroup = buildSlopeGroup(
-            routeCache.slopeFlat,
-            routeCache.slopeColors,
-            routeCache.slopeCounts
-          );
-        }
-        routeCache.slopeGroup.addTo(routeLayer);
-      } else {
-        if (routeCache.slopeGroup) routeLayer.removeLayer(routeCache.slopeGroup);
-        if (!routeCache.classicLine) {
-          routeCache.classicLine = L.polyline(routeCache.latlngs, {
-            color: "#315bee",
-            weight: 4.8,
-            opacity: 0.95,
-            renderer: vectorRenderer,
-            ...LINE_CAPS,
-          });
-        }
-        routeCache.classicLine.addTo(routeLayer);
-      }
-      routeCache.showingSlope = wantSlope;
+      const mode = Number(colorMode) || 0;
+      if (routeCache.colorMode === mode) return;
+      if (routeCache.activeLayer) routeLayer.removeLayer(routeCache.activeLayer);
+      routeCache.activeLayer = ensureRouteModeLayer(routeCache, mode).addTo(routeLayer);
+      routeCache.colorMode = mode;
       routeHitLine?.bringToFront();
+      tagHighlight?.group.bringToFront();
       selection?.group.bringToFront();
       hoverMarker?.bringToFront();
     },

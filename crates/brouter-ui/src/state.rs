@@ -11,7 +11,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::api::{
-    ComputedRoute, NogoCircle, NogoPolygon, ProfileSummary, SegmentInfo, WaypointPt,
+    ComputedRoute, NogoCircle, NogoPolygon, ProfileSummary, SegmentInfo, TagKind, WaypointPt,
     find_via_insert_index, is_retryable_error,
 };
 use crate::enrichment::{
@@ -64,6 +64,20 @@ pub enum SidebarTab {
 pub enum RouteColorMode {
     Classic,
     Slope,
+    Surface,
+    RoadType,
+}
+
+impl RouteColorMode {
+    /// Wire integer passed to `map.js` (`setRouteBinary` / `setRouteColorMode`).
+    pub fn as_js_code(self) -> u8 {
+        match self {
+            RouteColorMode::Classic => 0,
+            RouteColorMode::Slope => 1,
+            RouteColorMode::Surface => 2,
+            RouteColorMode::RoadType => 3,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -141,6 +155,7 @@ pub struct UiState {
     pub sidebar_open: RwSignal<bool>,
     pub elevation_open: RwSignal<bool>,
     pub route_color_mode: RwSignal<RouteColorMode>,
+    pub highlighted_tag: RwSignal<Option<(TagKind, String)>>,
     pub route: RwSignal<Option<Arc<ComputedRoute>>>,
     pub loading: RwSignal<bool>,
     pub error: RwSignal<Option<String>>,
@@ -296,6 +311,7 @@ impl UiState {
             sidebar_open: RwSignal::new(false),
             elevation_open: RwSignal::new(false),
             route_color_mode: RwSignal::new(RouteColorMode::Slope),
+            highlighted_tag: RwSignal::new(None),
             route: RwSignal::new(None),
             loading: RwSignal::new(false),
             error: RwSignal::new(None),
@@ -1404,6 +1420,9 @@ mod tests {
                     message_rows: Vec::new(),
                     highway_breakdown: Vec::new(),
                     surface_breakdown: Vec::new(),
+                    attribute_spans: Vec::new(),
+                    surface_runs: crate::api::ColorRuns::default(),
+                    highway_runs: crate::api::ColorRuns::default(),
                 })
             };
             let poi = |name: &str, lon: f64, lat: f64| OsmPoi {
@@ -1562,6 +1581,9 @@ mod tests {
                 message_rows: Vec::new(),
                 highway_breakdown: Vec::new(),
                 surface_breakdown: Vec::new(),
+                attribute_spans: Vec::new(),
+                surface_runs: crate::api::ColorRuns::default(),
+                highway_runs: crate::api::ColorRuns::default(),
                 climbs: Vec::new(),
             });
 
@@ -1625,6 +1647,9 @@ mod tests {
             message_rows: Vec::new(),
             highway_breakdown: Vec::new(),
             surface_breakdown: Vec::new(),
+            attribute_spans: Vec::new(),
+            surface_runs: crate::api::ColorRuns::default(),
+            highway_runs: crate::api::ColorRuns::default(),
             climbs: Vec::new(),
         };
 
@@ -1690,6 +1715,9 @@ mod tests {
                 message_rows: Vec::new(),
                 highway_breakdown: Vec::new(),
                 surface_breakdown: Vec::new(),
+                attribute_spans: Vec::new(),
+                surface_runs: crate::api::ColorRuns::default(),
+                highway_runs: crate::api::ColorRuns::default(),
                 climbs: Vec::new(),
             })
         };
@@ -1757,6 +1785,9 @@ mod tests {
                 message_rows: Vec::new(),
                 highway_breakdown: Vec::new(),
                 surface_breakdown: Vec::new(),
+                attribute_spans: Vec::new(),
+                surface_runs: crate::api::ColorRuns::default(),
+                highway_runs: crate::api::ColorRuns::default(),
                 climbs: Vec::new(),
             })));
             state.loading.set(true);
@@ -1782,6 +1813,9 @@ mod tests {
                 message_rows: Vec::new(),
                 highway_breakdown: Vec::new(),
                 surface_breakdown: Vec::new(),
+                attribute_spans: Vec::new(),
+                surface_runs: crate::api::ColorRuns::default(),
+                highway_runs: crate::api::ColorRuns::default(),
                 climbs: Vec::new(),
             })
         };

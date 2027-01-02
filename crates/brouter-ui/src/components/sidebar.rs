@@ -4,7 +4,7 @@ use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::PointerEvent;
 
-use crate::api::{TagShare, fetch_profile_source, reverse_waypoints};
+use crate::api::{TagKind, TagShare, fetch_profile_source, reverse_waypoints, tag_display_name};
 use crate::components::error_message::ErrorMessage;
 use crate::components::explore_panel::ExplorePanel;
 use crate::components::export_panel::ExportPanel;
@@ -62,16 +62,6 @@ pub fn format_thousands(n: i32) -> String {
     out
 }
 
-/// Plain words for OSM tag values that are hard to understand.
-fn tag_name(value: &str) -> String {
-    match value {
-        "unspecified" => "unknown".to_owned(),
-        "unclassified" => "minor road".to_owned(),
-        "sett" => "flat cobbles".to_owned(),
-        _ => value.replace(['_', ':'], " "),
-    }
-}
-
 fn short_distance(meters: i32) -> String {
     if meters >= 1000 {
         format!("{:.1} km", f64::from(meters) / 1000.0)
@@ -81,19 +71,62 @@ fn short_distance(meters: i32) -> String {
 }
 
 #[component]
-fn BreakdownBar(title: &'static str, items: Vec<TagShare>) -> impl IntoView {
+fn BreakdownBar(
+    state: UiState,
+    kind: TagKind,
+    title: &'static str,
+    items: Vec<TagShare>,
+) -> impl IntoView {
     if items.is_empty() {
         return view! { <div style="display:none"></div> }.into_any();
     }
+    let toggle = move |label: String| {
+        state.highlighted_tag.update(|cur| {
+            if cur.as_ref().is_some_and(|(k, l)| *k == kind && *l == label) {
+                *cur = None;
+            } else {
+                *cur = Some((kind, label));
+            }
+        });
+    };
+    let is_active = move |label: &str| {
+        state
+            .highlighted_tag
+            .with(|cur| cur.as_ref().is_some_and(|(k, l)| *k == kind && l == label))
+    };
+    let any_active_here = move || {
+        state
+            .highlighted_tag
+            .with(|cur| cur.as_ref().is_some_and(|(k, _)| *k == kind))
+    };
     view! {
-        <div class="breakdown-block">
+        <div class="breakdown-block" class:has-highlight=any_active_here>
             <div class="breakdown-title">{title}</div>
-            <div class="breakdown-bar" role="img" aria-label=title>
+            <div class="breakdown-bar" role="group" aria-label=title>
                 {items.iter().map(|it| {
                     let w = format!("{:.2}%", it.percent.max(0.5));
                     let style = format!("width:{w}; --tint:{};", it.color);
-                    let tip = format!("{}: {:.1}% ({})", tag_name(&it.label), it.percent, short_distance(it.distance_m));
-                    view! { <div class="breakdown-seg" style=style title=tip></div> }
+                    let tip = format!(
+                        "{}: {:.1}% ({}) — click to highlight on map",
+                        tag_display_name(&it.label),
+                        it.percent,
+                        short_distance(it.distance_m),
+                    );
+                    let lbl_click = it.label.clone();
+                    let lbl_active = it.label.clone();
+                    let lbl_pressed = it.label.clone();
+                    view! {
+                        <button
+                            type="button"
+                            class="breakdown-seg"
+                            class:active=move || is_active(&lbl_active)
+                            style=style
+                            title=tip.clone()
+                            aria-label=tip
+                            aria-pressed=move || is_active(&lbl_pressed).to_string()
+                            on:click=move |_| toggle(lbl_click.clone())
+                        ></button>
+                    }
                 }).collect_view()}
             </div>
             // Safari hides a list without bullets from VoiceOver unless the role says so.
@@ -106,11 +139,23 @@ fn BreakdownBar(title: &'static str, items: Vec<TagShare>) -> impl IntoView {
                     } else {
                         format!("{:.0}%", it.percent)
                     };
+                    let display = tag_display_name(&it.label);
+                    let lbl_click = it.label.clone();
+                    let lbl_active = it.label.clone();
+                    let lbl_pressed = it.label.clone();
                     view! {
                         <li class="breakdown-item">
-                            <span class="breakdown-dot" style=dot_style></span>
-                            <span class="breakdown-name">{tag_name(&it.label)}</span>
-                            <span>{distance}", "{share}</span>
+                            <button
+                                type="button"
+                                class="breakdown-item-btn"
+                                class:active=move || is_active(&lbl_active)
+                                aria-pressed=move || is_active(&lbl_pressed).to_string()
+                                on:click=move |_| toggle(lbl_click.clone())
+                            >
+                                <span class="breakdown-dot" style=dot_style></span>
+                                <span class="breakdown-name">{display}</span>
+                                <span>{distance}", "{share}</span>
+                            </button>
                         </li>
                     }
                 }).collect_view()}
@@ -705,8 +750,8 @@ pub fn Sidebar(
                             </details>
                             {move || state.route.read().as_ref().map(|r| view! {
                                 <div class="subcard route-summary" aria-busy=move || state.loading.get().to_string()>
-                                    <BreakdownBar title="Road types" items=r.highway_breakdown.clone() />
-                                    <BreakdownBar title="Surfaces" items=r.surface_breakdown.clone() />
+                                    <BreakdownBar state=state kind=TagKind::Highway title="Road types" items=r.highway_breakdown.clone() />
+                                    <BreakdownBar state=state kind=TagKind::Surface title="Surfaces" items=r.surface_breakdown.clone() />
                                 </div>
                             })}
                         </div>

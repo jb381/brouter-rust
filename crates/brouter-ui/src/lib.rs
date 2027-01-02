@@ -236,11 +236,11 @@ pub fn run_worker() {
                             } else {
                                 st.store_exports(bundle.exports)
                             };
-                            RouteReply {
+                            Box::new(RouteReply {
                                 route: bundle.route,
                                 export_id,
                                 loop_waypoints: bundle.loop_waypoints,
-                            }
+                            })
                         });
                     post_response(&scope_for_msg, &WorkerResponse::Route { id, result });
                 }
