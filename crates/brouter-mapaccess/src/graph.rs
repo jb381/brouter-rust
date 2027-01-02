@@ -1,6 +1,7 @@
 //! Arena-backed OSM routing graph, `DirectWeaver`, and `NodesCache`.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::BuildHasher;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -198,12 +199,7 @@ impl OsmLink {
 
 #[inline]
 fn hash_bytes_64(data: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in data {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
+    FastBuildHasher.hash_one(data)
 }
 
 #[inline]
@@ -1646,7 +1642,7 @@ impl NodesCache {
                 if !needs_snap[idx] {
                     continue;
                 }
-                let mut visited = HashSet::new();
+                let mut visited = HashSet::with_hasher(FastBuildHasher);
                 self.preload_position(
                     idx,
                     wp,
@@ -1703,7 +1699,7 @@ impl NodesCache {
         way_eval: &mut WayEvaluator,
         matcher: &mut WaypointMatcherImpl<'_>,
         replays: &mut TileReplays,
-        visited: &mut HashSet<(i32, i32)>,
+        visited: &mut HashSet<(i32, i32), FastBuildHasher>,
     ) -> Result<()> {
         let cell_size = 1_000_000 / 32;
         let clon = c.ilon.rem_euclid(360_000_000);

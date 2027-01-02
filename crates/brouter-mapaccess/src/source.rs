@@ -321,12 +321,14 @@ mod native {
 
     /// Default memory budget for decoded 1/32° micro-tiles shared between requests.
     const DEFAULT_TILE_CACHE_BYTES: usize = 128 * 1024 * 1024;
-    /// Maximum number of independent CLOCK shards (power of two).
+    /// Maximum number of independent SIEVE shards (power of two).
     const DEFAULT_SHARDS: usize = 8;
     /// Minimum per-shard budget, as dense city tiles take several hundred KiB decoded.
     const MIN_SHARD_BUDGET_BYTES: usize = 2 * 1024 * 1024;
     /// Fixed per-slot accounting overhead matching previous LRU budgeting.
     const TILE_SLOT_OVERHEAD: usize = 64;
+    /// Sentinel index for empty intrusive FIFO list links in `TileShard`.
+    const EMPTY_SLOT: u32 = u32::MAX;
 
     /// Packed 30-bit tile key: `[lon_degree: 9 bits (0..360) | lat_degree: 8 bits (0..180) | sub_idx: 13 bits (0..6400)]`.
     type PackedTileKey = u32;
@@ -473,7 +475,9 @@ mod native {
         owner_id: u64,
         tile: Arc<DecodedTile>,
         bytes: usize,
-        referenced: bool,
+        referenced: AtomicBool,
+        prev: u32,
+        next: u32,
     }
 
     #[derive(Debug)]
@@ -482,8 +486,11 @@ mod native {
         used_bytes: usize,
         slots: Vec<Option<TileSlot>>,
         index: HashMap<PackedTileKey, usize, FastBuildHasher>,
-        free: Vec<usize>,
-        hand: usize,
+        free: Vec<u32>,
+        /// Intrusive doubly-linked FIFO list: new tiles enter at `head`, eviction scans from `tail` toward `head` via `prev`.
+        head: u32,
+        tail: u32,
+        hand: u32,
     }
 
     impl TileShard {
@@ -494,48 +501,88 @@ mod native {
                 slots: Vec::new(),
                 index: HashMap::with_hasher(FastBuildHasher),
                 free: Vec::new(),
-                hand: 0,
+                head: EMPTY_SLOT,
+                tail: EMPTY_SLOT,
+                hand: EMPTY_SLOT,
             }
         }
 
         #[inline]
-        fn get(&mut self, key: PackedTileKey, owner_id: u64) -> Option<Arc<DecodedTile>> {
+        fn get(&self, key: PackedTileKey, owner_id: u64) -> Option<Arc<DecodedTile>> {
             let &idx = self.index.get(&key)?;
-            let slot = self.slots[idx].as_mut()?;
+            let slot = self.slots[idx].as_ref()?;
             if slot.owner_id != owner_id {
                 return None;
             }
-            slot.referenced = true;
+            // Shared-lock hit: dirty-avoiding write prevents MESI cache-line bouncing on hot tiles.
+            if !slot.referenced.load(Ordering::Relaxed) {
+                slot.referenced.store(true, Ordering::Relaxed);
+            }
             Some(Arc::clone(&slot.tile))
         }
 
+        #[inline]
+        fn push_head(&mut self, idx: u32) {
+            let old_head = self.head;
+            let slot = self.slots[idx as usize].as_mut().unwrap();
+            slot.prev = EMPTY_SLOT;
+            slot.next = old_head;
+            if old_head != EMPTY_SLOT {
+                self.slots[old_head as usize].as_mut().unwrap().prev = idx;
+            } else {
+                self.tail = idx;
+            }
+            self.head = idx;
+        }
+
+        #[inline]
+        fn unlink(&mut self, idx: u32) {
+            let (prev, next) = {
+                let slot = self.slots[idx as usize].as_ref().unwrap();
+                (slot.prev, slot.next)
+            };
+            if prev != EMPTY_SLOT {
+                self.slots[prev as usize].as_mut().unwrap().next = next;
+            } else {
+                self.head = next;
+            }
+            if next != EMPTY_SLOT {
+                self.slots[next as usize].as_mut().unwrap().prev = prev;
+            } else {
+                self.tail = prev;
+            }
+            if self.hand == idx {
+                self.hand = prev;
+            }
+        }
+
+        /// SIEVE eviction (Zhang et al., USENIX NSDI 2024): walks live FIFO entries from `hand`
+        /// (wrapping to `tail`) toward `head` without touching `None` tombstones.
         fn evict_one(&mut self) -> bool {
-            let len = self.slots.len();
-            if len == 0 {
+            if self.tail == EMPTY_SLOT {
+                self.hand = EMPTY_SLOT;
                 return false;
             }
-            for _ in 0..len.saturating_mul(2) {
-                if self.hand >= len {
-                    self.hand = 0;
+            let mut cursor = if self.hand == EMPTY_SLOT {
+                self.tail
+            } else {
+                self.hand
+            };
+            while let Some(slot) = self.slots[cursor as usize].as_ref() {
+                if !slot.referenced.swap(false, Ordering::Relaxed) {
+                    self.hand = slot.prev;
+                    self.unlink(cursor);
+                    let removed = self.slots[cursor as usize].take().unwrap();
+                    self.index.remove(&removed.key);
+                    self.used_bytes = self.used_bytes.saturating_sub(removed.bytes);
+                    self.free.push(cursor);
+                    return true;
                 }
-                let idx = self.hand;
-                self.hand += 1;
-                if self.hand == len {
-                    self.hand = 0;
-                }
-                match self.slots[idx].as_mut() {
-                    None => continue,
-                    Some(slot) if slot.referenced => {
-                        slot.referenced = false;
-                    }
-                    Some(_) => {
-                        let removed = self.slots[idx].take().unwrap();
-                        self.index.remove(&removed.key);
-                        self.used_bytes = self.used_bytes.saturating_sub(removed.bytes);
-                        self.free.push(idx);
-                        return true;
-                    }
-                }
+                cursor = if slot.prev == EMPTY_SLOT {
+                    self.tail
+                } else {
+                    slot.prev
+                };
             }
             false
         }
@@ -551,12 +598,21 @@ mod native {
                     if existing.owner_id > owner_id {
                         return;
                     }
+                    // Duplicate miss for the same snapshot: keep the existing entry (and its
+                    // hot status) rather than replacing it with an unreferenced copy.
+                    if existing.owner_id == owner_id {
+                        if !existing.referenced.load(Ordering::Relaxed) {
+                            existing.referenced.store(true, Ordering::Relaxed);
+                        }
+                        return;
+                    }
                 }
+                self.unlink(existing_idx as u32);
                 if let Some(old) = self.slots[existing_idx].take() {
                     self.used_bytes = self.used_bytes.saturating_sub(old.bytes);
                 }
                 self.index.remove(&key);
-                self.free.push(existing_idx);
+                self.free.push(existing_idx as u32);
             }
             while bytes > self.max_bytes.saturating_sub(self.used_bytes) {
                 if !self.evict_one() {
@@ -571,24 +627,30 @@ mod native {
                 owner_id,
                 tile,
                 bytes,
-                referenced: true,
+                referenced: AtomicBool::new(false),
+                prev: EMPTY_SLOT,
+                next: EMPTY_SLOT,
             };
             let idx = if let Some(free_idx) = self.free.pop() {
-                self.slots[free_idx] = Some(slot);
+                self.slots[free_idx as usize] = Some(slot);
                 free_idx
             } else {
                 let new_idx = self.slots.len();
+                if new_idx >= EMPTY_SLOT as usize {
+                    return;
+                }
                 self.slots.push(Some(slot));
-                new_idx
+                new_idx as u32
             };
-            self.index.insert(key, idx);
+            self.push_head(idx);
+            self.index.insert(key, idx as usize);
             self.used_bytes = self.used_bytes.saturating_add(bytes);
         }
     }
 
     #[repr(align(64))]
     #[derive(Debug)]
-    struct PaddedShard(Mutex<TileShard>);
+    struct PaddedShard(RwLock<TileShard>);
 
     #[derive(Debug)]
     struct ShardedTileClock {
@@ -610,7 +672,7 @@ mod native {
             let base = max_bytes / count;
             let rem = max_bytes % count;
             let shards = (0..count)
-                .map(|i| PaddedShard(Mutex::new(TileShard::new(base + usize::from(i < rem)))))
+                .map(|i| PaddedShard(RwLock::new(TileShard::new(base + usize::from(i < rem)))))
                 .collect::<Vec<_>>()
                 .into_boxed_slice();
             Self {
@@ -620,14 +682,14 @@ mod native {
         }
 
         #[inline]
-        fn shard_for(&self, key: PackedTileKey) -> &Mutex<TileShard> {
+        fn shard_for(&self, key: PackedTileKey) -> &RwLock<TileShard> {
             let idx = (tile_key_hash(key) as usize) & self.shard_mask;
             &self.shards[idx].0
         }
 
         #[inline]
         fn get(&self, key: PackedTileKey, owner_id: u64) -> Option<Arc<DecodedTile>> {
-            let mut shard = self.shard_for(key).lock().ok()?;
+            let shard = self.shard_for(key).read().ok()?;
             shard.get(key, owner_id)
         }
 
@@ -641,7 +703,7 @@ mod native {
         ) {
             // Check under the shard lock so a miss from a retired header cannot evict
             // entries inserted by its replacement while that miss was reading from disk.
-            if let Ok(mut shard) = self.shard_for(key).lock()
+            if let Ok(mut shard) = self.shard_for(key).write()
                 && file.tile_cache_owner.load(Ordering::Acquire) == cache_id
             {
                 shard.insert(key, file.instance_id(), tile);
@@ -652,7 +714,7 @@ mod native {
         fn total_entries(&self) -> usize {
             self.shards
                 .iter()
-                .map(|s| s.0.lock().map(|g| g.index.len()).unwrap_or(0))
+                .map(|s| s.0.read().map(|g| g.index.len()).unwrap_or(0))
                 .sum()
         }
 
@@ -660,7 +722,7 @@ mod native {
         fn total_used_bytes(&self) -> usize {
             self.shards
                 .iter()
-                .map(|s| s.0.lock().map(|g| g.used_bytes).unwrap_or(0))
+                .map(|s| s.0.read().map(|g| g.used_bytes).unwrap_or(0))
                 .sum()
         }
     }
@@ -711,7 +773,7 @@ mod native {
     }
 
     /// Native filesystem `.rd5` segment source supporting metadata-validated cross-request
-    /// caching of parsed `.rd5` headers, 1°×1° sub-indices, and a sharded CLOCK cache of
+    /// caching of parsed `.rd5` headers, 1°×1° sub-indices, and a sharded SIEVE cache of
     /// decoded 1/32° micro-tiles.
     #[derive(Debug, Clone)]
     pub struct FileSegmentSource {
@@ -944,7 +1006,7 @@ mod native {
             (scanned, None)
         }
 
-        /// Configures the maximum byte budget for the cross-request 1/32° micro-tile CLOCK cache.
+        /// Configures the maximum byte budget for the cross-request 1/32° micro-tile SIEVE cache.
         /// Passing `0` disables micro-tile caching with zero lock overhead.
         pub fn with_tile_cache_bytes(mut self, max_bytes: usize) -> Self {
             self.tile_cache = (max_bytes > 0).then(|| Arc::new(ShardedTileClock::new(max_bytes)));
@@ -1273,6 +1335,42 @@ mod native {
         assert_ne!(next_rev, rev);
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn duplicate_insert_preserves_referenced_tile() {
+        let make_tile = || {
+            let encoded = brouter_codec::MicroCacheBuilder::new(0, 0, 32)
+                .finish()
+                .encode()
+                .unwrap();
+            Arc::new(DecodedTile::decode(&encoded, 0, 0, 32).unwrap())
+        };
+        let mut shard = TileShard::new(1024 * 1024);
+        let key = pack_tile_key(180, 90, 0).unwrap();
+        let first = make_tile();
+        let dup = make_tile();
+
+        shard.insert(key, 1, Arc::clone(&first));
+        let idx = shard.index[&key];
+        assert!(
+            !shard.slots[idx].as_ref().unwrap().referenced.load(Ordering::Relaxed),
+            "new entries start unreferenced under SIEVE"
+        );
+
+        let hit = shard.get(key, 1).unwrap();
+        assert!(Arc::ptr_eq(&first, &hit));
+        assert!(shard.slots[idx].as_ref().unwrap().referenced.load(Ordering::Relaxed));
+
+        // Racing duplicate miss for the same (key, owner_id) must neither replace nor demote.
+        shard.insert(key, 1, dup);
+        let after = shard.get(key, 1).unwrap();
+        assert!(Arc::ptr_eq(&first, &after));
+        assert!(
+            shard.slots[idx].as_ref().unwrap().referenced.load(Ordering::Relaxed),
+            "duplicate insert must preserve referenced=true"
+        );
+        assert_eq!(shard.index.len(), 1);
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1374,7 +1472,7 @@ mod tests {
         if let (Some(p1), Some(p2)) = (t1, t2) {
             assert!(
                 Arc::ptr_eq(&p1, &p2),
-                "second micro-tile read should hit CLOCK cache"
+                "second micro-tile read should hit SIEVE cache"
             );
         }
     }
@@ -1417,7 +1515,7 @@ mod tests {
         let seg_path = dir.join("E0_N0.rd5");
         std::fs::write(&seg_path, build_rd5(11, 1)).unwrap();
 
-        // Small budget forces CLOCK eviction without rejecting single tiles
+        // Small budget forces SIEVE eviction without rejecting single tiles
         let src = FileSegmentSource::new(&dir).with_tile_cache_bytes(1024);
         let old_osmf = src.open_osm_file(180, 90, None).unwrap().unwrap();
         let old_neighbor = src.open_osm_file(180, 91, None).unwrap().unwrap();
@@ -1535,6 +1633,79 @@ mod tests {
         assert!(Arc::ptr_eq(&first[1], &read(1)), "the tile in use was evicted");
         assert!(Arc::ptr_eq(&first[3], &read(3)), "more than needed was evicted");
         assert!(!Arc::ptr_eq(&first[2], &read(2)), "the unused tile is still cached");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn sieve_resists_one_hit_scan_bursts() {
+        let dir = tiles_of_sizes("sieve-scan", &[100; 24]);
+        let source = FileSegmentSource::new(&dir);
+        let file = source.open_osm_file(180, 90, None).unwrap().unwrap();
+        let size = file.read_tile(0).unwrap().unwrap().memory_bytes() + SLOT_BYTES;
+        // Room for four equal tiles.
+        let source = source.with_tile_cache_bytes(4 * size);
+        let read = |sub| source.read_tile(&file, sub).unwrap().unwrap();
+
+        let hot = read(0);
+        let _ = (read(1), read(2), read(3));
+        // Hit tile 0 once so it is promoted while newly scanned tiles enter unreferenced.
+        assert!(Arc::ptr_eq(&hot, &read(0)));
+
+        // A burst of 20 one-hit-wonder tiles should demote and evict each other without
+        // evicting the hot tile.
+        for sub in 4..24 {
+            let t = read(sub);
+            assert_eq!(t.node_count(), 100);
+        }
+
+        assert_eq!(source.tile_cache_stats(), (4, 4 * size));
+        assert!(
+            Arc::ptr_eq(&hot, &read(0)),
+            "hot tile should survive a burst of one-hit scans under SIEVE"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn concurrent_reads_and_evictions_stay_coherent() {
+        let dir = tiles_of_sizes("concurrent-sieve", &[100; 16]);
+        let source = Arc::new(FileSegmentSource::new(&dir));
+        let file = source.open_osm_file(180, 90, None).unwrap().unwrap();
+        let size = file.read_tile(0).unwrap().unwrap().memory_bytes() + SLOT_BYTES;
+        let budget = 6 * size;
+        let source = Arc::new(FileSegmentSource::new(&dir).with_tile_cache_bytes(budget));
+        let file = source.open_osm_file(180, 90, None).unwrap().unwrap();
+
+        // Pre-warm two hot tiles.
+        let hot0 = source.read_tile(&file, 0).unwrap().unwrap();
+        let hot1 = source.read_tile(&file, 1).unwrap().unwrap();
+
+        std::thread::scope(|s| {
+            for tid in 0..6usize {
+                let source = Arc::clone(&source);
+                let file = Arc::clone(&file);
+                s.spawn(move || {
+                    for iter in 0..400usize {
+                        let sub = if tid < 4 {
+                            iter % 2
+                        } else {
+                            (iter + tid * 3) % 16
+                        };
+                        let tile = source.read_tile(&file, sub).unwrap().unwrap();
+                        assert_eq!(tile.node_count(), 100);
+                    }
+                });
+            }
+        });
+
+        let (entries, used) = source.tile_cache_stats();
+        assert!(entries > 0 && entries <= 6, "entries={entries}");
+        assert!(used <= budget, "used={used} budget={budget}");
+        // Verify pointers remain valid after contention.
+        assert_eq!(hot0.node_count(), 100);
+        assert_eq!(hot1.node_count(), 100);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -10,6 +10,8 @@ use brouter_util::{
 };
 
 const MAX_CANDIDATES: usize = 5;
+/// Above this waypoint count, `check_segment` uses 1D longitude sweep-and-prune with prefix maxima.
+const SWEEP_PRUNE_THRESHOLD: usize = 8;
 /// Conservative lower bound on `lon_lat_to_meter_scales(_)[1]` across all latitudes
 /// (actual minimum at equator is `0.11056724...`).
 const KY_MIN: f64 = 0.110_567;
@@ -235,6 +237,8 @@ pub struct WaypointMatcherImpl<'a> {
     island_pairs: &'a NodePairSet,
     needs_snap: Vec<bool>,
     boxes: Vec<WpBox>,
+    order_by_min_lon: Vec<usize>,
+    prefix_max_lon: Vec<i32>,
     union_box: WpBox,
     has_active_snap: bool,
     union_dirty: bool,
@@ -303,6 +307,16 @@ impl<'a> WaypointMatcherImpl<'a> {
             island_pairs,
             needs_snap,
             boxes,
+            order_by_min_lon: if len > SWEEP_PRUNE_THRESHOLD {
+                Vec::with_capacity(len)
+            } else {
+                Vec::new()
+            },
+            prefix_max_lon: if len > SWEEP_PRUNE_THRESHOLD {
+                Vec::with_capacity(len)
+            } else {
+                Vec::new()
+            },
             union_box: WpBox::FULL,
             has_active_snap,
             union_dirty: false,
@@ -336,6 +350,21 @@ impl<'a> WaypointMatcherImpl<'a> {
             }
         }
         self.union_box = u;
+        if self.waypoints.len() > SWEEP_PRUNE_THRESHOLD {
+            if self.order_by_min_lon.is_empty() {
+                self.order_by_min_lon
+                    .extend((0..self.needs_snap.len()).filter(|&i| self.needs_snap[i]));
+            }
+            // Stable adaptive sort is O(n) on the nearly-sorted list after a radius shrink.
+            self.order_by_min_lon
+                .sort_by_key(|&i| self.boxes[i].min_lon);
+            self.prefix_max_lon.clear();
+            let mut running_max = i32::MIN;
+            for &i in &self.order_by_min_lon {
+                running_max = running_max.max(self.boxes[i].max_lon);
+                self.prefix_max_lon.push(running_max);
+            }
+        }
         self.union_dirty = false;
     }
 
@@ -377,46 +406,111 @@ impl<'a> WaypointMatcherImpl<'a> {
         }
 
         let mut seg: Option<SegmentGeo> = None;
-        for i in 0..self.waypoints.len() {
-            if !self.needs_snap[i] || (!self.use_as_start_way && i == 0) {
-                continue;
-            }
-            if use_boxes
-                && !self.boxes[i].intersects_segment(
+        let use_sweep_prune = use_boxes && self.waypoints.len() > SWEEP_PRUNE_THRESHOLD;
+        if use_sweep_prune {
+            let hi = self
+                .order_by_min_lon
+                .partition_point(|&i| self.boxes[i].min_lon <= seg_max_lon);
+            for k in (0..hi).rev() {
+                if self.prefix_max_lon[k] < seg_min_lon {
+                    break;
+                }
+                let i = self.order_by_min_lon[k];
+                if !self.use_as_start_way && i == 0 {
+                    continue;
+                }
+                if !self.boxes[i].intersects_segment(
                     seg_min_lon,
                     seg_max_lon,
                     seg_min_lat,
                     seg_max_lat,
-                )
-            {
-                continue;
+                ) {
+                    continue;
+                }
+                if !check_waypoint_against_segment(
+                    &mut self.waypoints[i],
+                    &mut self.boxes[i],
+                    &mut self.any_update,
+                    &mut self.union_dirty,
+                    &mut seg,
+                    lon1,
+                    lat1,
+                    lon2,
+                    lat2,
+                ) {
+                    return;
+                }
             }
-            let s = *seg.get_or_insert_with(|| {
-                let [dlon2m, dlat2m] = lon_lat_to_meter_scales(midpoint(lat1, lat2));
-                SegmentGeo::new(
-                    RawCoord::new(lon1, lat1),
-                    RawCoord::new(lon2, lat2),
-                    dlon2m,
-                    dlat2m,
-                )
-            });
-            if s.d2 == 0.0 {
-                return;
-            }
-            let mwp = &mut self.waypoints[i];
-            let prev_radius = mwp.radius;
-            if let Some(proj) = s.project_point(mwp.waypoint, prev_radius, true) {
-                mwp.radius = proj.radius;
-                mwp.has_update = true;
-                self.any_update = true;
-                mwp.crosspoint = Some(proj.point);
-                if proj.radius < prev_radius {
-                    self.boxes[i] = make_wp_box(mwp.waypoint, proj.radius);
-                    self.union_dirty = true;
+        } else {
+            for i in 0..self.waypoints.len() {
+                if !self.needs_snap[i] || (!self.use_as_start_way && i == 0) {
+                    continue;
+                }
+                if use_boxes
+                    && !self.boxes[i].intersects_segment(
+                        seg_min_lon,
+                        seg_max_lon,
+                        seg_min_lat,
+                        seg_max_lat,
+                    )
+                {
+                    continue;
+                }
+                if !check_waypoint_against_segment(
+                    &mut self.waypoints[i],
+                    &mut self.boxes[i],
+                    &mut self.any_update,
+                    &mut self.union_dirty,
+                    &mut seg,
+                    lon1,
+                    lat1,
+                    lon2,
+                    lat2,
+                ) {
+                    return;
                 }
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn check_waypoint_against_segment(
+    mwp: &mut MatchedWaypoint,
+    wp_box: &mut WpBox,
+    any_update: &mut bool,
+    union_dirty: &mut bool,
+    seg: &mut Option<SegmentGeo>,
+    lon1: i32,
+    lat1: i32,
+    lon2: i32,
+    lat2: i32,
+) -> bool {
+    let s = *seg.get_or_insert_with(|| {
+        let [dlon2m, dlat2m] = lon_lat_to_meter_scales(midpoint(lat1, lat2));
+        SegmentGeo::new(
+            RawCoord::new(lon1, lat1),
+            RawCoord::new(lon2, lat2),
+            dlon2m,
+            dlat2m,
+        )
+    });
+    if s.d2 == 0.0 {
+        return false;
+    }
+    let prev_radius = mwp.radius;
+    if let Some(proj) = s.project_point(mwp.waypoint, prev_radius, true) {
+        mwp.radius = proj.radius;
+        mwp.has_update = true;
+        *any_update = true;
+        mwp.crosspoint = Some(proj.point);
+        if proj.radius < prev_radius {
+            *wp_box = make_wp_box(mwp.waypoint, proj.radius);
+            *union_dirty = true;
+        }
+    }
+    true
 }
 
 #[inline]
@@ -699,6 +793,104 @@ mod tests {
             }
             for (i, mwp) in ref_wps.iter_mut().enumerate() {
                 if !use_start && i == 0 {
+                    continue;
+                }
+                if let Some(proj) = seg.project_point(mwp.waypoint, mwp.radius, true) {
+                    mwp.radius = proj.radius;
+                    mwp.crosspoint = Some(proj.point);
+                }
+            }
+        }
+
+        for (opt, rf) in opt_wps.iter().zip(ref_wps.iter()) {
+            assert_eq!(
+                opt.radius.to_bits(),
+                rf.radius.to_bits(),
+                "radius mismatch for {}",
+                opt.name
+            );
+            assert_eq!(
+                opt.crosspoint, rf.crosspoint,
+                "crosspoint mismatch for {}",
+                opt.name
+            );
+        }
+    }
+
+    #[test]
+    fn sweep_and_prune_50_waypoints_matches_brute_force_reference() {
+        let mut base_wps: Vec<MatchedWaypoint> = (0..50i32)
+            .map(|i| {
+                // Shuffle longitude order deliberately to exercise sorting in recompute_union.
+                let slot = (i * 17) % 50;
+                MatchedWaypoint::new(
+                    format!("swp{i}"),
+                    RawCoord::new(188_680_000 + slot * 2_000, 139_980_000 + (i % 7) * 8_000),
+                )
+            })
+            .collect();
+        // Mix in Direct leg endpoints so some waypoints have needs_snap == false.
+        base_wps[10].wpt_type = WaypointType::Direct;
+        base_wps[11].wpt_type = WaypointType::Direct;
+        base_wps[25].wpt_type = WaypointType::Direct;
+
+        let mut state = 0xfeed_face_cafe_beef_u64;
+        let mut next_u32 = || -> u32 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 32) as u32
+        };
+
+        let mut segs: Vec<(i32, i32, i32, i32, bool)> = Vec::new();
+        for (idx, wp) in base_wps.iter().enumerate() {
+            for k in 0..20 {
+                let spread = if k % 3 == 0 { 600 } else { 12_000 };
+                let dlon1 = (next_u32() as i32) % spread;
+                let dlat1 = (next_u32() as i32) % spread;
+                let dlon2 = (next_u32() as i32) % spread;
+                let dlat2 = (next_u32() as i32) % spread;
+                let lon1 = (wp.waypoint.ilon + dlon1).clamp(0, 359_999_999);
+                let lat1 = (wp.waypoint.ilat + dlat1).clamp(0, 179_999_999);
+                let lon2 = (wp.waypoint.ilon + dlon2).clamp(0, 359_999_999);
+                let lat2 = (wp.waypoint.ilat + dlat2).clamp(0, 179_999_999);
+                segs.push((lon1, lat1, lon2, lat2, idx != 0 || k % 4 != 0));
+            }
+        }
+        // Segment outside [0, 180_000_000] latitude exercises the non-box fallback branch.
+        segs.push((188_700_000, -5_000, 188_701_000, 140_000_000, true));
+
+        let needs_snap: Vec<bool> = (0..base_wps.len())
+            .map(|i| waypoint_needs_snapping(&base_wps, i))
+            .collect();
+        let pairs = NodePairSet::new();
+        let mut opt_wps = base_wps.clone();
+        {
+            let mut matcher = WaypointMatcherImpl::new(&mut opt_wps, 350.0, &pairs);
+            for &(lon1, lat1, lon2, lat2, use_start) in &segs {
+                if matcher.start(lon1, lat1, lon2, lat2, use_start) {
+                    matcher.end();
+                }
+            }
+        }
+
+        let mut ref_wps = base_wps;
+        for wp in &mut ref_wps {
+            wp.radius = 350.0;
+        }
+        for &(lon1, lat1, lon2, lat2, use_start) in &segs {
+            let [dlon2m, dlat2m] = lon_lat_to_meter_scales((lat1 + lat2) >> 1);
+            let seg = SegmentGeo::new(
+                RawCoord::new(lon1, lat1),
+                RawCoord::new(lon2, lat2),
+                dlon2m,
+                dlat2m,
+            );
+            if seg.d2 == 0.0 {
+                continue;
+            }
+            for (i, mwp) in ref_wps.iter_mut().enumerate() {
+                if !needs_snap[i] || (!use_start && i == 0) {
                     continue;
                 }
                 if let Some(proj) = seg.project_point(mwp.waypoint, mwp.radius, true) {
