@@ -96,6 +96,12 @@ gets better, accept it so that the gain is kept:
 cargo test -p brouter-server --test route_memory -- --ignored accept_current_memory
 ```
 
+For the real-map route suite, `examples/route_suite.rs` always emits deterministic tile I/O and
+micro-tile cache counters (`tile_io`), and `--features alloc-stats` adds the same deterministic
+allocation, allocated-byte, and peak-live-heap counters per route and in aggregate (see section 4).
+Use those to confirm whether a change actually allocated more or read more tiles when process-level
+`VmHWM` fluctuates by a few percent.
+
 ### Real roads and speed
 
 ```bash
@@ -239,8 +245,46 @@ Key options:
 Reports include pass/fail counts, throughput, latency dispersion (mean, median/p50,
 IQR, MAD, stddev, CV, p90/p95/p99, min/max), **stage timings** (`parse_ms`,
 `profile_ms`, `route_ms`, `format_ms`, `total_ms` means/medians), **memory** (idle,
-warm, steady median, peak, and `VmHWM`), plus breakdowns by category, profile, and
-distance bucket.
+warm, steady median, peak, and `VmHWM`), **deterministic tile I/O and cache stats**
+(`tiles_read`, `bytes_read` in compressed `.rd5` bytes across all requested tiles including
+cache hits, `tile_cache_hits`, `tile_cache_misses`, `tile_cache_evictions`,
+`tile_cache_entries`, `tile_cache_used_bytes`, and `tile_cache_hit_rate_pct`, measured
+after warmup; multi-threaded runs produce approximate totals because of concurrent cache
+timing), plus breakdowns by category, profile, and distance bucket.
+
+### Deterministic allocation and peak live heap (`--features alloc-stats`)
+
+Process-level `VmHWM` fluctuates by ±3–4% across identical runs because of allocator retention,
+OS paging, and thread timing. To measure exact, reproducible allocation counts, allocated bytes,
+and peak live heap bytes on real-map routes (using the same `peakmem-alloc` + `stats_alloc`
+global allocator setup as `tests/route_memory.rs`, without changing the default `mimalloc`
+benchmark build), enable the opt-in `alloc-stats` feature with `--threads 1`:
+
+```bash
+cargo run --release -p brouter-server --example route_suite --features alloc-stats -- \
+  --suite fixtures/route-suite/routes.json \
+  --segments segments-full \
+  --profiles fixtures/profiles2 \
+  --preset smoke --threads 1 --warmup all \
+  --json-out /tmp/route-suite-alloc.json \
+  --markdown-out /tmp/route-suite-alloc.md
+```
+
+- With `--threads 1`, the background RSS sampler thread is disabled during measurement so no
+  off-thread `/proc/self/status` reads pollute the counters. Each `RouteResult` records
+  `alloc: { allocations, allocated_bytes, peak_live_bytes }` for the route execution and
+  formatting window, and the report adds `alloc: { total_allocations, total_allocated_bytes,
+  max_peak_live_bytes, median_allocated_bytes, median_peak_live_bytes }`.
+- With `--threads > 1`, per-route and peak-live-heap numbers are not isolated across threads, so
+  `route_suite` omits per-route `alloc` entries and emits only approximate process-wide
+  `total_allocations` and `total_allocated_bytes` (use `--threads 1` for strictly deterministic
+  counts).
+- `--compare-baseline` prints `Δ` / `Δ%` tables for `tile_io` and `alloc` only when both reports
+  include them, share the same `threads`, `trials`, `cache_mode`, `tile_cache_mib`, `warmup`, and
+  route IDs, and have zero failed routes (otherwise printing `not comparable: <reason>`). Zero-to-nonzero
+  deltas display `n/a` instead of `+0.00%`.
+- Because `alloc-stats` replaces `mimalloc` with `stats_alloc<System>`, do not use an
+  `alloc-stats` build to compare wall-clock latency or throughput against normal builds.
 
 ### Baseline comparison and gates
 
