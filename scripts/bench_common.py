@@ -950,6 +950,13 @@ def compare_reports(
 
     base_hash_disabled = baseline.get("hash_output") is False
     cand_hash_disabled = candidate.get("hash_output") is False
+    if "hash_output" not in baseline or "hash_output" not in candidate:
+        base_ok_rows = [r for r in base_map.values() if r.get("ok")]
+        cand_ok_rows = [r for r in cand_map.values() if r.get("ok")]
+        if "hash_output" not in baseline and base_ok_rows and all(r.get("geometry_sha256") is None for r in base_ok_rows):
+            base_hash_disabled = True
+        if "hash_output" not in candidate and cand_ok_rows and all(r.get("geometry_sha256") is None for r in cand_ok_rows):
+            cand_hash_disabled = True
     hash_comparison_skipped = bool((base_hash_disabled or cand_hash_disabled) and not exact_parity)
 
     status_regressions: list[dict[str, Any]] = []
@@ -1004,9 +1011,7 @@ def compare_reports(
             if not hash_comparison_skipped:
                 bv = b.get("geometry_sha256")
                 cv = c.get("geometry_sha256")
-                if (bv is None) != (cv is None) and not exact_parity:
-                    hash_comparison_skipped = True
-                elif (bv is not None or cv is not None) and bv != cv:
+                if (bv is not None or cv is not None) and bv != cv:
                     parity_diffs.append({**meta, "field": "geometry_sha256", "baseline": bv, "candidate": cv})
                 if exact_parity:
                     bv = b.get("formatted_sha256")

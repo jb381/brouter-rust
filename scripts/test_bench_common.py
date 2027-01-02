@@ -827,6 +827,26 @@ class TestStatsAndSuiteRigor(unittest.TestCase):
         self.assertIn("frankfurt_city", md)
         self.assertIn("3.71x", md)
 
+    def test_single_missing_hash_does_not_disable_hash_parity(self) -> None:
+        base = {
+            "hash_output": True,
+            "results": [
+                {"id": "a", "category": "short", "profile": "trekking", "ok": True, "latency_ms": 10.0, "geometry_sha256": "aaa"},
+                {"id": "b", "category": "short", "profile": "trekking", "ok": True, "latency_ms": 10.0, "geometry_sha256": "bbb"},
+            ],
+        }
+        cand = {
+            "hash_output": True,
+            "results": [
+                {"id": "a", "category": "short", "profile": "trekking", "ok": True, "latency_ms": 10.0, "geometry_sha256": None},
+                {"id": "b", "category": "short", "profile": "trekking", "ok": True, "latency_ms": 10.0, "geometry_sha256": "xxx"},
+            ],
+        }
+        comp = bc.compare_reports(base, cand)
+        self.assertFalse(comp["hash_comparison_skipped"])
+        diff_ids = [d["id"] for d in comp["parity_diffs"] if d["field"] == "geometry_sha256"]
+        self.assertEqual(diff_ids, ["a", "b"])
+
 
 if __name__ == "__main__":
     unittest.main()
