@@ -8,11 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- **Incremental tile updates**: `brouter download --update` sends `If-Modified-Since` for existing `.rd5` files, skips unchanged tiles on `304 Not Modified`, and atomically replaces updated ones after CRC32 verification. `--ignore-missing` skips HTTP `404`/`410` responses for explicit tile names (`brouter-server`).
+- **Incremental tile updates**: `brouter download --update` sends `If-Modified-Since` for existing `.rd5` files (preserving upstream `Last-Modified` as the local mtime), skips unchanged tiles on `304 Not Modified`, and atomically replaces updated ones after CRC32 verification. `--ignore-missing` skips HTTP `404`/`410` responses for explicit tile names (`brouter-server`).
 
 ### Fixed
-- **Graceful server shutdown & HTTP limits**: `brouter serve` now closes the worker pool on shutdown so queued requests return `503` immediately, enforces a 10 s HTTP header read timeout and a 20 s drain timeout, includes `Retry-After` (`2` s when busy, `5` s when shutting down) on `503` responses, and caps `POST`/`PUT /brouter` form bodies at 256 parameters with 256-byte decoded keys (`brouter-server`).
-- **Resilient tile downloads**: `brouter download --bbox` now skips missing ocean/empty `404`/`410` tiles instead of aborting the batch, replaces the 300 s total download timeout with a 30 s read timeout for large `.rd5` files on slower connections, and retries transient HTTP (`429`, `500`, `502`, `503`, `504`) and transport errors up to 3 times with exponential backoff and `Retry-After` support (`brouter-server`).
+- **Graceful server shutdown & HTTP limits**: `brouter serve` now closes the worker pool on shutdown so queued routing requests return `503` immediately (profile uploads use a separate semaphore) while already-admitted routes that yielded their permit finish draining (`brouter-service`), enforces a 65 s HTTP header read timeout and an 8 s drain timeout, includes `Retry-After` (`2` s when busy, `5` s when shutting down) on `503` responses, and caps `POST`/`PUT /brouter` form bodies at 256 parameters with 256-byte decoded keys (`brouter-server`).
+- **Resilient tile downloads**: `brouter download --bbox` now skips missing ocean/empty `404`/`410` tiles instead of aborting the batch (still failing if every tile is missing without `--ignore-missing`), replaces the 300 s total download timeout with a 30 s read timeout for large `.rd5` files on slower connections, and retries transient HTTP (`429`, `500`, `502`, `503`, `504`) and transport errors up to 3 times with exponential backoff and `Retry-After` support. On-demand `--auto-download` keeps 0 retries and a 300 s total cap so unreachable mirrors negative-cache promptly (`brouter-server`).
 
 ## [1.5.0] - 2027-01-01
 

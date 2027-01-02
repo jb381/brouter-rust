@@ -419,6 +419,10 @@ impl BlockingWaitYielder for SemaphorePermitYielder {
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return false;
         }
+        // Pool is draining: let already-admitted jobs finish while new work is rejected.
+        if self.semaphore.is_closed() {
+            return true;
+        }
         if let Ok(permit) = self.semaphore.clone().try_acquire_owned() {
             self.permit = Some(permit);
             return true;
@@ -450,6 +454,12 @@ impl BlockingWaitYielder for SemaphorePermitYielder {
         match acquired {
             Some(permit) => {
                 self.permit = Some(permit);
+                true
+            }
+            None if self.semaphore.is_closed()
+                && !cancel.load(Ordering::Relaxed)
+                && deadline.is_none_or(|d| Instant::now() < d) =>
+            {
                 true
             }
             None => false,
@@ -1074,5 +1084,63 @@ mod tests {
             )
             .await;
         assert_eq!(route.unwrap(), "route");
+    }
+
+    #[tokio::test]
+    async fn closing_pool_during_yielded_permit_lets_admitted_job_finish() {
+        use brouter_mapaccess::io_context::with_yielded_permit;
+
+        // 1. Fast path: pool closes before reacquire() is called.
+        let pool = WorkerPool::new(1);
+        let sem = Arc::clone(&pool.semaphore);
+        let (yielded_tx, yielded_rx) = tokio::sync::oneshot::channel::<()>();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+        let handle = tokio::spawn(async move {
+            pool.run(
+                JobClass::Normal,
+                limits(2_000),
+                std::future::pending(),
+                move |_job| {
+                    with_yielded_permit(|| {
+                        let _ = yielded_tx.send(());
+                        let _ = resume_rx.recv();
+                    })
+                },
+            )
+            .await
+        });
+        yielded_rx.await.unwrap();
+        sem.close();
+        resume_tx.send(()).unwrap();
+        assert!(handle.await.unwrap().unwrap().1);
+
+        // 2. Waiting path: acquire_owned() is already parked when pool closes.
+        let pool2 = WorkerPool::new(1);
+        let sem2 = Arc::clone(&pool2.semaphore);
+        let blocker = Arc::clone(&sem2).try_acquire_owned().unwrap();
+        let handle_rt = tokio::runtime::Handle::current();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut yielder = SemaphorePermitYielder::new(Arc::clone(&sem2), blocker, handle_rt.clone());
+        yielder.release();
+        let blocker2 = Arc::clone(&sem2).try_acquire_owned().unwrap();
+        let cancel_bg = Arc::clone(&cancel);
+        let waiter = tokio::task::spawn_blocking(move || {
+            yielder.reacquire(&cancel_bg, Some(Instant::now() + Duration::from_secs(2)))
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        sem2.close();
+        drop(blocker2);
+        assert!(waiter.await.unwrap(), "closed pool during wait must let admitted job continue");
+
+        // 3. Cancellation still wins over a closed pool.
+        let sem3 = Arc::new(Semaphore::new(1));
+        let p3 = Arc::clone(&sem3).try_acquire_owned().unwrap();
+        let mut yielder3 = SemaphorePermitYielder::new(Arc::clone(&sem3), p3, handle_rt);
+        yielder3.release();
+        sem3.close();
+        let cancelled = AtomicBool::new(true);
+        assert!(!yielder3.reacquire(&cancelled, None));
+        let expired = AtomicBool::new(false);
+        assert!(!yielder3.reacquire(&expired, Some(Instant::now() - Duration::from_secs(1))));
     }
 }

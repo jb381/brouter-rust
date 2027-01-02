@@ -42,9 +42,10 @@ const AUTO_DOWNLOAD_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 const AUTO_DOWNLOAD_POLL_SLICE: Duration = Duration::from_millis(25);
 const IO_BUF_SIZE: usize = 256 * 1024;
 const MAX_REDIRECT_HOPS: usize = 5;
-const MAX_DOWNLOAD_RETRIES: u32 = 3;
+const MAX_DOWNLOAD_RETRIES: usize = 3;
 const RETRY_BASE_BACKOFF: Duration = Duration::from_millis(250);
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(15);
+const AUTO_DOWNLOAD_TOTAL_TIMEOUT: Duration = Duration::from_secs(300);
 
 static DOWNLOAD_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -81,6 +82,8 @@ pub struct DownloadOptions {
     pub force: bool,
     /// Send `If-Modified-Since` for existing files and replace atomically on `200 OK`.
     pub update: bool,
+    /// Maximum retry attempts on transient HTTP or transport errors.
+    pub max_retries: usize,
     /// Base delay for exponential backoff between retry attempts.
     pub retry_base_backoff: Duration,
 }
@@ -90,6 +93,7 @@ impl Default for DownloadOptions {
         Self {
             force: false,
             update: false,
+            max_retries: MAX_DOWNLOAD_RETRIES,
             retry_base_backoff: RETRY_BASE_BACKOFF,
         }
     }
@@ -131,6 +135,81 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (y, m as u32, d as u32)
 }
 
+/// Parses an RFC 9110 IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`) into a `SystemTime`.
+pub fn parse_http_date(raw: &str) -> Option<std::time::SystemTime> {
+    let s = raw.trim();
+    if s.len() != 29 || !s.is_ascii() {
+        return None;
+    }
+    let b = s.as_bytes();
+    if &b[3..5] != b", " || b[7] != b' ' || b[11] != b' ' || b[16] != b' '
+        || b[19] != b':' || b[22] != b':' || &b[25..29] != b" GMT"
+    {
+        return None;
+    }
+    let weekday = &s[0..3];
+    if !matches!(weekday, "Sun" | "Mon" | "Tue" | "Wed" | "Thu" | "Fri" | "Sat") {
+        return None;
+    }
+    let day: u32 = s[5..7].parse().ok()?;
+    let month: u32 = match &s[8..11] {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = s[12..16].parse().ok()?;
+    if year < 1970 {
+        return None;
+    }
+    let hour: u64 = s[17..19].parse().ok()?;
+    let min: u64 = s[20..22].parse().ok()?;
+    let sec: u64 = s[23..25].parse().ok()?;
+    if hour > 23 || min > 59 || sec > 59 {
+        return None;
+    }
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if !(1..=max_day).contains(&day) {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    if days < 0 {
+        return None;
+    }
+    let secs = (days as u64)
+        .checked_mul(86_400)?
+        .checked_add(hour * 3_600 + min * 60 + sec)?;
+    std::time::UNIX_EPOCH.checked_add(Duration::from_secs(secs))
+}
+
+/// Howard Hinnant's `days_from_civil`: converts `(year, month 1..=12, day 1..=31)` to days since 1970-01-01.
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400) as u64;
+    let m = m as u64;
+    let d = d as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
 fn is_retryable_status(status: reqwest::StatusCode) -> bool {
     matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504)
 }
@@ -140,11 +219,12 @@ fn parse_retry_after(header_value: &str) -> Option<Duration> {
     Some(Duration::from_secs(secs).min(MAX_RETRY_AFTER))
 }
 
-fn retry_delay(attempt: u32, base_backoff: Duration, retry_after: Option<&str>) -> Duration {
+fn retry_delay(attempt: usize, base_backoff: Duration, retry_after: Option<&str>) -> Duration {
     if let Some(delay) = retry_after.and_then(parse_retry_after) {
         return delay;
     }
-    let factor = 1u32.checked_shl(attempt).unwrap_or(u32::MAX);
+    let shift = u32::try_from(attempt).unwrap_or(u32::MAX);
+    let factor = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
     base_backoff.saturating_mul(factor).min(MAX_RETRY_AFTER)
 }
 
@@ -324,7 +404,7 @@ pub async fn download_tile_with_options(
         "downloading .rd5 segment tile"
     );
 
-    let mut attempt = 0u32;
+    let mut attempt = 0usize;
     loop {
         let mut req = client.get(&url);
         if let Some(ref ims) = if_modified_since {
@@ -333,12 +413,12 @@ pub async fn download_tile_with_options(
         let mut resp = match req.send().await {
             Ok(resp) => resp,
             Err(e) => {
-                if attempt < MAX_DOWNLOAD_RETRIES {
+                if attempt < options.max_retries && !e.is_builder() && !e.is_redirect() {
                     let delay = retry_delay(attempt, options.retry_base_backoff, None);
                     warn!(
                         tile = %tile,
                         attempt = attempt + 1,
-                        max_retries = MAX_DOWNLOAD_RETRIES,
+                        max_retries = options.max_retries,
                         delay_ms = delay.as_millis() as u64,
                         error = %e,
                         "transient download request error; retrying"
@@ -361,7 +441,7 @@ pub async fn download_tile_with_options(
         if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::GONE {
             return Err(DownloadError::NotFound { tile, url });
         }
-        if is_retryable_status(status) && attempt < MAX_DOWNLOAD_RETRIES {
+        if is_retryable_status(status) && attempt < options.max_retries {
             let retry_after = resp
                 .headers()
                 .get(reqwest::header::RETRY_AFTER)
@@ -376,7 +456,7 @@ pub async fn download_tile_with_options(
                 tile = %tile,
                 status = status.as_u16(),
                 attempt = attempt + 1,
-                max_retries = MAX_DOWNLOAD_RETRIES,
+                max_retries = options.max_retries,
                 delay_ms = delay.as_millis() as u64,
                 "transient HTTP status downloading tile; retrying"
             );
@@ -395,6 +475,11 @@ pub async fn download_tile_with_options(
         {
             return Err(DownloadError::TooLarge { tile });
         }
+        let last_modified = resp
+            .headers()
+            .get(reqwest::header::LAST_MODIFIED)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_http_date);
 
         let seq = DOWNLOAD_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_path =
@@ -429,12 +514,12 @@ pub async fn download_tile_with_options(
         if let Some(e) = stream_err {
             drop(writer);
             drop(guard);
-            if attempt < MAX_DOWNLOAD_RETRIES {
+            if attempt < options.max_retries {
                 let delay = retry_delay(attempt, options.retry_base_backoff, None);
                 warn!(
                     tile = %tile,
                     attempt = attempt + 1,
-                    max_retries = MAX_DOWNLOAD_RETRIES,
+                    max_retries = options.max_retries,
                     delay_ms = delay.as_millis() as u64,
                     error = %e,
                     "transient error streaming tile body; retrying"
@@ -451,7 +536,15 @@ pub async fn download_tile_with_options(
         writer.flush().await?;
         let file = writer.into_inner();
         file.sync_data().await?;
-        drop(file);
+        if let Some(modified) = last_modified {
+            let std_file = file.into_std().await;
+            if let Err(e) = std_file.set_modified(modified) {
+                warn!(tile = %tile, error = %e, "failed preserving upstream Last-Modified mtime");
+            }
+            drop(std_file);
+        } else {
+            drop(file);
+        }
 
         // Run strict streaming CRC32 verification on a dedicated OS thread so it never contends with
         // Tokio's blocking pool used by routing workers.
@@ -853,23 +946,41 @@ impl DownloadOnDemandSegmentSource {
         self.runtime.spawn(async move {
             let inflight_guard = inflight_guard;
             let outcome = match slots.acquire_owned().await {
-                Ok(_permit) => match download_tile(&client, &base_url, &dir, &tile_owned, false).await {
-                    Ok(DownloadOutcome::Downloaded { .. }) => {
-                        inner_for_invalidate.invalidate_segments_list();
-                        Ok(())
+                Ok(_permit) => {
+                    let opts = DownloadOptions {
+                        max_retries: 0,
+                        ..DownloadOptions::default()
+                    };
+                    match tokio::time::timeout(
+                        AUTO_DOWNLOAD_TOTAL_TIMEOUT,
+                        download_tile_with_options(&client, &base_url, &dir, &tile_owned, opts),
+                    )
+                    .await
+                    {
+                        Ok(Ok(DownloadOutcome::Downloaded { .. })) => {
+                            inner_for_invalidate.invalidate_segments_list();
+                            Ok(())
+                        }
+                        Ok(Ok(DownloadOutcome::AlreadyExists(_)) | Ok(DownloadOutcome::UpToDate(_))) => {
+                            inner_for_invalidate.invalidate_segments_list();
+                            Ok(())
+                        }
+                        Ok(Err(e)) => {
+                            let ttl = match e {
+                                DownloadError::NotFound { .. } => NEGATIVE_CACHE_NOT_FOUND_TTL,
+                                _ => NEGATIVE_CACHE_TRANSIENT_TTL,
+                            };
+                            Err((e.to_string(), ttl))
+                        }
+                        Err(_) => Err((
+                            format!(
+                                "on-demand download timed out after {}s",
+                                AUTO_DOWNLOAD_TOTAL_TIMEOUT.as_secs()
+                            ),
+                            NEGATIVE_CACHE_TRANSIENT_TTL,
+                        )),
                     }
-                    Ok(DownloadOutcome::AlreadyExists(_)) | Ok(DownloadOutcome::UpToDate(_)) => {
-                        inner_for_invalidate.invalidate_segments_list();
-                        Ok(())
-                    }
-                    Err(e) => {
-                        let ttl = match e {
-                            DownloadError::NotFound { .. } => NEGATIVE_CACHE_NOT_FOUND_TTL,
-                            _ => NEGATIVE_CACHE_TRANSIENT_TTL,
-                        };
-                        Err((e.to_string(), ttl))
-                    }
-                },
+                }
                 Err(_) => Err(("download executor shut down".to_owned(), NEGATIVE_CACHE_TRANSIENT_TTL)),
             };
             let stored = match outcome {
@@ -1273,6 +1384,26 @@ mod tests {
             format_http_date(UNIX_EPOCH + Duration::from_secs(1_709_164_800)).as_deref(),
             Some("Thu, 29 Feb 2024 00:00:00 GMT")
         );
+
+        // Round-trip parse_http_date
+        assert_eq!(
+            parse_http_date("Thu, 01 Jan 1970 00:00:00 GMT"),
+            Some(UNIX_EPOCH)
+        );
+        assert_eq!(
+            parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT"),
+            Some(UNIX_EPOCH + Duration::from_secs(784_111_777))
+        );
+        assert_eq!(
+            parse_http_date("Tue, 29 Feb 2000 00:00:00 GMT"),
+            Some(UNIX_EPOCH + Duration::from_secs(951_782_400))
+        );
+        assert_eq!(
+            parse_http_date("Thu, 29 Feb 2024 00:00:00 GMT"),
+            Some(UNIX_EPOCH + Duration::from_secs(1_709_164_800))
+        );
+        assert_eq!(parse_http_date("Fri, 29 Feb 2021 00:00:00 GMT"), None);
+        assert_eq!(parse_http_date("not a date"), None);
     }
 
     #[test]
@@ -1358,6 +1489,7 @@ mod tests {
         let opts = DownloadOptions {
             force: false,
             update: false,
+            max_retries: MAX_DOWNLOAD_RETRIES,
             retry_base_backoff: Duration::from_millis(10),
         };
         let out = download_tile_with_options(&client, &format!("http://{addr}"), &tmp, "E5_N50", opts)
@@ -1391,7 +1523,7 @@ mod tests {
         use axum::response::IntoResponse;
         use axum::routing::get;
         use brouter_mapaccess::rd5_diff::write_rd5_container;
-        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::AtomicUsize;
         use std::time::{SystemTime, UNIX_EPOCH};
 
         let nonce = SystemTime::now()
@@ -1402,34 +1534,46 @@ mod tests {
         std::fs::create_dir_all(&tmp).unwrap();
 
         let empty_tiles: [Option<Vec<Option<Vec<u8>>>>; 25] = std::array::from_fn(|_| None);
-        let old_bytes = write_rd5_container(10, 1_700_000_000, 3, &empty_tiles);
+        let old_bytes = Arc::new(write_rd5_container(10, 1_700_000_000, 3, &empty_tiles));
         let new_bytes = Arc::new(write_rd5_container(10, 1_710_000_000, 3, &empty_tiles));
-        assert_ne!(old_bytes, *new_bytes);
+        assert_ne!(*old_bytes, *new_bytes);
         let target = tmp.join("E5_N50.rd5");
-        std::fs::write(&target, &old_bytes).unwrap();
 
-        let saw_ims = Arc::new(Mutex::new(None::<String>));
-        let send_new = Arc::new(AtomicBool::new(false));
+        const LM_OLD: &str = "Thu, 21 Oct 2021 07:28:00 GMT";
+        const LM_NEW: &str = "Fri, 22 Oct 2021 08:00:00 GMT";
+
+        let saw_ims = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let stage = Arc::new(AtomicUsize::new(0));
         let app = Router::new().route(
             "/E5_N50.rd5",
             get({
                 let saw_ims = Arc::clone(&saw_ims);
-                let send_new = Arc::clone(&send_new);
+                let stage = Arc::clone(&stage);
+                let old_bytes = Arc::clone(&old_bytes);
                 let new_bytes = Arc::clone(&new_bytes);
                 move |headers: HeaderMap| {
                     let saw_ims = Arc::clone(&saw_ims);
-                    let send_new = Arc::clone(&send_new);
+                    let stage = Arc::clone(&stage);
+                    let old_bytes = Arc::clone(&old_bytes);
                     let new_bytes = Arc::clone(&new_bytes);
                     async move {
                         let ims = headers
                             .get(axum::http::header::IF_MODIFIED_SINCE)
                             .and_then(|v| v.to_str().ok())
                             .map(str::to_owned);
-                        *saw_ims.lock().unwrap() = ims;
-                        if send_new.load(Ordering::SeqCst) {
-                            (StatusCode::OK, (*new_bytes).clone()).into_response()
-                        } else {
-                            StatusCode::NOT_MODIFIED.into_response()
+                        saw_ims.lock().unwrap().push(ims);
+                        match stage.load(Ordering::SeqCst) {
+                            0 => {
+                                let mut h = HeaderMap::new();
+                                h.insert(axum::http::header::LAST_MODIFIED, LM_OLD.parse().unwrap());
+                                (StatusCode::OK, h, (*old_bytes).clone()).into_response()
+                            }
+                            1 => StatusCode::NOT_MODIFIED.into_response(),
+                            _ => {
+                                let mut h = HeaderMap::new();
+                                h.insert(axum::http::header::LAST_MODIFIED, LM_NEW.parse().unwrap());
+                                (StatusCode::OK, h, (*new_bytes).clone()).into_response()
+                            }
                         }
                     }
                 }
@@ -1445,24 +1589,44 @@ mod tests {
         let opts = DownloadOptions {
             force: false,
             update: true,
+            max_retries: MAX_DOWNLOAD_RETRIES,
             retry_base_backoff: Duration::from_millis(10),
         };
+
+        // 1. Initial download stores upstream Last-Modified (from 2021) as file mtime.
+        let out_initial =
+            download_tile_with_options(&client, &format!("http://{addr}"), &tmp, "E5_N50", opts)
+                .await
+                .expect("initial download should succeed");
+        assert!(matches!(out_initial, DownloadOutcome::Downloaded { .. }));
+        let mtime1 = std::fs::metadata(&target).unwrap().modified().unwrap();
+        assert_eq!(format_http_date(mtime1).as_deref(), Some(LM_OLD));
+
+        // 2. Follow-up --update sends that exact 2021 Last-Modified in If-Modified-Since.
+        stage.store(1, Ordering::SeqCst);
         let out_304 =
             download_tile_with_options(&client, &format!("http://{addr}"), &tmp, "E5_N50", opts)
                 .await
                 .expect("304 should succeed");
         assert_eq!(out_304, DownloadOutcome::UpToDate(target.clone()));
-        let ims = saw_ims.lock().unwrap().clone().expect("If-Modified-Since header must be sent");
-        assert!(ims.ends_with("GMT"), "expected IMF-fixdate ending in GMT, got {ims:?}");
-        assert_eq!(std::fs::read(&target).unwrap(), old_bytes, "304 must preserve existing file");
+        assert_eq!(std::fs::read(&target).unwrap(), *old_bytes, "304 must preserve existing file");
 
-        send_new.store(true, Ordering::SeqCst);
+        // 3. Upstream update replaces file atomically and updates mtime to new Last-Modified.
+        stage.store(2, Ordering::SeqCst);
         let out_200 =
             download_tile_with_options(&client, &format!("http://{addr}"), &tmp, "E5_N50", opts)
                 .await
                 .expect("200 update should succeed");
         assert!(matches!(out_200, DownloadOutcome::Downloaded { .. }));
         assert_eq!(std::fs::read(&target).unwrap(), *new_bytes, "200 must replace file atomically");
+        let mtime2 = std::fs::metadata(&target).unwrap().modified().unwrap();
+        assert_eq!(format_http_date(mtime2).as_deref(), Some(LM_NEW));
+
+        let recorded = saw_ims.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec![None, Some(LM_OLD.to_owned()), Some(LM_OLD.to_owned())]
+        );
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&tmp);

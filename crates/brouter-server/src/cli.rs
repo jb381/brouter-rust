@@ -191,9 +191,9 @@ pub enum Commands {
         #[arg(long, allow_hyphen_values = true)]
         bbox: Option<String>,
         /// Re-download tiles even if they already exist in `--output`
-        #[arg(long, default_value_t = false)]
+        #[arg(long, default_value_t = false, conflicts_with = "update")]
         force: bool,
-        /// Re-download existing tiles only when modified upstream (`If-Modified-Since`)
+        /// Re-download existing tiles only when modified upstream (`If-Modified-Since`; copied files should preserve mtime)
         #[arg(long, default_value_t = false)]
         update: bool,
         /// Skip tiles that return HTTP 404/410 instead of failing (always enabled for `--bbox` tiles)
@@ -551,6 +551,7 @@ pub async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             jobs,
             tiles,
         } => {
+            let has_bbox = bbox.is_some();
             let mut requested: BTreeMap<String, bool> = BTreeMap::new();
             if let Some(b) = bbox {
                 for tile in parse_bbox_tiles(&b)? {
@@ -641,6 +642,18 @@ pub async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     }
                     None => break,
                 }
+            }
+            if has_bbox
+                && !ignore_missing
+                && downloaded == 0
+                && skipped == 0
+                && up_to_date == 0
+                && not_found > 0
+            {
+                return Err(format!(
+                    "all {not_found} requested tile(s) returned HTTP 404/410; check --base-url or pass --ignore-missing"
+                )
+                .into());
             }
             let mut summary = vec![
                 format!("{downloaded} downloaded"),
@@ -773,8 +786,12 @@ pub fn format_ui_base_url(bind: SocketAddr) -> String {
     format!("http://{host}:{}", bind.port())
 }
 
-const HTTP_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
-const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(20);
+// Hyper starts `header_read_timeout` as soon as a keep-alive connection goes idle;
+// stay above nginx's 60 s default idle timeout to avoid racing proxies on non-idempotent POSTs.
+const HTTP_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(65);
+// Stay below Docker/Cloud Run's default 10 s SIGKILL grace period so draining finishes
+// or logs its timeout warning before the container is force-killed.
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(8);
 
 fn is_transient_accept_error(err: &std::io::Error) -> bool {
     !matches!(
@@ -1194,6 +1211,25 @@ mod tests {
         })
         .await;
         assert!(explicit_fail.is_err(), "explicit 404 must fail without --ignore-missing");
+
+        // --bbox where every single tile returns 404 must fail unless --ignore-missing is set.
+        let all_missing_bbox = run_cli(Cli {
+            command: Commands::Download {
+                output: out_dir.clone(),
+                base_url: format!("http://{addr}"),
+                bbox: Some("5,50,10,55".into()),
+                force: false,
+                update: false,
+                ignore_missing: false,
+                jobs: 1,
+                tiles: Vec::new(),
+            },
+        })
+        .await;
+        assert!(
+            all_missing_bbox.is_err(),
+            "all-404 --bbox must fail without --ignore-missing"
+        );
 
         // Explicit missing tile with --ignore-missing must succeed.
         run_cli(Cli {
