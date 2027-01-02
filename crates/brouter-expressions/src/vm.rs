@@ -219,6 +219,9 @@ impl BytecodeProgram {
     }
 
     /// Executes the precomputed direction-dependent inverse-pass slice (or `code` when absent).
+    ///
+    /// Precondition: `vars` must still hold the result of a full [`Self::execute`] run on the
+    /// same `lookup_data` with slot 0 (`reversedirection`) equal to `0`.
     #[inline]
     pub fn execute_rev(
         &self,
@@ -987,7 +990,13 @@ fn compute_rev_slice(expressions: &[Expr]) -> Option<Vec<usize>> {
             changed = true;
         }
     }
+    const MAX_REV_SLICE_PASSES: usize = 16;
+    let mut passes = 0usize;
     while changed {
+        passes += 1;
+        if passes > MAX_REV_SLICE_PASSES {
+            return None;
+        }
         changed = false;
         for i in 0..n {
             if !in_slice[i] {
@@ -1193,6 +1202,27 @@ assign initialcost = 0
             .simplify()
             .unwrap();
         assert!(matches!(nn_var, Expr::Not(_)));
+
+        // Or(false, Mul(1.0, switch cond 1 -0.0)) must NOT fold to the switch and leak -0.0
+        let lookups = Arc::new(
+            LookupMetadata::from_file("../../fixtures/profiles2/lookups.dat").unwrap(),
+        );
+        let src = "\
+---context:way
+assign costfactor = or false multiply 1 switch highway=track 1 -0.0
+---context:node
+assign initialcost = 0
+";
+        let prof = CompiledProfile::compile("or_neg_zero", src, Arc::clone(&lookups), &HashMap::new(), false)
+            .unwrap();
+        let mut ld = lookups.way.new_lookup_data();
+        lookups.way.add_tag_to_data("highway", "cycleway", &mut ld);
+        let mut vars = vec![0.0f32; prof.way.total_vars];
+        prof.way
+            .program
+            .execute(&mut vars, &ld, &lookups.way, None, &mut Vec::new());
+        let cf_idx = prof.way.var_names["costfactor"];
+        assert_eq!(vars[cf_idx].to_bits(), 0.0f32.to_bits());
     }
 
     #[test]
@@ -1277,5 +1307,28 @@ assign initialcost = 0
                 "expected rev_code < code for {name}: rev={rev_len} full={full_len}"
             );
         }
+
+        // 4. Reverse-taint chain > 16 hops must hit pass cap and fall back cleanly to full program
+        //    (keep an untainted statement so `rev_code.is_none()` proves the cap fired, not full inclusion).
+        let mut chain_src = String::from("---context:way\nassign unused = 42\n");
+        const HOPS: usize = 24;
+        // Initialize with a non-constant lookup so constant propagation cannot erase the chain.
+        for i in 0..=HOPS {
+            chain_src.push_str(&format!("assign v{i} = highway=track\n"));
+        }
+        for i in 0..HOPS {
+            chain_src.push_str(&format!("assign v{i} = v{}\n", i + 1));
+        }
+        chain_src.push_str(&format!("assign v{HOPS} = reversedirection=yes\n"));
+        chain_src.push_str("assign costfactor = add v0 1\n---context:node\nassign initialcost = 0\n");
+        let chain = CompiledProfile::compile(
+            "rev_chain",
+            &chain_src,
+            Arc::clone(&lookups),
+            &HashMap::new(),
+            false,
+        )
+        .unwrap();
+        assert!(chain.way.program.rev_code.is_none());
     }
 }
