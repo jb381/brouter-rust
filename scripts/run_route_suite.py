@@ -49,6 +49,7 @@ from bench_common import (
     DEFAULT_THRESHOLD_PCT,
     ProcessMemorySampler,
     aggregate_by_route_id,
+    aggregate_memory_stats,
     allocate_free_port,
     canonical_geometry_sha256,
     compare_reports,
@@ -206,9 +207,13 @@ def validate_and_extract(case: dict[str, Any], raw: bytes) -> tuple[bool, str | 
             doc = json.loads(text)
         except json.JSONDecodeError as e:
             return False, f"invalid point-query JSON: {e}", metrics
+        if not isinstance(doc, dict):
+            return False, f"expected JSON object for point-query response, got {type(doc).__name__}", metrics
         if doc.get("type") != "FeatureCollection":
             return False, f"expected FeatureCollection, got {doc.get('type')}", metrics
         feats = doc.get("features") or []
+        if not isinstance(feats, list):
+            return False, "point-query features field is not a list", metrics
         metrics["track_points"] = len(feats)
         if len(feats) < min_points:
             return False, f"expected >= {min_points} features, got {len(feats)}", metrics
@@ -237,16 +242,24 @@ def validate_and_extract(case: dict[str, Any], raw: bytes) -> tuple[bool, str | 
             doc = json.loads(text)
         except json.JSONDecodeError as e:
             return False, f"invalid GeoJSON: {e}", metrics
+        if not isinstance(doc, dict):
+            return False, f"expected JSON object for GeoJSON response, got {type(doc).__name__}", metrics
         if doc.get("type") != "FeatureCollection":
             return False, f"expected FeatureCollection, got {doc.get('type')}", metrics
         feats = doc.get("features") or []
-        if not feats:
+        if not isinstance(feats, list) or not feats:
             return False, "GeoJSON has no features", metrics
         feat = feats[0]
         if not isinstance(feat, dict):
             return False, "GeoJSON feature is not an object", metrics
-        props = feat.get("properties") or {}
-        geometry = feat.get("geometry") or {}
+        props = feat.get("properties")
+        if props is None:
+            props = {}
+        elif not isinstance(props, dict):
+            return False, "GeoJSON feature properties is not an object", metrics
+        geometry = feat.get("geometry")
+        if not isinstance(geometry, dict):
+            return False, "GeoJSON feature missing geometry object", metrics
         if geometry.get("type") not in ("LineString", "MultiLineString"):
             # Roundtrip / normal routes are LineString; accept MultiLineString too.
             return False, f"unexpected GeoJSON geometry type: {geometry.get('type')}", metrics
@@ -930,7 +943,13 @@ def run_single_target(
     server: ServerProcess | None = None
     base_url = args.url
     sampler: ProcessMemorySampler | None = None
-    tile_cache_mb = 0 if args.cache_mode == "tile-disabled" else args.tile_cache_mb
+    mem_snapshots: list[dict[str, Any]] = []
+    effective_warmup: int | str = 0 if args.cache_mode == "cold-process" else args.warmup
+    tile_cache_mb: int | None = (
+        None
+        if base_url is not None
+        else (0 if args.cache_mode == "tile-disabled" else args.tile_cache_mb)
+    )
     try:
         if base_url is None:
             server = start_local_server(
@@ -945,8 +964,6 @@ def run_single_target(
             base_url = server.base_url
             sampler = ProcessMemorySampler(server.proc.pid)
             sampler.mark_idle()
-        else:
-            tile_cache_mb = args.tile_cache_mb
 
         kwargs = dict(
             keep_alive=args.keep_alive,
@@ -1003,7 +1020,11 @@ def run_single_target(
             if stop_fast:
                 break
             if args.cache_mode == "cold-process" and trial > 0 and server is not None:
+                if sampler is not None:
+                    mem_snapshots.append(sampler.stop())
+                    sampler = None
                 server.stop()
+                shutil.rmtree(server.tmp_dir, ignore_errors=True)
                 server = start_local_server(
                     args.bin.resolve(),
                     args.segments.resolve(),
@@ -1014,6 +1035,9 @@ def run_single_target(
                     timing_headers=args.timing_headers,
                 )
                 base_url = server.base_url
+                sampler = ProcessMemorySampler(server.proc.pid)
+                sampler.mark_idle()
+                sampler.mark_warm()
 
             order = (
                 deterministic_shuffle(cases, int(shuffle_seed) + trial * 1_000_003)
@@ -1056,10 +1080,10 @@ def run_single_target(
                         record(fut.result())
 
         wall_s = time.perf_counter() - t0
-        mem_stats = sampler.stop() if sampler is not None else None
-        if mem_stats is None and server is not None and server.proc.poll() is not None:
-            mem_stats = {"idle_mb": None, "warm_mb": None, "steady_median_mb": None,
-                         "peak_mb": None, "hwm_mb": None, "samples": 0}
+        if sampler is not None:
+            mem_snapshots.append(sampler.stop())
+            sampler = None
+        mem_stats = aggregate_memory_stats(mem_snapshots) if mem_snapshots else None
         stage_timings = compute_stage_timings(results) if args.timing_headers else None
         grouped = summarize_results_grouped(results)
         overall = grouped["overall"]
@@ -1100,7 +1124,7 @@ def run_single_target(
             "workers": args.workers,
             "threads": args.server_threads,
             "trials": args.trials,
-            "warmup": args.warmup,
+            "warmup": effective_warmup,
             "seed": args.seed,
             "wall_time_secs": wall_s,
             "routes_per_sec": rps,
@@ -1122,6 +1146,7 @@ def run_single_target(
                 report,
                 regression_threshold_pct=args.regression_threshold_pct,
                 exact_parity=args.strict_parity,
+                seed=args.seed,
             )
             report["comparison"] = comparison
             print(f"\n=== Comparison vs {args.compare} ===")
@@ -1168,6 +1193,7 @@ class ABTarget:
     base_url: str
     server: ServerProcess | None = None
     sampler: ProcessMemorySampler | None = None
+    mem_snapshots: list[dict[str, Any]] | None = None
 
 
 def run_ab_comparison(
@@ -1178,8 +1204,11 @@ def run_ab_comparison(
     shuffle_seed: int | None,
     warmup_cases: list[dict[str, Any]],
 ) -> tuple[dict[str, Any], int, int]:
-    tile_cache_mb = 0 if args.cache_mode == "tile-disabled" else args.tile_cache_mb
     bin_mode = args.baseline_bin is not None and args.candidate_bin is not None
+    effective_warmup: int | str = 0 if args.cache_mode == "cold-process" else args.warmup
+    tile_cache_mb: int | None = (
+        (0 if args.cache_mode == "tile-disabled" else args.tile_cache_mb) if bin_mode else None
+    )
     targets: list[ABTarget] = []
     try:
         if bin_mode:
@@ -1198,7 +1227,7 @@ def run_ab_comparison(
                 )
                 sampler = ProcessMemorySampler(server.proc.pid)
                 sampler.mark_idle()
-                targets.append(ABTarget(label, server.base_url, server, sampler))
+                targets.append(ABTarget(label, server.base_url, server, sampler, []))
         else:
             targets = [
                 ABTarget("baseline", str(args.baseline_url).rstrip("/")),
@@ -1244,7 +1273,6 @@ def run_ab_comparison(
         fails = 0
         processed = 0
         stop_fast = False
-        route_ab_counter = 0
 
         def record(r: dict[str, Any]) -> None:
             nonlocal fails, processed, stop_fast
@@ -1271,6 +1299,11 @@ def run_ab_comparison(
             if args.cache_mode == "cold-process" and trial > 0 and bin_mode:
                 for target in targets:
                     assert target.server is not None
+                    if target.sampler is not None:
+                        if target.mem_snapshots is None:
+                            target.mem_snapshots = []
+                        target.mem_snapshots.append(target.sampler.stop())
+                        target.sampler = None
                     target.server.stop()
                     shutil.rmtree(target.server.tmp_dir, ignore_errors=True)
                     baseline = target.label == "baseline"
@@ -1284,6 +1317,9 @@ def run_ab_comparison(
                         timing_headers=args.timing_headers,
                     )
                     target.base_url = target.server.base_url
+                    target.sampler = ProcessMemorySampler(target.server.proc.pid)
+                    target.sampler.mark_idle()
+                    target.sampler.mark_warm()
 
             order = (
                 deterministic_shuffle(cases, int(shuffle_seed) + trial * 1_000_003)
@@ -1296,7 +1332,6 @@ def run_ab_comparison(
                 # Deterministic randomized AB/BA order per route/trial.
                 ab_key = f"{args.seed}:{trial}:{round_idx}:{case.get('id')}".encode("utf-8")
                 baseline_first = (hashlib.sha256(ab_key).digest()[0] % 2) == 0
-                route_ab_counter += 1
                 pair = [targets[0], targets[1]] if baseline_first else [targets[1], targets[0]]
                 for target in pair:
                     if stop_fast:
@@ -1318,7 +1353,12 @@ def run_ab_comparison(
         # Build per-target reports.
         def build_target_report(target: ABTarget) -> dict[str, Any]:
             res = [r for r in all_results if r.get("role") == target.label]
-            mem = target.sampler.stop() if target.sampler is not None else None
+            if target.sampler is not None:
+                if target.mem_snapshots is None:
+                    target.mem_snapshots = []
+                target.mem_snapshots.append(target.sampler.stop())
+                target.sampler = None
+            mem = aggregate_memory_stats(target.mem_snapshots) if target.mem_snapshots else None
             grouped = summarize_results_grouped(res)
             # Requests alternate between the targets, so each one's time is only its own requests.
             busy_s = sum(r["latency_ms"] for r in res) / 1000.0
@@ -1339,7 +1379,7 @@ def run_ab_comparison(
                 "workers": 1,
                 "threads": args.server_threads,
                 "trials": args.trials,
-                "warmup": args.warmup,
+                "warmup": effective_warmup,
                 "seed": args.seed,
                 "wall_time_secs": busy_s,
                 "routes_per_sec": rps,
@@ -1360,6 +1400,7 @@ def run_ab_comparison(
             candidate_report,
             regression_threshold_pct=args.regression_threshold_pct,
             exact_parity=args.strict_parity,
+            seed=args.seed,
         )
 
         combined: dict[str, Any] = {
@@ -1377,7 +1418,7 @@ def run_ab_comparison(
             "hash_output": args.hash_output,
             "threads": args.server_threads,
             "trials": args.trials,
-            "warmup": args.warmup,
+            "warmup": effective_warmup,
             "seed": args.seed,
             "wall_time_secs": wall_s,
             "routes_per_sec": round(len(all_results) / wall_s, 2) if wall_s > 0 else 0.0,
@@ -1521,7 +1562,25 @@ def main(argv: list[str] | None = None) -> int:
 
     warmup_cases = resolve_warmup_cases(cases, args.warmup)
     if args.cache_mode == "cold-process":
+        if args.warmup != 0:
+            print(
+                "Warning: --warmup is suppressed under --cache-mode cold-process; recording warmup=0.",
+                file=sys.stderr,
+            )
         warmup_cases = []
+
+    if (ab_bin_any or ab_url_any) and args.workers > 1:
+        print(
+            f"Warning: --workers {args.workers} is ignored during A/B measurement "
+            "(requests run sequentially in interleaved AB/BA order).",
+            file=sys.stderr,
+        )
+    if args.cache_mode == "tile-disabled" and (args.url is not None or ab_url_any):
+        print(
+            "Warning: --cache-mode tile-disabled cannot override tile cache on external "
+            "URL server(s); start them with --tile-cache-mb 0.",
+            file=sys.stderr,
+        )
 
     if ab_bin_any or ab_url_any:
         _, _, code = run_ab_comparison(args, cases, suite.get("name", "route-suite"), preset_name, shuffle_seed, warmup_cases)

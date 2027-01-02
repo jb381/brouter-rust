@@ -16,7 +16,9 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import bench_common as bc  # noqa: E402
+import bench_vs_java as bvj  # noqa: E402
 import run_route_suite as rrs  # noqa: E402
+from unittest import mock  # noqa: E402
 
 
 class TestStatistics(unittest.TestCase):
@@ -307,7 +309,8 @@ class TestAggregationAndComparison(unittest.TestCase):
         self.assertEqual(agg["r1"]["trial_count"], 2)
         self.assertAlmostEqual(agg["r1"]["pass_rate"], 1.0)
         self.assertTrue(agg["r1"]["ok"])
-        self.assertAlmostEqual(agg["r2"]["latency_ms"], 30.0)
+        self.assertAlmostEqual(agg["r2"]["latency_ms"], 20.0)  # failed trial (40.0) excluded
+        self.assertEqual(agg["r2"]["passed_trials"], 1)
         self.assertAlmostEqual(agg["r2"]["pass_rate"], 0.5)
         self.assertFalse(agg["r2"]["ok"])
         self.assertEqual(agg["r2"]["error"], "boom")
@@ -546,6 +549,303 @@ class TestValidationAndCLI(unittest.TestCase):
             self.assertIn("quick", proc.stdout)
             self.assertIn("fast", proc.stdout)
             self.assertIn("alias -> quick", proc.stdout)
+
+
+class TestStatsAndSuiteRigor(unittest.TestCase):
+    def test_failed_trial_excluded_and_nondeterminism_detected(self) -> None:
+        results = [
+            _result("det", 10.0, trial=0, ok=True),
+            _result("det", 0.0, trial=1, ok=False),
+            _result("det", 20.0, trial=2, ok=True),
+            _result("all_fail", 0.0, trial=0, ok=False),
+            _result("all_fail", 5.0, trial=1, ok=False),
+            _result("nondet", 15.0, trial=0, distance_m=5000, cost=1000, geometry_sha256="h1"),
+            _result("nondet", 16.0, trial=1, distance_m=5050, cost=1010, geometry_sha256="h2"),
+        ]
+        agg = bc.aggregate_by_route_id(results)
+        self.assertAlmostEqual(agg["det"]["latency_ms"], 15.0)
+        self.assertEqual(agg["det"]["trial_latencies_ms"], [10.0, 20.0])
+        self.assertFalse(agg["det"]["nondeterministic"])
+        self.assertEqual(agg["det"]["nondeterministic_trials"], 0)
+
+        self.assertAlmostEqual(agg["all_fail"]["latency_ms"], 2.5)
+        self.assertFalse(agg["all_fail"]["ok"])
+
+        self.assertTrue(agg["nondet"]["nondeterministic"])
+        self.assertEqual(agg["nondet"]["nondeterministic_trials"], 1)
+        self.assertEqual(
+            set(agg["nondet"]["nondeterministic_fields"]),
+            {"distance_m", "cost", "geometry_sha256"},
+        )
+
+    def test_paired_trials_bootstrap_seed_and_ess(self) -> None:
+        # Construct multi-trial data where shared drift affects both baseline and candidate
+        # equally within each trial, while candidate is consistently ~10% faster.
+        base_results = []
+        cand_results = []
+        drift = [0.7, 1.0, 1.4, 1.8]
+        for i in range(6):
+            for t, factor in enumerate(drift):
+                b = (10.0 + i) * factor
+                c = b * 0.9
+                base_results.append(_result(f"r{i}", b, trial=t))
+                cand_results.append(_result(f"r{i}", c, trial=t))
+        baseline = _report(base_results)
+        candidate = _report(cand_results)
+
+        cmp_a = bc.compare_reports(baseline, candidate, seed=101)
+        cmp_b = bc.compare_reports(baseline, candidate, seed=101)
+        self.assertEqual(cmp_a["seed"], 101)
+        self.assertEqual(cmp_a["paired_trials"], cmp_b["paired_trials"])
+        pt = cmp_a["paired_trials"]
+        self.assertIsNotNone(pt)
+        self.assertEqual(pt["n_routes"], 6)
+        self.assertEqual(pt["n_trial_pairs"], 24)
+        self.assertAlmostEqual(pt["geomean_change_pct"], -10.0, places=4)
+        self.assertEqual(pt["verdict"], "faster")
+
+        # ESS: uniform weights -> ESS == n; heavily skewed weights -> ESS < 0.5 * n.
+        self.assertAlmostEqual(bc.effective_sample_size([10.0] * 10), 10.0, places=6)
+        skewed = [1000.0] + [1.0] * 9
+        ess_skewed = bc.effective_sample_size(skewed)
+        self.assertLess(ess_skewed, 2.0)
+
+        skew_base = _report([_result(f"s{i}", w, trial=0) for i, w in enumerate(skewed)])
+        skew_cand = _report([_result(f"s{i}", w * 0.95, trial=0) for i, w in enumerate(skewed)])
+        skew_cmp = bc.compare_reports(skew_base, skew_cand, seed=7)
+        self.assertAlmostEqual(skew_cmp["overall"]["effective_sample_size"], ess_skewed, places=5)
+        skew_md = bc.render_markdown_report(skew_cand, skew_cmp)
+        self.assertIn("ESS ", skew_md)
+
+    def test_compare_reports_seed_threads_through(self) -> None:
+        base_results = [_result(f"r{i}", 100.0 + (i % 3) * 10.0) for i in range(12)]
+        cand_results = [_result(f"r{i}", 95.0 + (i % 5) * 8.0) for i in range(12)]
+        c1 = bc.compare_reports(_report(base_results), _report(cand_results), seed=1)
+        c2 = bc.compare_reports(_report(base_results), _report(cand_results), seed=2)
+        self.assertEqual(c1["seed"], 1)
+        self.assertEqual(c2["seed"], 2)
+        self.assertNotEqual(
+            (c1["overall"]["total_ci_low_pct"], c1["overall"]["total_ci_high_pct"]),
+            (c2["overall"]["total_ci_low_pct"], c2["overall"]["total_ci_high_pct"]),
+        )
+
+    def test_asymmetric_hash_output_parity_guard(self) -> None:
+        base_results = [_result("r1", 50.0, geometry_sha256="abc", formatted_sha256="fmt1")]
+        cand_results = [_result("r1", 48.0, geometry_sha256=None, formatted_sha256=None)]
+        baseline = _report(base_results)
+        baseline["hash_output"] = True
+        candidate = _report(cand_results)
+        candidate["hash_output"] = False
+
+        cmp = bc.compare_reports(baseline, candidate, exact_parity=False)
+        self.assertTrue(cmp["hash_comparison_skipped"])
+        self.assertEqual(cmp["parity_total"], 0)
+        md = bc.render_markdown_report(candidate, cmp)
+        self.assertIn("hash comparison skipped", md.lower())
+
+        # Strict parity still flags missing hashes.
+        cmp_strict = bc.compare_reports(baseline, candidate, exact_parity=True)
+        fields = {d["field"] for d in cmp_strict["parity_diffs"]}
+        self.assertIn("geometry_sha256", fields)
+        self.assertIn("formatted_sha256", fields)
+
+    def test_markdown_no_duplicate_metadata_and_rich_ab_diffs(self) -> None:
+        base_results = [_result(f"r{i}", 100.0 + i, category="short") for i in range(4)]
+        cand_results = [_result(f"r{i}", 80.0 + i, category="short") for i in range(4)]
+        baseline = _report(base_results)
+        candidate = _report(cand_results)
+        candidate["workers"] = 4
+        candidate["wall_time_secs"] = 1.23
+        candidate["routes_per_sec"] = 3.25
+        candidate["server_memory_mb"]["peak_mb"] = 30.0
+        candidate["stage_timings"]["server_ms"]["p50_ms"] = 6.0
+        md_single = bc.render_markdown_report(candidate)
+        for label in ("| Client workers |", "| Wall time (s) |", "| Throughput (req/s) |"):
+            self.assertEqual(md_single.count(label), 1, f"duplicate row {label} in:\n{md_single}")
+
+        # Missing groups must render n/a, not fake 0/N.
+        cmp = bc.compare_reports(baseline, candidate)
+        sparse_cand = dict(candidate)
+        sparse_cand["by_category"] = {}
+        md_sparse = bc.render_markdown_report(sparse_cand, cmp)
+        self.assertIn("| short | n/a |", md_sparse)
+        self.assertNotIn("| short | 0/", md_sparse)
+
+        # Comparison group table + A/B Memory & Stage Timings delta columns.
+        ab = {
+            "schema_version": 2,
+            "mode": "ab",
+            "suite_name": "unit-suite",
+            "baseline": baseline,
+            "candidate": candidate,
+            "comparison": cmp,
+            "overall": candidate["overall"],
+            "by_category": candidate["by_category"],
+            "by_profile": candidate["by_profile"],
+        }
+        md_ab = bc.render_markdown_report(ab, cmp)
+        self.assertIn("Geomean Δ%", md_ab)
+        self.assertIn("Geomean 95% CI", md_ab)
+        self.assertIn("| Δ |", md_ab)
+        self.assertIn("| Δ% |", md_ab)
+        self.assertIn("+5.0 MiB", md_ab)  # peak 25.0 -> 30.0
+        self.assertIn("| Stage | Base p50 | Cand p50 | Δ ms | Δ% | Base p95 | Cand p95 | p95 Δ% |", md_ab)
+        self.assertIn("| server_ms | 4.00 ms | 6.00 ms | +2.00 | +50.0% |", md_ab)
+
+    def test_route_cache_off_args_caches_and_handles_oserror(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            binary = Path(td) / "brouter-cached"
+            binary.write_text("#!/bin/sh\necho '--route-cache-mb <MB>'\n", encoding="utf-8")
+            binary.chmod(0o755)
+            bc._ROUTE_CACHE_OFF_CACHE.clear()
+            with mock.patch("bench_common.subprocess.run") as mrun:
+                mrun.return_value = subprocess.CompletedProcess([], 0, stdout="--route-cache-mb <MB>\n", stderr="")
+                self.assertEqual(bc.route_cache_off_args(binary), ["--route-cache-mb", "0"])
+                self.assertEqual(bc.route_cache_off_args(binary), ["--route-cache-mb", "0"])
+                self.assertEqual(mrun.call_count, 1)
+            missing = Path(td) / "does-not-exist"
+            self.assertEqual(bc.route_cache_off_args(missing), [])
+            bc._ROUTE_CACHE_OFF_CACHE.clear()
+            with mock.patch("bench_common.subprocess.run", side_effect=subprocess.TimeoutExpired(["x"], 30)):
+                self.assertEqual(bc.route_cache_off_args(binary), [])
+
+    def test_cold_process_memory_sampler_restart_aggregation(self) -> None:
+        agg = bc.aggregate_memory_stats([
+            {"idle_mb": 10.0, "warm_mb": 12.0, "steady_median_mb": 15.0, "peak_mb": 20.0, "hwm_mb": 21.0, "samples": 4},
+            {"idle_mb": 14.0, "warm_mb": 16.0, "steady_median_mb": 19.0, "peak_mb": 28.0, "hwm_mb": 30.0, "samples": 6},
+            {"idle_mb": None, "warm_mb": None, "steady_median_mb": None, "peak_mb": None, "hwm_mb": None, "samples": 0},
+        ])
+        self.assertEqual(agg["samples"], 10)
+        self.assertAlmostEqual(agg["idle_mb"], 12.0)
+        self.assertAlmostEqual(agg["warm_mb"], 14.0)
+        self.assertAlmostEqual(agg["steady_median_mb"], 17.0)
+        self.assertAlmostEqual(agg["peak_mb"], 28.0)
+        self.assertAlmostEqual(agg["hwm_mb"], 30.0)
+
+        # Verify run_single_target restarts ProcessMemorySampler on each cold-process trial
+        # and cleans up tmp_dir on restart while recording warmup=0.
+        with tempfile.TemporaryDirectory() as td:
+            tmp_dirs = [Path(td) / "srv0", Path(td) / "srv1"]
+            for d in tmp_dirs:
+                d.mkdir()
+            pids = [1001, 1002]
+            started_pids: list[int] = []
+
+            class FakeProc:
+                def __init__(self, pid: int) -> None:
+                    self.pid = pid
+
+                def poll(self):
+                    return None
+
+            servers = [
+                rrs.ServerProcess(FakeProc(pids[0]), tmp_dirs[0], tmp_dirs[0] / "err.log", "http://127.0.0.1:1"),
+                rrs.ServerProcess(FakeProc(pids[1]), tmp_dirs[1], tmp_dirs[1] / "err.log", "http://127.0.0.1:2"),
+            ]
+            srv_iter = iter(servers)
+
+            class FakeSampler:
+                def __init__(self, pid: int, interval_s: float = 0.05) -> None:
+                    self.pid = pid
+                    started_pids.append(pid)
+
+                def mark_idle(self):
+                    return 10.0
+
+                def mark_warm(self):
+                    return 12.0
+
+                def stop(self):
+                    idx = pids.index(self.pid)
+                    return {
+                        "idle_mb": 10.0 + idx * 2,
+                        "warm_mb": 12.0 + idx * 2,
+                        "steady_median_mb": 15.0 + idx * 5,
+                        "peak_mb": 20.0 + idx * 10,
+                        "hwm_mb": 21.0 + idx * 11,
+                        "samples": 5,
+                    }
+
+            args = rrs.build_arg_parser().parse_args([
+                "--cache-mode", "cold-process",
+                "--trials", "2",
+                "--warmup", "all",
+                "--quiet",
+            ])
+            case = {
+                "id": "r1",
+                "category": "short",
+                "profile": "trekking",
+                "lonlats": "8.0,50.0|8.1,50.1",
+                "waypoints": 2,
+                "beeline_m": 1000,
+                "params": {"format": "geojson"},
+            }
+            with mock.patch.object(rrs, "start_local_server", side_effect=lambda *a, **kw: next(srv_iter)), \
+                 mock.patch.object(rrs, "ProcessMemorySampler", FakeSampler), \
+                 mock.patch.object(rrs.ServerProcess, "stop", lambda self: None), \
+                 mock.patch.object(rrs, "run_one", return_value=rrs.make_result(case, True, None, 10.0)):
+                report, fails, code = rrs.run_single_target(args, [case], "s", None, None, [])
+            self.assertEqual(code, 0)
+            self.assertEqual(fails, 0)
+            self.assertEqual(started_pids, pids)
+            self.assertEqual(report["warmup"], 0)
+            self.assertEqual(report["server_memory_mb"]["samples"], 10)
+            self.assertEqual(report["server_memory_mb"]["peak_mb"], 30.0)
+            self.assertEqual(report["server_memory_mb"]["hwm_mb"], 32.0)
+            self.assertFalse(tmp_dirs[0].exists())
+            self.assertFalse(tmp_dirs[1].exists())
+
+    def test_validate_and_extract_non_dict_json_guard(self) -> None:
+        for mode in ("0", "2", "3"):
+            for payload in (b"[1, 2, 3]", b'"hello"', b"42", b"null"):
+                with self.subTest(mode=mode, payload=payload):
+                    case = {"params": {"format": "geojson", "engineMode": mode}, "waypoints": 2, "expected": {}}
+                    ok, err, _ = rrs.validate_and_extract(case, payload)
+                    self.assertFalse(ok)
+                    self.assertIn("object", (err or "").lower())
+
+    def test_bench_vs_java_cos_lat_and_extract_props_guard(self) -> None:
+        # 1 degree longitude at equator (~111320m) vs 60 deg N (~55660m)
+        eq = bvj.geometry_metrics([[0.0, 0.0]], [[1.0, 0.0]])
+        hi = bvj.geometry_metrics([[0.0, 60.0]], [[1.0, 60.0]])
+        self.assertAlmostEqual(eq["median_dist_m"], 111320.0, delta=5.0)
+        self.assertAlmostEqual(hi["median_dist_m"], 55660.0, delta=5.0)
+
+        for bad in ([], "str", 123, None, {}, {"features": []}, {"features": [None]}):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    bvj.extract_props(bad)
+
+        md = bvj.render_java_markdown({
+            "meta": {"suite": "classic-32"},
+            "cold_first_hit": [
+                {"case": "frankfurt_city", "category": "short", "rust_ms": 12.3, "java_ms": 45.6, "speedup": 3.71},
+            ],
+        })
+        self.assertIn("## Cold First-Hit Latency", md)
+        self.assertIn("frankfurt_city", md)
+        self.assertIn("3.71x", md)
+
+    def test_single_missing_hash_does_not_disable_hash_parity(self) -> None:
+        base = {
+            "hash_output": True,
+            "results": [
+                {"id": "a", "category": "short", "profile": "trekking", "ok": True, "latency_ms": 10.0, "geometry_sha256": "aaa"},
+                {"id": "b", "category": "short", "profile": "trekking", "ok": True, "latency_ms": 10.0, "geometry_sha256": "bbb"},
+            ],
+        }
+        cand = {
+            "hash_output": True,
+            "results": [
+                {"id": "a", "category": "short", "profile": "trekking", "ok": True, "latency_ms": 10.0, "geometry_sha256": None},
+                {"id": "b", "category": "short", "profile": "trekking", "ok": True, "latency_ms": 10.0, "geometry_sha256": "xxx"},
+            ],
+        }
+        comp = bc.compare_reports(base, cand)
+        self.assertFalse(comp["hash_comparison_skipped"])
+        diff_ids = [d["id"] for d in comp["parity_diffs"] if d["field"] == "geometry_sha256"]
+        self.assertEqual(diff_ids, ["a", "b"])
 
 
 if __name__ == "__main__":
