@@ -85,7 +85,9 @@ impl<'a> MixSliceDecoder<'a> {
         if self.bits == 0 {
             self.fill_buffer();
             if self.bits == 0 {
-                // Allow up to 7 trailing byte-alignment zero bits past EOF.
+                // Return a clear truncation error after at most 7 EOF zero-bit reads
+                // (instead of padding forever until varint overflow); valid byte-alignment
+                // padding lives inside the final byte.
                 self.eof_bits_consumed += 1;
                 if self.eof_bits_consumed > 7 {
                     return Err(MapCreatorError::InvalidData(

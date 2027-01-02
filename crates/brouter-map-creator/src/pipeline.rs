@@ -70,9 +70,9 @@ pub struct MapCreatorConfig {
 pub struct StageTimings {
     /// Loading `lookups.dat` and compiling the filter profile.
     pub profile_load_ms: f64,
-    /// Pass 1 parallel PBF scan (ways, relations, used-node set).
+    /// Pass 1 parallel PBF scan (ways and relations).
     pub pass1_pbf_ms: f64,
-    /// Pass 2 parallel PBF scan (referenced nodes only).
+    /// Referenced-node sort/dedup, `NodeStore` allocation, and Pass 2 parallel PBF scan.
     pub pass2_pbf_ms: f64,
     /// Route relation merging and way-tag re-evaluation.
     pub relations_ms: f64,
@@ -971,7 +971,7 @@ pub(crate) fn build_segments_with_threads(
     let profile_load_ms = profile_start.elapsed().as_secs_f64() * 1000.0;
 
     // 1. Two-pass parallel PBF ingest:
-    //    Pass 1 parses ways + relations and builds `used_nodes`.
+    //    Pass 1 parses ways + relations and records referenced way nodes.
     //    Pass 2 loads ONLY nodes referenced by kept ways (skipping ~90-95% of PBF nodes).
     let pass1_start = Instant::now();
     let mut pass1 = Pass1Collector::new(Arc::clone(&lookups), Arc::clone(&filter_profile));
@@ -999,13 +999,13 @@ pub(crate) fn build_segments_with_threads(
         ));
     }
 
+    let pass2_start = Instant::now();
     let mut node_ids = way_store.way_nodes.clone();
     node_ids.sort_unstable();
     node_ids.dedup();
     node_ids.shrink_to_fit();
     let node_store = NodeStore::from_sorted_ids(node_ids)?;
 
-    let pass2_start = Instant::now();
     let mut pass2 = Pass2Collector::new(&lookups, node_store);
     parse_pbf_file_pass2(&config.pbf_path, node_blob_index, workers, &mut pass2)?;
     let pass2_pbf_ms = pass2_start.elapsed().as_secs_f64() * 1000.0;
@@ -2295,6 +2295,16 @@ mod tests {
         // Node 50 and 1005 were absent in input and must stay not-present
         assert!(!u.is_present(u.index_of(50).unwrap()));
         assert!(!u.is_present(u.index_of(1005).unwrap()));
+        // Duplicate node: earlier tagged copy overwritten by later untagged copy clears description
+        let idx10 = u.index_of(10).unwrap();
+        assert!(u.node_descs.contains_key(&idx10));
+        let mut dup = Pass2Collector::new(&lookups, u);
+        assert!(dup.want_node(10));
+        dup.on_node(10, RawCoord::new(1001, 2001), &[]).unwrap();
+        assert_eq!(dup.nodes.present_count, 5);
+        assert_eq!(dup.nodes.lons[idx10 as usize], 1001);
+        assert_eq!(dup.nodes.lats[idx10 as usize], 2001);
+        assert!(!dup.nodes.node_descs.contains_key(&idx10));
         // Struct sizes stay compact
         assert!(std::mem::size_of::<LinkerNode>() <= 16);
         assert_eq!(std::mem::size_of::<LinkerEdge>(), 12);
