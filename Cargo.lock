@@ -320,6 +320,7 @@ dependencies = [
  "brouter-mapaccess",
  "brouter-util",
  "bytes",
+ "criterion",
  "serde",
  "serde_json",
  "sha2",
