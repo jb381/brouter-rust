@@ -43,6 +43,9 @@ pub struct RoutedJob {
     pub output: RouteOutput,
     pub profile_time: Duration,
     pub route_time: Duration,
+    /// How long the job waited for a worker permit before executing (`Duration::ZERO` on
+    /// pre-check cache hits returned by [`RouteService::lookup_route_cache`] without taking a
+    /// worker permit).
     pub queue_time: Duration,
 }
 

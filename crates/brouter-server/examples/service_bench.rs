@@ -24,7 +24,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -224,6 +224,8 @@ struct ScenarioResult {
     scenario: String,
     threads: usize,
     requests: usize,
+    #[serde(default)]
+    errors: usize,
     wall_ms: f64,
     throughput_req_s: f64,
     p50_ms: f64,
@@ -259,6 +261,11 @@ struct SuiteFile {
 
 #[derive(Debug, Deserialize)]
 struct SuiteRoute {
+    #[serde(default)]
+    id: String,
+    profile: String,
+    lonlats: String,
+    #[serde(default)]
     params: HashMap<String, String>,
 }
 
@@ -280,12 +287,11 @@ impl StatsDelta {
         }
     }
 
-    fn hit_rate_pct(self) -> f64 {
-        let total = self.route_hits + self.route_misses;
-        if total == 0 {
+    fn hit_rate_pct(ok_requests: u64, engine_executions: u64) -> f64 {
+        if ok_requests == 0 {
             0.0
         } else {
-            self.route_hits as f64 * 100.0 / total as f64
+            ok_requests.saturating_sub(engine_executions) as f64 * 100.0 / ok_requests as f64
         }
     }
 }
@@ -399,8 +405,7 @@ fn build_synthetic_workload(profiles_dir: &Path) -> (Arc<dyn SegmentSource>, Wor
     )
 }
 
-fn build_file_workload(segments_dir: &Path, suite_path: &Path) -> (Arc<dyn SegmentSource>, Workload) {
-    let source: Arc<dyn SegmentSource> = Arc::new(FileSegmentSource::new(segments_dir));
+fn load_suite_routes(suite_path: &Path) -> (Vec<BenchRoute>, Vec<BenchRoute>, Vec<BenchRoute>, usize) {
     let raw = fs::read_to_string(suite_path)
         .unwrap_or_else(|e| panic!("failed to read suite {}: {e}", suite_path.display()));
     let suite: SuiteFile = serde_json::from_str(&raw)
@@ -409,9 +414,26 @@ fn build_file_workload(segments_dir: &Path, suite_path: &Path) -> (Arc<dyn Segme
     let mut distinct_routes = Vec::new();
     let mut express_routes = Vec::new();
     let mut heavy_routes = Vec::new();
+    let mut parse_errors = 0usize;
     for entry in suite.routes {
-        let Ok(parsed) = parse_route_params(&entry.params) else {
-            continue;
+        let mut raw_params = entry.params;
+        raw_params.insert("lonlats".to_owned(), entry.lonlats);
+        raw_params.insert("profile".to_owned(), entry.profile);
+        raw_params
+            .entry("format".to_owned())
+            .or_insert_with(|| "geojson".to_owned());
+        let parsed = match parse_route_params(&raw_params) {
+            Ok(p) => p,
+            Err(e) => {
+                parse_errors += 1;
+                if parse_errors <= 5 {
+                    eprintln!(
+                        "warning: failed to parse suite route '{}': {e}",
+                        entry.id
+                    );
+                }
+                continue;
+            }
         };
         if parsed.request.waypoints.len() < 2 {
             continue;
@@ -432,8 +454,14 @@ fn build_file_workload(segments_dir: &Path, suite_path: &Path) -> (Arc<dyn Segme
             distinct_routes.push(route);
         }
     }
+    if parse_errors > 5 {
+        eprintln!("warning: {} total suite routes failed to parse", parse_errors);
+    }
     if distinct_routes.is_empty() {
-        panic!("no usable routes found in {}", suite_path.display());
+        panic!(
+            "no usable routes found in {} ({parse_errors} parse errors)",
+            suite_path.display()
+        );
     }
     if express_routes.is_empty() {
         express_routes = distinct_routes.iter().take(16).cloned().collect();
@@ -441,6 +469,12 @@ fn build_file_workload(segments_dir: &Path, suite_path: &Path) -> (Arc<dyn Segme
     if heavy_routes.is_empty() {
         heavy_routes = distinct_routes.iter().take(16).cloned().collect();
     }
+    (distinct_routes, express_routes, heavy_routes, parse_errors)
+}
+
+fn build_file_workload(segments_dir: &Path, suite_path: &Path) -> (Arc<dyn SegmentSource>, Workload) {
+    let source: Arc<dyn SegmentSource> = Arc::new(FileSegmentSource::new(segments_dir));
+    let (distinct_routes, express_routes, heavy_routes, _) = load_suite_routes(suite_path);
 
     (
         source,
@@ -474,7 +508,7 @@ async fn execute_request(
     route: &BenchRoute,
     class: JobClass,
     use_lookup_precheck: bool,
-) -> (f64, f64, bool) {
+) -> (f64, f64, Result<(), String>) {
     let started = Instant::now();
     let lookup = if use_lookup_precheck {
         match service
@@ -482,7 +516,7 @@ async fn execute_request(
             .await
         {
             RouteCacheLookup::Hit(_) => {
-                return (started.elapsed().as_secs_f64() * 1_000.0, 0.0, true);
+                return (started.elapsed().as_secs_f64() * 1_000.0, 0.0, Ok(()));
             }
             RouteCacheLookup::Miss(lookup) => Some(lookup),
         }
@@ -508,8 +542,9 @@ async fn execute_request(
         .await;
     let total_ms = started.elapsed().as_secs_f64() * 1_000.0;
     match res {
-        Ok(Ok(routed)) => (total_ms, routed.queue_time.as_secs_f64() * 1_000.0, true),
-        _ => (total_ms, 0.0, false),
+        Ok(Ok(routed)) => (total_ms, routed.queue_time.as_secs_f64() * 1_000.0, Ok(())),
+        Ok(Err(e)) => (total_ms, 0.0, Err(e.to_string())),
+        Err(e) => (total_ms, 0.0, Err(e.to_string())),
     }
 }
 
@@ -536,6 +571,7 @@ struct ScenarioRun<'a> {
     threads: usize,
     latencies_ms: &'a [f64],
     queue_waits_ms: &'a [f64],
+    errors: usize,
     wall: Duration,
     delta: StatsDelta,
     engine_executions: u64,
@@ -545,7 +581,7 @@ struct ScenarioRun<'a> {
 }
 
 fn summarize_scenario(run: ScenarioRun<'_>) -> ScenarioResult {
-    let stats = LatencyStats::from_samples(run.latencies_ms, run.latencies_ms.len(), 0, 0.0);
+    let stats = LatencyStats::from_samples(run.latencies_ms, run.latencies_ms.len(), run.errors, 0.0);
     let wall_ms = run.wall.as_secs_f64() * 1_000.0;
     let throughput_req_s = if wall_ms > 0.0 {
         run.latencies_ms.len() as f64 / (wall_ms / 1_000.0)
@@ -559,6 +595,7 @@ fn summarize_scenario(run: ScenarioRun<'_>) -> ScenarioResult {
         scenario: run.scenario.to_owned(),
         threads: run.threads,
         requests: run.latencies_ms.len(),
+        errors: run.errors,
         wall_ms,
         throughput_req_s,
         p50_ms: stats.p50_ms,
@@ -569,7 +606,10 @@ fn summarize_scenario(run: ScenarioRun<'_>) -> ScenarioResult {
         queue_wait_p95_ms: percentile_ms(run.queue_waits_ms, 0.95),
         route_cache_hits: run.delta.route_hits,
         route_cache_misses: run.delta.route_misses,
-        route_cache_hit_rate_pct: run.delta.hit_rate_pct(),
+        route_cache_hit_rate_pct: StatsDelta::hit_rate_pct(
+            run.latencies_ms.len() as u64,
+            run.engine_executions,
+        ),
         route_cache_evictions: run.delta.evictions,
         route_cache_compactions: run.delta.compactions,
         engine_executions: run.engine_executions,
@@ -603,12 +643,16 @@ fn run_scaling_uncached(
 
         // Warm profile compilation once so scaling measures routing, not initial .brf compile.
         let warmup_route = routes[0].clone();
-        rt.block_on(execute_request(&service, &warmup_route, JobClass::Normal, false));
+        let (_, _, warm_res) =
+            rt.block_on(execute_request(&service, &warmup_route, JobClass::Normal, false));
+        if let Err(e) = warm_res {
+            eprintln!("error: scaling_uncached warmup failed: {e}");
+        }
 
         let before = service.cache_stats();
         let exec_before = profiles.executions();
         let wall_start = Instant::now();
-        let (latencies, queues) = rt.block_on(async {
+        let (latencies, queues, errors) = rt.block_on(async {
             let mut handles = Vec::with_capacity(threads);
             for worker_id in 0..threads {
                 let service = service.clone();
@@ -616,26 +660,37 @@ fn run_scaling_uncached(
                 handles.push(tokio::spawn(async move {
                     let mut lat = Vec::new();
                     let mut q = Vec::new();
+                    let mut errs = 0usize;
                     for idx in (worker_id..total_requests).step_by(threads) {
                         let r = &routes[idx % routes.len()];
-                        let (ms, qms, ok) =
+                        let (ms, qms, res) =
                             execute_request(&service, r, JobClass::Normal, false).await;
-                        if ok {
-                            lat.push(ms);
-                            q.push(qms);
+                        match res {
+                            Ok(()) => {
+                                lat.push(ms);
+                                q.push(qms);
+                            }
+                            Err(e) => {
+                                errs += 1;
+                                if errs <= 3 {
+                                    eprintln!("error: scaling_uncached req {idx}: {e}");
+                                }
+                            }
                         }
                     }
-                    (lat, q)
+                    (lat, q, errs)
                 }));
             }
             let mut all_lat = Vec::with_capacity(total_requests);
             let mut all_q = Vec::with_capacity(total_requests);
+            let mut all_errs = 0usize;
             for h in handles {
-                let (l, q) = h.await.expect("worker task");
+                let (l, q, e) = h.await.expect("worker task");
                 all_lat.extend(l);
                 all_q.extend(q);
+                all_errs += e;
             }
-            (all_lat, all_q)
+            (all_lat, all_q, all_errs)
         });
         let wall = wall_start.elapsed();
         let delta = StatsDelta::between(before, service.cache_stats());
@@ -645,6 +700,7 @@ fn run_scaling_uncached(
             threads,
             latencies_ms: &latencies,
             queue_waits_ms: &queues,
+            errors,
             wall,
             delta,
             engine_executions: execs,
@@ -687,15 +743,17 @@ fn run_scaling_route_cache_hot(
         // Pre-warm every hot route into RouteCache.
         rt.block_on(async {
             for r in &hot_routes {
-                let (_, _, ok) = execute_request(&service, r, JobClass::Normal, true).await;
-                assert!(ok, "warmup route failed");
+                let (_, _, res) = execute_request(&service, r, JobClass::Normal, true).await;
+                if let Err(e) = res {
+                    panic!("warmup route failed: {e}");
+                }
             }
         });
 
         let before = service.cache_stats();
         let exec_before = profiles.executions();
         let wall_start = Instant::now();
-        let (latencies, queues) = rt.block_on(async {
+        let (latencies, queues, errors) = rt.block_on(async {
             let mut handles = Vec::with_capacity(threads);
             for worker_id in 0..threads {
                 let service = service.clone();
@@ -703,26 +761,37 @@ fn run_scaling_route_cache_hot(
                 handles.push(tokio::spawn(async move {
                     let mut lat = Vec::new();
                     let mut q = Vec::new();
+                    let mut errs = 0usize;
                     for idx in (worker_id..total_requests).step_by(threads) {
                         let r = &hot_routes[idx % hot_routes.len()];
-                        let (ms, qms, ok) =
+                        let (ms, qms, res) =
                             execute_request(&service, r, JobClass::Normal, true).await;
-                        if ok {
-                            lat.push(ms);
-                            q.push(qms);
+                        match res {
+                            Ok(()) => {
+                                lat.push(ms);
+                                q.push(qms);
+                            }
+                            Err(e) => {
+                                errs += 1;
+                                if errs <= 3 {
+                                    eprintln!("error: scaling_route_cache_hot req {idx}: {e}");
+                                }
+                            }
                         }
                     }
-                    (lat, q)
+                    (lat, q, errs)
                 }));
             }
             let mut all_lat = Vec::with_capacity(total_requests);
             let mut all_q = Vec::with_capacity(total_requests);
+            let mut all_errs = 0usize;
             for h in handles {
-                let (l, q) = h.await.expect("worker task");
+                let (l, q, e) = h.await.expect("worker task");
                 all_lat.extend(l);
                 all_q.extend(q);
+                all_errs += e;
             }
-            (all_lat, all_q)
+            (all_lat, all_q, all_errs)
         });
         let wall = wall_start.elapsed();
         let delta = StatsDelta::between(before, service.cache_stats());
@@ -732,6 +801,7 @@ fn run_scaling_route_cache_hot(
             threads,
             latencies_ms: &latencies,
             queue_waits_ms: &queues,
+            errors,
             wall,
             delta,
             engine_executions: execs,
@@ -747,7 +817,7 @@ fn run_scaling_route_cache_hot(
     results
 }
 
-/// 3. 70% hot / 30% unique uncached routes with a tight byte budget forcing eviction & compaction.
+/// 3. 70% hot / 30% unique uncached routes with a tight byte budget forcing eviction churn.
 fn run_mixed_hit_miss_evict(
     source: &Arc<dyn SegmentSource>,
     profiles_store: &Arc<ProfileStore>,
@@ -776,7 +846,7 @@ fn run_mixed_hit_miss_evict(
     let probe = new_service(source, &probe_profiles, 1, 0, DEFAULT_ROUTE_CACHE_BYTES);
     rt.block_on(async {
         for r in &hot_routes {
-            execute_request(&probe, r, JobClass::Normal, true).await;
+            let _ = execute_request(&probe, r, JobClass::Normal, true).await;
         }
     });
     let probe_stats = probe.cache_stats();
@@ -790,14 +860,14 @@ fn run_mixed_hit_miss_evict(
     let service = new_service(source, &profiles, threads, 1, tight_budget);
     rt.block_on(async {
         for r in &hot_routes {
-            execute_request(&service, r, JobClass::Normal, true).await;
+            let _ = execute_request(&service, r, JobClass::Normal, true).await;
         }
     });
 
     let before = service.cache_stats();
     let exec_before = profiles.executions();
     let wall_start = Instant::now();
-    let (latencies, queues) = rt.block_on(async {
+    let (latencies, queues, errors) = rt.block_on(async {
         let mut handles = Vec::with_capacity(threads);
         for worker_id in 0..threads {
             let service = service.clone();
@@ -806,30 +876,41 @@ fn run_mixed_hit_miss_evict(
             handles.push(tokio::spawn(async move {
                 let mut lat = Vec::new();
                 let mut q = Vec::new();
+                let mut errs = 0usize;
                 for idx in (worker_id..total_requests).step_by(threads) {
                     let route = if idx % 10 < 7 {
                         &hot[idx % hot.len()]
                     } else {
                         &cold[(idx / 10 + idx) % cold.len()]
                     };
-                    let (ms, qms, ok) =
+                    let (ms, qms, res) =
                         execute_request(&service, route, JobClass::Normal, true).await;
-                    if ok {
-                        lat.push(ms);
-                        q.push(qms);
+                    match res {
+                        Ok(()) => {
+                            lat.push(ms);
+                            q.push(qms);
+                        }
+                        Err(e) => {
+                            errs += 1;
+                            if errs <= 3 {
+                                eprintln!("error: mixed_hit_miss_evict req {idx}: {e}");
+                            }
+                        }
                     }
                 }
-                (lat, q)
+                (lat, q, errs)
             }));
         }
         let mut all_lat = Vec::with_capacity(total_requests);
         let mut all_q = Vec::with_capacity(total_requests);
+        let mut all_errs = 0usize;
         for h in handles {
-            let (l, q) = h.await.expect("worker task");
+            let (l, q, e) = h.await.expect("worker task");
             all_lat.extend(l);
             all_q.extend(q);
+            all_errs += e;
         }
-        (all_lat, all_q)
+        (all_lat, all_q, all_errs)
     });
     let wall = wall_start.elapsed();
     let delta = StatsDelta::between(before, service.cache_stats());
@@ -839,6 +920,7 @@ fn run_mixed_hit_miss_evict(
         threads,
         latencies_ms: &latencies,
         queue_waits_ms: &queues,
+        errors,
         wall,
         delta,
         engine_executions: execs,
@@ -873,60 +955,69 @@ fn run_duplicate_burst_cold(
         .first()
         .unwrap_or(&target)
         .clone();
-    rt.block_on(execute_request(&service, &warmup, JobClass::Normal, false));
+    let _ = rt.block_on(execute_request(&service, &warmup, JobClass::Normal, false));
 
     let before = service.cache_stats();
     let exec_before = profiles.executions();
     let wall_start = Instant::now();
-    let (latencies, queues) = rt.block_on(async {
+    let (latencies, queues, errors) = rt.block_on(async {
         let barrier = Arc::new(Barrier::new(burst));
         let mut handles = Vec::with_capacity(burst);
-        for _ in 0..burst {
+        for req_idx in 0..burst {
             let barrier = Arc::clone(&barrier);
             let service = service.clone();
             let target = target.clone();
             handles.push(tokio::spawn(async move {
                 barrier.wait().await;
-                execute_request(&service, &target, JobClass::Normal, true).await
+                let (ms, qms, res) =
+                    execute_request(&service, &target, JobClass::Normal, true).await;
+                (req_idx, ms, qms, res)
             }));
         }
         let mut all_lat = Vec::with_capacity(burst);
         let mut all_q = Vec::with_capacity(burst);
+        let mut all_errs = 0usize;
         for h in handles {
-            let (ms, qms, ok) = h.await.expect("burst task");
-            if ok {
-                all_lat.push(ms);
-                all_q.push(qms);
+            let (req_idx, ms, qms, res) = h.await.expect("burst task");
+            match res {
+                Ok(()) => {
+                    all_lat.push(ms);
+                    all_q.push(qms);
+                }
+                Err(e) => {
+                    all_errs += 1;
+                    if all_errs <= 3 {
+                        eprintln!("error: duplicate_burst_cold req {req_idx}: {e}");
+                    }
+                }
             }
         }
-        (all_lat, all_q)
+        (all_lat, all_q, all_errs)
     });
     let wall = wall_start.elapsed();
     let delta = StatsDelta::between(before, service.cache_stats());
     let execs = profiles.executions().saturating_sub(exec_before);
-    let coalescing_ratio = if execs > 0 {
-        Some(burst as f64 / execs as f64)
-    } else {
-        None
-    };
+    let ok_requests = latencies.len();
+    let coalescing_ratio = (execs > 0 && ok_requests > 0).then(|| ok_requests as f64 / execs as f64);
     summarize_scenario(ScenarioRun {
         scenario: "duplicate_burst_cold",
         threads,
         latencies_ms: &latencies,
         queue_waits_ms: &queues,
+        errors,
         wall,
         delta,
         engine_executions: execs,
         coalescing_ratio,
         baseline_tps: None,
         notes: Some(format!(
-            "burst={burst}, ratio=requests/engine_executions (target {burst}.0x)"
+            "burst={burst}, ratio=ok_requests/engine_executions (target {burst}.0x)"
         )),
     })
 }
 
-/// 5. Heavy background jobs saturating normal worker permits while `JobClass::Express` queries
-///    arrive concurrently.
+/// 5. Heavy background jobs continuously saturating normal worker permits while `JobClass::Express`
+///    queries arrive concurrently.
 fn run_express_lane_isolation(
     source: &Arc<dyn SegmentSource>,
     profiles_store: &Arc<ProfileStore>,
@@ -935,14 +1026,13 @@ fn run_express_lane_isolation(
     iters_override: Option<usize>,
 ) -> ScenarioResult {
     let express_count = iters_override.unwrap_or(24);
-    let heavy_count = (workers * 3).max(8);
     let rt = build_runtime(workers + 2);
     let profiles = Arc::new(CountingProfiles::new(Arc::clone(profiles_store)));
     // Disable finished-route cache so every heavy and express request actually contends on permits.
     let service = new_service(source, &profiles, workers, 1, 0);
 
     // Warm profile compilation once.
-    rt.block_on(execute_request(
+    let _ = rt.block_on(execute_request(
         &service,
         &workload.express_routes[0],
         JobClass::Express,
@@ -951,22 +1041,40 @@ fn run_express_lane_isolation(
 
     let before = service.cache_stats();
     let exec_before = profiles.executions();
-    let wall_start = Instant::now();
-    let (express_lat, express_q) = rt.block_on(async {
+    let stop_heavy = Arc::new(AtomicBool::new(false));
+    let heavy_errors = Arc::new(AtomicUsize::new(0));
+    let heavy_completed = Arc::new(AtomicUsize::new(0));
+    let (express_lat, express_q, express_errors, express_wall) = rt.block_on(async {
         let started_barrier = Arc::new(Barrier::new(workers + 1));
         let mut heavy_handles = Vec::with_capacity(workers);
         for w in 0..workers {
             let service = service.clone();
             let heavy = workload.heavy_routes.clone();
             let barrier = Arc::clone(&started_barrier);
+            let stop = Arc::clone(&stop_heavy);
+            let h_errs = Arc::clone(&heavy_errors);
+            let h_done = Arc::clone(&heavy_completed);
             heavy_handles.push(tokio::spawn(async move {
-                let per_worker = heavy_count.div_ceil(workers);
-                for i in 0..per_worker {
+                let mut i = 0usize;
+                while !stop.load(Ordering::Relaxed) {
                     if i == 0 {
                         barrier.wait().await;
                     }
                     let route = &heavy[(w + i) % heavy.len()];
-                    let _ = execute_request(&service, route, JobClass::Normal, false).await;
+                    let (_, _, res) =
+                        execute_request(&service, route, JobClass::Normal, false).await;
+                    match res {
+                        Ok(()) => {
+                            h_done.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(e) => {
+                            let n = h_errs.fetch_add(1, Ordering::Relaxed) + 1;
+                            if n <= 3 {
+                                eprintln!("error: express_lane_isolation heavy job {w}/{i}: {e}");
+                            }
+                        }
+                    }
+                    i += 1;
                 }
             }));
         }
@@ -975,22 +1083,36 @@ fn run_express_lane_isolation(
         // Let heavy normal jobs grab all normal permits before firing express probes.
         tokio::time::sleep(Duration::from_millis(5)).await;
 
+        let express_start = Instant::now();
         let mut express_lat = Vec::with_capacity(express_count);
         let mut express_q = Vec::with_capacity(express_count);
+        let mut express_errs = 0usize;
         for i in 0..express_count {
             let route = &workload.express_routes[i % workload.express_routes.len()];
-            let (ms, qms, ok) = execute_request(&service, route, JobClass::Express, false).await;
-            if ok {
-                express_lat.push(ms);
-                express_q.push(qms);
+            let (ms, qms, res) =
+                execute_request(&service, route, JobClass::Express, false).await;
+            match res {
+                Ok(()) => {
+                    express_lat.push(ms);
+                    express_q.push(qms);
+                }
+                Err(e) => {
+                    express_errs += 1;
+                    if express_errs <= 3 {
+                        eprintln!("error: express_lane_isolation express req {i}: {e}");
+                    }
+                }
             }
         }
+        let express_wall = express_start.elapsed();
+        stop_heavy.store(true, Ordering::Relaxed);
         for h in heavy_handles {
             let _ = h.await;
         }
-        (express_lat, express_q)
+        (express_lat, express_q, express_errs, express_wall)
     });
-    let wall = wall_start.elapsed();
+    let h_errs = heavy_errors.load(Ordering::Relaxed);
+    let h_done = heavy_completed.load(Ordering::Relaxed);
     let delta = StatsDelta::between(before, service.cache_stats());
     let execs = profiles.executions().saturating_sub(exec_before);
     summarize_scenario(ScenarioRun {
@@ -998,12 +1120,15 @@ fn run_express_lane_isolation(
         threads: workers,
         latencies_ms: &express_lat,
         queue_waits_ms: &express_q,
-        wall,
+        errors: express_errors + h_errs,
+        wall: express_wall,
         delta,
         engine_executions: execs,
         coalescing_ratio: None,
         baseline_tps: None,
-        notes: Some("express_permits=1, normal permits saturated by heavy multi-stop jobs".to_owned()),
+        notes: Some(format!(
+            "express_permits=1, heavy_completed={h_done}, heavy_errors={h_errs}"
+        )),
     })
 }
 
@@ -1026,11 +1151,11 @@ fn format_markdown(report: &BenchReport, baseline: Option<&BenchReport>) -> Stri
     let _ = writeln!(out);
     let _ = writeln!(
         out,
-        "| Scenario | Threads | Reqs | Throughput (req/s) | Speedup | p50 (ms) | p95 (ms) | p99 (ms) | Max (ms) | Queue p95 (ms) | Hit Rate | Evict | Compact | Engine Execs | Coalesce |"
+        "| Scenario | Threads | Reqs | Errors | Throughput (req/s) | Speedup | p50 (ms) | p95 (ms) | p99 (ms) | Max (ms) | Queue p95 (ms) | Hit Rate | Evict | Compact | Engine Execs | Coalesce |"
     );
     let _ = writeln!(
         out,
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
     );
     for r in &report.results {
         let speedup = r
@@ -1041,10 +1166,11 @@ fn format_markdown(report: &BenchReport, baseline: Option<&BenchReport>) -> Stri
             .map_or_else(|| "-".to_owned(), |c| format!("{c:.2}x"));
         let _ = writeln!(
             out,
-            "| `{}` | {} | {} | {:.1} | {} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.1}% | {} | {} | {} | {} |",
+            "| `{}` | {} | {} | {} | {:.1} | {} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.1}% | {} | {} | {} | {} |",
             r.scenario,
             r.threads,
             r.requests,
+            r.errors,
             r.throughput_req_s,
             speedup,
             r.p50_ms,
@@ -1103,6 +1229,59 @@ fn format_markdown(report: &BenchReport, baseline: Option<&BenchReport>) -> Stri
     out
 }
 
+fn validate_baseline(
+    baseline: &BenchReport,
+    mode: &str,
+    scenario: &str,
+    threads_list: &[usize],
+    burst: usize,
+) -> Result<(), String> {
+    if baseline.schema_version != REPORT_SCHEMA_VERSION {
+        return Err(format!(
+            "baseline schema_version mismatch: expected {REPORT_SCHEMA_VERSION}, got {}",
+            baseline.schema_version
+        ));
+    }
+    if baseline.mode != mode {
+        return Err(format!(
+            "baseline mode mismatch: expected '{mode}', got '{}'",
+            baseline.mode
+        ));
+    }
+    if (scenario == "all" || scenario == "duplicate_burst_cold") && baseline.burst != burst {
+        return Err(format!(
+            "baseline burst mismatch: expected {burst}, got {}",
+            baseline.burst
+        ));
+    }
+    if (scenario == "all"
+        || scenario == "scaling_uncached"
+        || scenario == "scaling_route_cache_hot")
+        && baseline.threads != threads_list
+    {
+        return Err(format!(
+            "baseline threads mismatch: expected {:?}, got {:?}",
+            threads_list, baseline.threads
+        ));
+    }
+    Ok(())
+}
+
+fn load_baseline(
+    path: &Path,
+    mode: &str,
+    scenario: &str,
+    threads_list: &[usize],
+    burst: usize,
+) -> Result<BenchReport, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read baseline {}: {e}", path.display()))?;
+    let baseline: BenchReport = serde_json::from_str(&raw)
+        .map_err(|e| format!("failed to parse baseline {}: {e}", path.display()))?;
+    validate_baseline(&baseline, mode, scenario, threads_list, burst)?;
+    Ok(baseline)
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let threads_list = match parse_threads(&cli.threads) {
@@ -1113,6 +1292,7 @@ fn main() -> ExitCode {
         }
     };
     let max_threads = *threads_list.iter().max().unwrap_or(&4);
+    let burst = cli.burst.max(2);
 
     let known = [
         "all",
@@ -1131,11 +1311,30 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    if cli.segments.is_some() && cli.synthetic {
+        eprintln!("error: --synthetic and --segments are mutually exclusive");
+        return ExitCode::FAILURE;
+    }
+
+    let expected_mode = match cli.segments {
+        Some(ref seg_dir) => format!("segments:{}", seg_dir.display()),
+        None => "synthetic".to_owned(),
+    };
+
+    // Load and validate baseline upfront before spending time running scenarios.
+    let baseline = match cli.compare_baseline.as_deref() {
+        Some(path) => match load_baseline(path, &expected_mode, &cli.scenario, &threads_list, burst)
+        {
+            Ok(b) => Some(b),
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+
     let (source, workload) = if let Some(ref seg_dir) = cli.segments {
-        if cli.synthetic {
-            eprintln!("error: --synthetic and --segments are mutually exclusive");
-            return ExitCode::FAILURE;
-        }
         build_file_workload(seg_dir, &cli.suite)
     } else {
         build_synthetic_workload(&cli.profiles)
@@ -1181,7 +1380,7 @@ fn main() -> ExitCode {
             &profiles_store,
             &workload,
             max_threads,
-            cli.burst.max(2),
+            burst,
         ));
     }
     if run_all || cli.scenario == "express_lane_isolation" {
@@ -1194,20 +1393,14 @@ fn main() -> ExitCode {
         ));
     }
 
+    let total_errors: usize = results.iter().map(|r| r.errors).sum();
     let report = BenchReport {
         schema_version: REPORT_SCHEMA_VERSION,
         mode: workload.mode,
         threads: threads_list,
-        burst: cli.burst.max(2),
+        burst,
         results,
     };
-
-    let baseline = cli.compare_baseline.as_ref().map(|path| {
-        let raw = fs::read_to_string(path)
-            .unwrap_or_else(|e| panic!("failed to read baseline {}: {e}", path.display()));
-        serde_json::from_str::<BenchReport>(&raw)
-            .unwrap_or_else(|e| panic!("failed to parse baseline {}: {e}", path.display()))
-    });
 
     let md = format_markdown(&report, baseline.as_ref());
     print!("{md}");
@@ -1222,5 +1415,57 @@ fn main() -> ExitCode {
             .unwrap_or_else(|e| panic!("failed to write {}: {e}", md_path.display()));
     }
 
+    if total_errors > 0 {
+        eprintln!("error: {total_errors} request(s) failed during benchmark");
+        return ExitCode::FAILURE;
+    }
+
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_suite_json_parses_distinct_express_and_heavy_routes() {
+        let suite_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/route-suite/routes.json");
+        let (distinct, express, heavy, parse_errors) = load_suite_routes(&suite_path);
+        assert_eq!(parse_errors, 0, "expected all suite routes to parse cleanly");
+        assert!(!distinct.is_empty());
+        assert!(!express.is_empty());
+        assert!(!heavy.is_empty());
+        assert!(
+            distinct.iter().any(|r| r.profile == "trekking"),
+            "expected trekking routes from top-level profile field"
+        );
+    }
+
+    #[test]
+    fn validate_baseline_rejects_mismatches() {
+        let base = BenchReport {
+            schema_version: REPORT_SCHEMA_VERSION,
+            mode: "synthetic".to_owned(),
+            threads: vec![1, 2, 4],
+            burst: 16,
+            results: Vec::new(),
+        };
+        assert!(validate_baseline(&base, "synthetic", "all", &[1, 2, 4], 16).is_ok());
+        assert!(validate_baseline(&base, "segments:foo", "all", &[1, 2, 4], 16).is_err());
+        assert!(validate_baseline(&base, "synthetic", "all", &[1, 2, 4], 8).is_err());
+        assert!(validate_baseline(&base, "synthetic", "all", &[1, 2], 16).is_err());
+        let mut bad_ver = base;
+        bad_ver.schema_version = 999;
+        assert!(validate_baseline(&bad_ver, "synthetic", "all", &[1, 2, 4], 16).is_err());
+    }
+
+    #[test]
+    fn request_hit_rate_counts_unique_requests_not_double_misses() {
+        // duplicate_burst_cold: 16 successful requests served with 4 engine executions -> 75.0%.
+        assert!((StatsDelta::hit_rate_pct(16, 4) - 75.0).abs() < 1e-9);
+        assert!((StatsDelta::hit_rate_pct(600, 0) - 100.0).abs() < 1e-9);
+        assert!((StatsDelta::hit_rate_pct(48, 48) - 0.0).abs() < 1e-9);
+        assert!((StatsDelta::hit_rate_pct(0, 0) - 0.0).abs() < 1e-9);
+    }
 }

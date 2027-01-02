@@ -452,7 +452,7 @@ All native workspace benchmark targets are declared with `harness = false`:
 | `brouter-expressions` | `expr_bench` | Profile compilation, cached/uncached way and node evaluation, lookup tables, program execution |
 | `brouter-mapaccess` | `mapaccess_bench` | Multi-thread tile-cache contention, empty-tile fast path, waypoint snapping, `.rd5` diff/patch, `NodesCache` tile weaving |
 | `brouter-mcp` | `mcp_bench` | Route summarization, JSON serialization, UI permalinks, Photon response parsing, geocode cache (no network I/O) |
-| `brouter-service` | `service_bench` | Request classification, `RouteService` cache hit/miss/disabled lookups, eviction/compaction churn, `cache_stats` snapshots |
+| `brouter-service` | `service_bench` | Request classification, `RouteService` cache hit/miss/disabled lookups, eviction churn, `cache_stats` snapshots |
 | `brouter-server` | `routing_bench` | Node evaluation/crossing, Dreieich routing, `.rd5` verification, profile/cache concurrency, HTTP metadata, parameter parsing |
 | `brouter-server` | `region_bench` | Routes and tours of 5 to 110 km on the made-up region of the routing harness, without map downloads |
 
@@ -491,23 +491,28 @@ HTTP overhead), including `RouteCacheStats` counters (hit rate, evictions, compa
 ```bash
 # Default synthetic 4-tile world (no map downloads required)
 cargo run --release -p brouter-server --example service_bench -- \
-  --json-out /tmp/service-bench.json \
-  --markdown-out /tmp/service-bench.md
+  --json-out /tmp/service-bench-synthetic.json \
+  --markdown-out /tmp/service-bench-synthetic.md
 
-# Real .rd5 tiles + baseline comparison
+# Real .rd5 tiles (save a baseline in the same mode before comparing)
 cargo run --release -p brouter-server --example service_bench -- \
   --segments segments-full --profiles fixtures/profiles2 \
   --threads 1,2,4,8 --burst 16 \
-  --compare-baseline /tmp/service-bench.json
+  --json-out /tmp/service-bench-segments-base.json
+
+cargo run --release -p brouter-server --example service_bench -- \
+  --segments segments-full --profiles fixtures/profiles2 \
+  --threads 1,2,4,8 --burst 16 \
+  --compare-baseline /tmp/service-bench-segments-base.json
 ```
 
 Scenarios (`--scenario <name|all>`):
 
 - `scaling_uncached`: Distinct routes across `--threads` with `route_cache_bytes = 0`.
-- `scaling_route_cache_hot`: Fixed hot working set with warm `RouteCache` (exposes mutex and `spawn_blocking` contention).
-- `mixed_hit_miss_evict`: 70% hot / 30% unique uncached routes under a tight byte budget forcing eviction and order compaction.
+- `scaling_route_cache_hot`: Fixed hot working set with warm `RouteCache` (exposes mutex contention, `spawn_blocking` overhead, and LRU order-queue compactions triggered by repeated hits).
+- `mixed_hit_miss_evict`: 70% hot / 30% unique uncached routes under a tight byte budget forcing steady byte-budget eviction churn.
 - `duplicate_burst_cold`: Barrier-released burst of `--burst` identical uncached requests against a cold cache (quantifies redundant engine executions and coalescing ratio).
-- `express_lane_isolation`: Heavy multi-stop jobs saturating normal permits while `JobClass::Express` queries arrive concurrently.
+- `express_lane_isolation`: Heavy multi-stop jobs continuously saturating normal permits while `JobClass::Express` queries arrive concurrently.
 
 Flags: `--synthetic` (default), `--segments <dir>`, `--profiles <dir>`, `--suite <path>`,
 `--scenario <name|all>`, `--threads <csv>`, `--iterations <n>`, `--burst <k>`,

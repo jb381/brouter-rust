@@ -639,7 +639,11 @@ impl CacheInner {
 pub struct RouteCacheStats {
     /// Number of finished-route lookups satisfied from the cache.
     pub route_hits: u64,
-    /// Number of finished-route lookups that missed the cache.
+    /// Number of finished-route cache lookups that missed.
+    ///
+    /// Counts individual lookups rather than unique requests: one uncached request normally
+    /// increments this twice (pre-check in `lookup_route_cache` or `prepare_lookup`, plus
+    /// post-admission re-check in `route_with_lookup`).
     pub route_misses: u64,
     /// Number of intermediate leg lookups satisfied from the cache.
     pub leg_hits: u64,
