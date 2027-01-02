@@ -2,7 +2,8 @@
 
 use std::collections::HashMap;
 use std::hash::BuildHasher;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, RwLock};
 
 use brouter_codec::{AccessType, TagValueValidator};
 use brouter_util::FastBuildHasher;
@@ -175,7 +176,7 @@ struct SharedWayEntry {
     key: Arc<[u8]>,
     fwd: WayBuiltins,
     rev: WayBuiltins,
-    outputs: Option<Box<[f32]>>,
+    outputs: Option<Arc<[f32]>>,
 }
 
 #[derive(Debug, Default)]
@@ -237,7 +238,7 @@ pub struct WayEvaluator {
     max_shared_entries: usize,
     /// Results shared with other requests for the same compiled profile. `None` if a result can
     /// depend on the ways evaluated before it.
-    shared: Option<Arc<Mutex<SharedWayCache>>>,
+    shared: Option<Arc<RwLock<SharedWayCache>>>,
 }
 
 impl WayEvaluator {
@@ -389,14 +390,14 @@ impl WayEvaluator {
 
     fn import_shared(&mut self, ab: &[u8], hash: u64) -> Option<usize> {
         let found = {
-            let shared = self.shared.as_ref()?.lock().ok()?;
+            let shared = self.shared.as_ref()?.read().ok()?;
             shared.find(hash, ab).map(|i| {
                 let e = &shared.entries[i];
                 (
                     Arc::clone(&e.key),
                     e.fwd,
                     e.rev,
-                    e.outputs.as_deref().map(|o| o.to_vec()),
+                    e.outputs.as_ref().map(Arc::clone),
                 )
             })
         };
@@ -431,10 +432,17 @@ impl WayEvaluator {
     }
 
     fn publish_shared(&self, index: usize) {
-        let Some(mut shared) = self.shared.as_ref().and_then(|shared| shared.lock().ok()) else {
+        let Some(shared_lock) = self.shared.as_ref() else {
+            return;
+        };
+        if self.profile.shared_full.load(Ordering::Relaxed) {
+            return;
+        }
+        let Ok(mut shared) = shared_lock.write() else {
             return;
         };
         if shared.entries.len() >= self.max_shared_entries {
+            self.profile.shared_full.store(true, Ordering::Relaxed);
             return;
         }
         let entry = &self.entries[index];
@@ -447,8 +455,11 @@ impl WayEvaluator {
                 .store_outputs
                 .then(|| self.outputs_slab.get(index * len..(index + 1) * len))
                 .flatten()
-                .map(Box::from),
+                .map(Arc::from),
         });
+        if shared.entries.len() >= self.max_shared_entries {
+            self.profile.shared_full.store(true, Ordering::Relaxed);
+        }
     }
 
     /// Evaluates the way expression using an O(1) direct array lookup keyed by `GraphArena`'s
@@ -544,41 +555,51 @@ impl WayEvaluator {
             }
 
             // Inverse pass (reusing decoded lookup_data, flipping slot 0)
-            self.lookup_data[0] = 2;
-            ctx.program.execute(
-                &mut self.vars,
-                &self.lookup_data,
-                lookups,
-                None,
-                &mut self.vm_stack,
-            );
-            for (slot, maybe_idx) in self.outputs_slab[base + n..base + n * 2]
-                .iter_mut()
-                .zip(&ctx.output_var_indices)
-            {
-                *slot = match *maybe_idx {
-                    Some(idx) => self.vars[idx],
-                    None => 0.0,
-                };
-            }
+            if matches!(ctx.program.rev_code.as_deref(), Some([])) {
+                self.outputs_slab.copy_within(base..base + n, base + n);
+                let fwd = WayBuiltins::from_slice(&self.outputs_slab[base..base + n]);
+                (fwd, fwd)
+            } else {
+                self.lookup_data[0] = 2;
+                ctx.program.execute_rev(
+                    &mut self.vars,
+                    &self.lookup_data,
+                    lookups,
+                    None,
+                    &mut self.vm_stack,
+                );
+                for (slot, maybe_idx) in self.outputs_slab[base + n..base + n * 2]
+                    .iter_mut()
+                    .zip(&ctx.output_var_indices)
+                {
+                    *slot = match *maybe_idx {
+                        Some(idx) => self.vars[idx],
+                        None => 0.0,
+                    };
+                }
 
-            (
-                WayBuiltins::from_slice(&self.outputs_slab[base..base + n]),
-                WayBuiltins::from_slice(&self.outputs_slab[base + n..base + n * 2]),
-            )
+                (
+                    WayBuiltins::from_slice(&self.outputs_slab[base..base + n]),
+                    WayBuiltins::from_slice(&self.outputs_slab[base + n..base + n * 2]),
+                )
+            }
         } else {
             let fwd = WayBuiltins::from_vars(&self.vars, &ctx.output_var_indices);
 
             // Inverse pass (reusing decoded lookup_data, flipping slot 0)
-            self.lookup_data[0] = 2;
-            ctx.program.execute(
-                &mut self.vars,
-                &self.lookup_data,
-                lookups,
-                None,
-                &mut self.vm_stack,
-            );
-            let rev = WayBuiltins::from_vars(&self.vars, &ctx.output_var_indices);
+            let rev = if matches!(ctx.program.rev_code.as_deref(), Some([])) {
+                fwd
+            } else {
+                self.lookup_data[0] = 2;
+                ctx.program.execute_rev(
+                    &mut self.vars,
+                    &self.lookup_data,
+                    lookups,
+                    None,
+                    &mut self.vm_stack,
+                );
+                WayBuiltins::from_vars(&self.vars, &ctx.output_var_indices)
+            };
             (fwd, rev)
         };
 
@@ -1087,7 +1108,7 @@ mod tests {
                 .map(|ab| format!("{:?}", (eval.evaluate(false, ab), eval.evaluate(true, ab))))
                 .collect::<Vec<_>>()
         };
-        let shared_len = |p: &CompiledProfile| p.way_eval_cache.lock().unwrap().entries.len();
+        let shared_len = |p: &CompiledProfile| p.way_eval_cache.read().unwrap().entries.len();
 
         let profile = Arc::new(compile(&HashMap::new()));
         let first = evaluate_all(&profile);
@@ -1098,6 +1119,29 @@ mod tests {
         let overrides = HashMap::from([("avoid_unsafe".to_owned(), "1".to_owned())]);
         assert_eq!(shared_len(&compile(&overrides)), 0);
         assert_eq!(shared_len(&(*profile).clone()), 0);
+    }
+
+    #[test]
+    fn shared_full_flag_set_when_shared_cache_hits_cap() {
+        let lookups =
+            Arc::new(LookupMetadata::from_file("../../fixtures/profiles2/lookups.dat").unwrap());
+        let profile = Arc::new(
+            CompiledProfile::from_file(
+                "../../fixtures/profiles2/trekking.brf",
+                Arc::clone(&lookups),
+                &HashMap::new(),
+            )
+            .unwrap(),
+        );
+        let mut eval = WayEvaluator::new(Arc::clone(&profile));
+        eval.max_shared_entries = 2;
+        let ways = encoded_ways(&lookups);
+        for ab in &ways {
+            let _ = eval.evaluate(false, ab);
+        }
+        assert!(profile.shared_full.load(Ordering::Relaxed));
+        assert_eq!(profile.way_eval_cache.read().unwrap().entries.len(), 2);
+        assert!(!(*profile).clone().shared_full.load(Ordering::Relaxed));
     }
 
     #[test]
