@@ -1500,7 +1500,7 @@ mod tests {
             ProfileStoreError,
         > {
             self.compile_calls.fetch_add(1, Ordering::AcqRel);
-            let _ = self.entered_tx.send(true);
+            self.entered_tx.send_replace(true);
             while !self.gate_open.load(Ordering::Acquire) {
                 if brouter_mapaccess::io_context::current_request_cancelled() {
                     self.cancelled_observed.store(true, Ordering::Release);
