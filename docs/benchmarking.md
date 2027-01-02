@@ -22,7 +22,7 @@ ends with a clear answer. Pull requests run both. What is protected, and by what
 | Cheapest route | `routing_harness` test, second search algorithm on five regions | the cost is not the lowest possible |
 | Agreement with the original BRouter | `routing_harness` test, stored answers of Java BRouter 1.7.10 | the original finds a better route, or other numbers on the same path |
 | Routes on real roads | `scripts/compare_routes.sh`, Route Comparison workflow | anything changes, without the label `routes-change` |
-| CPU work | `--speed`, Route Comparison workflow | 0.5 % more instructions in total or 2 % for one kind of route, without the label `slower-ok` |
+| CPU work | `--speed`, Route Comparison workflow | 0.5 % more cold+1st or warm instructions in total, or 2 % for one kind of route, without the label `slower-ok` |
 | Memory | `route_memory` test; `--speed` with real maps | 3 % more memory or allocations on the made-up map; 10 % more peak memory on real ones |
 | Map reading | `route_memory` test | 3 % more tiles or bytes read |
 | Road ratings from profiles | `reference_evaluator` test, second evaluator | any value differs |
@@ -112,13 +112,35 @@ scripts/compare_routes.sh --preset full v1.3.0    # all 1,528 routes against a r
 
 The script builds both versions, calculates the same routes with both, and fails if an answer
 differs in a single byte. With `--speed` it also runs 25 routes of all kinds in
-[valgrind](https://valgrind.org) and compares the number of executed instructions. Install valgrind
+[valgrind](https://valgrind.org) (Cachegrind) and compares executed instructions. Install valgrind
 for this (`apt install valgrind`); without it, only times are compared, and these are only as good
 as the machine is idle.
 
-Instructions do not show everything: a change that jumps around in memory more can be slower with
-the same number of instructions. The times in the output give a hint. To be sure, run it on an idle
-machine with `--rounds 20`, and see the benchmarks below for single functions.
+How `scripts/compare_speed.py` keeps measurements accurate and fast:
+
+- **Cold vs. warm instruction split (`--warm-split` / `--no-warm-split`, default on):** for each
+  category, Cachegrind runs `--trials 1` (cold startup, `lookups.dat`, profile compile, tile decode,
+  and first route) and `--trials 2` (same process, warm tile cache and compiled profiles). The
+  difference `Ir(trials=2) - Ir(trials=1)` isolates steady-state warm per-pass routing and
+  formatting, canceling startup and cold I/O overhead. Both cold+1st and warm totals are gated
+  (0.5 % overall, 2 % per category).
+- **Zero hashing waste:** when both `route_suite` binaries advertise `--no-hash-output`, it is
+  passed automatically so double JSON parsing and SHA-256 hashing are excluded from instruction and
+  timing measurements. `route_suite` also skips spawning `git`/`rustc` when no JSON or Markdown
+  output is requested.
+- **Cache simulation (`--cache-sim off|sample|full`, default `sample`):** runs a single
+  Cachegrind `--cache-sim=yes` pass per side in parallel with pinned geometry
+  (`--I1=32768,8,64 --D1=32768,8,64 --LL=8388608,16,64`). `sample` covers 5 representative routes
+  (`short`, `medium`, `long`, `nogos`, `profile_matrix`, excluding `ultra`). It reports `Ir`,
+  `D refs`, `I1 misses`, `D1 misses`, `LL misses`, and **Est. cycles**
+  (`(Ir + D_refs) + 4*(I1_misses + D1_misses) + 30*(LLi_misses + LLd_misses)`, equivalently
+  `L1_hits + 5*LL_hits + 35*RAM_hits` from the `gungraun` / `iai-callgrind` / Pythonspeed model).
+  Cache simulation is **informational only** and does not fail the PR gate.
+- **Reports:** writes both `speed.md` and machine-readable `speed.json` (and CI uploads them with
+  `report.md` as the `route-comparison-report` artifact).
+
+Times in the output give a hint. To be sure, run it on an idle machine with `--rounds 20`, and see
+the benchmarks below for single functions.
 
 The Route Comparison workflow runs the same script for every pull request that touches routing. If a
 difference is intended, add the label `routes-change` or `slower-ok`. The label stays visible, so

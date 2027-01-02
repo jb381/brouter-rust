@@ -20,9 +20,11 @@ on:
       - "fixtures/route-suite/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "scripts/bench_common.py"
       - "scripts/compare_routes.sh"
       - "scripts/compare_speed.py"
       - "scripts/fetch_test_segments.sh"
+      - "crates/brouter-server/src/bench_stats.rs"
       - ".github/workflows/route-comparison.yml"
   push:
     branches: [main]
@@ -57,7 +59,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Cache map files
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: segments-full
           key: brouter-segments-full-E5_N45-E5_N50-E10_N45-E10_N50-v1
@@ -103,3 +105,15 @@ jobs:
       - name: Publish summary
         if: always()
         run: cat target/compare-routes/{speed,report}.md >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+
+      - name: Upload comparison reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: route-comparison-report
+          path: |
+            target/compare-routes/speed.md
+            target/compare-routes/speed.json
+            target/compare-routes/report.md
+          retention-days: 30
+          if-no-files-found: ignore

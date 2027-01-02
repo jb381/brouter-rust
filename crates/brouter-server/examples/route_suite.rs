@@ -1609,16 +1609,22 @@ fn collect_meta(
     suite: &RouteSuite,
     cache_mode: CacheMode,
     trials: usize,
+    include_env: bool,
 ) -> RunMeta {
-    let git_sha = command_output("git", &["rev-parse", "HEAD"])
-        .unwrap_or_else(|| "unknown".to_owned());
-    let git_dirty = std::process::Command::new("git")
-        .args(["status", "--porcelain"])
-        .output()
-        .ok()
-        .is_some_and(|out| out.status.success() && !out.stdout.is_empty());
-    let rustc_version =
-        command_output("rustc", &["--version"]).unwrap_or_else(|| "unknown".to_owned());
+    let (git_sha, git_dirty, rustc_version) = if include_env {
+        let git_sha = command_output("git", &["rev-parse", "HEAD"])
+            .unwrap_or_else(|| "unknown".to_owned());
+        let git_dirty = std::process::Command::new("git")
+            .args(["status", "--porcelain"])
+            .output()
+            .ok()
+            .is_some_and(|out| out.status.success() && !out.stdout.is_empty());
+        let rustc_version =
+            command_output("rustc", &["--version"]).unwrap_or_else(|| "unknown".to_owned());
+        (git_sha, git_dirty, rustc_version)
+    } else {
+        ("unknown".to_owned(), false, "unknown".to_owned())
+    };
     let timestamp_unix_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -2772,7 +2778,7 @@ fn main() -> ExitCode {
 
     let idle_mb = read_proc_memory_mb().map_or(0.0, |(rss, _)| rss);
 
-    // Optional untimed warmup (parallelized across cli.threads when > 1 so all workers warm up)
+    // Optional untimed warmup (parallelized across `threads` when > 1 so all workers warm up)
     let warmup_cases: &[RouteCase] = match warmup_spec {
         WarmupSpec::Count(0) => &[],
         WarmupSpec::Count(n) => &selected[..n.min(selected.len())],
@@ -2783,20 +2789,20 @@ fn main() -> ExitCode {
             println!(
                 "Warming up on {} selected routes (threads={})...",
                 warmup_cases.len(),
-                cli.threads
+                threads
             );
         }
         let warm_env = ExecEnv {
             hash_output: false,
             ..env
         };
-        if cli.threads <= 1 || warmup_cases.len() <= 1 {
+        if threads <= 1 || warmup_cases.len() <= 1 {
             for case in warmup_cases {
                 let _ = execute_case(case, &warm_env, 0, true);
             }
         } else {
             let warm_next = AtomicUsize::new(0);
-            let n_workers = cli.threads.min(warmup_cases.len());
+            let n_workers = threads.min(warmup_cases.len());
             std::thread::scope(|scope| {
                 for _ in 0..n_workers {
                     scope.spawn(|| {
@@ -3012,7 +3018,8 @@ fn main() -> ExitCode {
     } else {
         0.0
     };
-    let mut meta = collect_meta(&cli, &suite, cache_mode, trials);
+    let include_env_meta = cli.json_out.is_some() || cli.markdown_out.is_some();
+    let mut meta = collect_meta(&cli, &suite, cache_mode, trials, include_env_meta);
     meta.preset = resolved_preset_name.clone();
 
     let mut report = SuiteReport {
