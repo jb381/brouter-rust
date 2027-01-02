@@ -8,6 +8,34 @@ const REPO_ROOT = path.resolve(__dirname, "../../../..");
 // Keep in-browser WASM tile uploads small in CI; full-country .rd5 tiles can be 100+ MB.
 const MAX_OFFLINE_UPLOAD_BYTES = 25 * 1024 * 1024;
 const REQUIRED_DREIEICH_TILES = ["E5_N50.rd5", "E5_N45.rd5"];
+export const FULL_CORPUS_TILES = [
+  "E5_N45.rd5",
+  "E5_N50.rd5",
+  "E10_N45.rd5",
+  "E10_N50.rd5",
+];
+
+/**
+ * Returns true if `dir` looks like a full Central Europe tile directory rather
+ * than the tiny Dreieich CI fixture directory (< 1 MB per tile).
+ */
+export function isFullSegmentsDir(dir) {
+  if (!dir) return false;
+  const resolved = path.resolve(dir);
+  if (!fs.existsSync(resolved)) return false;
+  if (path.basename(resolved) === "segments-full") {
+    return FULL_CORPUS_TILES.some((name) => fs.existsSync(path.join(resolved, name)));
+  }
+  return FULL_CORPUS_TILES.some((name) => {
+    const tilePath = path.join(resolved, name);
+    if (!fs.existsSync(tilePath)) return false;
+    try {
+      return fs.statSync(tilePath).size > MAX_OFFLINE_UPLOAD_BYTES;
+    } catch {
+      return false;
+    }
+  });
+}
 
 /**
  * Rounds a numeric value to two decimal places, mapping non-finite values to 0.
@@ -71,17 +99,12 @@ export function summarizeSamples(samples) {
 
 /**
  * Resolves small local Dreieich `.rd5` tiles suitable for an in-browser WASM upload.
- * Prefers `segments/` (the tiny CI fixtures), then `BROUTER_SEGMENTS`, then `segments-full`.
+ * Matches `playwright.config.mjs` precedence: `BROUTER_SEGMENTS` first, then
+ * `segments/` (the tiny CI fixtures), then `segments-full/`.
  * Full-size tiles are skipped rather than uploading 100+ MB through Playwright.
  */
 export function resolveOfflineTileFixtures() {
-  const candidates = [
-    {
-      mode: "dreieich",
-      source: "segments",
-      dir: path.join(REPO_ROOT, "segments"),
-    },
-  ];
+  const candidates = [];
   if (process.env.BROUTER_SEGMENTS) {
     const envDir = path.resolve(process.env.BROUTER_SEGMENTS);
     candidates.push({
@@ -90,6 +113,11 @@ export function resolveOfflineTileFixtures() {
       dir: envDir,
     });
   }
+  candidates.push({
+    mode: "dreieich",
+    source: "segments",
+    dir: path.join(REPO_ROOT, "segments"),
+  });
   candidates.push({
     mode: "full",
     source: "segments-full",
@@ -164,6 +192,42 @@ export function resolveOfflineTileFixtures() {
             .join("; ")
         : "No offline .rd5 fixture directory found",
   };
+}
+
+/**
+ * Collects Chromium DevTools Protocol (CDP) heap, DOM, layout, style, and script
+ * performance counters. Returns `null` gracefully if CDP is unavailable.
+ */
+export async function collectCdpPerfMetrics(page) {
+  let client = null;
+  try {
+    client = await page.context().newCDPSession(page);
+    await client.send("Performance.enable");
+    const { metrics } = await client.send("Performance.getMetrics");
+    const byName = new Map(metrics.map((m) => [m.name, m.value]));
+    const get = (name) => (byName.has(name) ? byName.get(name) : 0);
+    return {
+      js_heap_used_bytes: Math.round(get("JSHeapUsedSize")),
+      js_heap_total_bytes: Math.round(get("JSHeapTotalSize")),
+      dom_nodes: Math.round(get("Nodes")),
+      layout_count: Math.round(get("LayoutCount")),
+      recalc_style_count: Math.round(get("RecalcStyleCount")),
+      script_duration_ms: round2(get("ScriptDuration") * 1000),
+      layout_duration_ms: round2(get("LayoutDuration") * 1000),
+      recalc_style_duration_ms: round2(get("RecalcStyleDuration") * 1000),
+      task_duration_ms: round2(get("TaskDuration") * 1000),
+    };
+  } catch {
+    return null;
+  } finally {
+    if (client) {
+      try {
+        await client.detach();
+      } catch {
+        // Ignore detach errors if the page or context already closed.
+      }
+    }
+  }
 }
 
 /**

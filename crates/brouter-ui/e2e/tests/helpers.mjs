@@ -1,4 +1,3 @@
-import fs from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -7,12 +6,16 @@ import { expect } from "@playwright/test";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "../../../..");
 
+import { FULL_CORPUS_TILES, isFullSegmentsDir } from "./perf_helpers.mjs";
+
+export { FULL_CORPUS_TILES, isFullSegmentsDir };
+
 // Determine whether the active server is backed by full Central Europe tiles or Dreieich fixtures
 export const usingFullSegments = (() => {
   if (process.env.BROUTER_SEGMENTS) {
-    return path.basename(process.env.BROUTER_SEGMENTS) === "segments-full";
+    return isFullSegmentsDir(process.env.BROUTER_SEGMENTS);
   }
-  return fs.existsSync(path.join(repoRoot, "segments-full/E5_N50.rd5"));
+  return isFullSegmentsDir(path.join(repoRoot, "segments-full"));
 })();
 
 // Shared test coordinates that work seamlessly on both full tiles (Frankfurt) and CI Dreieich tiles

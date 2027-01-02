@@ -35,9 +35,10 @@ jobs:
 
       - name: Check JavaScript & Playwright E2E syntax
         run: |
-          for file in crates/brouter-ui/map.js crates/brouter-ui/worker-loader.js crates/brouter-ui/e2e/playwright.config.mjs crates/brouter-ui/e2e/tests/*.mjs; do
+          for file in crates/brouter-ui/map.js crates/brouter-ui/worker-loader.js crates/brouter-ui/e2e/playwright.config.mjs crates/brouter-ui/e2e/perf-compare.mjs crates/brouter-ui/e2e/perf-compare.test.mjs crates/brouter-ui/e2e/tests/*.mjs; do
             node --check "$file"
           done
+          node --test crates/brouter-ui/e2e/perf-compare.test.mjs
 
       - name: Lint GitHub Actions workflows (actionlint)
         run: |
@@ -245,23 +246,134 @@ jobs:
       # Phones download these files before anything works. Raise a limit only on purpose.
       - name: Check the download size
         working-directory: crates/brouter-ui/dist
+        env:
+          BUNDLE_SIZE_OUT: ${{ github.workspace }}/bundle-size.json
+          GIT_SHA: ${{ github.sha }}
         run: |
-          set -euo pipefail
-          failed=0
-          check() { # <what> <limit in KB> <files>...
-            local size
-            size=$(cat "${@:3}" | gzip -9 | wc -c)
-            echo "| $1 | $((size / 1000)) KB | $2 KB |" >> "$GITHUB_STEP_SUMMARY"
-            if ((size > $2 * 1000)); then
-              echo "::error::$1 is $((size / 1000)) KB compressed, the limit is $2 KB."
-              failed=1
-            fi
+          node <<'JS'
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const zlib = require("node:zlib");
+
+          const rootEntries = fs.readdirSync(".").sort();
+          const findOne = (regex) => rootEntries.find((name) => regex.test(name)) || null;
+          const measureBuf = (buf) => ({
+            raw_bytes: buf.length,
+            gzip_bytes: zlib.gzipSync(buf, { level: 9 }).length,
+            brotli_bytes: zlib.brotliCompressSync(buf, {
+              params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 9 },
+            }).length,
+          });
+          const readIfExists = (relPath) =>
+            relPath && fs.existsSync(relPath) ? fs.readFileSync(relPath) : null;
+
+          const assetSpecs = [
+            ["app_wasm", findOne(/^brouter-ui-.*_bg\.wasm$/)],
+            ["worker_wasm", findOne(/^brouter-worker_bg\.wasm$/)],
+            ["app_js", findOne(/^brouter-ui-.*\.js$/)],
+            ["worker_js", findOne(/^brouter-worker\.js$/)],
+            ["map_js", findOne(/^map(-.*)?\.js$/)],
+            ["style_css", findOne(/^style(-.*)?\.css$/)],
+            ["leaflet_js", "vendor/leaflet/leaflet.js"],
+            ["leaflet_css", "vendor/leaflet/leaflet.css"],
+            ["worker_loader_js", findOne(/^worker-loader\.js$/)],
+          ];
+
+          const assets = {};
+          for (const [key, relPath] of assetSpecs) {
+            const buf = readIfExists(relPath);
+            if (!buf) {
+              console.log(`::warning::Bundle asset ${key} not found (${relPath ?? "unmatched"})`);
+              continue;
+            }
+            assets[key] = { file: relPath, ...measureBuf(buf) };
           }
-          printf '### Download size (compressed)\n| Part | Size | Limit |\n|---|---:|---:|\n' >> "$GITHUB_STEP_SUMMARY"
-          check "App" 900 brouter-ui-*_bg.wasm
-          check "Offline routing" 285 brouter-worker_bg.wasm
-          check "Scripts and styles" 105 ./*.js ./*.css vendor/leaflet/leaflet.{js,css}
-          exit "$failed"
+          const scriptsAndStylesFiles = [
+            ...rootEntries.filter((name) => /\.(js|css)$/.test(name)),
+            "vendor/leaflet/leaflet.js",
+            "vendor/leaflet/leaflet.css",
+          ].filter((relPath) => fs.existsSync(relPath));
+
+          const groupSpecs = [
+            ["app", "App", 900_000, [findOne(/^brouter-ui-.*_bg\.wasm$/)].filter(Boolean)],
+            ["offline_routing", "Offline routing", 285_000, [findOne(/^brouter-worker_bg\.wasm$/)].filter(Boolean)],
+            ["scripts_and_styles", "Scripts and styles", 105_000, scriptsAndStylesFiles],
+          ];
+
+          const groups = {};
+          let failed = false;
+          const summaryLines = [
+            "### Download size (raw / gzip-9 / brotli-9)",
+            "| Part | Raw | Gzip-9 | Brotli-9 | Gzip Limit |",
+            "|---|---:|---:|---:|---:|",
+          ];
+          const fmtKB = (bytes) => `${(bytes / 1000).toFixed(1)} KB`;
+
+          for (const [key, label, limitGzipBytes, files] of groupSpecs) {
+            if (files.length === 0) {
+              console.log(`::error::No files matched budget group ${label}`);
+              failed = true;
+              continue;
+            }
+            const combined = Buffer.concat(files.map((relPath) => fs.readFileSync(relPath)));
+            const sizes = measureBuf(combined);
+            groups[key] = { label, limit_gzip_bytes: limitGzipBytes, files, ...sizes };
+            summaryLines.push(
+              `| ${label} | ${fmtKB(sizes.raw_bytes)} | ${fmtKB(sizes.gzip_bytes)} | ${fmtKB(sizes.brotli_bytes)} | ${fmtKB(limitGzipBytes)} |`
+            );
+            if (sizes.gzip_bytes > limitGzipBytes) {
+              console.log(
+                `::error::${label} is ${fmtKB(sizes.gzip_bytes)} gzip-9 compressed (${sizes.gzip_bytes} B), the limit is ${fmtKB(limitGzipBytes)}.`
+              );
+              failed = true;
+            }
+          }
+
+          summaryLines.push(
+            "",
+            "| Asset | File | Raw | Gzip-9 | Brotli-9 |",
+            "|---|---|---:|---:|---:|"
+          );
+          for (const [key, info] of Object.entries(assets)) {
+            summaryLines.push(
+              `| \`${key}\` | \`${info.file}\` | ${fmtKB(info.raw_bytes)} | ${fmtKB(info.gzip_bytes)} | ${fmtKB(info.brotli_bytes)} |`
+            );
+          }
+          summaryLines.push("");
+
+          const totals = {
+            raw_bytes: Object.values(groups).reduce((sum, g) => sum + g.raw_bytes, 0),
+            gzip_bytes: Object.values(groups).reduce((sum, g) => sum + g.gzip_bytes, 0),
+            brotli_bytes: Object.values(groups).reduce((sum, g) => sum + g.brotli_bytes, 0),
+          };
+
+          const report = {
+            schema: "bundle-size-v1",
+            generated_at: new Date().toISOString(),
+            git_sha: process.env.GIT_SHA || null,
+            assets,
+            groups,
+            totals,
+          };
+          const outPath = process.env.BUNDLE_SIZE_OUT || path.resolve("bundle-size.json");
+          fs.mkdirSync(path.dirname(path.resolve(outPath)), { recursive: true });
+          fs.writeFileSync(outPath, JSON.stringify(report, null, 2) + "\n", "utf-8");
+
+          if (process.env.GITHUB_STEP_SUMMARY) {
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, summaryLines.join("\n") + "\n");
+          }
+          console.log(summaryLines.join("\n"));
+          if (failed) process.exit(1);
+          JS
+
+      - name: Upload bundle size metrics
+        if: always() && hashFiles('bundle-size.json') != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: bundle-size
+          path: bundle-size.json
+          retention-days: 30
+          if-no-files-found: error
 
       - name: Upload Web UI bundle for E2E tests
         uses: actions/upload-artifact@v7
@@ -367,7 +479,7 @@ jobs:
         env:
           BROUTER_BIN: ${{ github.workspace }}/target/ci/brouter
           BROUTER_SEGMENTS: ${{ github.workspace }}/segments
-          FRONTEND_PERF_OUT: ${{ github.workspace }}/frontend-perf.json
+          PERF_JSON_OUT: ${{ github.workspace }}/frontend-perf.json
         run: npm test
 
       - name: Publish frontend performance metrics summary
@@ -379,6 +491,15 @@ jobs:
             cat frontend-perf.json
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload frontend performance metrics artifact
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: frontend-perf
+          path: frontend-perf.json
+          retention-days: 30
+          if-no-files-found: ignore
 
       - name: Upload Playwright report on failure
         if: failure()
