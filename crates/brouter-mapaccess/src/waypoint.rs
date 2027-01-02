@@ -351,14 +351,13 @@ impl<'a> WaypointMatcherImpl<'a> {
         }
         self.union_box = u;
         if self.waypoints.len() > SWEEP_PRUNE_THRESHOLD {
-            self.order_by_min_lon.clear();
-            for (i, &needs) in self.needs_snap.iter().enumerate() {
-                if needs {
-                    self.order_by_min_lon.push(i);
-                }
+            if self.order_by_min_lon.is_empty() {
+                self.order_by_min_lon
+                    .extend((0..self.needs_snap.len()).filter(|&i| self.needs_snap[i]));
             }
+            // Stable adaptive sort is O(n) on the nearly-sorted list after a radius shrink.
             self.order_by_min_lon
-                .sort_unstable_by_key(|&i| self.boxes[i].min_lon);
+                .sort_by_key(|&i| self.boxes[i].min_lon);
             self.prefix_max_lon.clear();
             let mut running_max = i32::MIN;
             for &i in &self.order_by_min_lon {

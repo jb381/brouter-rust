@@ -351,6 +351,19 @@ fn bench_waypoint_snapping(c: &mut Criterion) {
         })
         .collect();
 
+    // 512 waypoints spread across the sparse segment grid to guard against sort regressions.
+    let spread_512_waypoints: Vec<MatchedWaypoint> = (0..512)
+        .map(|i| {
+            MatchedWaypoint::new(
+                format!("hwp{i}"),
+                RawCoord::new(
+                    188_680_500 + (i * 185) % 94_000,
+                    139_980_500 + ((i * 73) % 58_000),
+                ),
+            )
+        })
+        .collect();
+
     // 4,000 sparse road segments across the surrounding 1/32° tiles (most far from any waypoint).
     let sparse_segments: Vec<Segment6> = (0..4_000i32)
         .map(|i| {
@@ -397,11 +410,12 @@ fn bench_waypoint_snapping(c: &mut Criterion) {
     group.throughput(Throughput::Elements((sparse_segments.len() * 2) as u64));
 
     let empty_pairs = NodePairSet::new();
-    let cases: [(&str, &[MatchedWaypoint], &[Segment6], &NodePairSet); 4] = [
+    let cases: [(&str, &[MatchedWaypoint], &[Segment6], &NodePairSet); 5] = [
         ("scan_4000_sparse_10wp", &base_waypoints, &sparse_segments, &empty_pairs),
         ("scan_4000_dense_10wp", &base_waypoints, &dense_segments, &empty_pairs),
         ("scan_4000_island_reject", &base_waypoints, &sparse_segments, &island_pairs),
         ("scan_4000_sparse_50wp", &spread_50_waypoints, &sparse_segments, &empty_pairs),
+        ("scan_4000_sparse_512wp", &spread_512_waypoints, &sparse_segments, &empty_pairs),
     ];
 
     for (name, wp_template, segments, pairs) in cases {

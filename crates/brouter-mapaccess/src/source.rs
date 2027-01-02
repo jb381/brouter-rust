@@ -514,7 +514,7 @@ mod native {
             if slot.owner_id != owner_id {
                 return None;
             }
-            // Dirty-avoiding write prevents MESI cache-line bouncing on hot tiles.
+            // Shared-lock hit: dirty-avoiding write prevents MESI cache-line bouncing on hot tiles.
             if !slot.referenced.load(Ordering::Relaxed) {
                 slot.referenced.store(true, Ordering::Relaxed);
             }
@@ -596,6 +596,14 @@ mod native {
                 if let Some(existing) = self.slots[existing_idx].as_ref() {
                     // Never allow an older OsmFile snapshot to overwrite a newer snapshot's entry.
                     if existing.owner_id > owner_id {
+                        return;
+                    }
+                    // Duplicate miss for the same snapshot: keep the existing entry (and its
+                    // hot status) rather than replacing it with an unreferenced copy.
+                    if existing.owner_id == owner_id {
+                        if !existing.referenced.load(Ordering::Relaxed) {
+                            existing.referenced.store(true, Ordering::Relaxed);
+                        }
                         return;
                     }
                 }
@@ -998,7 +1006,7 @@ mod native {
             (scanned, None)
         }
 
-        /// Configures the maximum byte budget for the cross-request 1/32° micro-tile CLOCK cache.
+        /// Configures the maximum byte budget for the cross-request 1/32° micro-tile SIEVE cache.
         /// Passing `0` disables micro-tile caching with zero lock overhead.
         pub fn with_tile_cache_bytes(mut self, max_bytes: usize) -> Self {
             self.tile_cache = (max_bytes > 0).then(|| Arc::new(ShardedTileClock::new(max_bytes)));
@@ -1327,6 +1335,42 @@ mod native {
         assert_ne!(next_rev, rev);
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn duplicate_insert_preserves_referenced_tile() {
+        let make_tile = || {
+            let encoded = brouter_codec::MicroCacheBuilder::new(0, 0, 32)
+                .finish()
+                .encode()
+                .unwrap();
+            Arc::new(DecodedTile::decode(&encoded, 0, 0, 32).unwrap())
+        };
+        let mut shard = TileShard::new(1024 * 1024);
+        let key = pack_tile_key(180, 90, 0).unwrap();
+        let first = make_tile();
+        let dup = make_tile();
+
+        shard.insert(key, 1, Arc::clone(&first));
+        let idx = shard.index[&key];
+        assert!(
+            !shard.slots[idx].as_ref().unwrap().referenced.load(Ordering::Relaxed),
+            "new entries start unreferenced under SIEVE"
+        );
+
+        let hit = shard.get(key, 1).unwrap();
+        assert!(Arc::ptr_eq(&first, &hit));
+        assert!(shard.slots[idx].as_ref().unwrap().referenced.load(Ordering::Relaxed));
+
+        // Racing duplicate miss for the same (key, owner_id) must neither replace nor demote.
+        shard.insert(key, 1, dup);
+        let after = shard.get(key, 1).unwrap();
+        assert!(Arc::ptr_eq(&first, &after));
+        assert!(
+            shard.slots[idx].as_ref().unwrap().referenced.load(Ordering::Relaxed),
+            "duplicate insert must preserve referenced=true"
+        );
+        assert_eq!(shard.index.len(), 1);
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1428,7 +1472,7 @@ mod tests {
         if let (Some(p1), Some(p2)) = (t1, t2) {
             assert!(
                 Arc::ptr_eq(&p1, &p2),
-                "second micro-tile read should hit CLOCK cache"
+                "second micro-tile read should hit SIEVE cache"
             );
         }
     }
@@ -1471,7 +1515,7 @@ mod tests {
         let seg_path = dir.join("E0_N0.rd5");
         std::fs::write(&seg_path, build_rd5(11, 1)).unwrap();
 
-        // Small budget forces CLOCK eviction without rejecting single tiles
+        // Small budget forces SIEVE eviction without rejecting single tiles
         let src = FileSegmentSource::new(&dir).with_tile_cache_bytes(1024);
         let old_osmf = src.open_osm_file(180, 90, None).unwrap().unwrap();
         let old_neighbor = src.open_osm_file(180, 91, None).unwrap().unwrap();
